@@ -60,11 +60,14 @@ from .chat_service import (
 )
 from .data_sources import redact_secrets_only
 from .secrets_config_service import (
+    DEFAULT_KV_MOUNT,
     SecretsConfigService,
     _ensure_secure_parent_dir,
     _mask_secret_hint,
     _read_regular_json_no_symlink,
     _validate_gateway_secret_id,
+    _validate_kv_mount,
+    _validate_kv_path,
 )
 
 log = logging.getLogger("agy-studio.gateways")
@@ -362,22 +365,32 @@ def _looks_like_obfuscated_numeric_ip(hostname: str) -> bool:
 
 
 def _normalized_url_origin(raw_url: Any) -> tuple[str, str, int] | None:
-    """Return canonical `(scheme, hostname, effective_port)` for an HTTP(S) URL."""
+    """Return canonical `(scheme, hostname, effective_port)` for an HTTP(S) URL.
+
+    Fail-closed on control chars, internal whitespace, embedded `userinfo` (`@`),
+    non-HTTP(S) schemes, missing hostnames, and out-of-range ports (including `:0`).
+    """
     if not isinstance(raw_url, str):
         return None
+    if _CTRL_CHARS_RE.search(raw_url):
+        return None
     s = raw_url.strip()
-    if not s:
+    if not s or any(ch.isspace() for ch in s):
         return None
     try:
         parsed = urlsplit(s)
         scheme = (parsed.scheme or "").lower()
         if scheme not in ("http", "https"):
             return None
+        if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+            return None
         hostname = (parsed.hostname or "").strip().lower().rstrip(".")
         if not hostname:
             return None
         port = parsed.port
     except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
         return None
     try:
         hostname = ipaddress.ip_address(hostname).compressed
@@ -392,6 +405,62 @@ def _is_same_origin_url(url_a: Any, url_b: Any) -> bool:
     orig_a = _normalized_url_origin(url_a)
     orig_b = _normalized_url_origin(url_b)
     return orig_a is not None and orig_b is not None and orig_a == orig_b
+
+
+def _secret_ref_slot_key(
+    ref: Any,
+    *,
+    default_openbao_mount: str | None = None,
+) -> tuple[str, ...] | None:
+    """Return canonical `(backend, slot_coords...)` identity aligned with real SecretStore backends."""
+    if not isinstance(ref, dict):
+        return None
+    backend = str(ref.get("backend") or "").strip().lower()
+    if backend == "openbao":
+        raw_mount = ref.get("kv_mount")
+        if raw_mount is None or raw_mount == "":
+            mount_candidate: Any = (
+                default_openbao_mount
+                if (isinstance(default_openbao_mount, str) and default_openbao_mount.strip().strip("/"))
+                else DEFAULT_KV_MOUNT
+            )
+        else:
+            mount_candidate = raw_mount
+        ok_m, norm_mount, _ = _validate_kv_mount(mount_candidate)
+        if not ok_m:
+            norm_mount = str(mount_candidate or "").strip().strip("/")
+        raw_path = ref.get("path")
+        ok_p, norm_path, _ = _validate_kv_path(raw_path or "")
+        if not ok_p:
+            norm_path = str(raw_path or "").strip().strip("/")
+        return ("openbao", norm_mount, norm_path)
+    if backend == "local_0600":
+        raw_slot = ref.get("slot")
+        ok_id, norm_id, _ = _validate_gateway_secret_id(raw_slot or "")
+        slot_key = norm_id if ok_id else (raw_slot if isinstance(raw_slot, str) else "")
+        return ("local_0600", slot_key)
+    if backend:
+        return (backend,)
+    return None
+
+
+def _entry_has_credential(entry: dict[str, Any]) -> bool:
+    """Return True if a persisted gateway entry holds any credential."""
+    if isinstance(entry.get("secret_ref"), dict) and bool(entry.get("secret_ref")):
+        return True
+    if str(entry.get("api_key_env") or "").strip():
+        return True
+    if str(entry.get("api_key") or "").strip():
+        return True
+    return False
+
+
+def _entry_has_sensitive_headers(entry: dict[str, Any]) -> bool:
+    """Return True if a persisted gateway entry holds any sensitive `extra_headers` key."""
+    hdrs = entry.get("extra_headers")
+    if not isinstance(hdrs, dict):
+        return False
+    return any(is_sensitive_header_key(str(k)) for k in hdrs.keys())
 
 
 class _PinnedResolver(aiohttp_abc.AbstractResolver):
@@ -449,12 +518,14 @@ def validate_gateway_base_url(raw: Any) -> tuple[bool, str, str]:
     """Strictly validate gateway `base_url` against SSRF, scheme abuse, and embedded credentials."""
     if not isinstance(raw, str):
         return False, "", "Base URL 必须为字符串"
+    if _CTRL_CHARS_RE.search(raw):
+        return False, "", "Base URL 包含非法空白或控制字符"
     s = raw.strip()
     if not s:
         return False, "", "Base URL 不能为空"
     if len(s) > MAX_BASE_URL_LEN:
         return False, "", f"Base URL 长度不能超过 {MAX_BASE_URL_LEN} 字符"
-    if _CTRL_CHARS_RE.search(s) or any(ch.isspace() for ch in s):
+    if any(ch.isspace() for ch in s):
         return False, "", "Base URL 包含非法空白或控制字符"
 
     try:
@@ -580,10 +651,35 @@ def _normalize_string_list(
     return True, dedup, ""
 
 
+def _raw_headers_backfills_sensitive(raw: Any, existing_headers: dict[str, str] | None) -> bool:
+    """Return True if raw `extra_headers` echoes `[REDACTED]` for an existing sensitive header."""
+    if not isinstance(existing_headers, dict) or not existing_headers:
+        return False
+    existing_ci = {
+        str(k).strip().lower() for k in existing_headers.keys() if is_sensitive_header_key(str(k))
+    }
+    if not existing_ci:
+        return False
+    pairs: list[tuple[Any, Any]] = []
+    if isinstance(raw, dict):
+        pairs = list(raw.items())
+    elif isinstance(raw, list):
+        pairs = [(item.get("key"), item.get("value")) for item in raw if isinstance(item, dict)]
+    for raw_k, raw_v in pairs:
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+            continue
+        k = raw_k.strip()
+        v = raw_v.strip()
+        if k and v.upper() == "[REDACTED]" and k.lower() in existing_ci:
+            return True
+    return False
+
+
 def _validate_extra_headers_input(
     raw: Any,
     *,
     existing_headers: dict[str, str] | None = None,
+    reject_unmatched_redacted: bool = False,
 ) -> tuple[bool, dict[str, str], str]:
     if raw is None:
         return True, {}, ""
@@ -621,10 +717,17 @@ def _validate_extra_headers_input(
         if len(v) > 1024 or _CTRL_CHARS_RE.search(v):
             return False, {}, f"自定义请求头 {k} 值包含非法控制字符或超长"
         # Preserve existing sensitive header if client echoed back `[REDACTED]`
-        if v == "[REDACTED]" and is_sensitive_header_key(k):
+        if v.upper() == "[REDACTED]" and is_sensitive_header_key(k):
             prev = existing_ci.get(k.lower())
             if prev is not None:
                 out[k] = prev
+                continue
+            if reject_unmatched_redacted:
+                return (
+                    False,
+                    {},
+                    f"跨源修改 Base URL 时禁止保留脱敏占位请求头 {k}（[REDACTED]），请重新填写新值或删除该请求头",
+                )
             continue
         out[k] = v
     return True, out, ""
@@ -819,26 +922,40 @@ class GatewayService:
         self.gateways_path = Path(gateways_path) if gateways_path else Path(env_gw or str(default_gw))
 
     # ---------------------------------------------------------------- Storage (`0700` / `0600` + `flock`)
-    def _read_raw_entries(self) -> list[dict[str, Any]]:
+    def _current_openbao_mount(self) -> str:
+        try:
+            rt = self.secrets_config.resolve_openbao_runtime()
+            mount = str(rt.get("kv_mount") or "").strip().strip("/")
+            return mount or DEFAULT_KV_MOUNT
+        except Exception:
+            return DEFAULT_KV_MOUNT
+
+    def _read_raw_entries_checked(self) -> tuple[bool, list[dict[str, Any]]]:
+        """Read `gateways.json` strictly refusing symlinks; returns `(read_ok, entries)`."""
+        if self.gateways_path.is_symlink():
+            return False, []
+        if not self.gateways_path.exists():
+            return True, []
         data = _read_regular_json_no_symlink(self.gateways_path, max_bytes=512 * 1024)
-        if data is None:
-            # Handle legacy JSON array root safely (still refusing symlinks)
+        if data is not None:
+            return True, _parse_raw_gateways_list(data)
+        try:
+            flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
+            fd = os.open(str(self.gateways_path), flags)
             try:
-                if self.gateways_path.is_symlink() or not self.gateways_path.exists():
-                    return []
-                flags = os.O_RDONLY | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
-                fd = os.open(str(self.gateways_path), flags)
-                try:
-                    raw = os.read(fd, 512 * 1024 + 1)
-                    if len(raw) > 512 * 1024:
-                        return []
-                    parsed = json.loads(raw.decode("utf-8"))
-                    return _parse_raw_gateways_list(parsed)
-                finally:
-                    os.close(fd)
-            except Exception:
-                return []
-        return _parse_raw_gateways_list(data)
+                raw = os.read(fd, 512 * 1024 + 1)
+                if len(raw) > 512 * 1024:
+                    return False, []
+                parsed = json.loads(raw.decode("utf-8"))
+                return True, _parse_raw_gateways_list(parsed)
+            finally:
+                os.close(fd)
+        except Exception:
+            return False, []
+
+    def _read_raw_entries(self) -> list[dict[str, Any]]:
+        _ok, entries = self._read_raw_entries_checked()
+        return entries
 
     def _mutate_gateways_atomic(self, mutator: Any) -> Any:
         parent = _ensure_secure_parent_dir(self.gateways_path)
@@ -1136,39 +1253,57 @@ class GatewayService:
         if not (5.0 <= timeout_s <= 1800.0):
             return False, {}, "timeout_s 须在 5 ~ 1800 秒之间"
 
-        # Extra headers
+        is_existing_update = existing is not None
+        same_origin_as_existing = (not is_existing_update) or _is_same_origin_url(
+            norm_url, base.get("base_url")
+        )
+        is_cross_origin = is_existing_update and not same_origin_as_existing
+
+        # Extra headers (NEVER inherit or backfill `[REDACTED]` sensitive headers across origins)
+        existing_extra = (
+            dict(base.get("extra_headers"))
+            if isinstance(base.get("extra_headers"), dict)
+            else {}
+        )
+        inherited_sensitive_header = False
         if "extra_headers" in body:
             ok_h, extra_headers, err_h = _validate_extra_headers_input(
                 body.get("extra_headers"),
-                existing_headers=base.get("extra_headers")
-                if isinstance(base.get("extra_headers"), dict)
-                else {},
+                existing_headers={} if is_cross_origin else existing_extra,
+                reject_unmatched_redacted=is_cross_origin,
             )
             if not ok_h:
-                return False, {}, err_h
+                outcome = (
+                    "denied_cross_origin_credential"
+                    if is_cross_origin and "[REDACTED]" in err_h
+                    else "denied_validation"
+                )
+                return False, {"audit_outcome": outcome}, err_h
+            if is_existing_update and not is_cross_origin:
+                inherited_sensitive_header = _raw_headers_backfills_sensitive(
+                    body.get("extra_headers"),
+                    existing_extra,
+                )
         else:
-            extra_headers = (
-                dict(base.get("extra_headers"))
-                if isinstance(base.get("extra_headers"), dict)
-                else {}
+            has_existing_sensitive_header = any(
+                is_sensitive_header_key(str(k)) for k in existing_extra.keys()
+            )
+            if is_cross_origin and has_existing_sensitive_header:
+                return (
+                    False,
+                    {"audit_outcome": "denied_cross_origin_credential"},
+                    "跨源修改 Base URL 时禁止隐式继承敏感自定义请求头，请显式重填 extra_headers 或传 {} 清空",
+                )
+            extra_headers = existing_extra
+            inherited_sensitive_header = (
+                is_existing_update and not is_cross_origin and has_existing_sensitive_header
             )
 
-        # Credential mode & inputs
-        raw_cred_kind = body.get("credential_kind")
-        if raw_cred_kind is not None:
-            if not isinstance(raw_cred_kind, str) or raw_cred_kind.strip().lower() not in _VALID_CREDENTIAL_MODES:
-                return False, {}, "credential_kind 仅限 api_key / api_key_env / none"
-            cred_kind = raw_cred_kind.strip().lower()
-        elif "api_key" in body and body.get("api_key"):
-            cred_kind = "api_key"
-        elif "api_key_env" in body and body.get("api_key_env"):
-            cred_kind = "api_key_env"
-        elif base.get("secret_ref") or base.get("api_key"):
-            cred_kind = "api_key"
-        elif base.get("api_key_env"):
-            cred_kind = "api_key_env"
-        else:
-            cred_kind = "none"
+        # Credential mode & inputs (NEVER inherit credentials across origins)
+        raw_clear = body.get("clear_api_key", False)
+        if not isinstance(raw_clear, bool):
+            return False, {}, "clear_api_key 必须为布尔值"
+        clear_api_key = raw_clear
 
         raw_api_key = body.get("api_key")
         new_api_key = ""
@@ -1179,12 +1314,80 @@ class GatewayService:
             if len(new_api_key) > 1024 or _CTRL_CHARS_RE.search(new_api_key):
                 return False, {}, "api_key 包含非法控制字符或超过长度限制"
 
+        existing_has_secret_ref = isinstance(base.get("secret_ref"), dict) and bool(
+            base.get("secret_ref")
+        )
+        existing_has_legacy_key = bool(str(base.get("api_key") or "").strip())
+        existing_has_api_key_cred = existing_has_secret_ref or existing_has_legacy_key
+        existing_has_env_cred = bool(str(base.get("api_key_env") or "").strip())
+
+        raw_cred_kind = body.get("credential_kind")
+        if raw_cred_kind is not None:
+            if not isinstance(raw_cred_kind, str) or raw_cred_kind.strip().lower() not in _VALID_CREDENTIAL_MODES:
+                return False, {}, "credential_kind 仅限 api_key / api_key_env / none"
+            cred_kind = raw_cred_kind.strip().lower()
+        elif "api_key" in body and new_api_key:
+            cred_kind = "api_key"
+        elif (
+            "api_key_env" in body
+            and isinstance(body.get("api_key_env"), str)
+            and body.get("api_key_env").strip()
+        ):
+            cred_kind = "api_key_env"
+        elif clear_api_key and not existing_has_env_cred:
+            cred_kind = "api_key" if existing_has_api_key_cred else "none"
+        elif existing_has_api_key_cred:
+            cred_kind = "api_key"
+        elif existing_has_env_cred:
+            cred_kind = "api_key_env"
+        else:
+            cred_kind = "none"
+
+        inherited_credential = False
+        has_explicit_env_in_body = False
         api_key_env = ""
-        if cred_kind == "api_key_env":
-            raw_env = body.get("api_key_env", base.get("api_key_env", ""))
+        if cred_kind == "api_key":
+            if not clear_api_key and not new_api_key:
+                if is_cross_origin:
+                    return (
+                        False,
+                        {"audit_outcome": "denied_cross_origin_credential"},
+                        "跨源修改 Base URL 时禁止继承原 API Key，请重新输入新 API Key、切换为环境变量/无密钥模式或显式设置 clear_api_key=true",
+                    )
+                if is_existing_update and existing_has_api_key_cred:
+                    inherited_credential = True
+        elif cred_kind == "api_key_env":
+            raw_env_in_body = body.get("api_key_env")
+            has_explicit_env_in_body = isinstance(raw_env_in_body, str) and bool(
+                raw_env_in_body.strip()
+            )
+            if is_cross_origin:
+                if not has_explicit_env_in_body:
+                    return (
+                        False,
+                        {"audit_outcome": "denied_cross_origin_credential"},
+                        "跨源修改 Base URL 时禁止继承原环境变量凭证，请在请求体中显式提供 api_key_env，或切换为其他凭证模式",
+                    )
+                raw_env = raw_env_in_body
+            elif has_explicit_env_in_body:
+                raw_env = raw_env_in_body
+            elif "api_key_env" in body:
+                raw_env = raw_env_in_body
+            else:
+                raw_env = base.get("api_key_env", "")
+                if is_existing_update and existing_has_env_cred:
+                    inherited_credential = True
             if not isinstance(raw_env, str) or not _ENV_NAME_RE.fullmatch(raw_env.strip()):
                 return False, {}, "环境变量名（api_key_env）须匹配 ^[A-Z_][A-Z0-9_]{0,63}$"
             api_key_env = raw_env.strip()
+
+        explicit_credential_action = bool(
+            clear_api_key
+            or new_api_key
+            or (cred_kind == "none" and raw_cred_kind is not None)
+            or (cred_kind == "api_key_env" and has_explicit_env_in_body)
+        )
+        explicit_extra_headers = "extra_headers" in body
 
         preferred_backend = body.get("preferred_secret_backend")
         if preferred_backend is not None:
@@ -1219,8 +1422,13 @@ class GatewayService:
                 "credential_kind": cred_kind,
                 "new_api_key": new_api_key,
                 "api_key_env": api_key_env,
-                "clear_api_key": bool(body.get("clear_api_key", False)),
+                "clear_api_key": clear_api_key,
                 "preferred_secret_backend": preferred_backend,
+                "same_origin_as_existing": same_origin_as_existing,
+                "inherited_credential": inherited_credential,
+                "inherited_sensitive_header": inherited_sensitive_header,
+                "explicit_credential_action": explicit_credential_action,
+                "explicit_extra_headers": explicit_extra_headers,
             },
             "",
         )
@@ -1469,11 +1677,27 @@ class GatewayService:
             now_ts=now_ts,
         )
 
+        ob_mount = self._current_openbao_mount()
+        new_create_slot = _secret_ref_slot_key(secret_ref, default_openbao_mount=ob_mount)
+        create_slot_referenced = False
+
+        def _create_slot_in_entries(entries: Sequence[dict[str, Any]]) -> bool:
+            if new_create_slot is None:
+                return False
+            return any(
+                _secret_ref_slot_key(e.get("secret_ref"), default_openbao_mount=ob_mount)
+                == new_create_slot
+                for e in entries
+                if isinstance(e, dict)
+            )
+
         class _DuplicateError(Exception):
             pass
 
         def _insert(entries: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal create_slot_referenced
             if any(str(e.get("id") or "").strip().lower() == gw_id for e in entries):
+                create_slot_referenced = _create_slot_in_entries(entries)
                 raise _DuplicateError()
             entries.append(new_entry)
             return new_entry
@@ -1481,15 +1705,17 @@ class GatewayService:
         try:
             saved = self._mutate_gateways_atomic(_insert)
         except _DuplicateError:
-            if secret_ref:
+            if secret_ref and not create_slot_referenced:
                 await self.secrets_config.secret_store.delete_gateway_secret(secret_ref)
             return web.json_response(
                 {"ok": False, "source": "studio_api", "error": f"站点 ID「{gw_id}」已存在"},
                 status=409,
             )
         except OSError as exc:
-            if secret_ref:
-                await self.secrets_config.secret_store.delete_gateway_secret(secret_ref)
+            if secret_ref and not create_slot_referenced:
+                ok_disk, disk_entries = self._read_raw_entries_checked()
+                if ok_disk and not _create_slot_in_entries(disk_entries):
+                    await self.secrets_config.secret_store.delete_gateway_secret(secret_ref)
             log.warning("Failed to persist gateways.json on create: %s", type(exc).__name__)
             self.audit.record(
                 action="gateways.create",
@@ -1630,22 +1856,26 @@ class GatewayService:
             existing=existing,
         )
         if not ok_v:
+            val_outcome = str(parsed.get("audit_outcome") or "denied_validation")
             self.audit.record(
                 action=action,
                 status_code=400,
-                outcome="denied_validation",
+                outcome=val_outcome,
                 client_ip=client_ip,
                 target_id=gw_id,
                 sess=sess,
             )
             return web.json_response({"ok": False, "source": "studio_api", "error": err_v}, status=400)
 
+        ob_mount = self._current_openbao_mount()
         old_ref = existing.get("secret_ref") if isinstance(existing.get("secret_ref"), dict) else None
+        old_slot = _secret_ref_slot_key(old_ref, default_openbao_mount=ob_mount)
         secret_ref = dict(old_ref) if old_ref else None
         api_key_hint = str(existing.get("api_key_hint") or "").strip()
         secret_backend = str((secret_ref or {}).get("backend") or ("env" if parsed["credential_kind"] == "api_key_env" else "none"))
         fallback_used = False
         ref_to_delete_after: dict[str, Any] | None = None
+        newly_written_isolated_ref: dict[str, Any] | None = None
 
         if parsed["credential_kind"] == "api_key":
             if parsed["clear_api_key"]:
@@ -1662,7 +1892,10 @@ class GatewayService:
                             preferred_backend=parsed["preferred_secret_backend"],
                         )
                     )
-                    if old_ref and old_ref.get("backend") != new_ref.get("backend"):
+                    new_slot = _secret_ref_slot_key(new_ref, default_openbao_mount=ob_mount)
+                    if old_slot is None or old_slot != new_slot:
+                        newly_written_isolated_ref = new_ref
+                    if old_ref is not None and old_slot != new_slot:
                         ref_to_delete_after = old_ref
                     secret_ref = new_ref
                     api_key_hint = _mask_secret_hint(parsed["new_api_key"])
@@ -1675,7 +1908,24 @@ class GatewayService:
                         status=500,
                     )
             elif not secret_ref and str(existing.get("api_key") or "").strip():
-                # Migrate legacy plaintext api_key out of gateways.json into SecretStore
+                if not parsed["same_origin_as_existing"]:
+                    self.audit.record(
+                        action=action,
+                        status_code=400,
+                        outcome="denied_cross_origin_credential",
+                        client_ip=client_ip,
+                        target_id=gw_id,
+                        sess=sess,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "source": "studio_api",
+                            "error": "跨源修改 Base URL 时禁止自动迁移旧版明文 API Key",
+                        },
+                        status=400,
+                    )
+                # Migrate legacy plaintext api_key out of gateways.json into SecretStore (same-origin only)
                 legacy_key = str(existing.get("api_key") or "").strip()
                 try:
                     new_ref, secret_backend, fallback_used = (
@@ -1685,6 +1935,7 @@ class GatewayService:
                             preferred_backend=parsed["preferred_secret_backend"],
                         )
                     )
+                    newly_written_isolated_ref = new_ref
                     secret_ref = new_ref
                     api_key_hint = _mask_secret_hint(legacy_key)
                 except Exception as exc:
@@ -1714,6 +1965,28 @@ class GatewayService:
             api_key_hint=api_key_hint,
             now_ts=now_ts,
         )
+        relied_on_same_origin = bool(
+            parsed["inherited_credential"] or parsed["inherited_sensitive_header"]
+        )
+        newly_written_slot = _secret_ref_slot_key(
+            newly_written_isolated_ref,
+            default_openbao_mount=ob_mount,
+        )
+        live_entry_observed = False
+        live_secret_ref: dict[str, Any] | None = None
+        live_slot_referenced = False
+
+        def _entries_reference_slot(
+            entries: Sequence[dict[str, Any]],
+            target_slot: tuple[str, ...] | None,
+        ) -> bool:
+            if target_slot is None:
+                return False
+            return any(
+                _secret_ref_slot_key(e.get("secret_ref"), default_openbao_mount=ob_mount) == target_slot
+                for e in entries
+                if isinstance(e, dict)
+            )
 
         class _NotFoundError(Exception):
             pass
@@ -1721,18 +1994,94 @@ class GatewayService:
         class _ReadOnlyCmdRace(Exception):
             pass
 
+        class _CrossOriginRace(Exception):
+            pass
+
         def _replace(entries: list[dict[str, Any]]) -> dict[str, Any]:
+            nonlocal live_entry_observed, live_secret_ref, live_slot_referenced
+            live_slot_referenced = _entries_reference_slot(entries, newly_written_slot)
             for idx, item in enumerate(entries):
                 if str(item.get("id") or "").strip().lower() == gw_id:
+                    live_entry_observed = True
+                    live_secret_ref = (
+                        dict(item.get("secret_ref"))
+                        if isinstance(item.get("secret_ref"), dict)
+                        else None
+                    )
                     if _is_readonly_cmd_entry(item):
                         raise _ReadOnlyCmdRace()
+                    live_slot = _secret_ref_slot_key(
+                        live_secret_ref,
+                        default_openbao_mount=ob_mount,
+                    )
+                    # 1. Credential slot drift check (concurrent add/replace/delete of secret_ref)
+                    if live_slot != old_slot:
+                        raise _CrossOriginRace()
+                    # 2. Live cross-origin drift checks (origin, credentials, and sensitive headers)
+                    same_origin_live = _is_same_origin_url(
+                        updated_entry["base_url"],
+                        item.get("base_url"),
+                    )
+                    if not same_origin_live:
+                        if relied_on_same_origin:
+                            raise _CrossOriginRace()
+                        if not parsed["explicit_credential_action"] and _entry_has_credential(item):
+                            raise _CrossOriginRace()
+                        if not parsed["explicit_extra_headers"] and _entry_has_sensitive_headers(item):
+                            raise _CrossOriginRace()
                     entries[idx] = updated_entry
                     return updated_entry
+            live_entry_observed = True
+            live_secret_ref = None
             raise _NotFoundError()
+
+        async def _rollback_isolated_secret(*, recheck_disk: bool = False) -> None:
+            if newly_written_isolated_ref is None:
+                return
+            if live_slot_referenced:
+                return
+            if live_secret_ref is not None and (
+                _secret_ref_slot_key(live_secret_ref, default_openbao_mount=ob_mount)
+                == newly_written_slot
+            ):
+                return
+            if recheck_disk or not live_entry_observed:
+                ok_disk, disk_entries = self._read_raw_entries_checked()
+                if not ok_disk or _entries_reference_slot(disk_entries, newly_written_slot):
+                    return
+            try:
+                await self.secrets_config.secret_store.delete_gateway_secret(
+                    newly_written_isolated_ref
+                )
+            except Exception as rb_exc:
+                log.warning(
+                    "SecretStore rollback failed for gateway %s: %s",
+                    gw_id,
+                    type(rb_exc).__name__,
+                )
 
         try:
             saved = self._mutate_gateways_atomic(_replace)
+        except _CrossOriginRace:
+            await _rollback_isolated_secret()
+            self.audit.record(
+                action=action,
+                status_code=409,
+                outcome="conflict_cross_origin_race",
+                client_ip=client_ip,
+                target_id=gw_id,
+                sess=sess,
+            )
+            return web.json_response(
+                {
+                    "ok": False,
+                    "source": "studio_api",
+                    "error": "检测到并发修改冲突（目标网关 Base URL、凭证或敏感请求头已被更改），请刷新后重试",
+                },
+                status=409,
+            )
         except _ReadOnlyCmdRace:
+            await _rollback_isolated_secret()
             return web.json_response(
                 {
                     "ok": False,
@@ -1742,11 +2091,13 @@ class GatewayService:
                 status=403,
             )
         except _NotFoundError:
+            await _rollback_isolated_secret()
             return web.json_response(
                 {"ok": False, "source": "studio_api", "error": f"中转站「{gw_id}」不存在"},
                 status=404,
             )
         except OSError as exc:
+            await _rollback_isolated_secret(recheck_disk=True)
             log.warning("Failed to persist gateways.json on update: %s", type(exc).__name__)
             self.audit.record(
                 action=action,

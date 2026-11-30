@@ -112,6 +112,56 @@ function isSensitiveHeaderKey(key: string): boolean {
   return SENSITIVE_HEADER_TOKENS.some((tok) => low.includes(tok));
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizedOriginKey(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string" || hasControlChar(rawUrl)) return null;
+  const s = rawUrl.trim();
+  if (!s || /\s/.test(s)) return null;
+  const schemeIdx = s.indexOf("://");
+  if (schemeIdx <= 0) return null;
+  const afterScheme = s.slice(schemeIdx + 3);
+  const authorityEnd = afterScheme.search(/[/?#]/);
+  const rawAuthority = authorityEnd === -1 ? afterScheme : afterScheme.slice(0, authorityEnd);
+  if (!rawAuthority || rawAuthority.includes("@") || rawAuthority.includes("\\")) return null;
+  try {
+    const u = new URL(s);
+    const proto = u.protocol.toLowerCase();
+    if (proto !== "http:" && proto !== "https:") return null;
+    if (u.username || u.password) return null;
+    const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!host) return null;
+    let port: string;
+    if (u.port !== "") {
+      if (!/^\d+$/.test(u.port)) return null;
+      const portNum = Number(u.port);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+      port = String(portNum);
+    } else {
+      port = proto === "https:" ? "443" : "80";
+    }
+    return `${proto}//${host}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
+function isCrossOriginBaseUrlChange(originalUrl: string, currentUrl: string): boolean {
+  const orig = originalUrl.trim();
+  const cur = currentUrl.trim();
+  if (!orig || !cur) return false;
+  const curKey = normalizedOriginKey(currentUrl);
+  if (curKey === null) return false;
+  const origKey = normalizedOriginKey(originalUrl);
+  return origKey === null || origKey !== curKey;
+}
+
 function headersRecordToPairs(headers: Record<string, string> | undefined): ExtraHeaderPair[] {
   if (!headers) return [];
   return Object.entries(headers).map(([key, value]) => ({ key, value }));
@@ -460,6 +510,7 @@ interface GatewayEditorState {
   id: string;
   idTouched: boolean;
   base_url: string;
+  original_base_url: string;
   dialect: GatewayDialectId;
   enabled: boolean;
   credential_kind: "api_key" | "api_key_env" | "none";
@@ -491,6 +542,7 @@ function makeEditorStateFromPreset(dialect: GatewayDialectId = "new_api"): Gatew
     id: "",
     idTouched: false,
     base_url: "",
+    original_base_url: "",
     dialect,
     enabled: true,
     credential_kind: "api_key",
@@ -531,6 +583,7 @@ function makeEditorStateFromRecord(
     id: gw.id,
     idTouched: true,
     base_url: gw.base_url,
+    original_base_url: gw.base_url,
     dialect: gw.dialect,
     enabled: gw.enabled,
     credential_kind: credKind,
@@ -944,9 +997,17 @@ export function ExternalModelsView({
       return;
     }
 
+    const isCrossOriginEdit =
+      editor.mode === "edit" &&
+      isCrossOriginBaseUrlChange(editor.original_base_url, editor.base_url);
+
     if (editor.credential_kind === "api_key") {
       if (editor.mode === "create" && !editor.api_key_input.trim()) {
         setEditorError("请输入 API Key，或切换为「环境变量」/「无密钥」模式");
+        return;
+      }
+      if (editor.mode === "edit" && !editor.api_key_input.trim() && isCrossOriginEdit) {
+        setEditorError("跨源修改 Base URL 时禁止继承原 API Key，请重新输入新 API Key 或切换凭证模式");
         return;
       }
       if (
@@ -2161,6 +2222,16 @@ export function ExternalModelsView({
                     placeholder={getDialectPreset(editor.dialect).placeholderUrl}
                     className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500"
                   />
+                  {editor.mode === "edit" &&
+                    isCrossOriginBaseUrlChange(editor.original_base_url, editor.base_url) && (
+                      <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 flex items-start gap-2 text-[11px] text-amber-200">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400 mt-0.5" />
+                        <span>
+                          检测到 Base URL 跨源变更：出于安全策略，保存时不会继承原 API Key 或
+                          [REDACTED] 敏感自定义请求头，请重新填写新凭证/敏感头，或切换为「无密钥」并清理敏感请求头。
+                        </span>
+                      </div>
+                    )}
                 </div>
 
                 {/* Credential Source Switch */}
@@ -2207,9 +2278,12 @@ export function ExternalModelsView({
                           )
                         }
                         placeholder={
-                          editor.mode === "edit" && editor.api_key_hint_existing
-                            ? `已托管（${editor.api_key_hint_existing}），留空则保持不变，输入新值将覆盖`
-                            : "输入上游 API Key（如 sk-...）"
+                          editor.mode === "edit" &&
+                          isCrossOriginBaseUrlChange(editor.original_base_url, editor.base_url)
+                            ? "Base URL 已跨源变更：请重新输入新 API Key（不会继承旧密钥）"
+                            : editor.mode === "edit" && editor.api_key_hint_existing
+                              ? `已托管（${editor.api_key_hint_existing}），留空则保持不变，输入新值将覆盖`
+                              : "输入上游 API Key（如 sk-...）"
                         }
                         className="w-full rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-500"
                       />
