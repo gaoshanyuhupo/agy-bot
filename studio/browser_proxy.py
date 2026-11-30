@@ -25,7 +25,16 @@ import aiohttp
 from aiohttp import WSMsgType, web
 
 from .auth import StudioAuthManager, studio_auth_error, upstream_error
-from .data_sources import StudioDataSources
+from .data_sources import (
+    StudioDataSources,
+    redact_sensitive_text,
+    sanitize_browser_owner_id,
+    sanitize_browser_owner_kind,
+    sanitize_egress_display,
+    sanitize_google_policy,
+    sanitize_last_handback,
+    sanitize_takeover_notify_channel,
+)
 
 log = logging.getLogger("agy-studio.proxy")
 
@@ -49,6 +58,179 @@ _MUTATING_WS_TYPES = frozenset({
 })
 
 _BLOCKED_CLIENT_WS_TYPES = frozenset({"auth", "internal_auth"})
+
+_WS_SENSITIVE_FRAME_KEYS = frozenset({
+    "state",
+    "owner_id",
+    "last_handback",
+    "profiles",
+    "egress",
+    "owner_kind",
+    "takeover_notify_channel",
+    "google_policy",
+    "takeover_reason",
+    "session_restricted",
+})
+
+
+def _sanitize_ws_profiles_list(raw_profiles: Any) -> list[dict[str, Any]]:
+    """Return a shallow-sanitized copy of upstream profile metadata for admin WS viewers."""
+    if not isinstance(raw_profiles, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_profiles:
+        if not isinstance(item, dict):
+            continue
+        p_copy = dict(item)
+        if "egress" in p_copy:
+            p_copy["egress"] = sanitize_egress_display(p_copy.get("egress"), max_len=128)
+        out.append(p_copy)
+    return out
+
+
+def _sanitize_ws_state_dict(obj: dict[str, Any], *, eff_role: str) -> dict[str, Any]:
+    """Defense-in-depth RBAC & redaction filter for upstream WS `state` payloads."""
+    out = dict(obj)
+    restricted = bool(out.get("session_restricted"))
+    is_admin = eff_role == "admin"
+
+    if restricted:
+        out["running"] = False
+        out["session_restricted"] = True
+        out["owner_kind"] = ""
+        out["owner_id"] = None
+        out["takeover_notify_channel"] = None
+        out["google_policy"] = ""
+        out["last_handback"] = None
+        out["owner_bot"] = None
+        out["owner_bot_id"] = None
+        out["profiles"] = []
+        out["profile"] = None
+        out["pinned"] = False
+        out["allow_google"] = False
+        out["egress"] = ""
+        out["takeover"] = False
+        out["takeover_reason"] = ""
+        out["url"] = ""
+        out["title"] = ""
+        out["tabs"] = []
+        return out
+
+    norm_owner_kind = sanitize_browser_owner_kind(out.get("owner_kind"), default="agy_bot")
+    out["owner_kind"] = norm_owner_kind
+    out["takeover_notify_channel"] = sanitize_takeover_notify_channel(out.get("takeover_notify_channel"))
+    out["google_policy"] = sanitize_google_policy(out.get("google_policy"))
+    out["takeover_reason"] = redact_sensitive_text(out.get("takeover_reason"), max_len=160)
+
+    if not is_admin:
+        out["owner_id"] = None
+        out["last_handback"] = None
+        out["profiles"] = []
+        out["profile"] = None
+        out["pinned"] = False
+        out["allow_google"] = False
+        out["egress"] = ""
+        out["owner_bot"] = None
+        out["owner_bot_id"] = None
+    else:
+        out["owner_id"] = sanitize_browser_owner_id(out.get("owner_id"), max_len=64)
+        out["last_handback"] = sanitize_last_handback(out.get("last_handback"))
+        out["egress"] = sanitize_egress_display(out.get("egress"), max_len=128)
+        if "profiles" in out:
+            out["profiles"] = _sanitize_ws_profiles_list(out.get("profiles"))
+        if norm_owner_kind == "external_harness":
+            out["owner_bot"] = None
+            out["owner_bot_id"] = None
+
+    return out
+
+
+def _sanitize_upstream_ws_text(raw_text: str, *, eff_role: str) -> str:
+    """Filter upstream Live-Browser JSON WS text frames according to effective Studio RBAC role."""
+    try:
+        obj = json.loads(raw_text)
+    except Exception:
+        return raw_text
+    if not isinstance(obj, dict):
+        return raw_text
+
+    mtype = str(obj.get("type") or "")
+    if mtype == "state":
+        return json.dumps(_sanitize_ws_state_dict(obj, eff_role=eff_role), ensure_ascii=False)
+
+    is_admin = eff_role == "admin"
+    has_sensitive_key = any(k in obj for k in _WS_SENSITIVE_FRAME_KEYS)
+    is_ack_for_readonly = not is_admin and mtype in ("takeover_result", "takeover_ack", "owner_bot_ack")
+    if not has_sensitive_key and not is_ack_for_readonly:
+        return raw_text
+
+    out = dict(obj)
+    if isinstance(out.get("state"), dict):
+        out["state"] = _sanitize_ws_state_dict(out["state"], eff_role=eff_role)
+
+    restricted = bool(out.get("session_restricted"))
+    if restricted:
+        for k, blank in (
+            ("owner_kind", ""),
+            ("owner_id", None),
+            ("takeover_notify_channel", None),
+            ("google_policy", ""),
+            ("last_handback", None),
+            ("owner_bot", None),
+            ("owner_bot_id", None),
+            ("profiles", []),
+            ("profile", None),
+            ("egress", ""),
+            ("takeover", False),
+            ("takeover_reason", ""),
+            ("url", ""),
+            ("title", ""),
+            ("tabs", []),
+        ):
+            if k in out:
+                out[k] = blank
+        return json.dumps(out, ensure_ascii=False)
+
+    norm_owner_kind: str | None = None
+    if "owner_kind" in out:
+        norm_owner_kind = sanitize_browser_owner_kind(out.get("owner_kind"), default="agy_bot")
+        out["owner_kind"] = norm_owner_kind
+    if "takeover_notify_channel" in out:
+        out["takeover_notify_channel"] = sanitize_takeover_notify_channel(out.get("takeover_notify_channel"))
+    if "google_policy" in out:
+        out["google_policy"] = sanitize_google_policy(out.get("google_policy"))
+    if "takeover_reason" in out:
+        out["takeover_reason"] = redact_sensitive_text(out.get("takeover_reason"), max_len=160)
+
+    if not is_admin:
+        for k, blank in (
+            ("owner_id", None),
+            ("last_handback", None),
+            ("profiles", []),
+            ("profile", None),
+            ("egress", ""),
+            ("owner_bot", None),
+            ("owner_bot_id", None),
+            ("owner_uid", None),
+        ):
+            if k in out:
+                out[k] = blank
+    else:
+        if "owner_id" in out:
+            out["owner_id"] = sanitize_browser_owner_id(out.get("owner_id"), max_len=64)
+        if "last_handback" in out:
+            out["last_handback"] = sanitize_last_handback(out.get("last_handback"))
+        if "egress" in out:
+            out["egress"] = sanitize_egress_display(out.get("egress"), max_len=128)
+        if "profiles" in out:
+            out["profiles"] = _sanitize_ws_profiles_list(out.get("profiles"))
+        if norm_owner_kind == "external_harness":
+            if "owner_bot" in out:
+                out["owner_bot"] = None
+            if "owner_bot_id" in out:
+                out["owner_bot_id"] = None
+
+    return json.dumps(out, ensure_ascii=False)
 
 
 def _parse_positive_bot_id(raw: Any) -> int | None:
@@ -558,10 +740,11 @@ class BrowserProxy:
                             return
                         await client_ws.send_bytes(msg.data)
                     elif msg.type == WSMsgType.TEXT:
-                        st_live, _eff_live = await _reverify_live()
+                        st_live, eff_live = await _reverify_live()
                         if st_live != "ok" or client_ws.closed or entry.get("closing"):
                             return
-                        await client_ws.send_str(msg.data)
+                        safe_text = _sanitize_upstream_ws_text(msg.data, eff_role=eff_live)
+                        await client_ws.send_str(safe_text)
                     elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
                         break
 

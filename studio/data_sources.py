@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -117,10 +118,14 @@ MAX_MODEL_SLUG_LEN = 160
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
 _SLUG_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_EGRESS_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
+_EGRESS_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s\"'<>)\]},;]+@)")
+_BROWSER_OWNER_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _CONTROLLED_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,47}$")
 _ALLOWED_JOB_STATUSES = frozenset({"queued", "running", "done", "error", "failed", "cancelled", "unknown"})
 _ALLOWED_BOT_ROLES = frozenset({"coordinator", "peer", "worker"})
+_ALLOWED_BROWSER_OWNER_KINDS = frozenset({"agy_bot", "external_harness", "human"})
+_ALLOWED_TAKEOVER_NOTIFY_CHANNELS = frozenset({"telegram", "webui", "none"})
+_ALLOWED_GOOGLE_POLICIES = frozenset({"dedicated_only", "persistent_open", "all_open"})
 _SENSITIVE_HOST_PATH_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s(\[\{\"'`=:;,+\-]))"
     r"(?:(?i:file):///(?:home|Users|root|etc|var|tmp|opt|srv|proc|run|mnt|media|data|private|secrets)/[^\s,'\"`<>)\]}]+"
@@ -266,11 +271,15 @@ def _sanitize_slug(raw: Any, max_len: int = 64) -> str:
     without truncating or corrupting trailing characters, while rejecting control chars, `..`,
     host paths, and credentials.
     """
-    text = str(raw or "").strip()
+    if raw is None or isinstance(raw, bool):
+        return ""
+    text = str(raw).strip()
     if not text:
         return ""
     text = _SLUG_CTRL_CHARS_RE.sub("", text).strip()
     if not text:
+        return ""
+    if _EGRESS_USERINFO_RE.search(text):
         return ""
     if text.startswith(("/", "~")):
         text = Path(text).name
@@ -290,7 +299,9 @@ def _sanitize_slug(raw: Any, max_len: int = 64) -> str:
 
 def sanitize_egress_display(raw: Any, max_len: int = 128) -> str:
     """Strip URL userinfo and redact embedded credentials/host paths without truncating egress refs."""
-    text = str(raw or "").strip()
+    if raw is None or isinstance(raw, bool):
+        return ""
+    text = str(raw).strip()
     if not text:
         return ""
     text = _EGRESS_USERINFO_RE.sub(r"\1***@", text)
@@ -298,6 +309,78 @@ def sanitize_egress_display(raw: Any, max_len: int = 128) -> str:
     text = _SENSITIVE_HOST_PATH_RE.sub("[REDACTED]", text)
     text = _SLUG_CTRL_CHARS_RE.sub(" ", text)
     return " ".join(text.split())[:max_len]
+
+
+def sanitize_browser_owner_id(raw: Any, max_len: int = 64) -> str | None:
+    """Strictly validate and return a safe external browser `owner_id` or `None` (fail-closed)."""
+    if not isinstance(raw, str):
+        return None
+    if not raw or max_len < 1 or len(raw) > max_len:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    if "://" in raw or "@" in raw or ".." in raw:
+        return None
+    if not _BROWSER_OWNER_ID_RE.fullmatch(raw):
+        return None
+    if _EGRESS_USERINFO_RE.search(raw):
+        return None
+    if any(pat.search(raw) for pat in _SECRET_PATTERNS):
+        return None
+    if _TG_AND_LONG_ID_RE.search(raw):
+        return None
+    return raw
+
+
+def sanitize_browser_owner_kind(raw: Any, *, default: str = "agy_bot") -> str:
+    """Normalize Hub `owner_kind` against the strict whitelist (`agy_bot` | `external_harness` | `human`)."""
+    if not isinstance(raw, str):
+        return default
+    val = raw.strip().lower()
+    if val in _ALLOWED_BROWSER_OWNER_KINDS:
+        return val
+    return default
+
+
+def sanitize_takeover_notify_channel(raw: Any) -> str | None:
+    """Normalize Hub `takeover_notify_channel` (`telegram` | `webui` | `none`) or None."""
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if val in _ALLOWED_TAKEOVER_NOTIFY_CHANNELS:
+        return val
+    return None
+
+
+def sanitize_google_policy(raw: Any) -> str:
+    """Normalize Hub `google_policy` (`dedicated_only` | `persistent_open` | `all_open`) or empty string."""
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip().lower()
+    if val in _ALLOWED_GOOGLE_POLICIES:
+        return val
+    return ""
+
+
+def sanitize_last_handback(raw: Any) -> dict[str, Any] | None:
+    """Extract and sanitize only safe summary fields from Hub `last_handback` record."""
+    if not isinstance(raw, dict):
+        return None
+    sgen = raw.get("session_gen")
+    tgen = raw.get("takeover_gen")
+    ts_raw = raw.get("ts")
+    safe_ts: float | None = None
+    if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool) and math.isfinite(float(ts_raw)):
+        safe_ts = round(float(ts_raw), 3)
+    raw_source = raw.get("released_source")
+    raw_note = raw.get("handback_note")
+    return {
+        "session_gen": int(sgen) if isinstance(sgen, int) and not isinstance(sgen, bool) and sgen >= 0 else None,
+        "takeover_gen": int(tgen) if isinstance(tgen, int) and not isinstance(tgen, bool) and tgen >= 0 else None,
+        "released_source": _sanitize_slug(raw_source, max_len=48) if isinstance(raw_source, str) else "",
+        "handback_note": redact_sensitive_text(raw_note, max_len=200) if isinstance(raw_note, str) else "",
+        "ts": safe_ts,
+    }
 
 
 def _classify_error_code(raw_error: Any) -> str:
@@ -833,11 +916,14 @@ class StreamRedactor:
 
 def redact_sensitive_text(raw: Any, max_len: int = 120) -> str:
     """Deeply redact secrets, credentials, emails, absolute paths, TG/long IDs, and URL queries/fragments."""
-    text = str(raw or "").strip()
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
     if not text:
         return ""
-    # 1. Strip URL query, fragment, and embedded credentials first
+    # 1. Strip URL query, fragment, and embedded credentials first (including non-HTTP(S) schemes)
     text = _URL_IN_TEXT_RE.sub(lambda m: sanitize_url_origin_path(m.group(0)) or "[REDACTED]", text)
+    text = _EGRESS_USERINFO_RE.sub(r"\1***@", text)
     # 2. Redact credentials, tokens, Vault paths, and key/value secrets
     for pat in _SECRET_PATTERNS:
         text = pat.sub("[REDACTED]", text)
@@ -2166,6 +2252,7 @@ class StudioDataSources:
         bot_key: str,
         user_id: int,
         http_session: aiohttp.ClientSession,
+        viewer_role: str | None = None,
     ) -> dict[str, Any]:
         token = self.read_live_browser_token()
         if not token:
@@ -2215,7 +2302,20 @@ class StudioDataSources:
             }
 
         restricted = bool(data.get("session_restricted"))
+        is_readonly_viewer = viewer_role != "admin"
         is_running = bool(data.get("running")) and not restricted
+        owner_kind = "" if restricted else sanitize_browser_owner_kind(data.get("owner_kind"), default="agy_bot")
+        is_ext_harness = is_running and owner_kind == "external_harness"
+        owner_id = (
+            sanitize_browser_owner_id(data.get("owner_id"), max_len=64)
+            if (not restricted and not is_readonly_viewer)
+            else None
+        )
+        notify_channel = None if restricted else sanitize_takeover_notify_channel(data.get("takeover_notify_channel"))
+        google_policy = "" if restricted else sanitize_google_policy(data.get("google_policy"))
+        last_handback = (
+            None if (restricted or is_readonly_viewer) else sanitize_last_handback(data.get("last_handback"))
+        )
         # REST status exposes ONLY origin (`scheme://host[:port]`, zero path/query/fragment/userinfo)
         # to eliminate percent-encoded PII leakage via path segments; full navigation remains in owner WS channel.
         safe_url = sanitize_url_origin(data.get("url")) if is_running else ""
@@ -2232,8 +2332,27 @@ class StudioDataSources:
             "pinned": False if restricted else bool(data.get("pinned")),
             "egress": "" if restricted else (sanitize_egress_display(data.get("egress") or "direct", max_len=128) or "direct"),
             "os": "" if restricted else _sanitize_slug(data.get("os") or "", max_len=32),
-            "owner_bot": None if restricted else (_sanitize_slug(data.get("owner_bot"), max_len=64) if data.get("owner_bot") else None),
-            "owner_bot_id": None if restricted else (int(data["owner_bot_id"]) if isinstance(data.get("owner_bot_id"), int) and not isinstance(data.get("owner_bot_id"), bool) and data["owner_bot_id"] > 0 else None),
+            "owner_bot": (
+                None
+                if (restricted or is_ext_harness)
+                else (_sanitize_slug(data.get("owner_bot"), max_len=64) if data.get("owner_bot") else None)
+            ),
+            "owner_bot_id": (
+                None
+                if (restricted or is_ext_harness)
+                else (
+                    int(data["owner_bot_id"])
+                    if isinstance(data.get("owner_bot_id"), int)
+                    and not isinstance(data.get("owner_bot_id"), bool)
+                    and data["owner_bot_id"] > 0
+                    else None
+                )
+            ),
+            "owner_kind": owner_kind,
+            "owner_id": owner_id,
+            "takeover_notify_channel": notify_channel,
+            "google_policy": google_policy,
+            "last_handback": last_handback,
             "manual_launch": False if restricted else bool(data.get("manual_launch")),
             "takeover": False if restricted else bool(data.get("takeover")),
             "takeover_reason": "" if restricted else redact_sensitive_text(data.get("takeover_reason") or "", max_len=160),
@@ -2262,6 +2381,7 @@ class StudioDataSources:
             bot_key=str(session["bot"]),
             user_id=int(session["user_id"]),
             http_session=http_session,
+            viewer_role=str(session.get("role") or ""),
         )
         return {
             "ok": True,

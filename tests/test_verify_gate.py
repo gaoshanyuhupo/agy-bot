@@ -1030,6 +1030,21 @@ class TestVerifyGate(unittest.TestCase):
             self.assertEqual(2, len(cwds))
             self.assertNotEqual(cwds[0], cwds[1])
 
+    def test_browser_scope_includes_browser_hub_and_tests_when_present(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vg_browser_hub_") as td:
+            root = Path(td)
+            (root / "browser_hub").mkdir(parents=True)
+            (root / "browser_hub" / "cli.py").write_text("X = 1\n", encoding="utf-8")
+            (root / "tests").mkdir(parents=True)
+            (root / "tests" / "test_browser_hub_core.py").write_text("import unittest\n", encoding="utf-8")
+            py_files = verify_gate.collect_scope_py_files(root, "browser")
+            self.assertIn("browser_hub/cli.py", py_files)
+            self.assertIn("tests/test_browser_hub_core.py", py_files)
+            plan = verify_gate.collect_scope_unittest_plan(
+                root, "browser", system_py="/usr/bin/python3", camoufox_py=""
+            )
+            self.assertIn(("/usr/bin/python3", "tests/test_browser_hub_core.py"), plan)
+
 
 if __name__ == "__main__":
     unittest.main()

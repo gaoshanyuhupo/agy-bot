@@ -688,6 +688,8 @@ class SyncLiveBridge:
         self._pending_toasts: list[dict[str, Any]] = []
         self._pinned_verified: bool = False
         self._allow_google_verified: bool = False
+        self._google_allowed_server: bool | None = None
+        self._google_policy_server: str | None = None
         self._profile_name: str | None = str(profile_name).strip() if profile_name else None
         self._profile_dir: Path | None = Path(profile_dir) if profile_dir is not None else None
         self._sync_lease_id: str | None = None
@@ -744,6 +746,10 @@ class SyncLiveBridge:
                         self._last_takeover_gen = start_tgen
                     self._pinned_verified = start_data.get("pinned_verified") is True
                     self._allow_google_verified = start_data.get("allow_google_verified") is True
+                    if isinstance(start_data.get("google_allowed"), bool):
+                        self._google_allowed_server = start_data["google_allowed"]
+                    if isinstance(start_data.get("google_policy"), str) and start_data["google_policy"].strip():
+                        self._google_policy_server = start_data["google_policy"].strip().lower()
             except Exception as exc:
                 self._last_error = str(exc) or type(exc).__name__
                 self.enabled = False
@@ -1292,10 +1298,13 @@ class SyncLiveBridge:
         return bool(fn) if fn is not None else False
 
     def _is_sync_google_nav_blocked(self, url: str) -> bool:
-        """Enforce non-pinned / unauthorized Google domain navigation block matching hosted policy."""
+        """Enforce Google domain navigation policy using server-authoritative `google_allowed` / `google_policy`."""
         if getattr(self, "_pinned_verified", False):
             return False
         if getattr(self, "_allow_google_verified", False):
+            return False
+        srv_allowed = getattr(self, "_google_allowed_server", None)
+        if srv_allowed is True:
             return False
         try:
             script_dir = str(Path(__file__).resolve().parent)
@@ -1303,6 +1312,8 @@ class SyncLiveBridge:
                 sys.path.insert(0, script_dir)
             import live_browser_server as _srv  # type: ignore[import-not-found]
 
+            if srv_allowed is False:
+                return _srv.is_google_destination_url(url)
             try:
                 _srv.enforce_google_profile_policy(
                     url,
@@ -1310,6 +1321,7 @@ class SyncLiveBridge:
                     allow_google=False,
                     profile_name=getattr(self, "_profile_name", None),
                     profile_dir=getattr(self, "_profile_dir", None),
+                    google_policy=getattr(self, "_google_policy_server", None),
                 )
                 return False
             except ValueError:
@@ -1331,6 +1343,8 @@ class SyncLiveBridge:
                     host,
                 )
             )
+            if srv_allowed is False:
+                return is_g
             return is_g and (os.environ.get("AGY_LIVE_BROWSER_REQUIRE_PINNED", "").strip() == "1")
 
     def _release_held_buttons_sync(self) -> None:

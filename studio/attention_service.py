@@ -53,6 +53,9 @@ from .data_sources import (
     _sanitize_slug,
     redact_secrets_only,
     redact_sensitive_text,
+    sanitize_browser_owner_id,
+    sanitize_browser_owner_kind,
+    sanitize_takeover_notify_channel,
     truncate_utf8_bytes,
 )
 from .event_hub import StudioEventHub
@@ -489,6 +492,7 @@ class StudioAttentionService:
                 bot_key=str(sess["bot"]),
                 user_id=int(sess["user_id"]),
                 http_session=http_session,
+                viewer_role=str(sess.get("role") or ""),
             )
             if (
                 b_st.get("reachable")
@@ -502,18 +506,39 @@ class StudioAttentionService:
                     b_st.get("takeover_reason") or "浏览器当前处于人工接管/等待人类操作状态",
                     max_len=160,
                 )
+                owner_kind = sanitize_browser_owner_kind(b_st.get("owner_kind"), default="agy_bot")
+                is_readonly_viewer = sess.get("role") != "admin"
+                safe_owner_id = (
+                    None
+                    if is_readonly_viewer
+                    else sanitize_browser_owner_id(b_st.get("owner_id"), max_len=64)
+                )
+                notify_channel = sanitize_takeover_notify_channel(b_st.get("takeover_notify_channel"))
+                if owner_kind == "external_harness":
+                    card_title = (
+                        f"外部工具浏览器等待人工接管 ({safe_owner_id})"
+                        if safe_owner_id
+                        else "外部工具浏览器等待人工接管"
+                    )
+                    card_bot = ""
+                else:
+                    card_title = "实时浏览器等待人工接管"
+                    card_bot = _sanitize_slug(sess.get("bot") or "", max_len=64)
                 browser_card = {
                     "item_id": BROWSER_TAKEOVER_ITEM_ID,
                     "kind": "browser_takeover",
                     "risk_level": "high",
                     "status": "pending",
                     "readonly_signal": True,
-                    "title": "实时浏览器等待人工接管",
+                    "title": card_title,
                     "summary": safe_reason,
                     "origin": safe_origin,
                     "page_title": safe_title,
                     "takeover_reason": safe_reason,
-                    "bot": _sanitize_slug(sess.get("bot") or "", max_len=64),
+                    "owner_kind": owner_kind,
+                    "owner_id": safe_owner_id,
+                    "takeover_notify_channel": notify_channel,
+                    "bot": card_bot,
                     "cid": "",
                     "project_id": "",
                     "room_id": "",

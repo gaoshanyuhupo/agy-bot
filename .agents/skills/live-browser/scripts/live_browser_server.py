@@ -16,7 +16,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import ctypes
 import fcntl
 import hashlib
@@ -135,7 +135,23 @@ _SAFE_OWNER_SEG_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 PROFILES_DATA_DIR = Path(
     os.environ.get("AGY_LIVE_BROWSER_PROFILES_DIR", str(Path.home() / ".local/share/camoufox-profiles"))
 )
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+_DEFAULT_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def get_static_dir() -> Path:
+    """Resolve static UI directory from BROWSER_HUB_STATIC_DIR / AGY_LIVE_BROWSER_STATIC_DIR or sibling static/."""
+    for env_key in ("BROWSER_HUB_STATIC_DIR", "AGY_LIVE_BROWSER_STATIC_DIR"):
+        raw = os.environ.get(env_key)
+        if raw is not None and raw.strip():
+            cand = Path(raw.strip()).expanduser()
+            if cand.is_dir():
+                return cand.resolve()
+            log.warning("%s=%r is not an existing directory; falling back to default static dir.", env_key, raw.strip())
+    return _DEFAULT_STATIC_DIR.resolve()
+
+
+_INIT_STATIC_DIR = get_static_dir()
+STATIC_DIR = _INIT_STATIC_DIR
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18795
@@ -183,6 +199,16 @@ PINNED_FORBIDDEN_OVERRIDES = frozenset(
         "pinned",
         "allow_google",
         "account",
+    }
+)
+LAUNCH_FORBIDDEN_BOUNDARY_KEYS = frozenset(
+    {
+        "user_data_dir",
+        "persistent_context",
+        "persistent",
+        "ephemeral",
+        "pinned",
+        "headless",
     }
 )
 DEDICATED_GOOGLE_IMMUTABLE_KEYS = frozenset(
@@ -261,12 +287,57 @@ _HANDBACK_TAG_BREAK_RE = re.compile(
     re.IGNORECASE,
 )
 _HANDBACK_ACB_MARKER_RE = re.compile(r"\[\s*/?\s*ACB_[A-Z0-9_]+[^\]]*\]", re.IGNORECASE)
+_HANDBACK_URL_CRED_RE = re.compile(
+    r"((?:https?|socks5h?|socks4a?|wss?)://)[^/\s:@\"'<>]+:[^/\s@\"'<>]+@",
+    re.IGNORECASE,
+)
+_HANDBACK_SECRET_RE = re.compile(
+    r"(?:"
+    r"bot\d+:[A-Za-z0-9_-]{8,}|"
+    r"\b\d{8,11}:[A-Za-z0-9_-]{20,}\b|"
+    r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{12,}\b|"
+    r"\bsk-(?:proj-|ant-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}\b|"
+    r"\bhvs\.[A-Za-z0-9_-]{12,}\b|"
+    r"\bAIza[0-9A-Za-z_-]{20,}\b|"
+    r"(?i:bearer\s+)[A-Za-z0-9_.~+/=-]{10,}|"
+    r"(?i:x-live-token\s*[:=]\s*)[A-Za-z0-9._-]{6,}"
+    r")"
+)
 _OWNER_BOT_HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _ALLOWED_BROWSER_ENGINES = frozenset({"camoufox", "external_chromium"})
+_ALLOWED_OWNER_KINDS = frozenset({"agy_bot", "external_harness", "human"})
+_OWNER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_ALLOWED_NOTIFY_CHANNELS = frozenset({"telegram", "webui", "none"})
+GOOGLE_POLICY_DEDICATED_ONLY = "dedicated_only"
+GOOGLE_POLICY_PERSISTENT_OPEN = "persistent_open"
+GOOGLE_POLICY_ALL_OPEN = "all_open"
+VALID_GOOGLE_POLICIES = frozenset(
+    {
+        GOOGLE_POLICY_DEDICATED_ONLY,
+        GOOGLE_POLICY_PERSISTENT_OPEN,
+        GOOGLE_POLICY_ALL_OPEN,
+    }
+)
+DEFAULT_BROWSER_HUB_CONFIG_FILE = Path.home() / ".config" / "browser-hub" / "config.json"
+_FORBIDDEN_HUB_CONFIG_SECRET_KEYS = frozenset(
+    {
+        "bot_token",
+        "token",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "secret",
+        "client_secret",
+        "access_token",
+        "auth_token",
+    }
+)
+TAKEOVER_EVENTS_MAXLEN = 64
 
 
 def _sanitize_handback_note(raw: Any, max_len: int = _HANDBACK_MAX_LEN) -> str:
-    """Sanitize optional human handback instruction (bounded <=2000 chars, control-char & tag-closure safe)."""
+    """Sanitize optional human handback instruction (<=2000 chars, control-char, tag-closure & secret safe)."""
     if raw is None:
         return ""
     if not isinstance(raw, str):
@@ -277,10 +348,92 @@ def _sanitize_handback_note(raw: Any, max_len: int = _HANDBACK_MAX_LEN) -> str:
     text = _HANDBACK_ACB_MARKER_RE.sub("[marker-neutralized]", text)
     # Defense-in-depth: neutralize any remaining closing angle bracket tag attempting untrusted escape
     text = re.sub(r"<\s*/\s*untrusted", "&lt;/untrusted", text, flags=re.IGNORECASE)
+    # Scrub embedded proxy/URL credentials and raw tokens/keys
+    text = _HANDBACK_URL_CRED_RE.sub(r"\1***@", text)
+    text = _HANDBACK_SECRET_RE.sub("[REDACTED]", text)
     text = text.strip()
     if len(text) > max_len:
         text = text[:max_len].rstrip()
     return text
+
+
+def _normalize_owner_kind(raw: Any, *, default: str = "agy_bot") -> str:
+    """Validate optional session `owner_kind` (`agy_bot` | `external_harness` | `human`)."""
+    if raw is None or raw == "":
+        return default
+    if not isinstance(raw, str):
+        raise ValueError("owner_kind must be a string")
+    clean = raw.strip().lower()
+    if not clean:
+        return default
+    if clean not in _ALLOWED_OWNER_KINDS:
+        raise ValueError(f"Unsupported owner_kind: {raw!r}; allowed: {', '.join(sorted(_ALLOWED_OWNER_KINDS))}")
+    return clean
+
+
+def _is_nonempty_caller_field(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _is_tg_caller_source(source: Any) -> bool:
+    src = str(source or "").strip().lower()
+    return src.startswith("tg_") or src in ("tg", "telegram")
+
+
+def _is_truthy_caller_flag(raw: Any) -> bool:
+    if raw is None or isinstance(raw, bool):
+        return bool(raw)
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return str(raw).strip().lower() not in ("", "0", "false", "no", "off", "none", "null")
+
+
+def _has_external_harness_spoof_fields(body: dict[str, Any]) -> bool:
+    """Return True if an `external_harness` request carries any Telegram/bot identity field."""
+    if str(body.get("owner_kind") or "").strip().lower() != "external_harness":
+        return False
+    if _is_tg_caller_source(body.get("source")):
+        return True
+    if _is_truthy_caller_flag(body.get("from_card")) or _is_nonempty_caller_field(body.get("message_id")):
+        return True
+    for field in ("bot", "bot_id", "owner_bot", "owner_bot_id", "chat_id", "user_id", "chat_scope"):
+        if _is_nonempty_caller_field(body.get(field)):
+            return True
+    return False
+
+
+def _normalize_owner_id(raw: Any) -> str | None:
+    """Validate optional session `owner_id` matching `^[a-z0-9][a-z0-9._-]{0,31}$`."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("owner_id must be a string")
+    clean = raw.strip()
+    if not clean:
+        return None
+    if not _OWNER_ID_RE.fullmatch(clean):
+        raise ValueError(f"Invalid owner_id {raw!r}; must match ^[a-z0-9][a-z0-9._-]{{0,31}}$")
+    return clean
+
+
+def _normalize_takeover_notify_channel(raw: Any, *, default: str = "telegram") -> str:
+    """Validate optional `takeover_notify_channel` (`telegram` | `webui` | `none`)."""
+    if raw is None or raw == "":
+        return default
+    if not isinstance(raw, str):
+        raise ValueError("takeover_notify_channel must be a string")
+    clean = raw.strip().lower()
+    if not clean:
+        return default
+    if clean not in _ALLOWED_NOTIFY_CHANNELS:
+        raise ValueError(
+            f"Unsupported takeover_notify_channel: {raw!r}; allowed: {', '.join(sorted(_ALLOWED_NOTIFY_CHANNELS))}"
+        )
+    return clean
 
 
 def _normalize_owner_bot_handle(raw: Any) -> str | None:
@@ -611,6 +764,95 @@ def is_dedicated_google_profiles_enabled() -> bool:
     return _parse_env_bool(os.environ.get("AGY_LIVE_BROWSER_ALLOW_DEDICATED_GOOGLE_PROFILES"))
 
 
+def get_google_policy() -> str:
+    """Resolve 3-tier Google navigation policy (fail-closed to 'dedicated_only' on invalid values).
+
+    Checks `BROWSER_HUB_GOOGLE_POLICY` first, falling back to `AGY_LIVE_BROWSER_GOOGLE_POLICY`.
+    Valid values: `dedicated_only` (default) | `persistent_open` | `all_open`.
+    """
+    raw = os.environ.get("BROWSER_HUB_GOOGLE_POLICY")
+    if raw is None or not str(raw).strip():
+        raw = os.environ.get("AGY_LIVE_BROWSER_GOOGLE_POLICY")
+    if raw is None or not str(raw).strip():
+        return GOOGLE_POLICY_DEDICATED_ONLY
+    clean = str(raw).strip().lower()
+    if clean in VALID_GOOGLE_POLICIES:
+        return clean
+    log.warning(
+        "Invalid BROWSER_HUB_GOOGLE_POLICY=%r; falling back to %r (fail-closed)",
+        raw,
+        GOOGLE_POLICY_DEDICATED_ONLY,
+    )
+    return GOOGLE_POLICY_DEDICATED_ONLY
+
+
+def _assert_no_pinned_dir_collision(
+    target_dir: Path | str,
+    *,
+    host_pinned: dict[str, Any] | None = None,
+    check_symlink: bool = True,
+    op: str = "access",
+) -> Path:
+    """Fail-closed lstat anti-symlink & realpath parent/child anti-collision check against host_pinned."""
+    raw = Path(target_dir)
+    if ".." in raw.parts:
+        raise ValueError(f"Path traversal rejected before {op}: {raw}")
+    if check_symlink:
+        if raw.is_symlink():
+            raise ValueError(f"Symlink profile directory rejected before {op} (fail-closed)")
+        try:
+            st = os.lstat(raw)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink profile directory rejected before {op} (fail-closed)")
+        except FileNotFoundError:
+            pass
+    try:
+        real_target = Path(os.path.realpath(str(raw)))
+    except OSError as exc:
+        raise ValueError(f"Failed resolving profile directory before {op}: {exc}") from exc
+    if host_pinned is not None:
+        try:
+            real_pinned = Path(os.path.realpath(str(host_pinned["profile_dir"])))
+        except OSError as exc:
+            raise ValueError(f"Failed resolving host-pinned directory before {op}: {exc}") from exc
+        if (
+            real_target == real_pinned
+            or real_pinned in real_target.parents
+            or real_target in real_pinned.parents
+        ):
+            raise ValueError(
+                f"Profile directory collides or overlaps with host-pinned profile directory before {op} (fail-closed)"
+            )
+    return real_target
+
+
+def _safe_rmtree_ephemeral_dir(ephemeral_dir: Path | None) -> None:
+    """Fail-closed lstat + realpath anti-collision check strictly BEFORE `shutil.rmtree`."""
+    if ephemeral_dir is None:
+        return
+    try:
+        st = os.lstat(ephemeral_dir)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        log.warning("Refusing rmtree on unreadable ephemeral dir (fail-closed): %s", exc)
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        log.warning("Refusing rmtree on symlink or non-directory ephemeral path (fail-closed): %s", ephemeral_dir)
+        return
+    try:
+        host_pinned = discover_pinned_host_profile()
+    except Exception as exc:
+        log.warning("Refusing rmtree because host_pinned verification failed (fail-closed): %s", exc)
+        return
+    try:
+        _assert_no_pinned_dir_collision(ephemeral_dir, host_pinned=host_pinned, check_symlink=True, op="rmtree")
+    except ValueError as exc:
+        log.error("Blocked dangerous ephemeral rmtree (fail-closed): %s", exc)
+        return
+    shutil.rmtree(ephemeral_dir, ignore_errors=True)
+
+
 def _validate_safe_external_google_dir(
     raw_path: Any,
     *,
@@ -755,30 +997,42 @@ def _validate_account_label(raw: Any) -> str | None:
     return raw
 
 
-def _get_google_skill_scripts_dir() -> Path:
-    raw = os.environ.get("AGY_GOOGLE_SKILL_SCRIPTS")
-    if raw is not None:
-        return Path(raw) if raw.strip() else Path("/nonexistent-google-skill-dir")
+def _default_pinned_profile_scripts_dir() -> Path:
+    neutral_dir = Path.home() / ".local/share/browser-hub/google-profile/scripts"
+    if neutral_dir.is_dir() or neutral_dir.parent.is_dir():
+        return neutral_dir
     return Path.home() / "agy-workspace/.agents/skills/google-profile/scripts"
+
+
+def _get_google_skill_scripts_dir() -> Path:
+    raw = os.environ.get("BROWSER_HUB_PINNED_PROFILE_SCRIPTS")
+    if raw is None:
+        raw = os.environ.get("AGY_GOOGLE_SKILL_SCRIPTS")
+    if raw is not None:
+        stripped = raw.strip()
+        return Path(stripped).expanduser() if stripped else Path("/nonexistent-google-skill-dir")
+    return _default_pinned_profile_scripts_dir()
 
 
 def _is_pinned_host_required() -> tuple[bool, Path | None]:
     """Return `(required, scripts_dir)` determining if host pinned profile must fail closed."""
     explicit_require = _parse_env_bool(os.environ.get("AGY_LIVE_BROWSER_REQUIRE_PINNED"))
-    raw = os.environ.get("AGY_GOOGLE_SKILL_SCRIPTS")
+    raw = os.environ.get("BROWSER_HUB_PINNED_PROFILE_SCRIPTS")
+    if raw is None:
+        raw = os.environ.get("AGY_GOOGLE_SKILL_SCRIPTS")
     if raw is not None:
         stripped = raw.strip()
         if not stripped:
             if explicit_require:
                 return True, Path("/nonexistent-google-skill-dir")
             return False, None
-        scripts_dir = Path(stripped)
+        scripts_dir = Path(stripped).expanduser()
         skill_root_present = scripts_dir.is_dir() or (
             scripts_dir.parent.name == "google-profile" and scripts_dir.parent.is_dir()
         )
         return (explicit_require or skill_root_present), scripts_dir
 
-    scripts_dir = Path.home() / "agy-workspace/.agents/skills/google-profile/scripts"
+    scripts_dir = _default_pinned_profile_scripts_dir()
     skill_root_present = scripts_dir.is_dir() or scripts_dir.parent.is_dir()
     return (explicit_require or skill_root_present), scripts_dir
 
@@ -882,8 +1136,15 @@ def _validate_configured_profile_dir(
         raise ValueError(f"Profile directory path traversal rejected for '{clean_name}'")
     base_dir = profiles_data_dir or PROFILES_DATA_DIR
     expected_direct = base_dir / clean_name
-    if raw_dir.is_symlink() or expected_direct.is_symlink():
-        raise ValueError(f"Symlink profile directory rejected (fail-closed) for '{clean_name}'")
+    for cand_p in (raw_dir, expected_direct):
+        if cand_p.is_symlink():
+            raise ValueError(f"Symlink profile directory rejected (fail-closed) for '{clean_name}'")
+        try:
+            st = os.lstat(cand_p)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Symlink profile directory rejected (fail-closed) for '{clean_name}'")
+        except FileNotFoundError:
+            pass
     try:
         base_resolved = base_dir.resolve()
         resolved_dir = raw_dir.resolve()
@@ -900,11 +1161,17 @@ def _validate_configured_profile_dir(
         raise ValueError(f"Profile directory does not exist for '{clean_name}'")
     if host_pinned is not None:
         try:
-            pinned_resolved = Path(host_pinned["profile_dir"]).resolve()
+            pinned_resolved = Path(os.path.realpath(str(host_pinned["profile_dir"])))
         except OSError as exc:
             raise ValueError(f"Failed resolving host pinned directory: {exc}") from exc
-        if resolved_dir == pinned_resolved:
-            raise ValueError(f"Configured profile directory '{clean_name}' collides with host-pinned profile directory")
+        if (
+            resolved_dir == pinned_resolved
+            or pinned_resolved in resolved_dir.parents
+            or resolved_dir in pinned_resolved.parents
+        ):
+            raise ValueError(
+                f"Configured profile directory '{clean_name}' collides or overlaps with host-pinned profile directory"
+            )
     return resolved_dir
 
 
@@ -994,12 +1261,17 @@ def enforce_google_profile_policy(
     profiles_file: Path | None = None,
     profiles_data_dir: Path | None = None,
     require_dir_exists: bool = True,
+    persistent: bool | None = None,
+    google_policy: str | None = None,
 ) -> None:
-    """Fail-closed guard: disallow unauthorized profiles from Google domains on pinned hosts.
+    """Fail-closed guard enforcing 3-tier `BROWSER_HUB_GOOGLE_POLICY` while keeping primary pinned hard-locked.
 
-    Never trusts bare `is_pinned=True` or bare `allow_google=True` booleans without verifying
-    either the canonical host pinned directory or a host-enabled, registry-backed, containment-verified
-    dedicated persistent Google profile.
+    Policies:
+      - `dedicated_only` (default): only host-pinned, registry-verified dedicated Google, or whitelisted external Google.
+      - `persistent_open`: additionally permits `persistent=True` profiles whose directory passes anti-symlink &
+        anti-collision checks against `host_pinned["profile_dir"]`; `ephemeral` stays fail-closed.
+      - `all_open`: additionally permits both persistent ordinary and `ephemeral` profiles whose directory (if given)
+        passes anti-symlink & anti-collision checks against `host_pinned["profile_dir"]`.
     """
     if not url:
         return
@@ -1032,9 +1304,72 @@ def enforce_google_profile_policy(
                 profile_dir,
                 host_pinned=host_pinned,
             )
-    if not (effective_pinned or effective_dedicated or effective_external) and is_google_destination_url(url):
+
+    effective_policy_open = False
+    if not (effective_pinned or effective_dedicated or effective_external):
+        if google_policy is not None:
+            pol_norm = str(google_policy).strip().lower()
+            policy = pol_norm if pol_norm in VALID_GOOGLE_POLICIES else GOOGLE_POLICY_DEDICATED_ONLY
+        else:
+            policy = get_google_policy()
+        if policy == GOOGLE_POLICY_ALL_OPEN:
+            if profile_dir is None:
+                effective_policy_open = True
+            else:
+                try:
+                    _assert_no_pinned_dir_collision(
+                        profile_dir,
+                        host_pinned=host_pinned,
+                        check_symlink=True,
+                        op="google_policy",
+                    )
+                    effective_policy_open = True
+                except ValueError:
+                    effective_policy_open = False
+        elif policy == GOOGLE_POLICY_PERSISTENT_OPEN:
+            if persistent is True and profile_dir is not None:
+                # Validate persistent directory isolation (either configured under PROFILES_DATA_DIR or safe external dir)
+                dir_ok = False
+                if profile_name:
+                    try:
+                        _validate_configured_profile_dir(
+                            profile_name,
+                            profile_dir,
+                            profiles_data_dir=profiles_data_dir,
+                            host_pinned=host_pinned,
+                            require_exists=require_dir_exists,
+                        )
+                        dir_ok = True
+                    except ValueError:
+                        dir_ok = False
+                if not dir_ok:
+                    pinned_res: Path | None = None
+                    if host_pinned is not None:
+                        try:
+                            pinned_res = Path(os.path.realpath(str(host_pinned["profile_dir"])))
+                        except OSError:
+                            pinned_res = None
+                    if require_dir_exists:
+                        dir_ok = (
+                            _validate_safe_external_google_dir(profile_dir, host_pinned_resolved=pinned_res)
+                            is not None
+                        )
+                    else:
+                        try:
+                            _assert_no_pinned_dir_collision(
+                                profile_dir,
+                                host_pinned=host_pinned,
+                                check_symlink=True,
+                                op="google_policy",
+                            )
+                            dir_ok = True
+                        except ValueError:
+                            dir_ok = False
+                effective_policy_open = dir_ok
+
+    if not (effective_pinned or effective_dedicated or effective_external or effective_policy_open) and is_google_destination_url(url):
         raise ValueError(
-            "安全策略拦截：此主机仅允许主 Pinned Profile、已登记的专用持久化 Google Profile 或宿主白名单外部 Google Profile 访问 Google/Gmail/YouTube 域。"
+            "安全策略拦截：此主机当前策略不允许该 Profile 访问 Google/Gmail/YouTube 域（主 Pinned Profile 与隔离策略受保护）。"
         )
 
 
@@ -1736,6 +2071,7 @@ def create_profile(
     config: dict[str, Any],
     *,
     overwrite: bool = False,
+    confirm_google_profile_change: Any = None,
     active_profile: str = "",
     profiles_file: Path | None = None,
 ) -> dict[str, Any]:
@@ -1747,12 +2083,43 @@ def create_profile(
         raise ValueError(f"Cannot create or overwrite host-pinned profile '{clean_name}'")
 
     profiles = load_profiles(profiles_file=profiles_file)
-    if clean_name in profiles and not overwrite_bool:
+    existing = profiles.get(clean_name)
+    if existing is not None and not overwrite_bool:
         raise ValueError(f"Profile '{clean_name}' already exists")
     if active_profile and active_profile == clean_name:
         raise RuntimeError(f"Cannot overwrite running profile '{clean_name}'; stop browser first")
 
     validated = validate_profile_payload(config)
+
+    if existing is not None and overwrite_bool:
+        existing_acct = str(existing.get("account") or "").strip()
+        existing_drift_protected = (existing.get("allow_google") is True) or bool(existing_acct)
+        if existing_drift_protected:
+            if confirm_google_profile_change is not None:
+                ok_confirm = _validate_strict_bool(
+                    confirm_google_profile_change,
+                    "confirm_google_profile_change",
+                )
+                if not ok_confirm:
+                    raise ValueError(
+                        "修改专用或绑定账号的持久化 Profile 必须显式传入严格布尔值 confirm_google_profile_change=true"
+                    )
+            if validated.get("persistent") is not True:
+                raise ValueError(
+                    f"Dedicated/account-bound profile '{clean_name}' permanently forbids changing persistent=False / ephemeral=True"
+                )
+            if existing.get("allow_google") is True and validated.get("allow_google") is not True:
+                raise ValueError(
+                    f"Dedicated Google profile '{clean_name}' permanently forbids clearing allow_google"
+                )
+            new_acct = str(validated.get("account") or "").strip()
+            if existing_acct and "account" in config and config["account"] is not None and new_acct != existing_acct:
+                raise ValueError(
+                    f"Account-bound profile '{clean_name}' permanently forbids mutating account boundary key"
+                )
+            if existing_acct and not new_acct:
+                validated["account"] = existing_acct
+
     profiles[clean_name] = validated
     save_profiles(profiles, profiles_file=profiles_file)
     return sanitize_profile_for_output(clean_name, validated, active=False, source="configured")
@@ -1999,13 +2366,25 @@ def resolve_launch_spec(
             entry.pop("account", None)
 
     ov = {k: v for k, v in (overrides or {}).items() if k != "allow_override"}
-    if entry_is_dedicated_google:
+    entry_has_account_guard = bool(str(entry.get("account") or "").strip())
+    entry_is_drift_protected = entry_is_dedicated_google or (
+        is_registered
+        and (not raw_pinned)
+        and (raw_persistent is True)
+        and (not raw_ephemeral)
+        and entry_has_account_guard
+    )
+    if entry_is_drift_protected:
         _check_dedicated_google_overrides(target_name, ov, allow_override=eff_allow_override)
     else:
-        if ov.get("pinned") is not None:
-            _validate_strict_bool(ov["pinned"], "pinned")
-            if ov["pinned"] is True:
-                raise ValueError("Cannot override pinned=True on a non-pinned profile")
+        bad_launch_boundary = [
+            key for key in LAUNCH_FORBIDDEN_BOUNDARY_KEYS if key in ov and ov[key] is not None
+        ]
+        if bad_launch_boundary:
+            raise ValueError(
+                f"Profile '{target_name}' permanently forbids overriding security boundary keys at launch time: "
+                f"{', '.join(sorted(bad_launch_boundary))}"
+            )
         if "allow_google" in ov and ov["allow_google"] is not None:
             raise ValueError("Cannot override 'allow_google' at launch time; configure via `profile create --allow-google`")
         if "account" in ov and ov["account"] is not None:
@@ -2313,18 +2692,362 @@ def _resolve_bot_roles_from_env(env_map: dict[str, str], bot_allowed: set[int]) 
     return roles
 
 
+def get_browser_hub_config_path(config_path: Path | str | None = None) -> Path:
+    """Resolve `~/.config/browser-hub/config.json` (overridable via `BROWSER_HUB_CONFIG_FILE`)."""
+    if config_path is not None:
+        return Path(config_path).expanduser()
+    env_override = os.environ.get("BROWSER_HUB_CONFIG_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    return DEFAULT_BROWSER_HUB_CONFIG_FILE
+
+
+def _find_forbidden_hub_config_secret_key(obj: Any) -> str | None:
+    """Recursively check JSON structure for any forbidden plaintext credential key."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            k_norm = str(k).strip().lower()
+            if k_norm in _FORBIDDEN_HUB_CONFIG_SECRET_KEYS:
+                return str(k)
+            nested = _find_forbidden_hub_config_secret_key(v)
+            if nested is not None:
+                return nested
+    elif isinstance(obj, list):
+        for item in obj:
+            nested = _find_forbidden_hub_config_secret_key(item)
+            if nested is not None:
+                return nested
+    return None
+
+
+def _validate_https_miniapp_url(raw: Any) -> str | None:
+    """Validate optional `miniapp_public_url`: must be strict `https://` with no query, fragment, or userinfo."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("miniapp_public_url must be a string")
+    url = raw.strip()
+    if not url:
+        return None
+    if _CONTROL_CHAR_RE.search(url) or any(ch.isspace() for ch in url):
+        raise ValueError("miniapp_public_url must not contain whitespace or control characters")
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme or "").lower() != "https":
+        raise ValueError("miniapp_public_url must use https://")
+    if not parsed.hostname:
+        raise ValueError("miniapp_public_url must include a valid hostname")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("miniapp_public_url must not contain userinfo")
+    if parsed.query or "?" in url:
+        raise ValueError("miniapp_public_url must not contain a query string")
+    if parsed.fragment or "#" in url:
+        raise ValueError("miniapp_public_url must not contain a fragment")
+    return url.rstrip("/")
+
+
+_BAO_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_BAO_BOT_TOKEN_CACHE: dict[str, tuple[float, str | None]] = {}
+_BAO_BOT_TOKEN_CACHE_OK_TTL_S = 60.0
+_BAO_BOT_TOKEN_CACHE_FAIL_TTL_S = 5.0
+_BAO_BOT_TOKEN_CACHE_MAX_ENTRIES = 64
+
+
+def _clear_bao_bot_token_cache() -> None:
+    """Clear the bounded in-memory OpenBao bot token TTL cache (for tests & manual refresh)."""
+    _BAO_BOT_TOKEN_CACHE.clear()
+
+
+def load_browser_hub_config(config_path: Path | str | None = None) -> dict[str, Any] | None:
+    """Fail-closed loader for standalone 2A Notifier config (`~/.config/browser-hub/config.json`).
+
+    Enforces:
+      - Parent dir & config file `lstat` non-symlink
+      - Parent dir strict mode `0700` (refuses if `mode & 0o077 != 0`, aligned with T3)
+      - Config file mode `0600` (refuses if `mode & 0o077 != 0`)
+      - Zero plaintext credential keys (`bot_token`, `token`, `password`, `api_key`, `secret`, ...)
+      - `token_bao_ref`: strict allowlist `^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$` (anti-flag injection)
+      - `miniapp_public_url`: strict `https://` without query/fragment/userinfo
+      - `admin_user_ids`: list of strict positive integers (`> 0`)
+      - `default_chat_id`: strict positive integer (`> 0`, rejects negative group IDs) present in `admin_user_ids`
+    """
+    target = get_browser_hub_config_path(config_path)
+    try:
+        st_file = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        log.warning("Refusing browser-hub config (unreadable %s): %s", target, exc)
+        return None
+
+    # Check parent directory anti-symlink & strict 0700 permissions (T3)
+    try:
+        st_parent = os.lstat(target.parent)
+    except OSError as exc:
+        log.warning("Refusing browser-hub config (unreadable parent %s): %s", target.parent, exc)
+        return None
+    if stat.S_ISLNK(st_parent.st_mode) or not stat.S_ISDIR(st_parent.st_mode):
+        log.warning("Refusing browser-hub config: parent dir is symlink or non-directory (%s)", target.parent)
+        return None
+    if st_parent.st_mode & 0o077:
+        log.warning(
+            "Refusing browser-hub config: insecure parent dir permissions %04o (require 0700) on %s",
+            stat.S_IMODE(st_parent.st_mode),
+            target.parent,
+        )
+        return None
+
+    if stat.S_ISLNK(st_file.st_mode) or not stat.S_ISREG(st_file.st_mode):
+        log.warning("Refusing browser-hub config: file is symlink or not a regular file (%s)", target)
+        return None
+    if st_file.st_mode & 0o077:
+        log.warning(
+            "Refusing browser-hub config: insecure permissions %04o (require 0600) on %s",
+            stat.S_IMODE(st_file.st_mode),
+            target,
+        )
+        return None
+
+    try:
+        raw_data = json.loads(target.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log.warning("Refusing browser-hub config: invalid JSON in %s (%s)", target, exc)
+        return None
+    if not isinstance(raw_data, dict):
+        log.warning("Refusing browser-hub config: root must be a JSON object (%s)", target)
+        return None
+
+    bad_secret_key = _find_forbidden_hub_config_secret_key(raw_data)
+    if bad_secret_key is not None:
+        log.warning(
+            "Refusing browser-hub config: plaintext credential field %r is forbidden in %s",
+            bad_secret_key,
+            target,
+        )
+        return None
+
+    merged: dict[str, Any] = {}
+    for section in ("telegram", "notifier"):
+        if section in raw_data and raw_data[section] is not None:
+            if not isinstance(raw_data[section], dict):
+                log.warning("Refusing browser-hub config: %r section must be an object", section)
+                return None
+            merged.update(raw_data[section])
+    for k, v in raw_data.items():
+        if k not in ("telegram", "notifier"):
+            merged[k] = v
+
+    bot_key_val: str | None = None
+    if merged.get("bot_key") is not None:
+        raw_bk = merged.get("bot_key")
+        if not isinstance(raw_bk, str) or not raw_bk.strip() or not _ENV_KEY_RE.fullmatch(raw_bk.strip()):
+            log.warning("Refusing browser-hub config: invalid bot_key %r", raw_bk)
+            return None
+        bot_key_val = raw_bk.strip()
+
+    token_bao_ref_val: str | None = None
+    if merged.get("token_bao_ref") is not None:
+        raw_ref = merged.get("token_bao_ref")
+        if (
+            not isinstance(raw_ref, str)
+            or not raw_ref
+            or any(ch.isspace() for ch in raw_ref)
+            or _CONTROL_CHAR_RE.search(raw_ref)
+            or not _BAO_REF_RE.fullmatch(raw_ref)
+        ):
+            log.warning("Refusing browser-hub config: invalid token_bao_ref")
+            return None
+        token_bao_ref_val = raw_ref
+
+    try:
+        miniapp_url = _validate_https_miniapp_url(merged.get("miniapp_public_url"))
+    except ValueError as exc:
+        log.warning("Refusing browser-hub config: %s", exc)
+        return None
+
+    admin_uids: list[int] = []
+    if "admin_user_ids" in merged and merged["admin_user_ids"] is not None:
+        raw_admins = merged["admin_user_ids"]
+        if not isinstance(raw_admins, list):
+            log.warning("Refusing browser-hub config: admin_user_ids must be a list of positive integers")
+            return None
+        seen_uids: set[int] = set()
+        for item in raw_admins:
+            if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+                log.warning("Refusing browser-hub config: invalid admin_user_ids entry %r", item)
+                return None
+            if item not in seen_uids:
+                seen_uids.add(item)
+                admin_uids.append(item)
+
+    default_chat_id: int | None = None
+    if "default_chat_id" in merged and merged["default_chat_id"] is not None:
+        raw_dcid = merged["default_chat_id"]
+        if isinstance(raw_dcid, bool) or not isinstance(raw_dcid, int) or raw_dcid <= 0:
+            log.warning("Refusing browser-hub config: default_chat_id must be a positive private UID (got %r)", raw_dcid)
+            return None
+        if raw_dcid not in admin_uids:
+            log.warning(
+                "Refusing browser-hub config: default_chat_id %d is not in admin_user_ids",
+                raw_dcid,
+            )
+            return None
+        default_chat_id = raw_dcid
+
+    notify_channel: str | None = None
+    if "takeover_notify_channel" in merged and merged["takeover_notify_channel"] is not None:
+        try:
+            notify_channel = _normalize_takeover_notify_channel(merged["takeover_notify_channel"])
+        except ValueError as exc:
+            log.warning("Refusing browser-hub config: %s", exc)
+            return None
+
+    return {
+        "bot_key": bot_key_val,
+        "token_bao_ref": token_bao_ref_val,
+        "miniapp_public_url": miniapp_url,
+        "admin_user_ids": admin_uids,
+        "default_chat_id": default_chat_id,
+        "takeover_notify_channel": notify_channel,
+    }
+
+
+def _get_browser_hub_admin_user_ids(config_path: Path | str | None = None) -> set[int]:
+    """Return validated `admin_user_ids` from `~/.config/browser-hub/config.json` (empty set fail-closed)."""
+    cfg = load_browser_hub_config(config_path=config_path)
+    if not cfg:
+        return set()
+    return set(cfg.get("admin_user_ids") or ())
+
+
+def _resolve_bao_bot_token(bao_ref: str) -> str | None:
+    """Resolve a Telegram bot token from OpenBao via `bao` CLI with bounded TTL cache & anti-flag validation."""
+    if not isinstance(bao_ref, str) or not bao_ref:
+        return None
+    if any(ch.isspace() for ch in bao_ref) or _CONTROL_CHAR_RE.search(bao_ref):
+        return None
+    if not _BAO_REF_RE.fullmatch(bao_ref):
+        log.warning("Refusing invalid token_bao_ref (must match strict allowlist and not start with '-')")
+        return None
+    ref = bao_ref
+    now = time.monotonic()
+    cached = _BAO_BOT_TOKEN_CACHE.get(ref)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+
+    resolved: str | None = None
+    bao_bin = shutil.which("bao")
+    if not bao_bin:
+        for cand in (Path.home() / ".local/bin/bao", Path("/usr/local/bin/bao")):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                bao_bin = str(cand)
+                break
+    if not bao_bin:
+        log.warning("Cannot resolve token_bao_ref: `bao` executable not found")
+    else:
+        for field_name in ("token", "bot_token"):
+            try:
+                res = subprocess.run(
+                    [bao_bin, "get", ref, "--field", field_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    val = (res.stdout or "").strip()
+                    if val and ":" in val:
+                        raw_id = val.split(":", 1)[0].strip()
+                        if raw_id.isascii() and raw_id.isdigit() and int(raw_id) > 0:
+                            resolved = val
+                            break
+            except Exception as exc:
+                log.warning("Failed resolving token_bao_ref via bao CLI (%s)", type(exc).__name__)
+                resolved = None
+                break
+
+    if len(_BAO_BOT_TOKEN_CACHE) >= _BAO_BOT_TOKEN_CACHE_MAX_ENTRIES and ref not in _BAO_BOT_TOKEN_CACHE:
+        expired_keys = [k for k, (exp, _v) in _BAO_BOT_TOKEN_CACHE.items() if exp <= now]
+        for k in expired_keys:
+            _BAO_BOT_TOKEN_CACHE.pop(k, None)
+        while len(_BAO_BOT_TOKEN_CACHE) >= _BAO_BOT_TOKEN_CACHE_MAX_ENTRIES:
+            oldest_key = min(_BAO_BOT_TOKEN_CACHE, key=lambda k: _BAO_BOT_TOKEN_CACHE[k][0])
+            _BAO_BOT_TOKEN_CACHE.pop(oldest_key, None)
+    ttl = _BAO_BOT_TOKEN_CACHE_OK_TTL_S if resolved is not None else _BAO_BOT_TOKEN_CACHE_FAIL_TTL_S
+    _BAO_BOT_TOKEN_CACHE[ref] = (now + ttl, resolved)
+    return resolved
+
+
+def _resolve_notifier_bot_key(hub_cfg: dict[str, Any] | None) -> str | None:
+    """Map standalone 2A Notifier config (`hub_cfg`) to its canonical registered `bot_key` in `_load_auth_context()`.
+
+    Handles both:
+      - `token_bao_ref` without `bot_key` (maps to `.env*` canonical key if deduplicated by T1, or `browser_hub_notifier`)
+      - alias `bot_key` ignored by T1 deduplication (maps via normalized `bot_id` / SHA-256 to `.env*` canonical key)
+      - genuine standalone Notifier bot with explicit `bot_key` (maps to `eff_key`)
+    """
+    if not isinstance(hub_cfg, dict):
+        return None
+    bots, id_map, _, _, _ = _load_auth_context()
+    cfg_bot_key = str(hub_cfg.get("bot_key") or "").strip()
+    cfg_bao_ref = str(hub_cfg.get("token_bao_ref") or "").strip()
+    if cfg_bao_ref:
+        cfg_token = _resolve_bao_bot_token(cfg_bao_ref)
+        if cfg_token:
+            cfg_bid = _extract_normalized_bot_id(cfg_token)
+            if cfg_bid is not None:
+                canonical = id_map.get(str(cfg_bid))
+                if canonical and canonical in bots:
+                    return canonical
+            cfg_sha = hashlib.sha256(cfg_token.encode("utf-8")).hexdigest()
+            for bkey, tok in bots.items():
+                if hashlib.sha256(tok.encode("utf-8")).hexdigest() == cfg_sha:
+                    return bkey
+    if cfg_bot_key:
+        if cfg_bot_key in bots:
+            return cfg_bot_key
+        mapped = id_map.get(cfg_bot_key)
+        if mapped and mapped in bots:
+            return mapped
+    if cfg_bao_ref and "browser_hub_notifier" in bots:
+        return "browser_hub_notifier"
+    return None
+
+
+def _extract_normalized_bot_id(token: str) -> int | None:
+    """Extract strictly positive integer Telegram bot_id from `token` prefix before `:`."""
+    if not isinstance(token, str) or ":" not in token:
+        return None
+    raw_id = token.split(":", 1)[0].strip()
+    if not raw_id.isascii() or not raw_id.isdigit():
+        return None
+    bid = int(raw_id)
+    return bid if bid > 0 else None
+
+
 def load_bot_credentials_with_rbac(
     bridge_dir: Path | None = None,
+    *,
+    hub_config_path: Path | str | None = None,
 ) -> tuple[dict[str, str], dict[str, str], set[int], dict[str, set[int]], dict[str, dict[int, str]]]:
     """Load bot tokens, bot ID map, allowed chats, per-bot allowed chats, and per-bot RBAC roles.
 
     Files without a valid `AGY_TG_BOT_TOKEN` are completely ignored and never contribute UIDs.
+
+    T1 Anti-Alias Revocation Arbitration (P0):
+      When standalone `~/.config/browser-hub/config.json` is present, deduplication against
+      `agy-tg-bridge/.env*` is performed strictly by normalized integer `bot_id` AND Token SHA-256
+      digest (never by `bot_key` string). If the same bot already exists in `.env*`, live `.env*`
+      RBAC is the SOLE authoritative source and `config.json` `admin_user_ids` / alias `bot_key`
+      are completely ignored (zero union, preventing revocation/downgrade bypass).
     """
     bots_by_key: dict[str, str] = {}
     bot_id_to_key: dict[str, str] = {}
     allowed_chats: set[int] = set()
     allowed_by_bot: dict[str, set[int]] = {}
     bot_roles: dict[str, dict[int, str]] = {}
+
+    env_bot_ids: dict[int, str] = {}
+    env_token_hashes: dict[str, str] = {}
 
     env_files = discover_bridge_env_files(bridge_dir=bridge_dir)
     if not env_files and bridge_dir is None:
@@ -2346,10 +3069,57 @@ def load_bot_credentials_with_rbac(
             continue
         bot_allowed = _parse_uid_set(env_map.get("AGY_TG_ALLOWED_CHATS"))
         bots_by_key[key] = token
-        bot_id_to_key[token.split(":", 1)[0]] = key
+        norm_bid = _extract_normalized_bot_id(token)
+        if norm_bid is not None:
+            bot_id_to_key[str(norm_bid)] = key
+            env_bot_ids[norm_bid] = key
+        else:
+            bot_id_to_key[token.split(":", 1)[0]] = key
+        env_token_hashes[hashlib.sha256(token.encode("utf-8")).hexdigest()] = key
         allowed_by_bot[key] = bot_allowed
         allowed_chats.update(bot_allowed)
         bot_roles[key] = _resolve_bot_roles_from_env(env_map, bot_allowed)
+
+    # Standalone 2A Notifier config integration with strict T1 arbitration
+    hub_cfg = load_browser_hub_config(config_path=hub_config_path)
+    if hub_cfg is not None:
+        cfg_bot_key = hub_cfg.get("bot_key")
+        cfg_bao_ref = hub_cfg.get("token_bao_ref")
+        cfg_admins = {
+            int(uid)
+            for uid in (hub_cfg.get("admin_user_ids") or [])
+            if isinstance(uid, int) and not isinstance(uid, bool) and uid > 0
+        }
+        cfg_token: str | None = None
+        if cfg_bao_ref:
+            cfg_token = _resolve_bao_bot_token(str(cfg_bao_ref))
+        elif cfg_bot_key and cfg_bot_key in bots_by_key:
+            cfg_token = bots_by_key[cfg_bot_key]
+
+        if cfg_token:
+            cfg_bid = _extract_normalized_bot_id(cfg_token)
+            cfg_tok_sha = hashlib.sha256(cfg_token.encode("utf-8")).hexdigest()
+            matched_env_key = (
+                (env_bot_ids.get(cfg_bid) if cfg_bid is not None else None)
+                or env_token_hashes.get(cfg_tok_sha)
+                or (cfg_bot_key if (cfg_bot_key and cfg_bot_key in bots_by_key) else None)
+            )
+            if matched_env_key is not None:
+                # T1 P0: Bot already exists in `.env*` — live `.env*` RBAC is the SOLE authority!
+                # Completely ignore `config.json` `admin_user_ids` and alias `bot_key` (never union).
+                log.debug(
+                    "Browser-hub config bot matches existing .env* bot %r (bot_id=%s); "
+                    "ignoring config.json admin_user_ids and alias bot_key",
+                    matched_env_key,
+                    cfg_bid,
+                )
+            elif cfg_bid is not None and cfg_admins:
+                eff_key = cfg_bot_key or "browser_hub_notifier"
+                bots_by_key[eff_key] = cfg_token
+                bot_id_to_key[str(cfg_bid)] = eff_key
+                allowed_by_bot[eff_key] = set(cfg_admins)
+                allowed_chats.update(cfg_admins)
+                bot_roles[eff_key] = {uid: "admin" for uid in cfg_admins}
 
     _LAST_ALLOWED_BY_BOT.clear()
     _LAST_ALLOWED_BY_BOT.update(allowed_by_bot)
@@ -2629,13 +3399,19 @@ def _save_sync_screenshot(
 
 
 def _load_bot_bus_module() -> Any | None:
-    """Load `bot_bus` from sibling repo `bridge/` or `AGY_BRIDGE_DIR` without hardcoding handles."""
+    """Load `bot_bus` from `AGY_BRIDGE_DIR`, sibling repo `bridge/`, or `~/agy-tg-bridge` without hardcoding handles."""
     if "bot_bus" in sys.modules:
         return sys.modules["bot_bus"]
-    candidates = [
-        Path(__file__).resolve().parents[4] / "bridge",
-        Path(os.environ.get("AGY_BRIDGE_DIR", str(Path.home() / "agy-tg-bridge"))),
-    ]
+    candidates: list[Path] = []
+    raw_bridge_dir = os.environ.get("AGY_BRIDGE_DIR")
+    if raw_bridge_dir is not None and raw_bridge_dir.strip():
+        candidates.append(Path(raw_bridge_dir.strip()).expanduser())
+    resolved = Path(__file__).resolve()
+    if len(resolved.parents) > 4:
+        repo_bridge = resolved.parents[4] / "bridge"
+        if (repo_bridge / "bot_bus.py").is_file():
+            candidates.append(repo_bridge)
+    candidates.append(Path.home() / "agy-tg-bridge")
     for cand in candidates:
         if (cand / "bot_bus.py").is_file():
             if str(cand) not in sys.path:
@@ -3764,6 +4540,10 @@ class TelegramLiveCardPublisher:
             # Stateless empty keyboard so retired cards never reflect a newer session's takeover state
             return json.dumps({"inline_keyboard": []}, ensure_ascii=False)
         pub = (self.hub.config.get("public_url") or "").strip().rstrip("/")
+        if not pub:
+            hub_cfg = load_browser_hub_config()
+            if hub_cfg and hub_cfg.get("miniapp_public_url"):
+                pub = str(hub_cfg["miniapp_public_url"]).strip().rstrip("/")
         rows: list[list[dict[str, Any]]] = []
         if pub.startswith("https://"):
             btn_text = (
@@ -4876,6 +5656,7 @@ class LiveBrowserHub:
         self._socks5_bridge: LoopbackSocks5Bridge | None = None
         self.active_pinned: bool = False
         self.active_pinned_verified: bool = False
+        self.active_persistent: bool = False
         self.active_allow_google: bool = False
         self.active_allow_google_verified: bool = False
         self.sync_allow_google: bool = False
@@ -4887,8 +5668,14 @@ class LiveBrowserHub:
         self.active_owner_bot_id: int | None = None
         self.preferred_owner_bot: str | None = None
         self.preferred_owner_bot_id: int | None = None
+        self.owner_kind: str = "agy_bot"
+        self.owner_id: str | None = None
+        self.takeover_notify_channel: str = "telegram"
         self.manual_launch: bool = False
         self._last_takeover_event_watermark: tuple[int, int, bool] | None = None
+        self._takeover_event_seq: int = 0
+        self._takeover_events: deque[dict[str, Any]] = deque(maxlen=TAKEOVER_EVENTS_MAXLEN)
+        self._last_handback: dict[str, Any] | None = None
 
         # Shared display state
         self.latest_jpeg: bytes | None = None
@@ -5125,14 +5912,33 @@ class LiveBrowserHub:
             return self.session_owner[0], int(self.session_owner[1])  # type: ignore[arg-type]
         return None, None
 
+    def _is_external_harness_authorized_admin(self, bot_key: str, user_id: int, role: str) -> bool:
+        """Return True iff active session is `external_harness` and caller is a config-whitelisted live RBAC admin."""
+        if self.owner_kind != "external_harness" or self.engine_mode == "idle":
+            return False
+        if role != "admin":
+            return False
+        if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+            return False
+        if not bot_key:
+            return False
+        cfg_admins = _get_browser_hub_admin_user_ids()
+        if int(user_id) not in cfg_admins:
+            return False
+        return _check_live_user_role(bot_key, int(user_id)) == "admin"
+
     def _viewer_can_mutate(self, bot_key: str, user_id: int, role: str) -> bool:
         """Check whether `(bot_key, user_id, role)` may mutate or control the active browser session.
 
-        Active sessions without a verified `(bot_key, user_id)` owner are strictly localhost CLI only.
+        Active sessions without a verified `(bot_key, user_id)` owner are strictly localhost CLI only,
+        except `owner_kind == 'external_harness'` which allows config-whitelisted live RBAC admins
+        across channels (Notifier TG Mini App or AGY Studio WebUI).
         """
         if role != "admin":
             return False
         if self.engine_mode != "idle":
+            if self._is_external_harness_authorized_admin(bot_key, user_id, role):
+                return True
             if not self._has_verified_session_owner():
                 return False
             assert self.session_owner is not None
@@ -5145,6 +5951,8 @@ class LiveBrowserHub:
         if not self._viewer_can_mutate(bot_key, user_id, role):
             return False
         if self.takeover:
+            if self._is_external_harness_authorized_admin(bot_key, user_id, role):
+                return True
             if self.takeover_owner is None:
                 return False
             t_bot, t_uid = self.takeover_owner
@@ -5178,11 +5986,14 @@ class LiveBrowserHub:
     def _viewer_can_read_session(self, bot_key: str, user_id: int, role: str) -> bool:
         """Strictly isolate active session frames/URL/title/tabs/clipboard to the verified session owner.
 
-        Active sessions without an explicit `(bot_key, user_id)` owner are NEVER exposed to remote WS viewers.
+        Active sessions without an explicit `(bot_key, user_id)` owner are NEVER exposed to remote WS viewers,
+        except `owner_kind == 'external_harness'` for config-whitelisted live RBAC admins across channels.
         """
         if role not in ("admin", "readonly"):
             return False
         if self.engine_mode == "idle":
+            return True
+        if self._is_external_harness_authorized_admin(bot_key, user_id, role):
             return True
         if not self._has_verified_session_owner():
             return False
@@ -5320,12 +6131,65 @@ class LiveBrowserHub:
         return verify_external_google_profile_dir(self.active_profile_dir)
 
     def _is_active_google_allowed(self) -> bool:
-        """Return True iff the active session is verified as host-pinned, dedicated Google, or whitelisted external Google."""
-        return (
+        """Return True iff the active session is authorized to navigate to Google under current 3-tier policy."""
+        if (
             self._is_active_pinned_verified()
             or self._is_active_dedicated_google_verified()
             or self._is_active_external_google_verified()
-        )
+        ):
+            return True
+        policy = get_google_policy()
+        if policy == GOOGLE_POLICY_DEDICATED_ONLY:
+            return False
+        try:
+            host_pinned = discover_pinned_host_profile()
+        except Exception:
+            return False
+        if self.active_profile_dir is not None:
+            try:
+                _assert_no_pinned_dir_collision(
+                    self.active_profile_dir,
+                    host_pinned=host_pinned,
+                    check_symlink=True,
+                    op="google_policy",
+                )
+            except ValueError:
+                return False
+        if policy == GOOGLE_POLICY_ALL_OPEN:
+            return True
+        if policy == GOOGLE_POLICY_PERSISTENT_OPEN:
+            if not self.active_persistent:
+                return False
+            if self.engine_mode == "async_hosted":
+                if self._ephemeral_dir is not None or self.active_profile_dir is None:
+                    return False
+                try:
+                    _validate_configured_profile_dir(
+                        self.active_profile,
+                        self.active_profile_dir,
+                        host_pinned=host_pinned,
+                        require_exists=True,
+                    )
+                    return True
+                except ValueError:
+                    return False
+            if self.engine_mode == "sync_external":
+                if self.active_profile_dir is None:
+                    return False
+                pinned_res: Path | None = None
+                if host_pinned is not None:
+                    try:
+                        pinned_res = Path(os.path.realpath(str(host_pinned["profile_dir"])))
+                    except OSError:
+                        return False
+                return (
+                    _validate_safe_external_google_dir(
+                        self.active_profile_dir,
+                        host_pinned_resolved=pinned_res,
+                    )
+                    is not None
+                )
+        return False
 
     def state_dict(
         self,
@@ -5357,6 +6221,12 @@ class LiveBrowserHub:
                 if self.active_owner_bot is not None
                 else self.preferred_owner_bot_id
             ),
+            "owner_kind": self.owner_kind,
+            "owner_id": self.owner_id,
+            "takeover_notify_channel": self.takeover_notify_channel,
+            "takeover_event_seq": self._takeover_event_seq,
+            "last_handback": dict(self._last_handback) if self._last_handback is not None else None,
+            "google_policy": get_google_policy(),
             "manual_launch": bool(self.manual_launch),
             "takeover": self.takeover,
             "takeover_reason": self.takeover_reason,
@@ -5381,6 +6251,15 @@ class LiveBrowserHub:
             ),
         }
 
+    def get_state(
+        self,
+        *,
+        include_profiles: bool = True,
+        include_account: bool = True,
+    ) -> dict[str, Any]:
+        """Return safe read-only hub state snapshot (including `google_policy`)."""
+        return self.state_dict(include_profiles=include_profiles, include_account=include_account)
+
     def _redacted_state_dict(self) -> dict[str, Any]:
         return {
             "type": "state",
@@ -5399,6 +6278,11 @@ class LiveBrowserHub:
             "fingerprint": {},
             "owner_bot": None,
             "owner_bot_id": None,
+            "owner_kind": "agy_bot",
+            "owner_id": None,
+            "takeover_notify_channel": "none",
+            "takeover_event_seq": 0,
+            "last_handback": None,
             "manual_launch": False,
             "takeover": False,
             "takeover_reason": "",
@@ -5450,6 +6334,8 @@ class LiveBrowserHub:
         out["egress"] = ""
         out["owner_bot"] = None
         out["owner_bot_id"] = None
+        out["owner_id"] = None
+        out["last_handback"] = None
         return out
 
     def state_dict_for_viewer(
@@ -6416,6 +7302,8 @@ class LiveBrowserHub:
         async with self._takeover_lock:
             if expected_session_gen is not None and self.session_gen != expected_session_gen:
                 return False, "会话代次已变更，已拒绝过期改绑请求", {}
+            if self.engine_mode != "idle" and self.owner_kind == "external_harness":
+                return False, "外部 Harness 会话禁止改绑 owner_bot", {}
             if actor is not None:
                 a_bot, a_uid = actor
                 live_role = _check_live_user_role(a_bot, a_uid)
@@ -6481,6 +7369,9 @@ class LiveBrowserHub:
         manual_launch: bool = False,
     ) -> dict[str, Any] | None:
         """Persist sync screenshot and atomically enqueue `live_browser_takeover_event` (fail-closed)."""
+        if self.owner_kind == "external_harness":
+            log.info("Takeover bus event skipped for external_harness session (owner_id=%s)", self.owner_id)
+            return None
         if not owner_hint or not owner_hint[0]:
             log.info("Takeover bus event skipped (no verified session owner)")
             return None
@@ -6655,7 +7546,27 @@ class LiveBrowserHub:
                 )
                 req_named = self._normalize_named_owner(target_owner)
                 if prev_takeover:
-                    if cur_named is not None:
+                    if self.owner_kind == "external_harness" and (
+                        (
+                            actor is not None
+                            and self._is_external_harness_authorized_admin(actor[0], actor[1], "admin")
+                        )
+                        or (actor is None and source == "wait_human")
+                    ):
+                        self.mark_active()
+                        self.takeover = True
+                        if reason:
+                            self.takeover_reason = reason
+                        self.ai_allowed_event.clear()
+                        async with self._exec_lock:
+                            pass
+                        log.info(
+                            "Takeover EXTERNAL_HARNESS_IDEMPOTENT (gen=%d owner_id=%s): %s",
+                            self.takeover_gen,
+                            self.owner_id,
+                            self.takeover_reason,
+                        )
+                    elif cur_named is not None:
                         if req_named != cur_named or (
                             self.session_owner is not None
                             and self._normalize_named_owner(self.session_owner) != cur_named
@@ -6725,35 +7636,76 @@ class LiveBrowserHub:
                         pass
                     log.info("Takeover ENABLED (gen=%d owner=%s): %s", self.takeover_gen, self.takeover_owner, self.takeover_reason)
             else:
-                self.mark_active()
-                # 1. Advance takeover generation & disallow new human inputs immediately
-                self.takeover_gen += 1
-                self.takeover = False
-                self.takeover_owner = None
-                self.takeover_reason = ""
-                self._cancel_post_click_burst()
-                # 2. Drain queued stale human inputs
-                self._drain_input_queue()
-                # 3. Acquire execution barrier so in-flight human cmd finishes, then release held mouse buttons
-                async with self._exec_lock:
-                    await self._release_held_mouse_buttons_locked()
-                    if self.engine_mode == "sync_external":
-                        self.sync_cmd_queue.clear()
-                        for btn in list(self._sync_buttons_down):
-                            self.sync_cmd_queue.append(
-                                {
-                                    "action": "mouseup",
-                                    "button": btn,
-                                    "x": 0,
-                                    "y": 0,
-                                    "session_gen": self.session_gen,
-                                    "takeover_gen": self.takeover_gen,
-                                    "cleanup": True,
-                                    "_server_internal": True,
-                                }
-                            )
-                        self._sync_buttons_down.clear()
-                log.info("Takeover RELEASED (gen=%d) -> AI resumed", self.takeover_gen)
+                if prev_takeover:
+                    self.mark_active()
+                    # 1. Advance takeover generation & disallow new human inputs immediately
+                    self.takeover_gen += 1
+                    self.takeover = False
+                    self.takeover_owner = None
+                    self.takeover_reason = ""
+                    self._cancel_post_click_burst()
+                    # 2. Drain queued stale human inputs
+                    self._drain_input_queue()
+                    # 3. Acquire execution barrier so in-flight human cmd finishes, then release held mouse buttons
+                    async with self._exec_lock:
+                        await self._release_held_mouse_buttons_locked()
+                        if self.engine_mode == "sync_external":
+                            self.sync_cmd_queue.clear()
+                            for btn in list(self._sync_buttons_down):
+                                self.sync_cmd_queue.append(
+                                    {
+                                        "action": "mouseup",
+                                        "button": btn,
+                                        "x": 0,
+                                        "y": 0,
+                                        "session_gen": self.session_gen,
+                                        "takeover_gen": self.takeover_gen,
+                                        "cleanup": True,
+                                        "_server_internal": True,
+                                    }
+                                )
+                            self._sync_buttons_down.clear()
+                    log.info("Takeover RELEASED (gen=%d) -> AI resumed", self.takeover_gen)
+                else:
+                    # Idempotent duplicate release no-op: keep takeover_gen, _takeover_event_seq,
+                    # _last_handback, and _takeover_events untouched; only enforce invariant.
+                    self.takeover = False
+                    self.ai_allowed_event.set()
+                    log.info("Takeover RELEASE_IDEMPOTENT (gen=%d) -> already released", self.takeover_gen)
+            eff_reason = self.takeover_reason if want_active else (reason or "人类已完成接管并交还给 AI")
+            eff_source = source or ("tg_card" if require_card else ("miniapp_ws" if actor is not None else "internal"))
+            state_changed = want_active != prev_takeover
+            snap_owner_kind = self.owner_kind
+            now_ts = time.time()
+            # Atomically commit handback_note / takeover event strictly INSIDE `_takeover_lock`
+            # and BEFORE `self.ai_allowed_event.set()` wakes any `wait_human` caller!
+            if not want_active and state_changed:
+                self._takeover_event_seq += 1
+                hb_record: dict[str, Any] = {
+                    "seq": self._takeover_event_seq,
+                    "type": "handback",
+                    "session_gen": self.session_gen,
+                    "takeover_gen": self.takeover_gen,
+                    "handback_note": clean_handback_note,
+                    "released_source": _sanitize_event_text(eff_source, max_len=48),
+                    "reason": _sanitize_event_text(eff_reason, max_len=240),
+                    "ts": now_ts,
+                }
+                self._last_handback = hb_record
+                self._takeover_events.append(hb_record)
+            elif want_active and state_changed:
+                self._takeover_event_seq += 1
+                self._takeover_events.append(
+                    {
+                        "seq": self._takeover_event_seq,
+                        "type": "takeover",
+                        "session_gen": self.session_gen,
+                        "takeover_gen": self.takeover_gen,
+                        "reason": _sanitize_event_text(eff_reason, max_len=240),
+                        "source": _sanitize_event_text(eff_source, max_len=48),
+                        "ts": now_ts,
+                    }
+                )
             # Atomic invariant enforcement before releasing `_takeover_lock`
             if self.takeover:
                 self.ai_allowed_event.clear()
@@ -6762,14 +7714,11 @@ class LiveBrowserHub:
             res_sgen = self.session_gen
             res_tgen = self.takeover_gen
             res_tab_rev = self._tab_select_rev
-            state_changed = want_active != prev_takeover
             event_owner: tuple[str, int | None] | None = (
                 actor
                 if actor is not None
                 else (self.takeover_owner if want_active else (prev_owner or self.session_owner))
             )
-            eff_reason = self.takeover_reason if want_active else (reason or "人类已完成接管并交还给 AI")
-            eff_source = source or ("tg_card" if require_card else ("miniapp_ws" if actor is not None else "internal"))
 
         # Lock-free post-transition frame sync, settle recapture, TG card force refresh & bus wakeup
         await self.broadcast_state()
@@ -6777,7 +7726,7 @@ class LiveBrowserHub:
             await self._capture_once(force_broadcast=True)
             self._schedule_settle_recapture(res_sgen, res_tab_rev, refresh_tg=True)
         self._track_bg_task(asyncio.create_task(self.tg.tick_updates(force=True)))
-        if state_changed and emit_bus_event and snap_engine_mode != "idle":
+        if state_changed and emit_bus_event and snap_engine_mode != "idle" and snap_owner_kind != "external_harness":
             await self._emit_takeover_bus_event(
                 active=want_active,
                 session_gen=res_sgen,
@@ -6821,6 +7770,9 @@ class LiveBrowserHub:
         rel_engine_mode = "idle"
         async with self._takeover_lock:
             if not self.takeover:
+                return False
+            # Never auto-release an active wait_human pause or external_harness takeover on single viewer disconnect
+            if self._wait_human_waiters > 0 or self.owner_kind == "external_harness":
                 return False
             if expected_session_gen is not None and self.session_gen != expected_session_gen:
                 return False
@@ -7782,6 +8734,7 @@ class LiveBrowserHub:
         self.active_profile_dir = None
         self.active_pinned = False
         self.active_pinned_verified = False
+        self.active_persistent = False
         self.active_allow_google = False
         self.active_allow_google_verified = False
         self.sync_allow_google = False
@@ -7791,8 +8744,12 @@ class LiveBrowserHub:
         self.active_engine = ""
         self.active_owner_bot = None
         self.active_owner_bot_id = None
+        self.owner_kind = "agy_bot"
+        self.owner_id = None
+        self.takeover_notify_channel = "telegram"
         self.manual_launch = False
         self._last_takeover_event_watermark = None
+        self._last_handback = None
         self._attached_pages.clear()
         self._closing_unguarded_pages.clear()
         self._unguarded_close_tasks.clear()
@@ -7923,8 +8880,8 @@ class LiveBrowserHub:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
-        if ephemeral_dir is not None and ephemeral_dir.exists():
-            shutil.rmtree(ephemeral_dir, ignore_errors=True)
+        if ephemeral_dir is not None:
+            _safe_rmtree_ephemeral_dir(ephemeral_dir)
         log.info("Stopped hosted AsyncCamoufox and released profile lock (gen=%d)", self.session_gen)
 
     async def start_hosted(
@@ -7946,8 +8903,21 @@ class LiveBrowserHub:
         owner_bot: str | None = None,
         owner_bot_id: int | None = None,
         engine: str | None = None,
+        owner_kind: str | None = None,
+        owner_id: str | None = None,
+        takeover_notify_channel: str | None = None,
     ) -> dict[str, Any]:
         eff_manual_launch = _validate_strict_bool(manual_launch, "manual_launch")
+        norm_owner_kind = _normalize_owner_kind(owner_kind, default="agy_bot")
+        if norm_owner_kind == "external_harness" and (
+            _is_tg_caller_source(source)
+            or actor is not None
+            or _is_nonempty_caller_field(bot_hint)
+            or preferred_user_id is not None
+            or _is_nonempty_caller_field(owner_bot)
+            or _is_nonempty_caller_field(owner_bot_id)
+        ):
+            raise PermissionError("Telegram/Bot 调用方禁止伪造 external_harness 归属")
         norm_owner_bot = _normalize_owner_bot_handle(owner_bot)
         norm_owner_bot_id: int | None = None
         if owner_bot_id is not None:
@@ -7955,6 +8925,10 @@ class LiveBrowserHub:
             if norm_owner_bot_id is None:
                 raise ValueError("owner_bot_id must be a positive integer")
         norm_engine = _normalize_browser_engine(engine, default="camoufox")
+        norm_owner_id = _normalize_owner_id(owner_id)
+        norm_notify_channel = _normalize_takeover_notify_channel(takeover_notify_channel, default="telegram")
+        if norm_notify_channel in ("webui", "none"):
+            notify_tg = False
         async with self._engine_lock:
             if expected_session_gen is not None and self.session_gen != expected_session_gen:
                 raise PermissionError("会话代次已变更，已拒绝过期启动/切换请求")
@@ -7979,6 +8953,17 @@ class LiveBrowserHub:
                         raise RuntimeError("浏览器已在运行中")
                 bot_hint = a_bot
                 preferred_user_id = a_uid
+            elif norm_owner_kind == "external_harness" and notify_tg:
+                hub_cfg = load_browser_hub_config()
+                if hub_cfg:
+                    if not bot_hint or self.resolve_bot_key(bot_hint) is None:
+                        notifier_key = _resolve_notifier_bot_key(hub_cfg)
+                        if notifier_key:
+                            bot_hint = notifier_key
+                    if preferred_user_id is None and hub_cfg.get("default_chat_id"):
+                        cand_uid = int(hub_cfg["default_chat_id"])
+                        if bot_hint and _check_live_user_role(bot_hint, cand_uid) == "admin":
+                            preferred_user_id = cand_uid
 
             self.mark_active(mark_tabs_dirty=True)
             if self.engine_mode == "sync_external":
@@ -7997,6 +8982,7 @@ class LiveBrowserHub:
                 profile_name=spec.get("name"),
                 profile_dir=Path(spec["profile_dir"]) if spec.get("profile_dir") else None,
                 require_dir_exists=bool(spec.get("pinned_verified")),
+                persistent=bool(spec.get("persistent", False)),
             )
 
             has_explicit_overrides = bool(
@@ -8026,6 +9012,7 @@ class LiveBrowserHub:
                     (self.resolve_bot_key(bot_hint), preferred_user_id) if is_remote_actor else None
                 )
                 ephemeral_dir: Path | None = None
+                host_pinned_now = discover_pinned_host_profile()
                 if spec["persistent"]:
                     user_data_dir = Path(spec["profile_dir"])
                     if spec["pinned"]:
@@ -8036,13 +9023,25 @@ class LiveBrowserHub:
                         _validate_configured_profile_dir(
                             spec["name"],
                             user_data_dir,
-                            host_pinned=discover_pinned_host_profile(),
+                            host_pinned=host_pinned_now,
                             require_exists=False,
+                        )
+                        _assert_no_pinned_dir_collision(
+                            user_data_dir,
+                            host_pinned=host_pinned_now,
+                            check_symlink=True,
+                            op="mkdir/chmod",
                         )
                         user_data_dir.mkdir(parents=True, exist_ok=True)
                         os.chmod(user_data_dir, 0o700)
                 else:
                     ephemeral_dir = Path(tempfile.mkdtemp(prefix=f"agy-live-{spec['name']}-"))
+                    _assert_no_pinned_dir_collision(
+                        ephemeral_dir,
+                        host_pinned=host_pinned_now,
+                        check_symlink=True,
+                        op="chmod",
+                    )
                     os.chmod(ephemeral_dir, 0o700)
                     user_data_dir = ephemeral_dir
 
@@ -8056,7 +9055,16 @@ class LiveBrowserHub:
                         require_dir_exists=True,
                     )
                     allow_google_verified_flag = ok_ded_now
-                google_allowed_flag = pinned_verified_flag or allow_google_verified_flag
+                cur_policy = get_google_policy()
+                policy_open_flag = (
+                    (cur_policy == GOOGLE_POLICY_ALL_OPEN)
+                    or (
+                        cur_policy == GOOGLE_POLICY_PERSISTENT_OPEN
+                        and bool(spec["persistent"])
+                        and ephemeral_dir is None
+                    )
+                )
+                google_allowed_flag = pinned_verified_flag or allow_google_verified_flag or policy_open_flag
                 enforce_google_profile_policy(
                     initial_url,
                     is_pinned=pinned_verified_flag,
@@ -8064,6 +9072,7 @@ class LiveBrowserHub:
                     profile_name=spec.get("name"),
                     profile_dir=user_data_dir,
                     require_dir_exists=True,
+                    persistent=bool(spec["persistent"]),
                 )
 
                 lock_path = Path(spec["lock_path"])
@@ -8227,8 +9236,8 @@ class LiveBrowserHub:
                         os.close(fd)
                     except Exception:
                         pass
-                    if ephemeral_dir is not None and ephemeral_dir.exists():
-                        shutil.rmtree(ephemeral_dir, ignore_errors=True)
+                    if ephemeral_dir is not None:
+                        _safe_rmtree_ephemeral_dir(ephemeral_dir)
                     raise
 
                 published = True
@@ -8244,6 +9253,9 @@ class LiveBrowserHub:
                 self._socks5_bridge = socks5_bridge
                 self.engine_mode = "async_hosted"
                 self.active_engine = norm_engine
+                self.owner_kind = norm_owner_kind
+                self.owner_id = norm_owner_id
+                self.takeover_notify_channel = norm_notify_channel
                 self.active_owner_bot = norm_owner_bot or self.preferred_owner_bot
                 self.active_owner_bot_id = (
                     norm_owner_bot_id
@@ -8260,6 +9272,7 @@ class LiveBrowserHub:
                 self._ephemeral_dir = ephemeral_dir
                 self.active_pinned = pinned_verified_flag
                 self.active_pinned_verified = pinned_verified_flag
+                self.active_persistent = bool(spec["persistent"])
                 self.active_allow_google = allow_google_verified_flag
                 self.active_allow_google_verified = allow_google_verified_flag
                 self.active_egress = egress_summary
@@ -9325,6 +10338,8 @@ class LiveBrowserHub:
             if cmd_owner is None:
                 return False
             bkey, uid = cmd_owner
+            if self._is_external_harness_authorized_admin(bkey, uid, "admin"):
+                return True
             if self.takeover_owner is not None:
                 t_owner = self._normalize_named_owner(self.takeover_owner)
                 if t_owner is None or t_owner != cmd_owner:
@@ -9343,7 +10358,8 @@ class LiveBrowserHub:
         """Strict fail-closed human takeover auth gate required before ANY X11 XTest execution.
 
         Requires explicit valid `_session_gen`, `_takeover_gen`, `_bot_key`, `_user_id`, active
-        `takeover`, matching verified `session_owner` & `takeover_owner`, and live `admin` RBAC.
+        `takeover`, matching verified `session_owner` & `takeover_owner` (or `external_harness`
+        config-whitelisted live admin), and live `admin` RBAC.
         """
         if self.engine_mode != "async_hosted" or not self.takeover:
             return False
@@ -9358,6 +10374,8 @@ class LiveBrowserHub:
         cmd_owner = self._normalize_named_owner((cmd.get("_bot_key"), cmd.get("_user_id")))
         if cmd_owner is None:
             return False
+        if self._is_external_harness_authorized_admin(cmd_owner[0], cmd_owner[1], "admin"):
+            return True
         if not self._has_verified_session_owner():
             return False
         if self._normalize_named_owner(self.session_owner) != cmd_owner:
@@ -10225,6 +11243,7 @@ class LiveBrowserHub:
                             ),
                             profile_name=self.active_profile or None,
                             profile_dir=self.active_profile_dir,
+                            persistent=self.active_persistent,
                         )
                     except ValueError as exc:
                         orig_sgen = exec_state.get("orig_sgen") if exec_state else cmd.get("_session_gen")
@@ -10538,30 +11557,90 @@ class LiveBrowserHub:
             return self.state_dict()
 
         if action == "wait_human":
-            # Validate timeout strictly BEFORE any browser launch / card / takeover side effect!
+            # Validate timeout & optional ownership/channel params strictly BEFORE any side effect!
             timeout = _validate_positive_timeout(payload.get("timeout"), default=600.0)
             reason = str(payload.get("reason") or "请点击下方按钮打开面板完成手动操作，完成后点【▶️ 交还给 AI】")
+            req_owner_kind = (
+                _normalize_owner_kind(payload.get("owner_kind"), default=self.owner_kind or "agy_bot")
+                if "owner_kind" in payload and payload.get("owner_kind") is not None
+                else None
+            )
+            req_owner_id = (
+                _normalize_owner_id(payload.get("owner_id"))
+                if "owner_id" in payload and payload.get("owner_id") is not None
+                else None
+            )
+            eff_channel = (
+                _normalize_takeover_notify_channel(
+                    payload.get("takeover_notify_channel"),
+                    default=self.takeover_notify_channel or "telegram",
+                )
+                if "takeover_notify_channel" in payload and payload.get("takeover_notify_channel") is not None
+                else (self.takeover_notify_channel or "telegram")
+            )
+            raw_keep_on_timeout = payload.get("keep_takeover_on_timeout")
+            if raw_keep_on_timeout is not None:
+                keep_takeover_on_timeout = _validate_strict_bool(
+                    raw_keep_on_timeout, "keep_takeover_on_timeout"
+                )
+            else:
+                keep_takeover_on_timeout = (req_owner_kind or self.owner_kind) == "external_harness"
+
+            if req_owner_kind == "external_harness" and (is_tg or _has_external_harness_spoof_fields(payload)):
+                raise PermissionError("Telegram/Bot 调用方禁止伪造 external_harness 归属")
+
+            eff_notify = notify and (eff_channel == "telegram")
+            wait_started_ts = time.monotonic()
             self.mark_active(mark_tabs_dirty=True)
             card_sent = False
             card_error: str | None = None
             if self.engine_mode == "idle":
                 start_res = await self.start_hosted(
                     bot_hint=bot_hint,
-                    notify_tg=notify,
+                    notify_tg=eff_notify,
                     preferred_user_id=pref_uid,
                     actor=actor_arg,
                     source=source_arg,
                     expected_session_gen=exp_gen,
+                    owner_kind=req_owner_kind,
+                    owner_id=req_owner_id,
+                    takeover_notify_channel=eff_channel,
                 )
                 card_sent = bool(start_res.get("card_sent"))
                 card_error = start_res.get("card_error")
                 active_sgen = _parse_strict_int(start_res.get("session_gen"))
             else:
                 active_sgen = exp_gen if exp_gen is not None else self.session_gen
-                if notify:
-                    bot_key = actor_arg[0] if actor_arg is not None else self.resolve_bot_key(bot_hint)
+                if req_owner_kind is not None and not is_tg:
+                    self.owner_kind = req_owner_kind
+                if req_owner_id is not None and not is_tg:
+                    self.owner_id = req_owner_id
+                if "takeover_notify_channel" in payload and payload.get("takeover_notify_channel") is not None:
+                    self.takeover_notify_channel = eff_channel
+                if eff_notify:
+                    eff_bot_hint = bot_hint
+                    eff_pref_uid = pref_uid
+                    hub_cfg = (
+                        load_browser_hub_config()
+                        if (self.owner_kind == "external_harness" and actor_arg is None)
+                        else None
+                    )
+                    if hub_cfg and eff_pref_uid is None and hub_cfg.get("default_chat_id"):
+                        eff_pref_uid = int(hub_cfg["default_chat_id"])
+                    bot_key = actor_arg[0] if actor_arg is not None else self.resolve_bot_key(eff_bot_hint)
+                    if bot_key is None and hub_cfg is not None:
+                        bot_key = _resolve_notifier_bot_key(hub_cfg)
+                    if (
+                        self.owner_kind == "external_harness"
+                        and actor_arg is None
+                        and not self._has_verified_session_owner()
+                        and bot_key is not None
+                        and eff_pref_uid is not None
+                        and _check_live_user_role(bot_key, eff_pref_uid) == "admin"
+                    ):
+                        self.session_owner = (bot_key, eff_pref_uid)
                     if bot_key is not None:
-                        card_res = await self.tg.ensure_card(bot_key, preferred_user_id=pref_uid)
+                        card_res = await self.tg.ensure_card(bot_key, preferred_user_id=eff_pref_uid)
                         card_sent = card_res is not None
                         card_error = (
                             None
@@ -10578,7 +11657,7 @@ class LiveBrowserHub:
                 o_bot, o_uid = self.session_owner
                 has_active_viewer = self._has_eligible_admin_viewer(o_bot, o_uid)
 
-            if notify and not card_sent and not has_active_viewer:
+            if eff_notify and not card_sent and not has_active_viewer:
                 fail_err = _sanitize_card_error(
                     card_error
                     or (
@@ -10590,10 +11669,14 @@ class LiveBrowserHub:
                 return {
                     "ok": False,
                     "resumed": False,
+                    "status": "error",
                     "owner_bound": owner_bound,
                     "card_sent": False,
                     "card_error": fail_err,
                     "error": fail_err,
+                    "handback_note": "",
+                    "released_source": "",
+                    "elapsed_sec": round(time.monotonic() - wait_started_ts, 3),
                     **_safe_action_state(active_sgen),
                 }
 
@@ -10614,8 +11697,27 @@ class LiveBrowserHub:
                 try:
                     await asyncio.wait_for(self.ai_allowed_event.wait(), timeout=timeout)
                 except (asyncio.TimeoutError, TimeoutError):
-                    # Clean up ONLY the exact (session_gen, takeover_gen) we acquired so a concurrent
-                    # newer session or newer takeover generation is never clobbered.
+                    elapsed_s = round(time.monotonic() - wait_started_ts, 3)
+                    if keep_takeover_on_timeout:
+                        # Bounded wait timeout without terminating takeover — caller may re-wait or poll /internal/status
+                        st_wait = _safe_action_state(tk_sgen)
+                        return {
+                            **st_wait,
+                            "ok": True,
+                            "resumed": False,
+                            "status": "waiting_human",
+                            "timeout": True,
+                            "elapsed_sec": elapsed_s,
+                            "handback_note": "",
+                            "released_source": "",
+                            "owner_bound": owner_bound,
+                            "card_sent": card_sent,
+                            "card_error": card_error,
+                            "session_gen": tk_sgen,
+                            "takeover_gen": tk_tgen,
+                            "takeover_event_seq": self._takeover_event_seq,
+                        }
+                    # Legacy cleanup: release ONLY the exact (session_gen, takeover_gen) we acquired
                     await self.set_takeover(
                         False,
                         reason=f"等待人工交还超时（{timeout:g}s），已自动清理接管状态",
@@ -10625,39 +11727,66 @@ class LiveBrowserHub:
                         emit_bus_event=False,
                     )
                     return {
+                        **_safe_action_state(tk_sgen),
                         "ok": False,
                         "resumed": False,
+                        "status": "timeout",
                         "timeout": True,
+                        "elapsed_sec": elapsed_s,
+                        "handback_note": "",
+                        "released_source": "wait_human_timeout",
                         "owner_bound": owner_bound,
                         "card_sent": card_sent,
                         "card_error": card_error,
                         "error": f"等待人工交还超时（{timeout:g}s）",
-                        **_safe_action_state(tk_sgen),
                     }
             finally:
                 self._wait_human_waiters = max(0, self._wait_human_waiters - 1)
 
+            elapsed_s = round(time.monotonic() - wait_started_ts, 3)
             if self.engine_mode == "idle" or self.session_gen != tk_sgen:
                 return {
+                    **_safe_action_state(tk_sgen),
                     "ok": False,
                     "resumed": False,
+                    "status": "closed",
+                    "elapsed_sec": elapsed_s,
+                    "handback_note": "",
+                    "released_source": "",
                     "owner_bound": False if _should_redact_tg_state(tk_sgen) else self._has_verified_session_owner(),
                     "card_sent": card_sent,
                     "card_error": card_error,
                     "error": "等待人工交还期间浏览器会话已关闭或切换",
-                    **_safe_action_state(tk_sgen),
                 }
 
             if _should_redact_tg_state(tk_sgen):
                 return {
+                    **self._redacted_state_dict(),
                     "ok": False,
                     "resumed": False,
+                    "status": "revoked",
+                    "elapsed_sec": elapsed_s,
+                    "handback_note": "",
+                    "released_source": "",
                     "owner_bound": False,
                     "card_sent": card_sent,
                     "card_error": card_error,
                     "error": "等待人工交还期间权限已撤销或会话归属已变更",
-                    **self._redacted_state_dict(),
                 }
+
+            # Read committed atomic handback record written BEFORE `ai_allowed_event.set()`
+            hb_note = ""
+            hb_source = ""
+            hb_seq = self._takeover_event_seq
+            hb_rec = self._last_handback
+            if (
+                isinstance(hb_rec, dict)
+                and hb_rec.get("session_gen") == tk_sgen
+                and hb_rec.get("takeover_gen") == self.takeover_gen
+            ):
+                hb_note = str(hb_rec.get("handback_note") or "")
+                hb_source = str(hb_rec.get("released_source") or "")
+                hb_seq = int(hb_rec.get("seq") or self._takeover_event_seq)
 
             await self._capture_once(force_broadcast=True)
             self._schedule_settle_recapture(tk_sgen, self._tab_select_rev, refresh_tg=True)
@@ -10691,15 +11820,21 @@ class LiveBrowserHub:
                         )
                 page_summary = await self._capture_page_summary_bounded(tk_sgen, self._tab_select_rev)
 
+            st_final = _safe_action_state(tk_sgen)
             return {
+                **st_final,
                 "ok": True,
                 "resumed": True,
+                "status": "handed_back",
+                "handback_note": hb_note,
+                "released_source": hb_source,
+                "elapsed_sec": elapsed_s,
+                "takeover_event_seq": hb_seq,
                 "owner_bound": owner_bound,
                 "card_sent": card_sent,
                 "card_error": card_error,
                 "screenshot_path": sync_shot_path,
                 "page_summary": page_summary,
-                **_safe_action_state(tk_sgen),
             }
 
         self.mark_active(mark_tabs_dirty=True)
@@ -10773,6 +11908,7 @@ class LiveBrowserHub:
                                 ),
                                 profile_name=self.active_profile or None,
                                 profile_dir=self.active_profile_dir,
+                                persistent=self.active_persistent,
                             )
                             self.ai_status = f"正在打开: {url[:60]}"
                             await self.broadcast_state()
@@ -10961,8 +12097,9 @@ def _authenticate_http_api(request: web.Request, hub: LiveBrowserHub) -> tuple[b
 
 async def handle_index(_request: web.Request) -> web.FileResponse:
     # Serves ONLY the zero-data static UI shell; all state/frames require WS HMAC auth.
+    static_dir = get_static_dir() if STATIC_DIR == _INIT_STATIC_DIR else STATIC_DIR
     return web.FileResponse(
-        STATIC_DIR / "index.html",
+        static_dir / "index.html",
         headers={"Cache-Control": "no-store, max-age=0"},
     )
 
@@ -11590,7 +12727,13 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                     raw_url = str(data.get("url") or "").strip()
                     try:
                         spec = resolve_launch_spec(profile_name=req_profile)
-                        google_ok = bool(spec.get("pinned_verified")) or bool(spec.get("allow_google_verified"))
+                        ws_pol = get_google_policy()
+                        google_ok = (
+                            bool(spec.get("pinned_verified"))
+                            or bool(spec.get("allow_google_verified"))
+                            or ws_pol == GOOGLE_POLICY_ALL_OPEN
+                            or (ws_pol == GOOGLE_POLICY_PERSISTENT_OPEN and bool(spec.get("persistent")))
+                        )
                         req_url = raw_url or ("https://www.google.com" if google_ok else "about:blank")
                         enforce_google_profile_policy(
                             req_url,
@@ -11599,6 +12742,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                             profile_name=spec.get("name"),
                             profile_dir=Path(spec["profile_dir"]) if spec.get("profile_dir") else None,
                             require_dir_exists=bool(spec.get("pinned_verified")),
+                            persistent=bool(spec.get("persistent", False)),
                         )
                     except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
                         await _ws_send_json(ws, {"type": "toast", "message": f"❌ {exc}"})
@@ -11640,7 +12784,13 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                     continue
                 try:
                     spec = resolve_launch_spec(profile_name=target_profile)
-                    google_ok = bool(spec.get("pinned_verified")) or bool(spec.get("allow_google_verified"))
+                    ws_pol = get_google_policy()
+                    google_ok = (
+                        bool(spec.get("pinned_verified"))
+                        or bool(spec.get("allow_google_verified"))
+                        or ws_pol == GOOGLE_POLICY_ALL_OPEN
+                        or (ws_pol == GOOGLE_POLICY_PERSISTENT_OPEN and bool(spec.get("persistent")))
+                    )
                     req_url = raw_url
                     if not req_url:
                         req_url = "https://www.google.com" if google_ok else "about:blank"
@@ -11651,6 +12801,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                         profile_name=spec.get("name"),
                         profile_dir=Path(spec["profile_dir"]) if spec.get("profile_dir") else None,
                         require_dir_exists=bool(spec.get("pinned_verified")),
+                        persistent=bool(spec.get("persistent", False)),
                     )
                 except (ValueError, KeyError, FileNotFoundError, RuntimeError) as exc:
                     await _ws_send_json(ws, {"type": "toast", "message": f"❌ Profile 无效: {exc}"})
@@ -12586,9 +13737,15 @@ def _verify_internal_caller_control(
     cid_val = _parse_positive_int(raw_cid if raw_cid is not None else raw_uid)
     mid_val = _parse_positive_int(raw_mid)
 
+    # T2 Anti-Spoofing: ANY request claiming `owner_kind="external_harness"` MUST NOT carry
+    # Telegram/bot identity fields (`source=tg_*/telegram`, `bot*`, `owner_bot*`, `from_card`,
+    # `chat_id`, `user_id`, `chat_scope`, `message_id`).
+    if _has_external_harness_spoof_fields(body):
+        return False, "Telegram/Bot 调用方禁止伪造 external_harness 归属", None, {}
+
     has_tg_identity = (
         from_card
-        or raw_source in ("tg_cmd", "tg_card", "tg")
+        or _is_tg_caller_source(raw_source)
         or bool(raw_scope)
         or (raw_uid is not None)
         or (raw_cid is not None)
@@ -12604,6 +13761,11 @@ def _verify_internal_caller_control(
     # Group / supergroup / channel delivery scope (or non-positive chat_id) MUST ALWAYS fail closed
     if _is_group_internal_scope(body):
         return False, "当前操作未获授权，请前往私聊查看与操作", None, {}
+
+    # T2 Anti-Spoofing defense-in-depth for any Telegram identity caller
+    raw_owner_kind = str(body.get("owner_kind") or "").strip().lower()
+    if raw_owner_kind == "external_harness":
+        return False, "Telegram/Bot 调用方禁止伪造 external_harness 归属", None, {}
 
     # Non-positive / invalid chat_id (including negative group IDs) or invalid user_id MUST fail closed
     if raw_cid is not None and cid_val is None:
@@ -12823,6 +13985,9 @@ async def internal_start(request: web.Request) -> web.Response:
             owner_bot=body.get("owner_bot"),
             owner_bot_id=body.get("owner_bot_id"),
             engine=body.get("engine"),
+            owner_kind=body.get("owner_kind"),
+            owner_id=body.get("owner_id"),
+            takeover_notify_channel=body.get("takeover_notify_channel"),
         )
         return web.json_response({"ok": True, **st})
     except PermissionError as exc:
@@ -12887,6 +14052,9 @@ async def internal_profiles_create(request: web.Request) -> web.Response:
     raw_overwrite: Any = False
     if "overwrite" in body and body["overwrite"] is not None:
         raw_overwrite = body["overwrite"]
+    raw_confirm_google: Any = None
+    if "confirm_google_profile_change" in body and body["confirm_google_profile_change"] is not None:
+        raw_confirm_google = body["confirm_google_profile_change"]
     cfg = {
         k: v
         for k, v in body.items()
@@ -12894,6 +14062,7 @@ async def internal_profiles_create(request: web.Request) -> web.Response:
         not in (
             "name",
             "overwrite",
+            "confirm_google_profile_change",
             "bot",
             "user_id",
             "chat_id",
@@ -12915,6 +14084,7 @@ async def internal_profiles_create(request: web.Request) -> web.Response:
                 name,
                 cfg,
                 overwrite=raw_overwrite,
+                confirm_google_profile_change=raw_confirm_google,
                 active_profile=hub.active_profile,
             )
         return web.json_response({"ok": True, "profile": prof})
@@ -13109,6 +14279,52 @@ async def internal_action(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": err_msg}, status=403)
     try:
         res = await hub.execute_ai_action(body, auth_ctx=auth_ctx)
+        if isinstance(res, dict) and res.get("ok") is False:
+            if res.get("timeout"):
+                status_code = 408
+            elif res.get("owner_bound") is False:
+                status_code = 409
+            else:
+                status_code = 502
+            return web.json_response(res, status=status_code)
+        return web.json_response(res)
+    except PermissionError as exc:
+        err_msg = "当前操作未获授权，请前往私聊查看与操作" if is_group_scope else str(exc)
+        return web.json_response({"ok": False, "error": err_msg}, status=403)
+    except ValueError as exc:
+        err_msg = "请求参数无效，请前往私聊检查" if is_group_scope else str(exc)
+        return web.json_response({"ok": False, "error": err_msg}, status=400)
+    except RuntimeError as exc:
+        err_msg = "当前浏览器会话冲突或正忙，请前往私聊查看与操作" if is_group_scope else str(exc)
+        return web.json_response({"ok": False, "error": err_msg}, status=409)
+    except Exception as exc:
+        err_msg = "浏览器服务暂不可用，请前往私聊重试" if is_group_scope else _sanitize_card_error(exc)
+        return web.json_response({"ok": False, "error": err_msg}, status=500)
+
+
+async def internal_wait_human(request: web.Request) -> web.Response:
+    """Dedicated synchronous human-takeover wait endpoint returning structured handback payload."""
+    hub: LiveBrowserHub = request.app["hub"]
+    check_local_auth(request, hub)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "Request body must be a JSON object"}, status=400)
+    is_group_scope = _is_group_internal_scope(body)
+    ok_ctrl, err_ctrl, _, auth_ctx = _verify_internal_caller_control(
+        hub, body, require_running=False, allow_bound_owner_bot=True
+    )
+    if not ok_ctrl:
+        err_msg = "当前操作未获授权，请前往私聊查看与操作" if is_group_scope else err_ctrl
+        return web.json_response({"ok": False, "error": err_msg}, status=403)
+    action_body = dict(body)
+    action_body["action"] = "wait_human"
+    if "keep_takeover_on_timeout" not in action_body or action_body["keep_takeover_on_timeout"] is None:
+        action_body["keep_takeover_on_timeout"] = True
+    try:
+        res = await hub.execute_ai_action(action_body, auth_ctx=auth_ctx)
         if isinstance(res, dict) and res.get("ok") is False:
             if res.get("timeout"):
                 status_code = 408
@@ -13390,7 +14606,7 @@ async def internal_sync_start(request: web.Request) -> web.Response:
         err_msg = "当前操作未获授权，请前往私聊查看与操作" if is_group_scope else err_ctrl
         return web.json_response({"ok": False, "error": err_msg}, status=403)
 
-    # Strict boolean check for optional `allow_google` (rejects string/int/truthy bypasses).
+    # Strict boolean check for optional `allow_google`, `persistent`, `ephemeral`, plus ownership/channel fields.
     allow_google_claim = False
     if "allow_google" in body and body["allow_google"] is not None:
         try:
@@ -13399,7 +14615,39 @@ async def internal_sync_start(request: web.Request) -> web.Response:
             err_msg = "请求参数无效，请前往私聊检查" if is_group_scope else str(exc)
             return web.json_response({"ok": False, "error": err_msg}, status=400)
 
+    sync_persistent_opt: bool | None = None
+    if "persistent" in body and body["persistent"] is not None:
+        try:
+            sync_persistent_opt = _validate_strict_bool(body["persistent"], "persistent")
+        except ValueError as exc:
+            err_msg = "请求参数无效，请前往私聊检查" if is_group_scope else str(exc)
+            return web.json_response({"ok": False, "error": err_msg}, status=400)
+    if "ephemeral" in body and body["ephemeral"] is not None:
+        try:
+            if _validate_strict_bool(body["ephemeral"], "ephemeral"):
+                sync_persistent_opt = False
+        except ValueError as exc:
+            err_msg = "请求参数无效，请前往私聊检查" if is_group_scope else str(exc)
+            return web.json_response({"ok": False, "error": err_msg}, status=400)
+
+    try:
+        sync_owner_kind = _normalize_owner_kind(body.get("owner_kind"), default="agy_bot")
+        sync_owner_id = _normalize_owner_id(body.get("owner_id"))
+        sync_notify_channel = _normalize_takeover_notify_channel(
+            body.get("takeover_notify_channel"), default="telegram"
+        )
+    except ValueError as exc:
+        err_msg = "请求参数无效，请前往私聊检查" if is_group_scope else str(exc)
+        return web.json_response({"ok": False, "error": err_msg}, status=400)
+
     is_tg = bool(auth_ctx.get("is_tg"))
+    if sync_owner_kind == "external_harness" and (is_tg or _has_external_harness_spoof_fields(body)):
+        err_msg = (
+            "当前操作未获授权，请前往私聊查看与操作"
+            if is_group_scope
+            else "Telegram/Bot 调用方禁止伪造 external_harness 归属"
+        )
+        return web.json_response({"ok": False, "error": err_msg}, status=403)
     exp_gen = auth_ctx.get("expected_gen")
     prev_sync_retire: tuple[int, bytes | None] | None = None
 
@@ -13503,6 +14751,7 @@ async def internal_sync_start(request: web.Request) -> web.Response:
             hub.active_profile_dir = Path(host_pinned["profile_dir"])
             hub.active_pinned = True
             hub.active_pinned_verified = True
+            hub.active_persistent = True
             hub.active_allow_google = False
             hub.active_allow_google_verified = False
             hub.sync_allow_google = False
@@ -13514,6 +14763,7 @@ async def internal_sync_start(request: web.Request) -> web.Response:
             hub.active_profile_dir = Path(raw_pdir).resolve()
             hub.active_pinned = False
             hub.active_pinned_verified = False
+            hub.active_persistent = True
             hub.active_allow_google = True
             hub.active_allow_google_verified = True
             hub.sync_allow_google = external_google_verified
@@ -13522,15 +14772,70 @@ async def internal_sync_start(request: web.Request) -> web.Response:
             hub.active_fingerprint = {"persistent": True}
         else:
             hub.active_profile = str(body.get("profile") or "").strip()
-            hub.active_profile_dir = None
+            safe_sync_dir: Path | None = None
+            sync_dir_collided = False
+            if raw_pdir is not None:
+                try:
+                    hp_check = host_pinned if host_pinned is not None else discover_pinned_host_profile()
+                except Exception:
+                    hp_check = None
+                    sync_dir_collided = True
+                if not sync_dir_collided:
+                    hp_res: Path | None = None
+                    if hp_check is not None:
+                        try:
+                            hp_res = Path(os.path.realpath(str(hp_check["profile_dir"])))
+                        except OSError:
+                            sync_dir_collided = True
+                    if not sync_dir_collided:
+                        cand_safe = _validate_safe_external_google_dir(
+                            raw_pdir, host_pinned_resolved=hp_res
+                        )
+                        if cand_safe is not None:
+                            safe_sync_dir = cand_safe
+                        else:
+                            # Check explicitly whether caller attempted symlink/pinned collision
+                            try:
+                                _assert_no_pinned_dir_collision(
+                                    raw_pdir,
+                                    host_pinned=hp_check,
+                                    check_symlink=True,
+                                    op="sync_start",
+                                )
+                            except ValueError:
+                                sync_dir_collided = True
+            hub.active_profile_dir = safe_sync_dir
             hub.active_pinned = False
             hub.active_pinned_verified = False
+            hub.active_persistent = (
+                bool(sync_persistent_opt)
+                if sync_persistent_opt is not None
+                else (safe_sync_dir is not None)
+            )
             hub.active_allow_google = False
             hub.active_allow_google_verified = False
             hub.sync_allow_google = False
             hub.active_egress = "direct"
             hub.active_os = str(body.get("os") or "")
-            hub.active_fingerprint = {}
+            hub.active_fingerprint = {"persistent": hub.active_persistent}
+
+        hub.owner_kind = sync_owner_kind
+        hub.owner_id = sync_owner_id
+        hub.takeover_notify_channel = sync_notify_channel
+
+        cur_google_policy = get_google_policy()
+        try:
+            host_has_pinned_sync = discover_pinned_host_profile() is not None
+        except Exception:
+            host_has_pinned_sync = True  # fail-closed
+        if not host_has_pinned_sync:
+            sync_google_allowed = True
+        elif pinned_verified or allow_google_verified:
+            sync_google_allowed = True
+        elif locals().get("sync_dir_collided"):
+            sync_google_allowed = False
+        else:
+            sync_google_allowed = hub._is_active_google_allowed()
 
         hub.sync_cmd_queue.clear()
         hub.ai_status = str(body.get("ai_status") or "外部脚本运行中")
@@ -13573,12 +14878,16 @@ async def internal_sync_start(request: web.Request) -> web.Response:
             "engine": hub.active_engine,
             "owner_bot": hub.active_owner_bot,
             "owner_bot_id": hub.active_owner_bot_id,
+            "owner_kind": hub.owner_kind,
+            "owner_id": hub.owner_id,
+            "takeover_notify_channel": hub.takeover_notify_channel,
             "manual_launch": hub.manual_launch,
             "pinned": hub.active_pinned,
             "pinned_verified": hub.active_pinned_verified,
             "allow_google": hub.active_allow_google,
             "allow_google_verified": hub.active_allow_google_verified,
-            "google_allowed": hub.active_pinned_verified or hub.active_allow_google_verified,
+            "google_allowed": bool(sync_google_allowed),
+            "google_policy": cur_google_policy,
         }
 
     if prev_sync_retire is not None:
@@ -14089,6 +15398,7 @@ def create_app() -> web.Application:
     app.router.add_post("/internal/start", internal_start)
     app.router.add_post("/internal/stop", internal_stop)
     app.router.add_post("/internal/action", internal_action)
+    app.router.add_post("/internal/wait-human", internal_wait_human)
     app.router.add_post("/internal/config", internal_config)
     app.router.add_post("/internal/yield-lock", internal_yield_lock)
     app.router.add_get("/internal/profiles", internal_profiles_list)

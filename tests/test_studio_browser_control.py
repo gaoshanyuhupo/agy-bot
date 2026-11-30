@@ -190,8 +190,16 @@ class _MockLiveBrowserHub:
         self.session_gen = 1
         self.owner_bot: str | None = None
         self.owner_bot_id: int | None = None
+        self.owner_kind: str = "agy_bot"
+        self.owner_id: str | None = None
+        self.takeover_notify_channel: str = "telegram"
+        self.google_policy: str = "dedicated_only"
+        self.last_handback: dict | None = None
+        self.session_restricted: bool = False
+        self.takeover_reason: str = ""
         self.manual_launch = False
         self.ws_received: list[dict] = []
+        self.ws_initial_frames: list[dict] = []
         self.takeover_calls: list[dict] = []
         self.start_calls: list[dict] = []
         self.owner_bot_calls: list[dict] = []
@@ -237,6 +245,7 @@ class _MockLiveBrowserHub:
                 {
                     "ok": True,
                     "running": self.running,
+                    "session_restricted": self.session_restricted,
                     "engine_mode": self.engine_mode,
                     "engine": self.engine,
                     "session_gen": self.session_gen,
@@ -246,9 +255,15 @@ class _MockLiveBrowserHub:
                     "egress": self.egress,
                     "os": "linux",
                     "takeover": self.takeover,
+                    "takeover_reason": self.takeover_reason,
                     "manual_launch": self.manual_launch,
                     "owner_bot": self.owner_bot,
                     "owner_bot_id": self.owner_bot_id,
+                    "owner_kind": self.owner_kind,
+                    "owner_id": self.owner_id,
+                    "takeover_notify_channel": self.takeover_notify_channel,
+                    "google_policy": self.google_policy,
+                    "last_handback": self.last_handback,
                     "profiles": list(self.profiles.values()),
                 }
             )
@@ -357,6 +372,15 @@ class _MockLiveBrowserHub:
             self.takeover_gen += 1
             if body.get("manual_launch"):
                 self.manual_launch = True
+            if not self.takeover:
+                note = str(body.get("handback_note") or body.get("instruction") or "")
+                self.last_handback = {
+                    "session_gen": self.session_gen,
+                    "takeover_gen": self.takeover_gen,
+                    "released_source": str(body.get("source") or "tg_cmd"),
+                    "handback_note": note,
+                    "ts": 1700000123.456,
+                }
             return web.json_response(
                 {
                     "ok": True,
@@ -365,6 +389,11 @@ class _MockLiveBrowserHub:
                     "takeover_gen": self.takeover_gen,
                     "session_gen": self.session_gen,
                     "owner_bot": self.owner_bot,
+                    "owner_kind": self.owner_kind,
+                    "owner_id": self.owner_id,
+                    "takeover_notify_channel": self.takeover_notify_channel,
+                    "google_policy": self.google_policy,
+                    "last_handback": self.last_handback,
                     "engine": self.engine,
                 }
             )
@@ -376,6 +405,8 @@ class _MockLiveBrowserHub:
             uid = int(first.get("user_id") or 0)
             up_role = "admin" if uid == ADMIN_UID_A else "readonly"
             await ws.send_json({"type": "auth_ok", "bot": first.get("bot"), "user_id": uid, "role": up_role})
+            for frame in list(self.ws_initial_frames):
+                await ws.send_json(frame)
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
                     obj = json.loads(msg.data)
@@ -1489,11 +1520,11 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
                     stdout=(
                         b"Profile:   default (pinned/direct)\n"
                         b"Live view: inactive\n"
-                        b"Container: sg-goutuizi-browser (running, image=goutuizi-chromium:156, cdp=disabled)\n"
+                        b"Container: ext-chromium-browser (running, image=ext-chromium:156, cdp=disabled)\n"
                     ),
                 )
             if "stop" in tcmd:
-                return _FakeSubprocess(tcmd, stdout=b"Stopped and removed sg-goutuizi-browser.\n")
+                return _FakeSubprocess(tcmd, stdout=b"Stopped and removed ext-chromium-browser.\n")
             if "live" in tcmd:
                 self.assertEqual(asyncio.subprocess.PIPE, kw.get("stdout"))
                 self.assertEqual(asyncio.subprocess.STDOUT, kw.get("stderr"))
@@ -1546,7 +1577,7 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
             tcmd = tuple(str(c) for c in cmd)
             cmds_case1b.append(tcmd)
             if "status" in tcmd:
-                return _FakeSubprocess(tcmd, stdout=b"Live view: inactive\nContainer: sg-goutuizi-browser (stopped)\n")
+                return _FakeSubprocess(tcmd, stdout=b"Live view: inactive\nContainer: ext-chromium-browser (stopped)\n")
             if "live" in tcmd:
                 self.mock_hub.running = True
                 self.mock_hub.engine_mode = "sync_external"
@@ -1569,7 +1600,7 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(200, r1b.status)
         self.assertFalse(any("stop" in c for c in cmds_case1b), "Stopped container must not invoke redundant stop")
         live_cmd_1b = [c for c in cmds_case1b if "live" in c][0]
-        self.assertNotIn("--url", live_cmd_1b, "about:blank must not be passed to goutuizi --url")
+        self.assertNotIn("--url", live_cmd_1b, "about:blank must not be passed to external --url")
         self.assertNotIn("--no-notify", live_cmd_1b, "notify=True must omit --no-notify")
 
         await self.client.post("/api/browser/stop", json={}, headers=admin_hdrs)
@@ -1587,7 +1618,7 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
                     tcmd,
                     stdout=(
                         b"Live view: active (pid=98765)\n"
-                        b"Container: sg-goutuizi-browser (running, image=goutuizi-chromium:156, cdp=127.0.0.1:19222)\n"
+                        b"Container: ext-chromium-browser (running, image=ext-chromium:156, cdp=127.0.0.1:19222)\n"
                     ),
                 )
             return _FakeSubprocess(tcmd, stdout=b"ok\n")
@@ -1607,7 +1638,8 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
         # -> returns HTTP 500 (not Cloudflare-swallowed 502), includes scrubbed diagnostic, zero secret leakage in body/audit
         leaked_stderr = (
             b"WARN bootstrapping proxy bridge\n"
-            b"ERROR: dial failed via socks5h://alice:SuperSecretProxy99"
+            b"ERROR: dial failed via socks5h"
+            + b"://alice:SuperSecretProxy99"
             + b"@"
             + b"proxy.example.com:1080 "
             b"using /home/exampleuser/.local/share/chromium-profiles/secret.lock\n"
@@ -1616,7 +1648,7 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
         async def _exec_case3(*cmd, **kw):
             tcmd = tuple(str(c) for c in cmd)
             if "status" in tcmd:
-                return _FakeSubprocess(tcmd, stdout=b"Live view: inactive\nContainer: sg-goutuizi-browser (stopped)\n")
+                return _FakeSubprocess(tcmd, stdout=b"Live view: inactive\nContainer: ext-chromium-browser (stopped)\n")
             if "live" in tcmd:
                 return _FakeSubprocess(tcmd, rc=1, stderr=leaked_stderr, block_until_terminated=False)
             return _FakeSubprocess(tcmd, stdout=b"ok\n")
@@ -1658,7 +1690,8 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
                 "status_code": 403,
                 "frames_pushed": 0,
                 "error": (
-                    "同步会话被拒绝: socks5h://bob:JsonSecret42"
+                    "同步会话被拒绝: socks5h"
+                    + "://bob:JsonSecret42"
                     + "@"
                     + "proxy.example.com:1080 "
                     "Bearer EXAMPLE_JSON_SECRET_TOKEN_999 "
@@ -1673,7 +1706,7 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
         async def _exec_case4(*cmd, **kw):
             tcmd = tuple(str(c) for c in cmd)
             if "status" in tcmd:
-                return _FakeSubprocess(tcmd, stdout=b"Live view: inactive\nContainer: sg-goutuizi-browser (stopped)\n")
+                return _FakeSubprocess(tcmd, stdout=b"Live view: inactive\nContainer: ext-chromium-browser (stopped)\n")
             if "live" in tcmd:
                 self.assertEqual(asyncio.subprocess.PIPE, kw.get("stdout"))
                 self.assertEqual(asyncio.subprocess.STDOUT, kw.get("stderr"))
@@ -2211,6 +2244,769 @@ class TestStudioBrowserControlStage1(unittest.IsolatedAsyncioTestCase):
             for tok in forbidden_tokens:
                 self.assertNotIn(tok, content, f"Forbidden private literal {tok!r} found in {fp.name}")
 
+    async def test_c2_dual_engine_account_bound_anti_drift_and_port_18799_guard(self) -> None:
+        """C2 & C1: Account-bound persistent profiles (even allow_google=False) require confirm_google_profile_change=true on both engines; port 18799 is blocked."""
+        from studio.egress_pool_service import _SENSITIVE_LOOPBACK_PORTS
+
+        self.assertIn(18799, _SENSITIVE_LOOPBACK_PORTS)
+        admin_hdrs, _ = await self._login("admin", PASS_ADMIN)
+
+        # 1. Camoufox: account-bound profile with allow_google=False blocks overwrite & launch override without confirm_google_profile_change=true
+        self.mock_hub.profiles["cam-acct-only"] = {
+            "name": "cam-acct-only",
+            "pinned": False,
+            "os": "linux",
+            "persistent": True,
+            "allow_google": False,
+            "account": "acct-only@example.com",
+            "egress": "direct",
+        }
+        r_cam_no_confirm = await self.client.put(
+            "/api/browser/profiles/camoufox/cam-acct-only",
+            json={"os": "macos", "locale": "en-US"},
+            headers=admin_hdrs,
+        )
+        self.assertEqual(400, r_cam_no_confirm.status)
+
+        r_cam_launch_no_confirm = await self.client.post(
+            "/api/browser/launch",
+            json={
+                "engine": "camoufox",
+                "profile": "cam-acct-only",
+                "os": "macos",
+                "allow_override": True,
+            },
+            headers=admin_hdrs,
+        )
+        self.assertEqual(400, r_cam_launch_no_confirm.status)
+
+        r_cam_ok = await self.client.put(
+            "/api/browser/profiles/camoufox/cam-acct-only",
+            json={"os": "macos", "locale": "en-US", "confirm_google_profile_change": True},
+            headers=admin_hdrs,
+        )
+        self.assertEqual(200, r_cam_ok.status)
+
+        # 2. External Chromium: account-bound profile blocks overwrite without confirm_google_profile_change=true, succeeds with true
+        fake_ext_cli = self.tmp / "fake-ext-c2.sh"
+        fake_ext_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ext_cli.chmod(0o755)
+        self.browser_svc._external_cli_override = str(fake_ext_cli)
+
+        async def _fake_ext_show(_name: str):
+            return {
+                "name": "ext-acct-only",
+                "pinned": False,
+                "persistent": True,
+                "allow_google": False,
+                "account": "ext-acct@example.com",
+            }
+
+        async def _fake_ext_run(_args, timeout_sec=15.0):
+            return 0, "ok\n", ""
+
+        with (
+            mock.patch.object(self.browser_svc, "_show_external_profile_raw", side_effect=_fake_ext_show),
+            mock.patch.object(self.browser_svc, "_run_external_cli", side_effect=_fake_ext_run),
+        ):
+            r_ext_no_confirm = await self.client.put(
+                "/api/browser/profiles/external_chromium/ext-acct-only",
+                json={"lang": "ja-JP"},
+                headers=admin_hdrs,
+            )
+            self.assertEqual(400, r_ext_no_confirm.status)
+
+            r_ext_ok = await self.client.put(
+                "/api/browser/profiles/external_chromium/ext-acct-only",
+                json={"lang": "ja-JP", "confirm_google_profile_change": True},
+                headers=admin_hdrs,
+            )
+            self.assertEqual(200, r_ext_ok.status)
+
+        # 3. Egress pool rejects loopback port 18799 (Federation Hub)
+        r_18799 = await self.client.post(
+            "/api/egress/nodes",
+            json={"name": "fed-loopback-ssrf", "proxy_url": "socks5h://127.0.0.1:18799"},
+            headers=admin_hdrs,
+        )
+        self.assertEqual(400, r_18799.status)
+
+    async def test_phase4_external_harness_status_engines_bots_409_and_takeover_handback(self) -> None:
+        """Phase 4: external_harness status/engines/bots passthrough, 409 owner-bot guard, and WebUI handback."""
+        admin_hdrs, _ = await self._login("admin", PASS_ADMIN)
+        ro_hdrs, _ = await self._login("viewer", PASS_RO)
+
+        # Preset a default team bot before an external_harness session takes over
+        self.browser_svc._default_owner_bot = "dev_worker"
+        self.browser_svc._default_owner_bot_id = 777001
+
+        synth_secret = "sk-" + "phase4_test_secret_1234567890"
+        self.mock_hub.running = True
+        self.mock_hub.engine_mode = "async_hosted"
+        self.mock_hub.engine = "camoufox"
+        self.mock_hub.profile = "work-normal"
+        self.mock_hub.session_gen = 5
+        self.mock_hub.takeover = True
+        self.mock_hub.takeover_gen = 2
+        self.mock_hub.takeover_reason = "等待人工通过登录验证码"
+        self.mock_hub.owner_kind = "external_harness"
+        self.mock_hub.owner_id = "pi-agent"
+        self.mock_hub.owner_bot = "dev_worker"  # Even if Hub reports stale preferred bot, Studio must mask it
+        self.mock_hub.takeover_notify_channel = "webui"
+        self.mock_hub.google_policy = "all_open"
+        self.mock_hub.last_handback = {
+            "session_gen": 5,
+            "takeover_gen": 1,
+            "released_source": "tg_cmd",
+            "handback_note": f"已登录 token={synth_secret} path=/etc/shadow",
+            "ts": 1700000001.5,
+            "extra_unsafe_key": "must_be_dropped",
+        }
+
+        # 1. GET /api/browser/status passes through sanitized external_harness fields
+        r_st = await self.client.get("/api/browser/status", headers=admin_hdrs)
+        self.assertEqual(200, r_st.status)
+        d_st = await r_st.json()
+        self.assertEqual("external_harness", d_st["owner_kind"])
+        self.assertEqual("pi-agent", d_st["owner_id"])
+        self.assertEqual("webui", d_st["takeover_notify_channel"])
+        self.assertEqual("all_open", d_st["google_policy"])
+        self.assertIsNone(d_st["owner_bot"])
+        self.assertIsNone(d_st["owner_bot_id"])
+        self.assertIsInstance(d_st["last_handback"], dict)
+        self.assertEqual(5, d_st["last_handback"]["session_gen"])
+        self.assertEqual(1, d_st["last_handback"]["takeover_gen"])
+        self.assertEqual("tg_cmd", d_st["last_handback"]["released_source"])
+        self.assertNotIn(synth_secret, d_st["last_handback"]["handback_note"])
+        self.assertNotIn("/etc/shadow", d_st["last_handback"]["handback_note"])
+        self.assertNotIn("extra_unsafe_key", d_st["last_handback"])
+
+        # Readonly viewer never receives owner_id or last_handback
+        r_st_ro = await self.client.get("/api/browser/status", headers=ro_hdrs)
+        self.assertEqual(200, r_st_ro.status)
+        d_st_ro = await r_st_ro.json()
+        self.assertIsNone(d_st_ro["owner_id"])
+        self.assertIsNone(d_st_ro["last_handback"])
+
+        # 2. GET /api/browser/engines & /api/browser/bots do NOT erroneously fall back to _default_owner_bot
+        r_eng = await self.client.get("/api/browser/engines", headers=admin_hdrs)
+        self.assertEqual(200, r_eng.status)
+        act_sess = (await r_eng.json())["active_session"]
+        self.assertTrue(act_sess["running"])
+        self.assertEqual("external_harness", act_sess["owner_kind"])
+        self.assertEqual("pi-agent", act_sess["owner_id"])
+        self.assertEqual("webui", act_sess["takeover_notify_channel"])
+        self.assertEqual("all_open", act_sess["google_policy"])
+        self.assertIsNone(act_sess["owner_bot"])
+        self.assertIsNone(act_sess["owner_bot_id"])
+
+        r_bots = await self.client.get("/api/browser/bots", headers=admin_hdrs)
+        self.assertEqual(200, r_bots.status)
+        d_bots = await r_bots.json()
+        self.assertEqual("external_harness", d_bots["owner_kind"])
+        self.assertEqual("pi-agent", d_bots["owner_id"])
+        self.assertEqual("webui", d_bots["takeover_notify_channel"])
+        self.assertEqual("all_open", d_bots["google_policy"])
+        self.assertIsNone(d_bots["active_owner_bot"])
+        self.assertIsNone(d_bots["active_owner_bot_id"])
+
+        # 3. POST /api/browser/owner-bot while external_harness running -> 409 Conflict + zero upstream call + audit
+        self.mock_hub.owner_bot_calls.clear()
+        r_ob = await self.client.post(
+            "/api/browser/owner-bot",
+            json={"owner_bot": "dev_worker"},
+            headers=admin_hdrs,
+        )
+        self.assertEqual(409, r_ob.status)
+        self.assertEqual(0, len(self.mock_hub.owner_bot_calls))
+        audit_lines = self.browser_audit_path.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(
+            any("external_harness_owner_immutable" in ln for ln in audit_lines),
+            f"Expected external_harness_owner_immutable in audit log: {audit_lines[-3:]}",
+        )
+
+        # 4. POST /api/browser/takeover validation + readonly 403 + pure WebUI handback with handback_note
+        r_tk_ro = await self.client.post(
+            "/api/browser/takeover",
+            json={"active": False, "instruction": "noop"},
+            headers=ro_hdrs,
+        )
+        self.assertEqual(403, r_tk_ro.status)
+
+        r_tk_bad_gen = await self.client.post(
+            "/api/browser/takeover",
+            json={"active": False, "expected_takeover_gen": True},
+            headers=admin_hdrs,
+        )
+        self.assertEqual(400, r_tk_bad_gen.status)
+
+        r_tk_bad_key = await self.client.post(
+            "/api/browser/takeover",
+            json={"active": False, "owner_kind": "external_harness"},
+            headers=admin_hdrs,
+        )
+        self.assertEqual(400, r_tk_bad_key.status)
+
+        self.mock_hub.takeover_calls.clear()
+        r_tk_hb = await self.client.post(
+            "/api/browser/takeover",
+            json={
+                "active": False,
+                "reason": "Studio WebUI 交还",
+                "instruction": f"已完成验证，继续下一步 token={synth_secret}",
+                "expected_session_gen": 5,
+                "expected_takeover_gen": 2,
+            },
+            headers=admin_hdrs,
+        )
+        self.assertEqual(200, r_tk_hb.status, await r_tk_hb.text())
+        d_hb = await r_tk_hb.json()
+        self.assertEqual("external_harness", d_hb["owner_kind"])
+        self.assertEqual("pi-agent", d_hb["owner_id"])
+        self.assertIsInstance(d_hb["last_handback"], dict)
+        self.assertNotIn(synth_secret, d_hb["last_handback"]["handback_note"])
+        self.assertIsNone(d_hb["state"]["owner_bot"])
+        self.assertEqual(1, len(self.mock_hub.takeover_calls))
+        sent = self.mock_hub.takeover_calls[0]
+        self.assertFalse(sent["active"])
+        self.assertEqual(5, sent["expected_session_gen"])
+        self.assertEqual(2, sent["expected_takeover_gen"])
+        self.assertIn("已完成验证", sent["instruction"])
+        self.assertEqual(sent["instruction"], sent["handback_note"])
+
+        # 5. session_restricted=True scrubs ALL external_harness fields to empty/None across status/engines/bots
+        self.mock_hub.session_restricted = True
+        r_st_res = await self.client.get("/api/browser/status", headers=admin_hdrs)
+        d_st_res = await r_st_res.json()
+        self.assertTrue(d_st_res["session_restricted"])
+        self.assertFalse(d_st_res["running"])
+        self.assertEqual("", d_st_res["owner_kind"])
+        self.assertIsNone(d_st_res["owner_id"])
+        self.assertIsNone(d_st_res["takeover_notify_channel"])
+        self.assertEqual("", d_st_res["google_policy"])
+        self.assertIsNone(d_st_res["last_handback"])
+
+        r_eng_res = await self.client.get("/api/browser/engines", headers=admin_hdrs)
+        act_res = (await r_eng_res.json())["active_session"]
+        self.assertEqual("", act_res["owner_kind"])
+        self.assertIsNone(act_res["owner_id"])
+        self.assertIsNone(act_res["takeover_notify_channel"])
+        self.assertEqual("", act_res["google_policy"])
+        self.assertIsNone(act_res["owner_bot"])
+
+        r_bots_res = await self.client.get("/api/browser/bots", headers=admin_hdrs)
+        d_bots_res = await r_bots_res.json()
+        self.assertEqual("", d_bots_res["owner_kind"])
+        self.assertIsNone(d_bots_res["owner_id"])
+        self.assertIsNone(d_bots_res["takeover_notify_channel"])
+        self.assertEqual("", d_bots_res["google_policy"])
+
+    async def test_phase4_real_live_browser_server_external_harness_webui_takeover_unblocks_wait_human(self) -> None:
+        """Phase 4 integration contract: Studio POST /api/browser/takeover against real live_browser_server unblocks wait_human without Telegram."""
+        import importlib.util
+        from unittest.mock import patch
+
+        import aiohttp
+
+        lbs_path = REPO_ROOT / ".agents/skills/live-browser/scripts/live_browser_server.py"
+        spec = importlib.util.spec_from_file_location("_phase4_real_lbs", str(lbs_path))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        lbs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lbs)
+
+        real_tok = "REAL_HUB_PHASE4_INTEGRATION_TOKEN"
+        hub = lbs.LiveBrowserHub({"public_url": ""}, real_tok)
+        hub.engine_mode = "async_hosted"
+        hub.active_engine = "camoufox"
+        hub.active_profile = "work-normal"
+        hub.session_gen = 9
+        hub.takeover_gen = 0
+        hub.session_owner = None
+        hub.owner_kind = "external_harness"
+        hub.owner_id = "pi-agent"
+        hub.takeover_notify_channel = "webui"
+        hub.url = "https://example.com/login"
+        hub.title = "Login Portal"
+        hub.ai_allowed_event.set()
+
+        # Zero Telegram cards & zero bus events emitted
+        bus_events: list[dict] = []
+
+        async def _fake_capture_once(*_a: object, **_kw: object) -> None:
+            return None
+
+        async def _fake_emit_bus(**kw: object) -> None:
+            bus_events.append(dict(kw))
+
+        hub._capture_once = _fake_capture_once  # type: ignore[method-assign]
+        hub._emit_takeover_bus_event = _fake_emit_bus  # type: ignore[method-assign]
+
+        real_app = web.Application()
+        real_app["hub"] = hub
+        real_app.router.add_get("/internal/status", lbs.internal_status)
+        real_app.router.add_post("/internal/takeover", lbs.internal_takeover)
+        real_app.router.add_post("/internal/owner-bot", lbs.internal_owner_bot)
+        real_app.router.add_post("/internal/wait-human", lbs.internal_wait_human)
+
+        real_hub_srv = TestServer(real_app)
+        await real_hub_srv.start_server()
+        real_hub_url = f"http://127.0.0.1:{real_hub_srv.port}"
+
+        orig_url = self.sources.live_browser_url
+        orig_tok = (self.live_cfg / "local.token").read_text(encoding="utf-8")
+        self.sources.live_browser_url = real_hub_url
+        (self.live_cfg / "local.token").write_text(real_tok, encoding="utf-8")
+
+        fake_bots = {"main": {"handle": "main_bot", "bot_id": 100001}}
+        fake_auth_ctx = (
+            fake_bots,
+            {100001: "main"},
+            {"main": {ADMIN_UID_A}},
+            {"main": {READONLY_UID}},
+            {ADMIN_UID_A},
+        )
+
+        try:
+            with (
+                patch.object(lbs, "_load_auth_context", return_value=fake_auth_ctx),
+                patch.object(lbs, "_get_browser_hub_admin_user_ids", return_value={ADMIN_UID_A}),
+                patch.object(
+                    lbs,
+                    "_check_live_user_role",
+                    side_effect=lambda b, u: "admin" if (b == "main" and int(u) == ADMIN_UID_A) else "readonly",
+                ),
+            ):
+                admin_hdrs, _ = await self._login("admin", PASS_ADMIN)
+                ro_hdrs, _ = await self._login("viewer", PASS_RO)
+
+                # Start external MCP wait_human call (pure WebUI channel, zero TG notify)
+                async def _call_wait_human() -> tuple[int, dict]:
+                    async with aiohttp.ClientSession() as ext_cli:
+                        async with ext_cli.post(
+                            f"{real_hub_url}/internal/wait-human",
+                            headers={"X-Live-Token": real_tok},
+                            json={
+                                "reason": "请在 WebUI 中完成登录验证",
+                                "timeout": 10.0,
+                                "notify": False,
+                                "owner_kind": "external_harness",
+                                "owner_id": "pi-agent",
+                                "takeover_notify_channel": "webui",
+                            },
+                            timeout=aiohttp.ClientTimeout(total=12.0),
+                        ) as resp:
+                            return resp.status, await resp.json()
+
+                wait_task = asyncio.create_task(_call_wait_human())
+                # Wait until hub enters takeover via wait_human
+                deadline = time.monotonic() + 3.0
+                while not (hub.takeover and hub._wait_human_waiters > 0):
+                    if time.monotonic() > deadline:
+                        self.fail("Real LiveBrowserHub did not enter wait_human takeover in time")
+                    await asyncio.sleep(0.02)
+
+                # 1. Studio status exposes external_harness session to admin & isolates readonly
+                r_st = await self.client.get("/api/browser/status", headers=admin_hdrs)
+                self.assertEqual(200, r_st.status)
+                d_st = await r_st.json()
+                self.assertTrue(d_st["running"])
+                self.assertTrue(d_st["takeover"])
+                self.assertEqual("external_harness", d_st["owner_kind"])
+                self.assertEqual("pi-agent", d_st["owner_id"])
+                self.assertEqual("webui", d_st["takeover_notify_channel"])
+
+                r_st_ro = await self.client.get("/api/browser/status", headers=ro_hdrs)
+                d_st_ro = await r_st_ro.json()
+                self.assertTrue(d_st_ro["session_restricted"])
+                self.assertEqual("", d_st_ro["owner_kind"])
+                self.assertIsNone(d_st_ro["owner_id"])
+
+                # 2. Studio owner-bot rebind rejected with 409
+                r_ob = await self.client.post(
+                    "/api/browser/owner-bot",
+                    json={"owner_bot": "dev_worker"},
+                    headers=admin_hdrs,
+                )
+                self.assertEqual(409, r_ob.status)
+
+                # 3. Studio admin takeover (active=True) is idempotent on external_harness
+                r_tk_on = await self.client.post(
+                    "/api/browser/takeover",
+                    json={"active": True, "reason": "WebUI 接管操作中"},
+                    headers=admin_hdrs,
+                )
+                self.assertEqual(200, r_tk_on.status, await r_tk_on.text())
+
+                # 4. Studio admin handback (active=False + instruction + CAS) atomically unblocks wait_human
+                cur_sgen = hub.session_gen
+                cur_tgen = hub.takeover_gen
+                r_tk_off = await self.client.post(
+                    "/api/browser/takeover",
+                    json={
+                        "active": False,
+                        "reason": "Studio WebUI 交还",
+                        "instruction": "已完成验证，请继续提交表单",
+                        "expected_session_gen": cur_sgen,
+                        "expected_takeover_gen": cur_tgen,
+                    },
+                    headers=admin_hdrs,
+                )
+                self.assertEqual(200, r_tk_off.status, await r_tk_off.text())
+                d_off = await r_tk_off.json()
+                self.assertEqual("external_harness", d_off["owner_kind"])
+                self.assertEqual("pi-agent", d_off["owner_id"])
+                self.assertEqual("已完成验证，请继续提交表单", d_off["last_handback"]["handback_note"])
+
+                wh_status, wh_data = await asyncio.wait_for(wait_task, timeout=3.0)
+                self.assertEqual(200, wh_status, wh_data)
+                self.assertTrue(wh_data.get("ok"))
+                self.assertTrue(wh_data.get("resumed"))
+                self.assertEqual("已完成验证，请继续提交表单", wh_data.get("handback_note"))
+                self.assertFalse(wh_data.get("card_sent"))
+                self.assertEqual([], bus_events, "external_harness handback must NOT emit Telegram bus events")
+        finally:
+            self.sources.live_browser_url = orig_url
+            (self.live_cfg / "local.token").write_text(orig_tok, encoding="utf-8")
+            await real_hub_srv.close()
+
+    async def test_phase4_round2_ws_browser_rbac_and_state_frame_filtering(self) -> None:
+        """P0-BLOCK-1: /ws/browser filters downstream state & takeover_result frames by effective role and session_restricted."""
+        now_ts = int(time.time())
+        pass_bound_ro = "EXAMPLE_STAGE1_BOUND_RO_PASS"
+        users_file = self.config_dir / "users.json"
+        existing_raw = json.loads(users_file.read_text(encoding="utf-8"))
+        existing_users = dict(existing_raw.get("users") or {})
+        # Password-mode readonly user bound to .env ADMIN_UID_A (upstream sees admin, Studio enforces readonly!)
+        existing_users["viewer_bound_admin"] = {
+            "username": "viewer_bound_admin",
+            "password_hash": hash_password_scrypt(pass_bound_ro),
+            "role": "readonly",
+            "bot": "main",
+            "user_id": ADMIN_UID_A,
+            "enabled": True,
+            "must_change_password": False,
+            "password_version": 1,
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        }
+        save_users_file_atomic(users_file, existing_users)
+
+        synth_pw1 = "SYNTH_WS_CRED_001"
+        synth_pw2 = "SYNTH_WS_CRED_002"
+        synth_pw3 = "SYNTH_WS_CRED_003"
+        egress_with_cred = "socks5h://" + "proxyu" + ":" + synth_pw1 + "@" + "127.0.0.1:1080"
+        reason_with_cred = "check " + "socks5://" + "u" + ":" + synth_pw2 + "@" + "localhost:1080"
+        note_with_cred = "done via " + "socks4a://" + "u" + ":" + synth_pw3 + "@" + "127.0.0.1:1080"
+
+        # 1. Readonly account bound to .env admin receives scrubbed state & takeover_result frames
+        ro_hdrs, _ = await self._login("viewer_bound_admin", pass_bound_ro)
+        self.mock_hub.ws_initial_frames = [
+            {
+                "type": "state",
+                "running": True,
+                "session_restricted": False,
+                "owner_kind": "external_harness",
+                "owner_id": "pi-agent",
+                "owner_bot": "coord_bot",
+                "owner_bot_id": 600001,
+                "takeover_notify_channel": "webui",
+                "google_policy": "all_open",
+                "egress": egress_with_cred,
+                "profile": "google-sec-1",
+                "pinned": False,
+                "allow_google": True,
+                "profiles": [
+                    {"name": "google-sec-1", "account": "acct@example.com", "egress": egress_with_cred},
+                ],
+                "takeover": True,
+                "takeover_reason": reason_with_cred,
+                "last_handback": {
+                    "session_gen": 3,
+                    "takeover_gen": 2,
+                    "released_source": "webui",
+                    "handback_note": f"admin secret handback {note_with_cred}",
+                    "ts": 1700000123.5,
+                },
+            },
+            {
+                "type": "takeover_result",
+                "ok": True,
+                "owner_kind": "external_harness",
+                "owner_id": "pi-agent",
+                "owner_bot": "coord_bot",
+                "owner_bot_id": 600001,
+                "egress": egress_with_cred,
+                "profiles": [{"name": "google-sec-1"}],
+                "last_handback": {
+                    "session_gen": 3,
+                    "takeover_gen": 2,
+                    "released_source": "webui",
+                    "handback_note": "must not leak to readonly",
+                    "ts": 1700000124.0,
+                },
+            },
+        ]
+        try:
+            async with self.client.ws_connect(
+                "/ws/browser",
+                headers={"Origin": self.origin, "Cookie": ro_hdrs["Cookie"]},
+            ) as ws_ro:
+                auth_msg = await asyncio.wait_for(ws_ro.receive_json(), timeout=3.0)
+                self.assertEqual("auth_ok", auth_msg["type"])
+                self.assertEqual("readonly", auth_msg["role"])
+
+                st_ro = await asyncio.wait_for(ws_ro.receive_json(), timeout=3.0)
+                self.assertEqual("state", st_ro["type"])
+                self.assertEqual("external_harness", st_ro["owner_kind"])
+                self.assertEqual("webui", st_ro["takeover_notify_channel"])
+                self.assertEqual("all_open", st_ro["google_policy"])
+                self.assertIsNone(st_ro["owner_id"])
+                self.assertIsNone(st_ro["last_handback"])
+                self.assertEqual([], st_ro["profiles"])
+                self.assertEqual("", st_ro["egress"])
+                self.assertIsNone(st_ro["owner_bot"])
+                self.assertIsNone(st_ro["owner_bot_id"])
+                self.assertIsNone(st_ro["profile"])
+                raw_st_ro = json.dumps(st_ro, ensure_ascii=False)
+                for leaked in (synth_pw1, synth_pw2, synth_pw3, "pi-agent", "admin secret handback", "acct@example.com"):
+                    self.assertNotIn(leaked, raw_st_ro)
+
+                tr_ro = await asyncio.wait_for(ws_ro.receive_json(), timeout=3.0)
+                self.assertEqual("takeover_result", tr_ro["type"])
+                self.assertIsNone(tr_ro["owner_id"])
+                self.assertIsNone(tr_ro["last_handback"])
+                self.assertEqual([], tr_ro["profiles"])
+                self.assertEqual("", tr_ro["egress"])
+                self.assertNotIn("must not leak to readonly", json.dumps(tr_ro, ensure_ascii=False))
+
+            # 2. session_restricted=True scrubs ALL sensitive fields even for admin
+            admin_hdrs, _ = await self._login("admin", PASS_ADMIN)
+            self.mock_hub.ws_initial_frames = [
+                {
+                    "type": "state",
+                    "running": True,
+                    "session_restricted": True,
+                    "owner_kind": "external_harness",
+                    "owner_id": "pi-agent",
+                    "takeover_notify_channel": "webui",
+                    "google_policy": "all_open",
+                    "last_handback": {"handback_note": "restricted private note"},
+                    "owner_bot": "coord_bot",
+                    "owner_bot_id": 600001,
+                    "profiles": [{"name": "google-sec-1"}],
+                    "egress": egress_with_cred,
+                    "takeover": True,
+                    "takeover_reason": "wait restricted",
+                    "url": "https://example.com/private",
+                    "title": "Private Page",
+                    "tabs": [{"id": "tab1", "url": "https://example.com/private"}],
+                },
+            ]
+            async with self.client.ws_connect(
+                "/ws/browser",
+                headers={"Origin": self.origin, "Cookie": admin_hdrs["Cookie"]},
+            ) as ws_res:
+                auth_adm = await asyncio.wait_for(ws_res.receive_json(), timeout=3.0)
+                self.assertEqual("admin", auth_adm["role"])
+                st_res = await asyncio.wait_for(ws_res.receive_json(), timeout=3.0)
+                self.assertTrue(st_res["session_restricted"])
+                self.assertFalse(st_res["running"])
+                self.assertEqual("", st_res["owner_kind"])
+                self.assertIsNone(st_res["owner_id"])
+                self.assertIsNone(st_res["takeover_notify_channel"])
+                self.assertEqual("", st_res["google_policy"])
+                self.assertIsNone(st_res["last_handback"])
+                self.assertIsNone(st_res["owner_bot"])
+                self.assertIsNone(st_res["owner_bot_id"])
+                self.assertEqual([], st_res["profiles"])
+                self.assertEqual("", st_res["egress"])
+                self.assertFalse(st_res["takeover"])
+                self.assertEqual("", st_res["takeover_reason"])
+                self.assertEqual("", st_res["url"])
+                self.assertEqual("", st_res["title"])
+                self.assertEqual([], st_res["tabs"])
+
+            # 3. Admin receiving external_harness state keeps valid owner_id, masks owner_bot, scrubs creds & bad owner_id
+            self.mock_hub.ws_initial_frames = [
+                {
+                    "type": "state",
+                    "running": True,
+                    "session_restricted": False,
+                    "owner_kind": "external_harness",
+                    "owner_id": "pi-agent",
+                    "owner_bot": "coord_bot",
+                    "owner_bot_id": 600001,
+                    "takeover_notify_channel": "webui",
+                    "google_policy": "persistent_open",
+                    "egress": egress_with_cred,
+                    "takeover": True,
+                    "takeover_reason": reason_with_cred,
+                    "last_handback": {
+                        "session_gen": 4,
+                        "takeover_gen": 1,
+                        "released_source": "webui",
+                        "handback_note": note_with_cred,
+                        "ts": 1700000200.0,
+                    },
+                    "profiles": [{"name": "google-sec-1", "egress": egress_with_cred}],
+                },
+                {
+                    "type": "state",
+                    "running": True,
+                    "session_restricted": False,
+                    "owner_kind": "external_harness",
+                    "owner_id": egress_with_cred,
+                    "owner_bot": "coord_bot",
+                    "owner_bot_id": 600001,
+                },
+            ]
+            async with self.client.ws_connect(
+                "/ws/browser",
+                headers={"Origin": self.origin, "Cookie": admin_hdrs["Cookie"]},
+            ) as ws_adm:
+                _ = await asyncio.wait_for(ws_adm.receive_json(), timeout=3.0)
+                st_ok = await asyncio.wait_for(ws_adm.receive_json(), timeout=3.0)
+                self.assertEqual("external_harness", st_ok["owner_kind"])
+                self.assertEqual("pi-agent", st_ok["owner_id"])
+                self.assertIsNone(st_ok["owner_bot"])
+                self.assertIsNone(st_ok["owner_bot_id"])
+                self.assertEqual("socks5h://***" + "@" + "127.0.0.1:1080", st_ok["egress"])
+                self.assertEqual("socks5h://***" + "@" + "127.0.0.1:1080", st_ok["profiles"][0]["egress"])
+                self.assertIn("socks4a://***" + "@" + "127.0.0.1:1080", st_ok["last_handback"]["handback_note"])
+                self.assertIn("socks5://***" + "@" + "localhost:1080", st_ok["takeover_reason"])
+                raw_ok = json.dumps(st_ok, ensure_ascii=False)
+                for secret in (synth_pw1, synth_pw2, synth_pw3):
+                    self.assertNotIn(secret, raw_ok)
+
+                st_bad_oid = await asyncio.wait_for(ws_adm.receive_json(), timeout=3.0)
+                self.assertIsNone(st_bad_oid["owner_id"])
+                self.assertNotIn(synth_pw1, json.dumps(st_bad_oid, ensure_ascii=False))
+        finally:
+            self.mock_hub.ws_initial_frames = []
+
+    async def test_phase4_round2_url_cred_redaction_owner_id_sanitizer_and_followups(self) -> None:
+        """P1-BLOCK-2 & QA Follow-ups: non-HTTP(S) URL cred redaction, bool rejection, sanitize_browser_owner_id, fail-closed status, unconditional takeover mask."""
+        from studio.data_sources import (
+            _sanitize_slug,
+            redact_sensitive_text,
+            sanitize_browser_owner_id,
+            sanitize_last_handback,
+        )
+
+        # 1. Non-HTTP(S) URL credentials (IP & localhost hosts) redacted cleanly in redact_sensitive_text & sanitize_last_handback
+        for scheme, host in (
+            ("socks5h", "127.0.0.1:1080"),
+            ("socks5", "localhost:1080"),
+            ("socks4a", "192.0.2.2:1080"),
+            ("ws", "127.0.0.1:8765/ws"),
+            ("ftp", "localhost/pub"),
+        ):
+            synth_pw = f"SYNTH_{scheme.upper()}_PW99"
+            raw_url = scheme + "://" + "alice" + ":" + synth_pw + "@" + host
+            red = redact_sensitive_text(f"connect via {raw_url}", max_len=200)
+            self.assertNotIn(synth_pw, red, f"Plaintext password leaked for {scheme}://")
+            self.assertIn(f"{scheme}://***@{host}", red)
+
+            hb = sanitize_last_handback({"handback_note": f"proxy {raw_url}", "released_source": "webui"})
+            self.assertIsNotNone(hb)
+            assert hb is not None
+            self.assertNotIn(synth_pw, hb["handback_note"])
+            self.assertIn(f"{scheme}://***@{host}", hb["handback_note"])
+
+        # 2. bool & non-str inputs never serialize to "True"/"False"
+        for bad_val in (True, False, 123, {"k": "v"}, ["x"]):
+            self.assertEqual("", redact_sensitive_text(bad_val))
+            hb_bad = sanitize_last_handback({"handback_note": bad_val, "released_source": bad_val})
+            self.assertIsNotNone(hb_bad)
+            assert hb_bad is not None
+            self.assertEqual("", hb_bad["handback_note"])
+            self.assertEqual("", hb_bad["released_source"])
+        self.assertEqual("", _sanitize_slug(True))
+        self.assertEqual("", _sanitize_slug(False))
+
+        # 3. _sanitize_slug rejects URL userinfo credentials while preserving gw:* model refs & normal slugs
+        bad_slug_url = "socks5h://" + "u" + ":" + "SYNTH_SLUG_PW" + "@" + "127.0.0.1:1080"
+        self.assertEqual("", _sanitize_slug(bad_slug_url))
+        self.assertEqual("gw:openai:gpt-4o/2024:latest", _sanitize_slug("gw:openai:gpt-4o/2024:latest", max_len=160))
+        self.assertEqual("coord_bot", _sanitize_slug("coord_bot"))
+
+        # 4. Dedicated sanitize_browser_owner_id strictly validates external IDs and rejects unsafe/non-str values
+        for good_oid in ("pi-agent", "external-harness", "claude-code", "pi-agent.session_1", "Agent_01"):
+            self.assertEqual(good_oid, sanitize_browser_owner_id(good_oid))
+
+        synth_gh_tok = "ghp" + "_" + "1234567890abcdef"
+        for bad_oid in (
+            None,
+            "",
+            True,
+            False,
+            42,
+            {"id": "pi-agent"},
+            bad_slug_url,
+            "user@example.com",
+            "../etc/passwd",
+            "a..b",
+            "pi-agent:colon",
+            "pi-agent/slash",
+            "pi agent",
+            "pi-agent\n",
+            "pi-agent\x00",
+            synth_gh_tok,
+            "1234" + "5678" + "9012",
+            "a" * 65,
+        ):
+            self.assertIsNone(sanitize_browser_owner_id(bad_oid), f"Expected None for owner_id={bad_oid!r}")
+
+        # 5. Follow-up 1: get_browser_status() fails closed when viewer_role is omitted (None)
+        self.mock_hub.running = True
+        self.mock_hub.owner_kind = "external_harness"
+        self.mock_hub.owner_id = "pi-agent"
+        self.mock_hub.last_handback = {
+            "session_gen": 1,
+            "takeover_gen": 1,
+            "released_source": "webui",
+            "handback_note": "admin only note",
+            "ts": 1700000300.0,
+        }
+        import aiohttp
+
+        async with aiohttp.ClientSession() as raw_http:
+            st_default = await self.sources.get_browser_status(
+                bot_key="main",
+                user_id=ADMIN_UID_A,
+                http_session=raw_http,
+            )
+            self.assertIsNone(st_default["owner_id"])
+            self.assertIsNone(st_default["last_handback"])
+
+            st_admin = await self.sources.get_browser_status(
+                bot_key="main",
+                user_id=ADMIN_UID_A,
+                http_session=raw_http,
+                viewer_role="admin",
+            )
+            self.assertEqual("pi-agent", st_admin["owner_id"])
+            self.assertIsNotNone(st_admin["last_handback"])
+
+        # 6. Follow-up 2: POST /api/browser/takeover unconditionally masks owner_bot when owner_kind=="external_harness" even if running=False
+        admin_hdrs, _ = await self._login("admin", PASS_ADMIN)
+        self.mock_hub.running = False
+        self.mock_hub.owner_kind = "external_harness"
+        self.mock_hub.owner_id = "pi-agent"
+        self.mock_hub.owner_bot = "coord_bot"
+        self.mock_hub.owner_bot_id = 600001
+        r_tk = await self.client.post(
+            "/api/browser/takeover",
+            json={"active": False, "reason": "handback"},
+            headers=admin_hdrs,
+        )
+        self.assertEqual(200, r_tk.status, await r_tk.text())
+        d_tk = await r_tk.json()
+        self.assertEqual("external_harness", d_tk["owner_kind"])
+        self.assertIsNone(d_tk["state"]["owner_bot"])
+        self.assertIsNone(d_tk["state"]["owner_bot_id"])
+
 
 class TestBrowserPortraitCameraAndInvariants(unittest.TestCase):
     """Prod-Release unit tests for portrait virtual camera projection & WebUI security invariants."""
@@ -2542,6 +3338,47 @@ class TestBrowserPortraitCameraAndInvariants(unittest.TestCase):
             self.assertIn("mobile-url-clear-btn", bundle_txt)
             self.assertIn("kb-switch-to-url-btn", bundle_txt)
             self.assertIn("kb-blank-url-hint", bundle_txt)
+
+    def test_phase4_webui_external_harness_and_unified_antidrift_invariants(self) -> None:
+        """Phase 4: Verify external_harness WebUI takeover UX, unified anti-drift confirmation, zero XSS & zero private literals."""
+        bv_src = (REPO_ROOT / "webui/src/components/BrowserView.tsx").read_text(encoding="utf-8")
+        cfg_src = (REPO_ROOT / "webui/src/components/BrowserConfigDrawer.tsx").read_text(encoding="utf-8")
+        att_src = (REPO_ROOT / "webui/src/components/AttentionPanel.tsx").read_text(encoding="utf-8")
+        types_src = (REPO_ROOT / "webui/src/types.ts").read_text(encoding="utf-8")
+
+        for label, body in (
+            ("BrowserView.tsx", bv_src),
+            ("BrowserConfigDrawer.tsx", cfg_src),
+            ("AttentionPanel.tsx", att_src),
+            ("types.ts", types_src),
+        ):
+            self.assertNotIn("dangerouslySetInnerHTML", body, f"XSS sink in {label}")
+            for forbidden in ("/" + "home" + "/" + "ubuntu", "lv" + "1/", "lv" + "2/"):
+                self.assertNotIn(forbidden, body, f"Private literal {forbidden!r} in {label}")
+
+        # types.ts exports new fields
+        for field in ("owner_kind", "owner_id", "takeover_notify_channel", "google_policy", "last_handback"):
+            self.assertIn(field, types_src)
+
+        # BrowserView.tsx: external_harness badge, disabled owner_bot select, handback modal & toast
+        self.assertIn('data-testid="desktop-external-owner-badge"', bv_src)
+        self.assertIn('data-testid="mobile-external-owner-badge"', bv_src)
+        self.assertIn("外部工具会话不支持改绑团队 Bot", bv_src)
+        self.assertIn("解除外部工具的 wait_human 阻塞（无需 Telegram）", bv_src)
+        self.assertIn("附带指令交还给外部工具", bv_src)
+        self.assertIn("确认交还给 ${externalOwnerLabel}", bv_src)
+
+        # AttentionPanel.tsx: external source badge
+        self.assertIn('data-testid="attention-external-owner-badge"', att_src)
+        self.assertIn('item.owner_kind === "external_harness"', att_src)
+
+        # BrowserConfigDrawer.tsx: unified allow_google || account anti-drift confirmation + 3-tier google_policy + reset on close
+        self.assertIn("editingProfile.allow_google || Boolean(editingProfile.account?.trim())", cfg_src)
+        self.assertIn("专用 Google / 绑定账号 Profile 防漂移确认", cfg_src)
+        self.assertIn("setProfConfirmGoogle(false);", cfg_src)
+        self.assertIn("dedicated_only", cfg_src)
+        self.assertIn("persistent_open", cfg_src)
+        self.assertIn("all_open", cfg_src)
 
 
 if __name__ == "__main__":

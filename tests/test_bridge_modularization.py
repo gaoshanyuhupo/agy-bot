@@ -469,7 +469,7 @@ class TestLockHierarchyAndRegistrationCompleteness(unittest.TestCase):
         if (SCRIPTS_DIR / "sync_live.py").is_file():
             import sync_live  # noqa: E402
 
-            mapped_rels = {rel for rel, _live, _kind, _dep in sync_live.MAPPINGS}
+            mapped_rels = {rel for rel, *_rest in sync_live.MAPPINGS}
             for fname in NEW_FLAT_MODULES:
                 self.assertIn(f"bridge/{fname}", mapped_rels)
 

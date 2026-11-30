@@ -41,6 +41,7 @@ interface BrowserConfigDrawerProps {
   canEdit: boolean;
   engines: BrowserEngineInfo[];
   profiles: BrowserProfileItem[];
+  googlePolicy?: string;
   egressNodes: EgressNodeItem[];
   egressVaultReady: boolean;
   egressVaultError: string;
@@ -56,12 +57,26 @@ type EgressInputMode = "form" | "paste";
 
 const DRAW_COUNTRIES = ["US", "JP", "GB", "DE", "SG", "CA", "NL", "AU", "FR"] as const;
 
+function googlePolicyDisplayLabel(policy?: string): string {
+  switch ((policy || "").trim().toLowerCase()) {
+    case "all_open":
+      return "all_open（持久化与临时独立 Profile 均开放 Google，主 Pinned 严格隔离）";
+    case "persistent_open":
+      return "persistent_open（所有持久化独立 Profile 开放 Google，临时 Profile 保持拦截）";
+    case "dedicated_only":
+      return "dedicated_only（仅主 Pinned 与专用 allow_google Profile 开放 Google）";
+    default:
+      return "由宿主 3 档 Google 策略控制（dedicated_only / persistent_open / all_open）";
+  }
+}
+
 export function BrowserConfigDrawer({
   open,
   onClose,
   canEdit,
   engines,
   profiles,
+  googlePolicy,
   egressNodes,
   egressVaultReady,
   egressVaultError,
@@ -132,6 +147,7 @@ export function BrowserConfigDrawer({
       clearSensitiveEgressInputs();
       if (!open) {
         setErrorMsg(null);
+        setProfConfirmGoogle(false);
       }
     }
   }, [open, canEdit, clearSensitiveEgressInputs]);
@@ -187,6 +203,9 @@ export function BrowserConfigDrawer({
   const filteredProfiles = profiles.filter((p) => p.engine === profileEngine);
   const extEngineInfo = engines.find((e) => e.id === "external_chromium");
   const extLabel = extEngineInfo?.label || "External Chromium";
+  const editingNeedsAntiDriftConfirm = Boolean(
+    editingProfile && (editingProfile.allow_google || Boolean(editingProfile.account?.trim())),
+  );
 
   const openCreateProfile = () => {
     setErrorMsg(null);
@@ -250,8 +269,8 @@ export function BrowserConfigDrawer({
       setErrorMsg("禁止在 Profile 中直接填写含 user:pass@ 的裸代理 URL，请先在「出口 IP 池」中安全录入");
       return;
     }
-    if (editingProfile && editingProfile.allow_google && !profConfirmGoogle) {
-      setErrorMsg("修改专用 Google Profile 必须勾选显式二次确认框");
+    if (editingNeedsAntiDriftConfirm && !profConfirmGoogle) {
+      setErrorMsg("修改专用 Google / 绑定账号 Profile 必须勾选防漂移二次确认框");
       return;
     }
 
@@ -272,7 +291,7 @@ export function BrowserConfigDrawer({
     }
 
     if (editingProfile) {
-      if (editingProfile.allow_google) {
+      if (editingNeedsAntiDriftConfirm) {
         payload.confirm_google_profile_change = true;
       }
     } else if (profAllowGoogle) {
@@ -562,6 +581,19 @@ export function BrowserConfigDrawer({
                 )}
               </div>
 
+              {/* 3-Tier Google Policy & Anti-Drift Isolation Summary */}
+              <div className="rounded-xl border border-slate-800/90 bg-slate-950/70 px-3 py-2 text-[11px] text-slate-400 space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-300 font-medium">Google 访问策略：</span>
+                  <span className="font-mono text-sky-300">
+                    {googlePolicyDisplayLabel(googlePolicy)}
+                  </span>
+                </div>
+                <p className="leading-relaxed">
+                  普通持久化 Profile 是否开放 Google 由宿主策略决定；启用 <span className="font-mono text-slate-300">allow_google</span> 或绑定账号标签的 Profile 均受双引擎统一防漂移锁保护（修改指纹/出口需显式确认）；主 Pinned Profile 强制直连且不可修改。
+                </p>
+              </div>
+
               {/* Create/Edit Profile Form */}
               {showProfileForm && canEdit && (
                 <form
@@ -660,7 +692,7 @@ export function BrowserConfigDrawer({
                     )}
                   </div>
 
-                  {/* Dedicated Google toggle (create-only; boundary keys immutable on edit) */}
+                  {/* Dedicated Google / account-bound anti-drift toggle (create-only; boundary keys immutable on edit) */}
                   {!editingProfile ? (
                     <div className="flex flex-wrap items-center gap-3 pt-1">
                       <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
@@ -670,7 +702,7 @@ export function BrowserConfigDrawer({
                           onChange={(e) => setProfAllowGoogle(e.target.checked)}
                           className="rounded border-slate-600"
                         />
-                        <span>设为专用 Google Profile（1:1 持久隔离）</span>
+                        <span>设为专用 Google Profile（1:1 持久隔离 · 防漂移锁）</span>
                       </label>
                       {profileEngine === "camoufox" && (
                         <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
@@ -683,20 +715,22 @@ export function BrowserConfigDrawer({
                           <span>移动端视口</span>
                         </label>
                       )}
-                      {profAllowGoogle && (
-                        <input
-                          type="text"
-                          value={profAccount}
-                          onChange={(e) => setProfAccount(e.target.value)}
-                          placeholder="绑定账号标签（绝不填密码）"
-                          className="w-full h-10 sm:h-8 rounded-lg bg-slate-900 border border-slate-700 px-2.5 text-[16px] sm:text-xs text-slate-100"
-                        />
-                      )}
+                      <input
+                        type="text"
+                        value={profAccount}
+                        onChange={(e) => setProfAccount(e.target.value)}
+                        placeholder={
+                          profAllowGoogle
+                            ? "绑定账号标签（绝不填密码）"
+                            : "可选：绑定账号标签（填写后启用防静默漂移锁，绝不填密码）"
+                        }
+                        className="w-full h-10 sm:h-8 rounded-lg bg-slate-900 border border-slate-700 px-2.5 text-[16px] sm:text-xs text-slate-100"
+                      />
                     </div>
-                  ) : editingProfile.allow_google ? (
+                  ) : editingNeedsAntiDriftConfirm ? (
                     <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 space-y-1.5">
                       <div className="text-[11px] text-amber-200 font-medium">
-                        ⚠️ 正在编辑专用 Google Profile（安全边界键保持锁定不可变）
+                        ⚠️ 专用 Google / 绑定账号 Profile 防漂移确认（安全边界键保持锁定不可变）
                       </div>
                       <label className="inline-flex items-center gap-2 text-xs text-amber-100 cursor-pointer">
                         <input
@@ -705,7 +739,7 @@ export function BrowserConfigDrawer({
                           onChange={(e) => setProfConfirmGoogle(e.target.checked)}
                           className="rounded border-amber-500"
                         />
-                        <span>我显式确认修改此专用 Google Profile 的指纹/出口配置</span>
+                        <span>我显式确认修改此专用 Google / 绑定账号 Profile 的指纹或出口配置</span>
                       </label>
                     </div>
                   ) : null}
@@ -813,7 +847,12 @@ export function BrowserConfigDrawer({
                               )}
                               {p.allow_google && !p.pinned && (
                                 <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[10px]">
-                                  Google 专用{p.account ? ` (${p.account})` : ""}
+                                  Google 专用 · 防漂移{p.account ? ` (${p.account})` : ""}
+                                </span>
+                              )}
+                              {!p.allow_google && !p.pinned && Boolean(p.account?.trim()) && (
+                                <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/35 text-violet-300 text-[10px]">
+                                  账号绑定 · 防漂移 ({p.account})
                                 </span>
                               )}
                               {p.active && (

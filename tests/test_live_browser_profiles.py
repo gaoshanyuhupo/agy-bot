@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -96,7 +97,7 @@ class TestLiveBrowserProfiles(unittest.TestCase):
 
         self._saved_environ = dict(os.environ)
         for _k in list(os.environ.keys()):
-            if _k.startswith("AGY_"):
+            if _k.startswith(("AGY_", "BROWSER_HUB_")):
                 os.environ.pop(_k, None)
         self._orig_cfg_dir = srv.CONFIG_DIR
         self._orig_cfg_file = srv.CONFIG_FILE
@@ -2927,6 +2928,519 @@ class TestLiveBrowserProfiles(unittest.TestCase):
                     self.assertFalse(hub._is_active_google_allowed())
 
             asyncio.run(_verify_sync_start())
+
+    def test_c2_google_policy_three_tier_matrix_and_invalid_fail_closed(self) -> None:
+        """C2: Verify 3-tier BROWSER_HUB_GOOGLE_POLICY (dedicated_only | persistent_open | all_open) & invalid fallback."""
+        pinned_dir = self._install_mock_google_browser("pinned_acct")
+        srv.create_profile("ord-pers-c2", {"os": "linux", "persistent": True, "allow_google": False})
+        srv.create_profile("ord-ephem-c2", {"os": "linux", "persistent": False})
+
+        # 1. Default / invalid values fail closed to dedicated_only; compat fallback AGY_LIVE_BROWSER_GOOGLE_POLICY works
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BROWSER_HUB_GOOGLE_POLICY", None)
+            os.environ.pop("AGY_LIVE_BROWSER_GOOGLE_POLICY", None)
+            self.assertEqual("dedicated_only", srv.get_google_policy())
+        with mock.patch.dict(os.environ, {"BROWSER_HUB_GOOGLE_POLICY": "bogus_open_all"}, clear=False):
+            self.assertEqual("dedicated_only", srv.get_google_policy())
+        with mock.patch.dict(os.environ, {"AGY_LIVE_BROWSER_GOOGLE_POLICY": "persistent_open"}, clear=False):
+            os.environ.pop("BROWSER_HUB_GOOGLE_POLICY", None)
+            self.assertEqual("persistent_open", srv.get_google_policy())
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_LIVE_BROWSER_GOOGLE_POLICY": "dedicated_only",
+                "BROWSER_HUB_GOOGLE_POLICY": "all_open",
+            },
+            clear=False,
+        ):
+            self.assertEqual("all_open", srv.get_google_policy())
+
+        fake_mod = types.ModuleType("camoufox.async_api")
+        fake_mod.AsyncCamoufox = _FakeAsyncCamoufoxCM  # type: ignore[attr-defined]
+        fake_pkg = types.ModuleType("camoufox")
+        fake_pkg.async_api = fake_mod  # type: ignore[attr-defined]
+
+        async def _check_matrix() -> None:
+            with mock.patch.dict(sys.modules, {"camoufox": fake_pkg, "camoufox.async_api": fake_mod}):
+                # Tier 1: dedicated_only -> both ordinary persistent & ephemeral blocked
+                with mock.patch.dict(
+                    os.environ,
+                    {"BROWSER_HUB_GOOGLE_POLICY": "dedicated_only", "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+                    clear=False,
+                ):
+                    hub1 = srv.LiveBrowserHub({"host": "127.0.0.1", "port": 18795, "public_url": ""}, "tok")
+                    for pname in ("ord-pers-c2", "ord-ephem-c2"):
+                        with self.assertRaises(ValueError):
+                            await hub1.start_hosted(
+                                initial_url="https://accounts.google.com/",
+                                profile=pname,
+                                notify_tg=False,
+                            )
+
+                # Tier 2: persistent_open -> persistent ordinary allowed; ephemeral blocked across start/route/goto/new_tab
+                with mock.patch.dict(
+                    os.environ,
+                    {"BROWSER_HUB_GOOGLE_POLICY": "persistent_open", "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+                    clear=False,
+                ):
+                    hub2 = srv.LiveBrowserHub({"host": "127.0.0.1", "port": 18795, "public_url": ""}, "tok")
+                    st_p = await hub2.start_hosted(
+                        initial_url="https://accounts.google.com/",
+                        profile="ord-pers-c2",
+                        notify_tg=False,
+                    )
+                    self.assertTrue(st_p["running"])
+                    self.assertEqual("persistent_open", st_p["google_policy"])
+                    self.assertTrue(hub2._is_active_google_allowed())
+                    self.assertNotEqual(pinned_dir.resolve(), hub2.active_profile_dir.resolve())  # type: ignore[union-attr]
+                    await hub2.stop_hosted(notify_finished=False)
+
+                    # Ephemeral blocked on start_hosted
+                    with self.assertRaises(ValueError):
+                        await hub2.start_hosted(
+                            initial_url="https://mail.google.com/",
+                            profile="ord-ephem-c2",
+                            notify_tg=False,
+                        )
+                    # Ephemeral started on non-Google still installs ctx.route & blocks AI goto to Google
+                    await hub2.start_hosted(
+                        initial_url="https://example.com/",
+                        profile="ord-ephem-c2",
+                        notify_tg=False,
+                    )
+                    self.assertFalse(hub2._is_active_google_allowed())
+                    self.assertGreater(
+                        len(hub2.ctx._callbacks.get("route", [])),
+                        0,
+                        "Ephemeral under persistent_open must install ctx.route",
+                    )
+                    with self.assertRaises(ValueError):
+                        await hub2.execute_ai_action({"action": "goto", "url": "https://accounts.google.com/"})
+                    await hub2.stop_hosted(notify_finished=False)
+
+                # Tier 3: all_open -> BOTH persistent ordinary and ephemeral allowed, directory isolated;
+                # ephemeral STILL cannot set allow_google=True
+                with mock.patch.dict(
+                    os.environ,
+                    {"BROWSER_HUB_GOOGLE_POLICY": "all_open", "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+                    clear=False,
+                ):
+                    with self.assertRaises(ValueError):
+                        srv.create_profile(
+                            "ephem-allow-g-c2",
+                            {"os": "linux", "ephemeral": True, "allow_google": True},
+                        )
+                    hub3 = srv.LiveBrowserHub({"host": "127.0.0.1", "port": 18795, "public_url": ""}, "tok")
+                    st_a1 = await hub3.start_hosted(
+                        initial_url="https://www.google.com/",
+                        profile="ord-pers-c2",
+                        notify_tg=False,
+                    )
+                    self.assertTrue(st_a1["running"])
+                    self.assertEqual("all_open", st_a1["google_policy"])
+                    self.assertTrue(hub3._is_active_google_allowed())
+                    await hub3.stop_hosted(notify_finished=False)
+
+                    st_a2 = await hub3.start_hosted(
+                        initial_url="https://mail.google.com/",
+                        profile="ord-ephem-c2",
+                        notify_tg=False,
+                    )
+                    self.assertTrue(st_a2["running"])
+                    self.assertTrue(hub3._is_active_google_allowed())
+                    self.assertNotEqual(pinned_dir.resolve(), hub3.active_profile_dir.resolve())  # type: ignore[union-attr]
+                    await hub3.execute_ai_action({"action": "goto", "url": "https://accounts.google.com/"})
+                    await hub3.stop_hosted(notify_finished=False)
+
+        asyncio.run(_check_matrix())
+
+    def test_c2_primary_pinned_hard_locks_symlink_collision_and_permanent_launch_boundary_keys(self) -> None:
+        """C2: Primary pinned hard-locks, symlink/parent-child dir collision guards, and permanent launch boundary keys across all 3 tiers."""
+        pinned_dir = self._install_mock_google_browser("pinned_acct")
+        srv.create_profile("ord-boundary-c2", {"os": "linux", "persistent": True})
+
+        for policy in ("dedicated_only", "persistent_open", "all_open"):
+            with self.subTest(policy=policy), mock.patch.dict(
+                os.environ,
+                {"BROWSER_HUB_GOOGLE_POLICY": policy, "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+                clear=False,
+            ):
+                # 1. Primary pinned rejects proxy / allow_override / delete / overwrite
+                with self.assertRaises(ValueError):
+                    srv.resolve_launch_spec("pinned_acct", overrides={"proxy": "socks5h://proxy.example.com:1080"})
+                with self.assertRaises(ValueError):
+                    srv.resolve_launch_spec("pinned_acct", allow_override=True)
+                with self.assertRaises(ValueError):
+                    srv.delete_profile("pinned_acct")
+                with self.assertRaises(ValueError):
+                    srv.create_profile("pinned_acct", {"os": "linux"}, overwrite=True)
+
+                # 2. Symlink & parent/child directory collision against pinned_dir fail closed
+                sym_dir = self.root / f"sym-pinned-{policy}"
+                if not sym_dir.exists() and not sym_dir.is_symlink():
+                    sym_dir.symlink_to(pinned_dir)
+                host_p = srv.discover_pinned_host_profile()
+                with self.assertRaises(ValueError):
+                    srv._assert_no_pinned_dir_collision(sym_dir, host_pinned=host_p, op="mkdir")
+                with self.assertRaises(ValueError):
+                    srv._assert_no_pinned_dir_collision(pinned_dir.parent, host_pinned=host_p, op="mkdir")
+                with self.assertRaises(ValueError):
+                    srv._assert_no_pinned_dir_collision(pinned_dir / "nested", host_pinned=host_p, op="mkdir")
+                # _safe_rmtree_ephemeral_dir refuses symlink or pinned dir without deleting anything
+                srv._safe_rmtree_ephemeral_dir(sym_dir)
+                srv._safe_rmtree_ephemeral_dir(pinned_dir)
+                self.assertTrue(pinned_dir.is_dir())
+                self.assertTrue(sym_dir.is_symlink())
+                # enforce_google_profile_policy blocks colliding/symlink profile_dir even in all_open!
+                with self.assertRaises(ValueError):
+                    srv.enforce_google_profile_policy(
+                        "https://accounts.google.com/",
+                        is_pinned=False,
+                        profile_dir=sym_dir,
+                        persistent=True,
+                    )
+
+                # 3. Permanent forbidden launch override keys blocked on ordinary profiles too
+                for bad_ov in (
+                    {"user_data_dir": str(self.root / "hijack")},
+                    {"persistent_context": False},
+                    {"persistent": False},
+                    {"ephemeral": True},
+                    {"pinned": True},
+                    {"headless": False},
+                ):
+                    with self.assertRaises(ValueError, msg=f"policy={policy} bad_ov={bad_ov} must be rejected"):
+                        srv.resolve_launch_spec("ord-boundary-c2", overrides=bad_ov)
+
+    def test_c2_account_bound_anti_drift_and_sync_live_bridge_server_authoritative_policy(self) -> None:
+        """C2: Persistent profile with `account` (even allow_google=False) enforces anti-drift; SyncLiveBridge honors server policy."""
+        self._install_mock_google_browser("pinned_acct")
+        srv.create_profile(
+            "acct-bound-c2",
+            {"os": "macos", "persistent": True, "allow_google": False, "account": "user-c2@example.com"},
+        )
+        srv.create_profile(
+            "plain-ord-c2",
+            {"os": "linux", "persistent": True, "allow_google": False},
+        )
+
+        # Account-bound persistent profile blocks silent proxy/fingerprint drift unless allow_override=True
+        for ov in ({"proxy": "socks5h://proxy.example.com:1080"}, {"os": "linux"}, {"locale": "ja-JP"}):
+            with self.assertRaises(ValueError):
+                srv.resolve_launch_spec("acct-bound-c2", overrides=ov)
+        ok_ov = srv.resolve_launch_spec(
+            "acct-bound-c2",
+            overrides={"os": "linux", "locale": "ja-JP"},
+            allow_override=True,
+        )
+        self.assertEqual("linux", ok_ov["os"])
+        self.assertEqual("ja-JP", ok_ov["locale"])
+
+        # Ordinary persistent profile WITHOUT account remains zero-friction
+        ok_ord = srv.resolve_launch_spec("plain-ord-c2", overrides={"os": "macos", "locale": "en-US"})
+        self.assertEqual("macos", ok_ord["os"])
+
+        # SyncLiveBridge honors server-authoritative google_allowed/google_policy even when local env is clean
+        ext_dir = self.root / "ext-pers-sync"
+        ext_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        async def _verify_sync_server_policy() -> None:
+            hub = srv.LiveBrowserHub({"host": "127.0.0.1", "port": 18795, "public_url": ""}, "sec-tok")
+            with (
+                mock.patch.object(srv, "web", self._make_fake_web()),
+                mock.patch.dict(
+                    os.environ,
+                    {"BROWSER_HUB_GOOGLE_POLICY": "all_open", "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+                    clear=False,
+                ),
+            ):
+                r_all = await srv.internal_sync_start(
+                    self._make_internal_req(
+                        hub,
+                        body={"profile": "ext-ord", "profile_dir": str(ext_dir), "persistent": True},
+                    )
+                )  # type: ignore[arg-type]
+                self.assertEqual(200, r_all.status)
+                self.assertTrue(r_all.data["google_allowed"])
+                self.assertEqual("all_open", r_all.data["google_policy"])
+
+                # Simulate clean client shell (BROWSER_HUB_GOOGLE_POLICY unset locally!)
+                class _FakeResp:
+                    def __init__(self, payload: dict[str, Any]) -> None:
+                        self.status_code = 200
+                        self._payload = payload
+
+                    def json(self) -> dict[str, Any]:
+                        return dict(self._payload)
+
+                fake_sess = mock.MagicMock()
+                fake_sess.post.return_value = _FakeResp(r_all.data)
+                with (
+                    mock.patch.dict(os.environ, {"AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"}, clear=False),
+                    mock.patch.object(
+                        live_browser_ctl,
+                        "_load_hub_conn",
+                        return_value=("http://127.0.0.1:18795", "sec-tok"),
+                    ),
+                    mock.patch.object(live_browser_ctl.LiveBrowserClient, "is_alive", return_value=True),
+                    mock.patch.object(live_browser_ctl.requests, "Session", return_value=fake_sess),
+                ):
+                    os.environ.pop("BROWSER_HUB_GOOGLE_POLICY", None)
+                    os.environ.pop("AGY_LIVE_BROWSER_GOOGLE_POLICY", None)
+                    bridge = live_browser_ctl.SyncLiveBridge(
+                        raw_ctx=mock.MagicMock(pages=[]),
+                        notify=False,
+                        profile_dir=ext_dir,
+                        profile_name="ext-ord",
+                    )
+                    self.assertTrue(bridge._google_allowed_server)
+                    self.assertEqual("all_open", bridge._google_policy_server)
+                    self.assertFalse(
+                        bridge._is_sync_google_nav_blocked("https://accounts.google.com/"),
+                        "SyncLiveBridge must honor server google_allowed=True even when local env defaults to dedicated_only",
+                    )
+                    # Conversely, server google_allowed=False must block even if local env were open
+                    bridge._google_allowed_server = False
+                    bridge._google_policy_server = "dedicated_only"
+                    with mock.patch.dict(os.environ, {"BROWSER_HUB_GOOGLE_POLICY": "all_open"}, clear=False):
+                        self.assertTrue(
+                            bridge._is_sync_google_nav_blocked("https://mail.google.com/"),
+                            "SyncLiveBridge must honor server google_allowed=False fail-closed",
+                        )
+
+        asyncio.run(_verify_sync_server_policy())
+
+    def test_phase1b_pinned_profile_scripts_precedence_neutral_probe_and_fail_closed(self) -> None:
+        """Phase 1B: BROWSER_HUB_PINNED_PROFILE_SCRIPTS > AGY_GOOGLE_SKILL_SCRIPTS > neutral probe > legacy fallback; REQUIRE_PINNED=1 stays fail-closed."""
+        # 1. Create two distinct mock google_browser modules to test env precedence
+        legacy_dir = self.root / "legacy-google-scripts"
+        hub_dir = self.root / "hub-google-scripts"
+        for d, pname in ((legacy_dir, "legacy_pinned"), (hub_dir, "hub_pinned")):
+            d.mkdir(parents=True, exist_ok=True)
+            pdir = self.profiles_data / pname
+            pdir.mkdir(parents=True, exist_ok=True)
+            lpath = self.profiles_data / f"{pname}.lock"
+            (d / "google_browser.py").write_text(
+                "\n".join(
+                    [
+                        "from pathlib import Path",
+                        f"PROFILE_DIR = Path({str(pdir)!r})",
+                        f"LOCK_PATH = Path({str(lpath)!r})",
+                        'PINNED_FINGERPRINT = {"headless": "virtual", "os": "windows", "humanize": True, "i_know_what_im_doing": True}',
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+        sys.modules.pop("google_browser", None)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_GOOGLE_SKILL_SCRIPTS": str(legacy_dir),
+                "BROWSER_HUB_PINNED_PROFILE_SCRIPTS": str(hub_dir),
+                "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1",
+            },
+            clear=False,
+        ):
+            required, scripts_dir = srv._is_pinned_host_required()
+            self.assertTrue(required)
+            self.assertEqual(hub_dir, scripts_dir)
+            pinned = srv.discover_pinned_host_profile()
+            self.assertIsNotNone(pinned)
+            assert pinned is not None
+            self.assertEqual("hub_pinned", pinned["name"])
+
+        # 2. REQUIRE_PINNED=1 fail-closed on empty / missing / broken BROWSER_HUB_PINNED_PROFILE_SCRIPTS
+        sys.modules.pop("google_browser", None)
+        with mock.patch.dict(
+            os.environ,
+            {"BROWSER_HUB_PINNED_PROFILE_SCRIPTS": "", "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                srv.discover_pinned_host_profile()
+
+        missing_dir = self.root / "missing-pinned-scripts"
+        with mock.patch.dict(
+            os.environ,
+            {"BROWSER_HUB_PINNED_PROFILE_SCRIPTS": str(missing_dir), "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                srv.discover_pinned_host_profile()
+
+        broken_dir = self.root / "broken-pinned-scripts"
+        broken_dir.mkdir(parents=True, exist_ok=True)
+        (broken_dir / "google_browser.py").write_text("raise RuntimeError('corrupt_pinned_mod')\n", encoding="utf-8")
+        sys.modules.pop("google_browser", None)
+        with mock.patch.dict(
+            os.environ,
+            {"BROWSER_HUB_PINNED_PROFILE_SCRIPTS": str(broken_dir), "AGY_LIVE_BROWSER_REQUIRE_PINNED": "1"},
+            clear=False,
+        ):
+            with self.assertRaises(RuntimeError):
+                srv.discover_pinned_host_profile()
+
+        # 3. Both env vars unset: probes neutral ~/.local/share/browser-hub/google-profile/scripts first, else legacy fallback
+        fake_home = self.root / "neutral-home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        with (
+            mock.patch.object(srv.Path, "home", return_value=fake_home),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("BROWSER_HUB_PINNED_PROFILE_SCRIPTS", None)
+            os.environ.pop("AGY_GOOGLE_SKILL_SCRIPTS", None)
+            os.environ.pop("AGY_LIVE_BROWSER_REQUIRE_PINNED", None)
+
+            # Without neutral dir -> falls back to legacy agy-workspace path
+            req_legacy, dir_legacy = srv._is_pinned_host_required()
+            self.assertFalse(req_legacy)
+            self.assertEqual(fake_home / "agy-workspace/.agents/skills/google-profile/scripts", dir_legacy)
+
+            # Once neutral parent or scripts dir exists -> prefers neutral path & marks required=True
+            neutral_parent = fake_home / ".local/share/browser-hub/google-profile"
+            neutral_parent.mkdir(parents=True, exist_ok=True)
+            req_neutral, dir_neutral = srv._is_pinned_host_required()
+            self.assertTrue(req_neutral)
+            self.assertEqual(neutral_parent / "scripts", dir_neutral)
+
+    def test_phase1b_static_dir_env_override_and_default_fallback(self) -> None:
+        """Phase 1B: BROWSER_HUB_STATIC_DIR > AGY_LIVE_BROWSER_STATIC_DIR > sibling static/ fallback + handle_index resolution."""
+        default_static = (LIVE_SCRIPTS / "static").resolve()
+        custom_hub_static = self.root / "hub-static"
+        custom_legacy_static = self.root / "legacy-static"
+        custom_hub_static.mkdir(parents=True, exist_ok=True)
+        custom_legacy_static.mkdir(parents=True, exist_ok=True)
+        (custom_hub_static / "index.html").write_text("<html>hub</html>", encoding="utf-8")
+        (custom_legacy_static / "index.html").write_text("<html>legacy</html>", encoding="utf-8")
+
+        # 1. Default fallback when unset
+        self.assertEqual(default_static, srv.get_static_dir())
+        self.assertTrue((srv.get_static_dir() / "index.html").is_file())
+
+        # 2. AGY_LIVE_BROWSER_STATIC_DIR overrides default
+        with mock.patch.dict(os.environ, {"AGY_LIVE_BROWSER_STATIC_DIR": str(custom_legacy_static)}, clear=False):
+            self.assertEqual(custom_legacy_static.resolve(), srv.get_static_dir())
+
+        # 3. BROWSER_HUB_STATIC_DIR wins over AGY_LIVE_BROWSER_STATIC_DIR
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_LIVE_BROWSER_STATIC_DIR": str(custom_legacy_static),
+                "BROWSER_HUB_STATIC_DIR": str(custom_hub_static),
+            },
+            clear=False,
+        ):
+            self.assertEqual(custom_hub_static.resolve(), srv.get_static_dir())
+
+            # handle_index resolves index.html from active BROWSER_HUB_STATIC_DIR
+            captured: list[Path] = []
+            fake_web = types.SimpleNamespace(
+                FileResponse=lambda p, headers=None: captured.append(Path(p)) or types.SimpleNamespace(path=p, headers=headers)
+            )
+            with mock.patch.object(srv, "web", fake_web):
+                asyncio.run(srv.handle_index(types.SimpleNamespace()))  # type: ignore[arg-type]
+            self.assertEqual([custom_hub_static.resolve() / "index.html"], captured)
+
+        # 4. Missing BROWSER_HUB_STATIC_DIR falls back cleanly to default
+        with mock.patch.dict(
+            os.environ,
+            {"BROWSER_HUB_STATIC_DIR": str(self.root / "no-such-static-dir")},
+            clear=False,
+        ):
+            self.assertEqual(default_static, srv.get_static_dir())
+
+    def test_phase1b_load_bot_bus_module_shallow_and_neutral_paths_no_index_error(self) -> None:
+        """Phase 1B: _load_bot_bus_module() avoids parents[4] IndexError on shallow/neutral paths and returns None without bot_bus.py."""
+        empty_home = self.root / "clean-home"
+        empty_home.mkdir(parents=True, exist_ok=True)
+        saved_mod = sys.modules.pop("bot_bus", None)
+        saved_sys_path = list(sys.path)
+        try:
+            # Strip any repo bridge dir from sys.path so import cannot accidentally find it
+            sys.path[:] = [p for p in sys.path if not (Path(p) / "bot_bus.py").is_file()]
+            for fake_file in (
+                "/opt/live_browser_server.py",  # len(parents) == 2 (< 5) -> would crash parents[4]!
+                str(empty_home / ".local/share/browser-hub/live_browser/live_browser_server.py"),
+            ):
+                with (
+                    self.subTest(fake_file=fake_file),
+                    mock.patch.object(srv, "__file__", fake_file),
+                    mock.patch.object(srv.Path, "home", return_value=empty_home),
+                ):
+                    os.environ.pop("AGY_BRIDGE_DIR", None)
+                    sys.modules.pop("bot_bus", None)
+                    self.assertIsNone(srv._load_bot_bus_module())
+
+            # When AGY_BRIDGE_DIR provides bot_bus.py, it loads cleanly even from a shallow __file__ path
+            custom_bridge = self.root / "custom-bridge"
+            custom_bridge.mkdir(parents=True, exist_ok=True)
+            (custom_bridge / "bot_bus.py").write_text("MARKER = 'custom_bus_ok'\n", encoding="utf-8")
+            with (
+                mock.patch.object(srv, "__file__", "/opt/live_browser_server.py"),
+                mock.patch.object(srv.Path, "home", return_value=empty_home),
+                mock.patch.dict(os.environ, {"AGY_BRIDGE_DIR": str(custom_bridge)}, clear=False),
+            ):
+                sys.modules.pop("bot_bus", None)
+                mod = srv._load_bot_bus_module()
+                self.assertIsNotNone(mod)
+                self.assertEqual("custom_bus_ok", getattr(mod, "MARKER", None))
+        finally:
+            sys.path[:] = saved_sys_path
+            sys.modules.pop("bot_bus", None)
+            if saved_mod is not None:
+                sys.modules["bot_bus"] = saved_mod
+
+    def test_phase1b_get_state_internal_status_google_policy_and_neutral_systemd_units(self) -> None:
+        """Phase 1B: get_state() & /internal/status expose accurate google_policy; private systemd units use neutral runtime paths."""
+        hub = srv.LiveBrowserHub({"host": "127.0.0.1", "port": 18795, "public_url": ""}, "sec-tok")
+        for raw_val, expected in (
+            (None, "dedicated_only"),
+            ("dedicated_only", "dedicated_only"),
+            ("persistent_open", "persistent_open"),
+            ("all_open", "all_open"),
+            ("bogus_value", "dedicated_only"),
+        ):
+            with self.subTest(raw_val=raw_val):
+                env_patch = {} if raw_val is None else {"BROWSER_HUB_GOOGLE_POLICY": raw_val}
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    if raw_val is None:
+                        os.environ.pop("BROWSER_HUB_GOOGLE_POLICY", None)
+                        os.environ.pop("AGY_LIVE_BROWSER_GOOGLE_POLICY", None)
+                    st = hub.get_state()
+                    self.assertEqual(expected, st["google_policy"])
+                    self.assertEqual(expected, hub.state_dict()["google_policy"])
+
+                    async def _check_http() -> None:
+                        with mock.patch.object(srv, "web", self._make_fake_web()):
+                            resp = await srv.internal_status(self._make_internal_req(hub))  # type: ignore[arg-type]
+                            self.assertEqual(200, resp.status)
+                            self.assertEqual(expected, resp.data["google_policy"])
+
+                    asyncio.run(_check_http())
+
+        # Private repo systemd unit assertions (skipped cleanly in public export where systemd/ is excluded)
+        unit_path = REPO_ROOT / "systemd/agy-live-browser.service"
+        if unit_path.is_file():
+            unit_txt = unit_path.read_text(encoding="utf-8")
+            self.assertIn("Environment=AGY_LIVE_BROWSER_REQUIRE_PINNED=1", unit_txt)
+            self.assertIn("Environment=AGY_LIVE_BROWSER_ALLOW_DEDICATED_GOOGLE_PROFILES=1", unit_txt)
+            self.assertIn("Environment=BROWSER_HUB_GOOGLE_POLICY=all_open", unit_txt)
+            self.assertIn("Environment=BROWSER_HUB_PINNED_PROFILE_SCRIPTS=", unit_txt)
+            self.assertRegex(unit_txt, r"(?m)^WorkingDirectory=[^\n]+/\.local/share/browser-hub/live_browser$")
+            self.assertRegex(
+                unit_txt,
+                r"(?m)^ExecStart=[^\n]+/\.local/share/browser-hub/live_browser/live_browser_server\.py$",
+            )
+
+        tunnel_unit = REPO_ROOT / "systemd/agy-live-browser-tunnel.service"
+        if tunnel_unit.is_file():
+            tunnel_txt = tunnel_unit.read_text(encoding="utf-8")
+            self.assertRegex(tunnel_txt, r"(?m)^WorkingDirectory=[^\n]+/\.local/share/browser-hub/live_browser$")
+            self.assertRegex(
+                tunnel_txt,
+                r"(?m)^ExecStart=[^\n]+/\.local/share/browser-hub/live_browser/run_tunnel\.sh$",
+            )
 
 
 if __name__ == "__main__":

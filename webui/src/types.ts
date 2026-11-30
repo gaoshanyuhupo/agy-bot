@@ -494,6 +494,17 @@ export interface CostsResponse {
 }
 
 export type BrowserEngineId = "camoufox" | "external_chromium";
+export type BrowserOwnerKind = "agy_bot" | "external_harness" | "human" | string;
+export type BrowserTakeoverNotifyChannel = "telegram" | "webui" | "none" | string;
+export type BrowserGooglePolicy = "dedicated_only" | "persistent_open" | "all_open" | string;
+
+export interface BrowserHandbackRecord {
+  session_gen?: number | null;
+  takeover_gen?: number | null;
+  released_source?: string;
+  handback_note?: string;
+  ts?: number | null;
+}
 
 export interface BrowserStatusResponse {
   ok: boolean;
@@ -508,9 +519,15 @@ export interface BrowserStatusResponse {
   egress?: string;
   os?: string;
   takeover?: boolean;
+  takeover_reason?: string;
   manual_launch?: boolean;
   owner_bot?: string | null;
   owner_bot_id?: number | null;
+  owner_kind?: BrowserOwnerKind;
+  owner_id?: string | null;
+  takeover_notify_channel?: BrowserTakeoverNotifyChannel | null;
+  google_policy?: BrowserGooglePolicy;
+  last_handback?: BrowserHandbackRecord | null;
   ai_busy?: boolean;
   url?: string;
   title?: string;
@@ -522,6 +539,8 @@ export interface BrowserStatusResponse {
   source?: string;
   error?: string;
 }
+
+export type BrowserStatusData = BrowserStatusResponse;
 
 export interface BrowserEngineInfo {
   id: BrowserEngineId;
@@ -543,6 +562,10 @@ export interface BrowserEnginesResponse {
     manual_launch: boolean;
     owner_bot: string | null;
     owner_bot_id: number | null;
+    owner_kind?: BrowserOwnerKind;
+    owner_id?: string | null;
+    takeover_notify_channel?: BrowserTakeoverNotifyChannel | null;
+    google_policy?: BrowserGooglePolicy;
   };
 }
 
@@ -565,6 +588,10 @@ export interface BrowserBotsResponse {
   active_owner_bot_id: number | null;
   default_owner_bot: string | null;
   default_owner_bot_id: number | null;
+  owner_kind?: BrowserOwnerKind;
+  owner_id?: string | null;
+  takeover_notify_channel?: BrowserTakeoverNotifyChannel | null;
+  google_policy?: BrowserGooglePolicy;
 }
 
 export interface BrowserOwnerBotResponse {
@@ -669,12 +696,16 @@ export interface BrowserTakeoverPayload {
   active: boolean;
   reason?: string;
   instruction?: string;
+  handback_note?: string;
   expected_session_gen?: number;
   expected_takeover_gen?: number;
 }
 
 export interface BrowserTakeoverResponse {
   ok: boolean;
+  owner_kind?: BrowserOwnerKind;
+  owner_id?: string | null;
+  last_handback?: BrowserHandbackRecord | null;
   state: Record<string, unknown>;
 }
 
@@ -827,6 +858,11 @@ export interface LiveBrowserState {
   manual_launch?: boolean;
   owner_bot?: string | null;
   owner_bot_id?: number | null;
+  owner_kind?: BrowserOwnerKind;
+  owner_id?: string | null;
+  takeover_notify_channel?: BrowserTakeoverNotifyChannel | null;
+  google_policy?: BrowserGooglePolicy;
+  last_handback?: BrowserHandbackRecord | null;
   ai_status: string;
   ai_busy: boolean;
   url: string;
@@ -1744,6 +1780,9 @@ export interface AttentionItem {
   origin?: string;
   page_title?: string;
   takeover_reason?: string;
+  owner_kind?: BrowserOwnerKind;
+  owner_id?: string | null;
+  takeover_notify_channel?: BrowserTakeoverNotifyChannel | null;
   bot: string;
   cid: string;
   project_id: string;

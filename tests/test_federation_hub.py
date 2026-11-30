@@ -630,7 +630,7 @@ class TestM2C3Lock2AndLock3(unittest.TestCase):
                     ):
                         self.assertNotIn(forbidden, out)
 
-    def test_host_lock3_blocks_protected_files_and_fisherwseven_profile(self):
+    def test_host_lock3_blocks_protected_files_and_primary_pinned_profile(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True):
             _owner, tok = self._setup(tmp)
             home_dir = Path(tmp) / "fake_home"
@@ -641,10 +641,10 @@ class TestM2C3Lock2AndLock3(unittest.TestCase):
             idx = repo_dir / ".agents" / "skills" / "live-browser" / "scripts" / "static" / "index.html"
             idx.parent.mkdir(parents=True)
             idx.write_text("<html></html>", encoding="utf-8")
-            prof = home_dir / ".local" / "share" / "camoufox-profiles" / "fisherwseven"
+            prof = home_dir / ".local" / "share" / "camoufox-profiles" / "primary-pinned"
             prof.mkdir(parents=True)
             (prof / "prefs.js").write_text("// prefs", encoding="utf-8")
-            cache_prof = home_dir / ".cache" / "camoufox-profiles" / "fisherwseven"
+            cache_prof = home_dir / ".cache" / "camoufox-profiles" / "primary-pinned"
             cache_prof.parent.mkdir(parents=True)
             cache_prof.symlink_to(prof)
             sym_escape = Path(tmp) / "my_browser_link"

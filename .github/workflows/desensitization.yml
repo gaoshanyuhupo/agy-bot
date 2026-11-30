@@ -68,6 +68,8 @@ jobs:
         run: |
           python3 -m py_compile \
             bridge/*.py \
+            browser_hub/*.py \
+            browser_hub/adapters/*.py \
             studio/*.py \
             hooks/*.py \
             mem-hub/*.py \

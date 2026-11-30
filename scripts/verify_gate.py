@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import dataclasses
 import importlib.abc
@@ -253,7 +254,9 @@ def collect_scope_py_files(root: Path, scope: str) -> List[str]:
     elif scope == "browser":
         files.extend(_iter_py_under(root, ".agents/skills/live-browser/scripts"))
         files.extend(_iter_py_under(root, ".agents/skills/google-profile/scripts"))
+        files.extend(_iter_py_under(root, "browser_hub"))
         files.extend(_glob_existing_tests(root, "test_live_browser*.py"))
+        files.extend(_glob_existing_tests(root, "test_browser_hub*.py"))
         files.extend(_existing_rel_files(root, ["tests/test_browser_panel.py"]))
     elif scope == "bridge":
         files.extend(_iter_py_under(root, "bridge"))
@@ -321,6 +324,7 @@ def collect_scope_unittest_plan(
             browser_tests = sorted(
                 set(
                     _glob_existing_tests(root, "test_live_browser*.py")
+                    + _glob_existing_tests(root, "test_browser_hub*.py")
                     + _existing_rel_files(root, ["tests/test_browser_panel.py"])
                 )
             )
@@ -1747,6 +1751,92 @@ def step_git_hygiene_and_protected(root: Path, *, allow_protected: bool) -> Step
     )
 
 
+def step_browser_hub_ast_isolation(root: Path, scope: str) -> StepResult:
+    """AST-verify that `browser_hub/**/*.py` uses strictly Python stdlib + self imports (zero bridge/studio/3rd-party)."""
+    t0 = time.monotonic()
+    if scope not in ("browser", "all"):
+        return StepResult(
+            name="browser_hub_ast_isolation",
+            status="skip",
+            duration_s=time.monotonic() - t0,
+            exit_code=0,
+            summary=f"Not applicable for scope={scope}",
+        )
+
+    py_files = _iter_py_under(root, "browser_hub")
+    if not py_files:
+        return StepResult(
+            name="browser_hub_ast_isolation",
+            status="skip",
+            duration_s=time.monotonic() - t0,
+            exit_code=0,
+            summary="No browser_hub/*.py files found; skipped",
+        )
+
+    allowed_roots = set(getattr(sys, "stdlib_module_names", ())) | {"browser_hub"}
+    forbidden_internal = {"bridge", "studio"}
+    violations: List[Dict[str, Any]] = []
+
+    for rel in py_files:
+        abs_p = root / rel
+        try:
+            source = abs_p.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=rel)
+        except Exception as exc:
+            violations.append({"file": rel, "line": 0, "module": "<parse_error>", "reason": str(exc)})
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = (alias.name or "").split(".", 1)[0]
+                    if top in forbidden_internal or top not in allowed_roots:
+                        violations.append(
+                            {
+                                "file": rel,
+                                "line": getattr(node, "lineno", 0),
+                                "module": alias.name,
+                                "reason": "forbidden internal/third-party import",
+                            }
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                if getattr(node, "level", 0) == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top in forbidden_internal or top not in allowed_roots:
+                        violations.append(
+                            {
+                                "file": rel,
+                                "line": getattr(node, "lineno", 0),
+                                "module": node.module,
+                                "reason": "forbidden internal/third-party import",
+                            }
+                        )
+
+    dur = time.monotonic() - t0
+    if violations:
+        sample = violations[0]
+        return StepResult(
+            name="browser_hub_ast_isolation",
+            status="fail",
+            duration_s=dur,
+            exit_code=1,
+            summary=(
+                f"{len(violations)} forbidden import(s) in browser_hub/ "
+                f"(e.g. {sample['file']}:{sample['line']} -> {sample['module']})"
+            ),
+            details={"files_checked": len(py_files), "violations": violations[:10]},
+        )
+
+    return StepResult(
+        name="browser_hub_ast_isolation",
+        status="pass",
+        duration_s=dur,
+        exit_code=0,
+        summary=f"0 non-stdlib/coupled imports across {len(py_files)} browser_hub file(s)",
+        details={"files_checked": len(py_files), "violations": []},
+    )
+
+
 def run_gate(
     *,
     root: Path,
@@ -1785,6 +1875,8 @@ def run_gate(
         step_audit_secrets(resolved_root, system_py=sys_py),
         step_git_hygiene_and_protected(resolved_root, allow_protected=allow_protected),
     ]
+    if scope in ("browser", "all"):
+        steps.append(step_browser_hub_ast_isolation(resolved_root, scope))
 
     counts = {"pass": 0, "fail": 0, "skip": 0}
     for s in steps:

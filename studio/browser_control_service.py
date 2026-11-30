@@ -52,7 +52,15 @@ from .chat_service import (
     _read_bounded_json_body,
 )
 from .control_plane import _find_forbidden_key_recursive
-from .data_sources import StudioDataSources, _sanitize_slug
+from .data_sources import (
+    StudioDataSources,
+    _sanitize_slug,
+    sanitize_browser_owner_id,
+    sanitize_browser_owner_kind,
+    sanitize_google_policy,
+    sanitize_last_handback,
+    sanitize_takeover_notify_channel,
+)
 from .egress_pool_service import (
     StudioEgressPoolService,
     _is_forbidden_agy_binary,
@@ -1003,10 +1011,25 @@ class StudioBrowserControlService:
             return studio_auth_error(err, status=status_code)
         hub_st = await self._fetch_hub_status(request.app[HTTP_SESSION_KEY], sess)
         restricted = bool(hub_st.get("session_restricted"))
+        is_running = bool(hub_st.get("running")) and not restricted
+        is_admin = sess.get("role") == "admin"
+        owner_kind = (
+            "" if restricted else sanitize_browser_owner_kind(hub_st.get("owner_kind"), default="agy_bot")
+        )
+        is_ext_harness = is_running and owner_kind == "external_harness"
+        owner_id = (
+            sanitize_browser_owner_id(hub_st.get("owner_id"), max_len=64)
+            if (not restricted and is_admin)
+            else None
+        )
+        notify_channel = (
+            None if restricted else sanitize_takeover_notify_channel(hub_st.get("takeover_notify_channel"))
+        )
+        google_policy = "" if restricted else sanitize_google_policy(hub_st.get("google_policy"))
         return web.json_response(
             {
                 "ok": True,
-                "can_edit": sess.get("role") == "admin",
+                "can_edit": is_admin,
                 "engines": [
                     {
                         "id": "camoufox",
@@ -1020,15 +1043,27 @@ class StudioBrowserControlService:
                     },
                 ],
                 "active_session": {
-                    "running": bool(hub_st.get("running")) and not restricted,
+                    "running": is_running,
                     "engine_mode": _sanitize_slug(hub_st.get("engine_mode") or "idle", max_len=32),
                     "engine": "" if restricted else _sanitize_slug(hub_st.get("engine") or "", max_len=32),
                     "profile": None if restricted else (hub_st.get("profile") or None),
                     "egress": "" if restricted else _scrub_egress_text(hub_st.get("egress") or "direct", max_len=128),
                     "takeover": False if restricted else bool(hub_st.get("takeover")),
                     "manual_launch": False if restricted else bool(hub_st.get("manual_launch")),
-                    "owner_bot": None if restricted else (hub_st.get("owner_bot") or self._default_owner_bot),
-                    "owner_bot_id": None if restricted else (hub_st.get("owner_bot_id") or self._default_owner_bot_id),
+                    "owner_bot": (
+                        None
+                        if (restricted or is_ext_harness)
+                        else (hub_st.get("owner_bot") or self._default_owner_bot)
+                    ),
+                    "owner_bot_id": (
+                        None
+                        if (restricted or is_ext_harness)
+                        else (hub_st.get("owner_bot_id") or self._default_owner_bot_id)
+                    ),
+                    "owner_kind": owner_kind,
+                    "owner_id": owner_id,
+                    "takeover_notify_channel": notify_channel,
+                    "google_policy": google_policy,
                 },
             }
         )
@@ -1040,18 +1075,37 @@ class StudioBrowserControlService:
         roster_data = self.data_sources.get_browser_bots()
         hub_st = await self._fetch_hub_status(request.app[HTTP_SESSION_KEY], sess)
         restricted = bool(hub_st.get("session_restricted"))
-        active_owner_bot = None if restricted else (hub_st.get("owner_bot") or None)
-        active_owner_bot_id = None if restricted else (hub_st.get("owner_bot_id") or None)
+        is_running = bool(hub_st.get("running")) and not restricted
+        is_admin = sess.get("role") == "admin"
+        owner_kind = (
+            "" if restricted else sanitize_browser_owner_kind(hub_st.get("owner_kind"), default="agy_bot")
+        )
+        is_ext_harness = is_running and owner_kind == "external_harness"
+        owner_id = (
+            sanitize_browser_owner_id(hub_st.get("owner_id"), max_len=64)
+            if (not restricted and is_admin)
+            else None
+        )
+        notify_channel = (
+            None if restricted else sanitize_takeover_notify_channel(hub_st.get("takeover_notify_channel"))
+        )
+        google_policy = "" if restricted else sanitize_google_policy(hub_st.get("google_policy"))
+        active_owner_bot = None if (restricted or is_ext_harness) else (hub_st.get("owner_bot") or None)
+        active_owner_bot_id = None if (restricted or is_ext_harness) else (hub_st.get("owner_bot_id") or None)
         return web.json_response(
             {
                 "ok": True,
-                "can_edit": sess.get("role") == "admin",
+                "can_edit": is_admin,
                 "total": roster_data["total"],
                 "bots": roster_data["bots"],
                 "active_owner_bot": active_owner_bot,
                 "active_owner_bot_id": active_owner_bot_id,
                 "default_owner_bot": self._default_owner_bot,
                 "default_owner_bot_id": self._default_owner_bot_id,
+                "owner_kind": owner_kind,
+                "owner_id": owner_id,
+                "takeover_notify_channel": notify_channel,
+                "google_policy": google_policy,
             }
         )
 
@@ -1268,11 +1322,15 @@ class StudioBrowserControlService:
     ) -> web.Response | None:
         """Enforce immutable security boundary keys on existing dedicated Google profiles across both engines."""
         existing_acct = str(existing.get("account") or "").strip()
+        existing_allow_g = existing.get("allow_google") is True
         for bkey in _DEDICATED_GOOGLE_BOUNDARY_KEYS:
             if bkey not in body or body[bkey] is None:
                 continue
-            if bkey == "allow_google" and body[bkey] is True:
-                continue
+            if bkey == "allow_google":
+                if existing_allow_g and body[bkey] is True:
+                    continue
+                if (not existing_allow_g) and body[bkey] is False:
+                    continue
             if bkey == "persistent" and body[bkey] is True:
                 continue
             if bkey == "ephemeral" and body[bkey] is False:
@@ -1338,14 +1396,14 @@ class StudioBrowserControlService:
                     {"ok": False, "source": "studio_api", "error": f"Profile '{name}' 已存在，如需更新请传入 overwrite=true"},
                     status=409,
                 )
-            if existing.get("allow_google") is True:
+            if existing.get("allow_google") is True or bool(str(existing.get("account") or "").strip()):
                 if not confirm_google:
                     self.audit.record(action="profile_upsert", ok=False, sess=sess, engine="camoufox", profile=name, error="missing_google_confirm")
                     return web.json_response(
                         {
                             "ok": False,
                             "source": "studio_api",
-                            "error": "修改专用 Google Profile 必须显式传入严格布尔值 confirm_google_profile_change=true",
+                            "error": "修改专用 Google / 绑定账号 Profile 必须显式传入严格布尔值 confirm_google_profile_change=true",
                         },
                         status=400,
                     )
@@ -1435,14 +1493,14 @@ class StudioBrowserControlService:
                     {"ok": False, "source": "studio_api", "error": f"Profile '{name}' 已存在，如需更新请传入 overwrite=true"},
                     status=409,
                 )
-            if existing.get("allow_google") is True or existing.get("account"):
+            if existing.get("allow_google") is True or bool(str(existing.get("account") or "").strip()):
                 if not confirm_google:
                     self.audit.record(action="profile_upsert", ok=False, sess=sess, engine="external_chromium", profile=name, error="missing_google_confirm")
                     return web.json_response(
                         {
                             "ok": False,
                             "source": "studio_api",
-                            "error": "修改专用 Google Profile 必须显式传入严格布尔值 confirm_google_profile_change=true",
+                            "error": "修改专用 Google / 绑定账号 Profile 必须显式传入严格布尔值 confirm_google_profile_change=true",
                         },
                         status=400,
                     )
@@ -1627,6 +1685,32 @@ class StudioBrowserControlService:
 
         norm_handle = str(roster_entry["handle"])
         bot_id = _parse_positive_bot_id(roster_entry.get("bot_id"))
+        http_session = request.app[HTTP_SESSION_KEY]
+
+        # Defense-in-depth: refuse hot-rebind to a team bot while an external_harness session is active
+        hub_st = await self._fetch_hub_status(http_session, sess)
+        if (
+            hub_st.get("running")
+            and not hub_st.get("session_restricted")
+            and sanitize_browser_owner_kind(hub_st.get("owner_kind"), default="agy_bot")
+            == "external_harness"
+        ):
+            self.audit.record(
+                action="set_owner_bot",
+                ok=False,
+                sess=sess,
+                owner_bot=norm_handle,
+                error="external_harness_owner_immutable",
+            )
+            return web.json_response(
+                {
+                    "ok": False,
+                    "source": "studio_api",
+                    "error": "外部工具会话（external_harness）运行中不支持热改绑为团队 Bot",
+                },
+                status=409,
+            )
+
         hub_payload: dict[str, Any] = {
             "owner_bot": norm_handle,
             "source": "tg_cmd",
@@ -1640,7 +1724,7 @@ class StudioBrowserControlService:
             hub_payload["expected_session_gen"] = body["expected_session_gen"]
 
         sc, data = await self._hub_request(
-            request.app[HTTP_SESSION_KEY],
+            http_session,
             "POST",
             "/internal/owner-bot",
             json_body=hub_payload,
@@ -1822,12 +1906,17 @@ class StudioBrowserControlService:
                 )
                 if sc_p == 200:
                     for item in p_data.get("profiles") or []:
-                        if isinstance(item, dict) and item.get("name") == profile and item.get("allow_google") and not item.get("pinned"):
+                        if (
+                            isinstance(item, dict)
+                            and item.get("name") == profile
+                            and (item.get("allow_google") or bool(str(item.get("account") or "").strip()))
+                            and not item.get("pinned")
+                        ):
                             return web.json_response(
                                 {
                                     "ok": False,
                                     "source": "studio_api",
-                                    "error": "覆盖专用 Google Profile 参数必须同时传入严格布尔值 confirm_google_profile_change=true",
+                                    "error": "覆盖专用 Google / 绑定账号 Profile 参数必须同时传入严格布尔值 confirm_google_profile_change=true",
                                 },
                                 status=400,
                             )
@@ -2254,6 +2343,11 @@ class StudioBrowserControlService:
             reason = _scrub_egress_text(body.get("reason") or "", max_len=200)
             raw_note = body.get("instruction") if body.get("instruction") is not None else body.get("handback_note")
             clean_note = _sanitize_handback_note(raw_note) if (not active and raw_note is not None) else ""
+            for gen_key in ("expected_session_gen", "expected_takeover_gen"):
+                raw_gen = body.get(gen_key)
+                if raw_gen is not None:
+                    if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
+                        raise ValueError(f"字段 '{gen_key}' 必须为非负整数")
         except ValueError as exc:
             return web.json_response({"ok": False, "source": "studio_api", "error": str(exc)}, status=400)
 
@@ -2283,5 +2377,30 @@ class StudioBrowserControlService:
             err_msg = _scrub_egress_text(data.get("error") or f"HTTP {sc}")
             self.audit.record(action="browser_takeover", ok=False, sess=sess, error=err_msg)
             return web.json_response({"ok": False, "source": "upstream", "error": err_msg}, status=sc)
+
+        state_out = dict(data) if isinstance(data, dict) else {}
+        norm_owner_kind = sanitize_browser_owner_kind(state_out.get("owner_kind"), default="agy_bot")
+        norm_owner_id = sanitize_browser_owner_id(state_out.get("owner_id"), max_len=64)
+        norm_notify_channel = sanitize_takeover_notify_channel(state_out.get("takeover_notify_channel"))
+        norm_google_policy = sanitize_google_policy(state_out.get("google_policy"))
+        norm_last_handback = sanitize_last_handback(state_out.get("last_handback"))
+        state_out["owner_kind"] = norm_owner_kind
+        state_out["owner_id"] = norm_owner_id
+        state_out["takeover_notify_channel"] = norm_notify_channel
+        if norm_google_policy:
+            state_out["google_policy"] = norm_google_policy
+        state_out["last_handback"] = norm_last_handback
+        if norm_owner_kind == "external_harness":
+            state_out["owner_bot"] = None
+            state_out["owner_bot_id"] = None
+
         self.audit.record(action="browser_takeover", ok=True, sess=sess)
-        return web.json_response({"ok": True, "state": data})
+        return web.json_response(
+            {
+                "ok": True,
+                "owner_kind": norm_owner_kind,
+                "owner_id": norm_owner_id,
+                "last_handback": norm_last_handback,
+                "state": state_out,
+            }
+        )

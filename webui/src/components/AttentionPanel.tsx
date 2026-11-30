@@ -263,6 +263,12 @@ export function AttentionPanel({
         ) : (
           items.map((item) => {
             const isBrowser = item.kind === "browser_takeover" || Boolean(item.readonly_signal);
+            const isExternalHarness = isBrowser && item.owner_kind === "external_harness";
+            const externalOwnerBadge = isExternalHarness
+              ? item.owner_id
+                ? `External: ${item.owner_id}`
+                : "External Harness"
+              : "";
             const isPending = item.status === "pending";
             const isBusy = Boolean(busyIds[item.item_id]);
 
@@ -295,6 +301,19 @@ export function AttentionPanel({
                       <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-300">
                         {kindLabel(item.kind)}
                       </span>
+                      {externalOwnerBadge && (
+                        <span
+                          data-testid="attention-external-owner-badge"
+                          className="px-1.5 py-0.5 rounded border border-violet-500/40 bg-violet-500/15 text-[10px] font-mono text-violet-200"
+                        >
+                          {externalOwnerBadge}
+                        </span>
+                      )}
+                      {isExternalHarness && item.takeover_notify_channel === "webui" && (
+                        <span className="px-1.5 py-0.5 rounded border border-sky-500/35 bg-sky-500/15 text-[10px] text-sky-200">
+                          纯 WebUI 接管
+                        </span>
+                      )}
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-medium uppercase ${
                           item.risk_level === "high"
@@ -307,7 +326,11 @@ export function AttentionPanel({
                     </div>
                     <div className="mt-1 flex items-center gap-2 text-[10px] text-slate-400 font-mono flex-wrap">
                       <span>{item.item_id}</span>
-                      {item.bot && <span>· @{item.bot}</span>}
+                      {externalOwnerBadge ? (
+                        <span>· {externalOwnerBadge}</span>
+                      ) : item.bot ? (
+                        <span>· @{item.bot}</span>
+                      ) : null}
                       {item.expires_at && (
                         <span className="inline-flex items-center gap-0.5">
                           <Clock className="w-2.5 h-2.5" />

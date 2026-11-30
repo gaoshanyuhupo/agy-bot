@@ -131,6 +131,11 @@ const DEFAULT_STATE: LiveBrowserState = {
   pinned: false,
   egress: "direct",
   os: "",
+  owner_kind: "agy_bot",
+  owner_id: null,
+  takeover_notify_channel: null,
+  google_policy: "",
+  last_handback: null,
   takeover: false,
   takeover_reason: "",
   ai_status: "",
@@ -236,6 +241,7 @@ export function BrowserView({
   const [selectedBot, setSelectedBot] = useState<string>("");
   const [switchingBot, setSwitchingBot] = useState(false);
   const [profiles, setProfiles] = useState<BrowserProfileItem[]>([]);
+  const [googlePolicy, setGooglePolicy] = useState<string>("");
   const [egressNodes, setEgressNodes] = useState<EgressNodeItem[]>([]);
   const [egressVaultReady, setEgressVaultReady] = useState(false);
   const [egressVaultError, setEgressVaultError] = useState("");
@@ -355,16 +361,34 @@ export function BrowserView({
 
     if (engRes.status === "fulfilled" && engRes.value.ok) {
       setEngines(engRes.value.engines);
-      const actOwner = engRes.value.active_session?.owner_bot;
-      if (actOwner) {
-        setSelectedBot(actOwner);
+      const actSess = engRes.value.active_session;
+      if (actSess) {
+        if (actSess.google_policy) {
+          setGooglePolicy(actSess.google_policy);
+        }
+        if (actSess.owner_kind !== "external_harness" && actSess.owner_bot) {
+          setSelectedBot(actSess.owner_bot);
+        }
+        setState((prev) => ({
+          ...prev,
+          owner_kind: actSess.owner_kind ?? prev.owner_kind,
+          owner_id: actSess.owner_id !== undefined ? actSess.owner_id : prev.owner_id,
+          takeover_notify_channel:
+            actSess.takeover_notify_channel !== undefined
+              ? actSess.takeover_notify_channel
+              : prev.takeover_notify_channel,
+          google_policy: actSess.google_policy || prev.google_policy,
+        }));
       }
     }
     if (botsRes.status === "fulfilled" && botsRes.value.ok) {
       const bData = botsRes.value;
       setRosterBots(bData.bots);
+      if (bData.google_policy) {
+        setGooglePolicy(bData.google_policy);
+      }
       const preferred =
-        bData.active_owner_bot ||
+        (bData.owner_kind !== "external_harness" ? bData.active_owner_bot : null) ||
         bData.default_owner_bot ||
         bData.bots[0]?.handle ||
         "";
@@ -387,10 +411,10 @@ export function BrowserView({
   }, [refreshControlMetadata, liveRole]);
 
   useEffect(() => {
-    if (state.owner_bot) {
+    if (state.owner_bot && !(state.running && state.owner_kind === "external_harness")) {
       setSelectedBot(state.owner_bot);
     }
-  }, [state.owner_bot]);
+  }, [state.owner_bot, state.running, state.owner_kind]);
 
   useEffect(() => {
     const engineProfs = profiles.filter((p) => p.engine === launchEngine);
@@ -791,13 +815,37 @@ export function BrowserView({
           }
         } else if (mtype === "state") {
           const prevTakeover = stateRef.current.takeover;
+          const msgGooglePolicy =
+            typeof msg.google_policy === "string" && msg.google_policy
+              ? msg.google_policy
+              : stateRef.current.google_policy || "";
           const nextState: LiveBrowserState = {
             ...DEFAULT_STATE,
             ...(msg as unknown as Partial<LiveBrowserState>),
+            owner_kind:
+              typeof msg.owner_kind === "string" && msg.owner_kind
+                ? msg.owner_kind
+                : DEFAULT_STATE.owner_kind,
+            owner_id:
+              typeof msg.owner_id === "string" && msg.owner_id
+                ? msg.owner_id
+                : null,
+            takeover_notify_channel:
+              typeof msg.takeover_notify_channel === "string" && msg.takeover_notify_channel
+                ? msg.takeover_notify_channel
+                : null,
+            google_policy: msgGooglePolicy,
+            last_handback:
+              msg.last_handback && typeof msg.last_handback === "object"
+                ? (msg.last_handback as LiveBrowserState["last_handback"])
+                : null,
             vw: Number(msg.vw) || 1280,
             vh: Number(msg.vh) || 800,
             tabs: Array.isArray(msg.tabs) ? (msg.tabs as LiveBrowserState["tabs"]) : [],
           };
+          if (msgGooglePolicy) {
+            setGooglePolicy(msgGooglePolicy);
+          }
           if (prevTakeover && !nextState.takeover) {
             releaseAllHeldInputs();
           }
@@ -1635,21 +1683,30 @@ export function BrowserView({
     setSubmittingHandback(true);
     try {
       const note = withInstruction ? handbackNote.trim() : "";
+      const isExt =
+        state.running && !state.session_restricted && state.owner_kind === "external_harness";
+      const extLabel = state.owner_id ? `External: ${state.owner_id}` : "External Harness";
       await setBrowserTakeover({
         active: false,
-        reason: "Studio 交还 AI",
+        reason: isExt ? `Studio 交还给 ${extLabel}` : "Studio 交还 AI",
         instruction: note || undefined,
         expected_session_gen: state.session_gen || undefined,
         expected_takeover_gen: state.takeover_gen || undefined,
       });
       setHandbackNote("");
       setHandbackModalOpen(false);
-      const targetHandle = (state.owner_bot || selectedBot || "").replace(/^@/, "");
-      showToast(
-        targetHandle
-          ? `▶️ 已交还给 @${targetHandle}${note ? "（已附带下一步指令）" : ""}`
-          : "▶️ 已交还给 AI 继续执行",
-      );
+      if (isExt) {
+        showToast(
+          `▶️ 已交还给 ${extLabel}${note ? "（已附带交还附言，已解除 wait_human 阻塞）" : "（已解除 wait_human 阻塞）"}`,
+        );
+      } else {
+        const targetHandle = (state.owner_bot || selectedBot || "").replace(/^@/, "");
+        showToast(
+          targetHandle
+            ? `▶️ 已交还给 @${targetHandle}${note ? "（已附带下一步指令）" : ""}`
+            : "▶️ 已交还给 AI 继续执行",
+        );
+      }
     } catch (err) {
       showToast(`⚠️ 交还失败: ${err instanceof Error ? err.message : "未知错误"}`);
     } finally {
@@ -1659,6 +1716,14 @@ export function BrowserView({
 
   const handleSelectOwnerBot = async (nextHandle: string) => {
     if (liveRole !== "admin" || !nextHandle || switchingBot) return;
+    if (
+      stateRef.current.running &&
+      !stateRef.current.session_restricted &&
+      stateRef.current.owner_kind === "external_harness"
+    ) {
+      showToast("⚠️ 外部工具会话不支持改绑团队 Bot");
+      return;
+    }
     setSwitchingBot(true);
     try {
       const resp = await setBrowserOwnerBot({ owner_bot: nextHandle });
@@ -1828,7 +1893,16 @@ export function BrowserView({
     ? remoteToStagePoint(clickRipple.remoteX, clickRipple.remoteY, cameraTransform)
     : null;
 
-  const activeOwnerHandle = (state.owner_bot || selectedBot || "").replace(/^@/, "");
+  const isExternalHarness =
+    state.running && !state.session_restricted && state.owner_kind === "external_harness";
+  const externalOwnerLabel = isExternalHarness
+    ? state.owner_id
+      ? `External: ${state.owner_id}`
+      : "External Harness"
+    : "";
+  const activeOwnerHandle = isExternalHarness
+    ? ""
+    : (state.owner_bot || selectedBot || "").replace(/^@/, "");
   const availableEngines = engines.filter((e) => e.available || e.id === "camoufox");
   const launchProfilesForEngine = profiles.filter((p) => p.engine === launchEngine);
   const extEngineLabel =
@@ -2090,24 +2164,50 @@ export function BrowserView({
           </button>
         </div>
 
-        {/* Unrestricted Full-Roster AI Selector (permanent in desktop top toolbar) */}
+        {/* External Harness Owner Badge (when running under external_harness) */}
+        {isExternalHarness && (
+          <span
+            data-testid="desktop-external-owner-badge"
+            title={`${externalOwnerLabel}（外部工具会话不支持改绑团队 Bot）`}
+            className="h-7 px-2 rounded-md border border-violet-500/45 bg-violet-500/15 text-violet-200 text-xs font-mono inline-flex items-center gap-1 shrink-0 max-w-[180px] truncate"
+          >
+            <span className="truncate">{externalOwnerLabel}</span>
+          </span>
+        )}
+
+        {/* Unrestricted Full-Roster AI Selector (permanent in desktop top toolbar; disabled on external_harness) */}
         <div
-          className="flex items-center gap-1 shrink-0 rounded-md border border-slate-700/80 bg-slate-950/80 px-1.5 h-7"
+          className={`flex items-center gap-1 shrink-0 rounded-md border px-1.5 h-7 ${
+            isExternalHarness
+              ? "border-slate-800 bg-slate-950/40 opacity-60"
+              : "border-slate-700/80 bg-slate-950/80"
+          }`}
           title={
-            liveRole === "admin"
-              ? "选择操作 AI（待机设默认，运行/接管中原子热改绑，不重启浏览器）"
-              : "当前绑定操作 AI（只读）"
+            isExternalHarness
+              ? "外部工具会话不支持改绑团队 Bot"
+              : liveRole === "admin"
+                ? "选择操作 AI（待机设默认，运行/接管中原子热改绑，不重启浏览器）"
+                : "当前绑定操作 AI（只读）"
           }
         >
           <Bot className="w-3.5 h-3.5 text-sky-400 shrink-0" />
           <select
             aria-label="绑定操作 AI"
-            value={selectedBot}
-            disabled={liveRole !== "admin" || switchingBot || rosterBots.length === 0}
+            value={isExternalHarness ? "" : selectedBot}
+            disabled={
+              liveRole !== "admin" ||
+              switchingBot ||
+              rosterBots.length === 0 ||
+              isExternalHarness
+            }
             onChange={(e) => void handleSelectOwnerBot(e.target.value)}
-            className="bg-transparent text-xs text-slate-200 focus:outline-none max-w-[145px] truncate cursor-pointer disabled:cursor-default disabled:opacity-75"
+            className="bg-transparent text-xs text-slate-200 focus:outline-none max-w-[145px] truncate cursor-pointer disabled:cursor-not-allowed disabled:opacity-75"
           >
-            {rosterBots.length === 0 ? (
+            {isExternalHarness ? (
+              <option value="" className="bg-slate-900">
+                外部工具会话（禁止改绑）
+              </option>
+            ) : rosterBots.length === 0 ? (
               <option value="" className="bg-slate-900">
                 {activeOwnerHandle ? `@${activeOwnerHandle}` : "加载 AI…"}
               </option>
@@ -2151,7 +2251,7 @@ export function BrowserView({
               {state.takeover ? (
                 <>
                   <Bot className="w-3.5 h-3.5" />
-                  <span>交还 AI</span>
+                  <span>{isExternalHarness ? "交还外部工具" : "交还 AI"}</span>
                 </>
               ) : (
                 <>
@@ -2358,12 +2458,26 @@ export function BrowserView({
                 setConfirmMobileStop(false);
                 setMobileMoreOpen(true);
               }}
-              title={activeOwnerHandle ? `当前绑定 AI: @${activeOwnerHandle}` : "切换操作 AI / 更多"}
-              className="h-8 max-w-[76px] px-1.5 rounded-lg border border-slate-700/80 bg-slate-950/85 hover:bg-slate-800 text-[11px] text-sky-300 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+              title={
+                isExternalHarness
+                  ? `${externalOwnerLabel}（外部工具会话不支持改绑团队 Bot）`
+                  : activeOwnerHandle
+                    ? `当前绑定 AI: @${activeOwnerHandle}`
+                    : "切换操作 AI / 更多"
+              }
+              className={`h-8 max-w-[96px] px-1.5 rounded-lg border text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer ${
+                isExternalHarness
+                  ? "border-violet-500/50 bg-violet-500/15 hover:bg-violet-500/25 text-violet-200"
+                  : "border-slate-700/80 bg-slate-950/85 hover:bg-slate-800 text-sky-300"
+              }`}
             >
               <Bot className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate font-mono">
-                {activeOwnerHandle ? activeOwnerHandle.replace(/_bot$/i, "") : "AI"}
+                {isExternalHarness
+                  ? externalOwnerLabel
+                  : activeOwnerHandle
+                    ? activeOwnerHandle.replace(/_bot$/i, "")
+                    : "AI"}
               </span>
             </button>
 
@@ -2659,9 +2773,11 @@ export function BrowserView({
               <>
                 <span>{statusModeText}</span>
                 <span className="text-sky-300 font-mono">· {activeEngineDisplay}</span>
-                {activeOwnerHandle && (
+                {isExternalHarness ? (
+                  <span className="text-violet-300 font-mono">· {externalOwnerLabel}</span>
+                ) : activeOwnerHandle ? (
                   <span className="text-emerald-300 font-mono">· @{activeOwnerHandle}</span>
-                )}
+                ) : null}
                 {state.profile && (
                   <span className="text-slate-400 font-mono">· {state.profile}</span>
                 )}
@@ -2706,7 +2822,7 @@ export function BrowserView({
             {state.takeover ? (
               <>
                 <Bot className="w-4 h-4 shrink-0" />
-                <span className="truncate">交还 AI</span>
+                <span className="truncate">{isExternalHarness ? "交还工具" : "交还 AI"}</span>
               </>
             ) : (
               <>
@@ -3097,6 +3213,7 @@ export function BrowserView({
               </div>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono text-slate-400">
                 <span className="text-sky-300">{activeEngineDisplay}</span>
+                {isExternalHarness && <span className="text-violet-300">· {externalOwnerLabel}</span>}
                 {state.profile && <span>· {state.profile}</span>}
                 {state.egress && <span>· {state.egress}</span>}
                 <span>
@@ -3107,18 +3224,39 @@ export function BrowserView({
 
             {/* Full-Roster AI Selector (16px on mobile to prevent iOS Safari zoom) */}
             <div className="space-y-1.5">
-              <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
-                <Bot className="w-3.5 h-3.5 text-sky-400" />
-                <span>操作 AI 绑定（待机设默认 · 运行中原子热改绑）</span>
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
+                  <Bot className="w-3.5 h-3.5 text-sky-400" />
+                  <span>
+                    {isExternalHarness
+                      ? "外部工具会话（不支持改绑团队 Bot）"
+                      : "操作 AI 绑定（待机设默认 · 运行中原子热改绑）"}
+                  </span>
+                </label>
+                {isExternalHarness && (
+                  <span
+                    data-testid="mobile-external-owner-badge"
+                    className="px-1.5 py-0.5 rounded border border-violet-500/45 bg-violet-500/15 text-[10px] font-mono text-violet-200 shrink-0"
+                  >
+                    {externalOwnerLabel}
+                  </span>
+                )}
+              </div>
               <select
                 aria-label="移动端绑定操作 AI"
-                value={selectedBot}
-                disabled={liveRole !== "admin" || switchingBot || rosterBots.length === 0}
+                value={isExternalHarness ? "" : selectedBot}
+                disabled={
+                  liveRole !== "admin" ||
+                  switchingBot ||
+                  rosterBots.length === 0 ||
+                  isExternalHarness
+                }
                 onChange={(e) => void handleSelectOwnerBot(e.target.value)}
-                className="w-full h-10 sm:h-8 rounded-xl border border-slate-700 bg-slate-950 px-3 text-[16px] sm:text-xs text-slate-100 focus:outline-none focus:border-sky-500 disabled:opacity-60"
+                className="w-full h-10 sm:h-8 rounded-xl border border-slate-700 bg-slate-950 px-3 text-[16px] sm:text-xs text-slate-100 focus:outline-none focus:border-sky-500 disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {rosterBots.length === 0 ? (
+                {isExternalHarness ? (
+                  <option value="">外部工具会话不支持改绑团队 Bot</option>
+                ) : rosterBots.length === 0 ? (
                   <option value="">
                     {activeOwnerHandle ? `@${activeOwnerHandle}` : "加载 AI…"}
                   </option>
@@ -3381,7 +3519,7 @@ export function BrowserView({
         </div>
       )}
 
-      {/* ==================== HANDBACK TO AI MODAL (Portrait Keyboard-Safe) ==================== */}
+      {/* ==================== HANDBACK TO AI / EXTERNAL HARNESS MODAL (Portrait Keyboard-Safe) ==================== */}
       {handbackModalOpen && liveRole === "admin" && state.running && state.takeover && (
         <div className="fixed inset-0 bg-black/65 backdrop-blur-xs z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 pt-6 sm:pt-4 overflow-y-auto">
           <div className="w-full max-w-md max-h-[85dvh] overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-4 shadow-2xl space-y-3 select-text">
@@ -3389,7 +3527,9 @@ export function BrowserView({
               <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400 min-w-0">
                 <Bot className="w-4 h-4 shrink-0" />
                 <span className="truncate">
-                  交还控制权给 AI：@{activeOwnerHandle || "当前绑定 AI"}
+                  {isExternalHarness
+                    ? `交还控制权给 ${externalOwnerLabel}`
+                    : `交还控制权给 AI：@${activeOwnerHandle || "当前绑定 AI"}`}
                 </span>
               </div>
               <button
@@ -3400,15 +3540,21 @@ export function BrowserView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-slate-400">
-              可填写下一步工作指令（留空可直接一键交还）。如需改由其他 AI 接手，请先切换操作 AI。
+            <p className="text-xs text-slate-400 leading-relaxed">
+              {isExternalHarness
+                ? "可填写可选的交还附言（handback_note），留空可直接一键交还。交还后将直接解除外部工具的 wait_human 阻塞（无需 Telegram），由外部工具继续执行。"
+                : "可填写下一步工作指令（留空可直接一键交还）。如需改由其他 AI 接手，请先切换操作 AI。"}
             </p>
             <textarea
               rows={3}
               maxLength={2000}
               value={handbackNote}
               onChange={(e) => setHandbackNote(e.target.value)}
-              placeholder="例如：我已完成登录验证，请继续抓取当前页面订单并导出摘要（选填）"
+              placeholder={
+                isExternalHarness
+                  ? "例如：已完成登录或人机验证，请继续执行后续操作（选填，将作为 handback_note 返回给外部工具）"
+                  : "例如：我已完成登录验证，请继续抓取当前页面订单并导出摘要（选填）"
+              }
               className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-[16px] sm:text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
             />
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
@@ -3434,7 +3580,13 @@ export function BrowserView({
                 className="h-9 sm:h-8 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 {submittingHandback && <Loader2 className="w-3 h-3 animate-spin" />}
-                {handbackNote.trim() ? "附带指令交还给 AI" : "确认交还给 AI"}
+                {isExternalHarness
+                  ? handbackNote.trim()
+                    ? "附带指令交还给外部工具"
+                    : `确认交还给 ${externalOwnerLabel}`
+                  : handbackNote.trim()
+                    ? "附带指令交还给 AI"
+                    : "确认交还给 AI"}
               </button>
             </div>
           </div>
@@ -3448,6 +3600,7 @@ export function BrowserView({
         canEdit={liveRole === "admin"}
         engines={engines}
         profiles={profiles}
+        googlePolicy={state.google_policy || googlePolicy}
         egressNodes={egressNodes}
         egressVaultReady={egressVaultReady}
         egressVaultError={egressVaultError}

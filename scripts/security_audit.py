@@ -28,6 +28,7 @@ from json.decoder import scanstring as _json_scanstring
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -92,6 +93,7 @@ HOST_PRIVATE_PREFIXES: Tuple[str, ...] = (
     ".agents/skills/evolved-cloudflare-wrangler-ops/",
     ".agents/skills/evolved-howtofix-cli-automation/",
     ".agents/skills/evolved-openbao-secret-ops/",
+    "host-private/",
     "systemd/user/",
 )
 
@@ -102,6 +104,9 @@ FORBIDDEN_RUNTIME_NAMES: Set[str] = {
     ".bao_credentials.json",
     "auth.json",
     "credentials.json",
+    "profiles.json",
+    "browser_control_audit.jsonl",
+    "egress_audit.jsonl",
     "claude-mem-recent.md",
     "ecc-active-instincts.md",
 }
@@ -115,6 +120,9 @@ FORBIDDEN_RUNTIME_SUFFIXES: Tuple[str, ...] = (
     ".key",
     ".p12",
     ".pfx",
+    ".sock",
+    ".pid",
+    ".lock",
 )
 
 PLACEHOLDER_MARKERS: Tuple[str, ...] = (
@@ -357,12 +365,22 @@ def _shannon_entropy(s: str) -> float:
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 
+def _is_loopback_ipv4_literal(host: str) -> bool:
+    if not host or any(ch.isspace() for ch in host):
+        return False
+    try:
+        packed = socket.inet_aton(host)
+        return ipaddress.IPv4Address(packed).is_loopback
+    except OSError:
+        return False
+
+
 def _is_safe_public_host(host: str) -> bool:
     h = host.strip().lower().rstrip(".")
     if ":" in h and not h.startswith("["):
         h = h.split(":", 1)[0]
     h = h.strip("[]")
-    if h in SAFE_PUBLIC_HOSTS:
+    if h in SAFE_PUBLIC_HOSTS or h == "host" or _is_loopback_ipv4_literal(h):
         return True
     return any(h.endswith(suf) for suf in SAFE_PUBLIC_HOST_SUFFIXES)
 
@@ -436,7 +454,12 @@ RAW_SECRET_RULES: Tuple[Tuple[str, str, str, re.Pattern[str]], ...] = (
     ("CRITICAL", "KEY", "cf_tunnel_eyJ", re.compile(r"\beyJhIjoi[A-Za-z0-9+/=_-]{16,}")),
     ("HIGH", "KEY", "jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b")),
     ("HIGH", "KEY", "pk_prefixed_key", re.compile(r"\bpk-[A-Za-z0-9_-]{12,}\b(?![•*])")),
-    ("CRITICAL", "URL", "url_embedded_credentials", re.compile(r"https?://[^/\s:@\"'<>]+:[^/\s@\"'<>]+@[A-Za-z0-9.-]+")),
+    (
+        "CRITICAL",
+        "URL",
+        "url_embedded_credentials",
+        re.compile(r"(?:https?|socks5h?|socks4a?|wss?)://[^/\s:@\"'<>]+:[^/\s@\"'<>]+@[A-Za-z0-9.-]+", re.IGNORECASE),
+    ),
     ("CRITICAL", "API", "telegram_api_literal_token", re.compile(r"https?://api\.telegram\.org/bot\d+:[A-Za-z0-9_-]+")),
     (
         "CRITICAL",
@@ -546,9 +569,12 @@ STRICT_EXPOSURE_RULES: Tuple[Tuple[str, str, str, re.Pattern[str]], ...] = (
 
 EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 AT_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_./+\\-])(@[A-Za-z][A-Za-z0-9_-]{2,})\b(?!\.[A-Za-z0-9]{1,6}\b)")
-URL_RE = re.compile(r"\b(?:https?|wss?)://([A-Za-z0-9][A-Za-z0-9_.:@%-]*)(?:/[^\s\"'<>)\]}]*)?", re.IGNORECASE)
+URL_RE = re.compile(
+    r"\b(?:https?|socks5h?|socks4a?|wss?)://([A-Za-z0-9][A-Za-z0-9_.:@%{}-]*)(?:/[^\s\"'<>)\]}]*)?",
+    re.IGNORECASE,
+)
 BARE_DOMAIN_RE = re.compile(
-    r"\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:xyz|net|org|com|cd)|api\.[a-z0-9-]+\.sh)\b",
+    r"\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:xyz|net|org|com|cd|io)|api\.[a-z0-9-]+\.sh)\b",
     re.IGNORECASE,
 )
 IPV4_RE = re.compile(r"(?<![\dv.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])")
@@ -573,6 +599,12 @@ def _scan_raw_secrets(text: str, rel_path: str, commit: Optional[str] = None) ->
             if rule == "tg_bot_token" and val.startswith(("123456789:", "000000000:")):
                 continue
             if rule == "pk_prefixed_key" and val.lower().startswith("pk-your"):
+                continue
+            if rule == "url_embedded_credentials" and re.fullmatch(
+                r"(?:https?|socks5h?|socks4a?|wss?)://user:pass@host",
+                val,
+                re.IGNORECASE,
+            ):
                 continue
             detail = (
                 f"Forbidden Google internal API reference `{rule}` (use official agy /usage or OAuth userinfo)"
@@ -1604,6 +1636,57 @@ def _is_retired_google_internal_history_hit(full_sha: str, rel_path: str, hit: F
     return False
 
 
+# Immutable 40-char SHA policy-upgrade boundary for already-published historical
+# commits that predated Phase 1A audit hardening (socks/ws URL credential rules,
+# `.io` bare-domain rule, and expanded local operator blocklist entries).
+# Scoped strictly to `scan_git_history()` (never workspace scanning or future commits)
+# and pinned to exact `(full_sha, rel_path, rule)` tuples with zero hardcoded private terms.
+_LEGACY_PRE_HARDENING_HISTORY_RULES: dict[str, dict[str, frozenset[str]]] = {
+    "4951a2ca3f97c3cce827a76ab76332e2d36563fc": {
+        ".agents/skills/live-browser/scripts/static/index.html": frozenset({"local_blocklist"}),
+        "tests/test_live_browser_ux.py": frozenset({"local_blocklist"}),
+    },
+    "6aaca70121782feaaddfb4e8223845fe5668f761": {
+        "bridge/federation_hub.py": frozenset({"local_blocklist"}),
+        "tests/test_federation_hub.py": frozenset({"local_blocklist"}),
+    },
+    "c77d382ad42de86b2d2927c94cc503b2feec4dda": {
+        "tests/test_security_audit_webui.py": frozenset({"unallowlisted_bare_domain"}),
+    },
+    "d1877648f4162df65a2a7c5bf4d41a97fec03c20": {
+        "tests/test_browser_panel.py": frozenset({"local_blocklist", "unallowlisted_external_url"}),
+        "tests/test_studio_browser_control.py": frozenset({"local_blocklist", "unallowlisted_external_url"}),
+    },
+    "d7bbde41e8edc799c3ba994e6472d184b971ba97": {
+        "tests/test_security_audit_webui.py": frozenset({"unallowlisted_bare_domain"}),
+    },
+    "ec86991c27fdef4edb603238804448619d432afa": {
+        "tests/test_demo_static.py": frozenset({"unallowlisted_bare_domain"}),
+    },
+    "f3111948d2abe7f011caca636f1946334e3bb6c3": {
+        "tests/test_live_browser_sync_and_wakeup.py": frozenset({"url_embedded_credentials"}),
+    },
+}
+
+
+def _is_legacy_pre_hardening_history_hit(full_sha: str, rel_path: str, hit: Finding) -> bool:
+    """Return True ONLY for exact pinned legacy-rule hits in already-published 40-char SHAs."""
+    if not isinstance(full_sha, str) or not _FULL_HEX_SHA_RE.fullmatch(full_sha):
+        return False
+    file_rules = _LEGACY_PRE_HARDENING_HISTORY_RULES.get(full_sha)
+    if not file_rules:
+        return False
+    norm_path = rel_path.replace("\\", "/")
+    allowed_rules = file_rules.get(norm_path)
+    if not allowed_rules:
+        return False
+    if hit.rule in allowed_rules:
+        return True
+    if "local_blocklist" in allowed_rules and hit.rule.startswith("local_blocklist:"):
+        return True
+    return False
+
+
 def scan_git_history(
     repo_root: Path,
     *,
@@ -1659,6 +1742,8 @@ def scan_git_history(
             chunk = "\n".join(lines)
             for hit in scan_text(chunk, fpath, strict=strict, commit=sha[:8], extra_rules=extra_rules):
                 if _is_retired_google_internal_history_hit(sha, fpath, hit):
+                    continue
+                if _is_legacy_pre_hardening_history_hit(sha, fpath, hit):
                     continue
                 findings.append(dataclasses.replace(hit, category="HISTORY"))
 

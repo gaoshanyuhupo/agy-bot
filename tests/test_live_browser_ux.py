@@ -2349,7 +2349,7 @@ function assertRoundTrip(sx, sy, label) {
     vw: 2560, vh: 1307, url: 'https://mail.google.com/mail/u/0/#inbox',
     tabs: [{ index: 0, title: 'Gmail', url: 'https://mail.google.com/mail/u/0/#inbox', active: true }],
     profiles: [
-      { name: 'fisherwseven', pinned: true, os: 'windows', egress: 'direct' },
+      { name: 'primary-pinned', pinned: true, os: 'windows', egress: 'direct' },
       { name: 'mobile-sg', pinned: false, mobile: true, window: [430, 932], os: 'android', egress: 'direct' }
     ]
   }) });
@@ -2523,12 +2523,12 @@ function assertRoundTrip(sx, sy, label) {
   assert.strictEqual(getEl('remote-cursor').style.left, '380.00px', 'Cursor must re-project to landscape center X');
   assert.strictEqual(getEl('remote-cursor').style.top, '170.00px', 'Cursor must re-project to landscape center Y');
 
-  // 7. Profile sheet distinguishes preset viewport ('预设视口 📱 430×932') and pinned lock note for fisherwseven
+  // 7. Profile sheet distinguishes preset viewport ('预设视口 📱 430×932') and pinned lock note for primary-pinned
   vm.runInContext("openProfileSheet();", sandbox);
   const cards = getEl('profile-list').children;
   assert.strictEqual(cards.length, 2);
   const cardTexts = cards.map((c) => JSON.stringify(c));
-  assert(cardTexts[0].includes('fisherwseven') && cardTexts[0].includes('锁定指纹/视口'), 'Pinned profile must show locked fingerprint/viewport tag');
+  assert(cardTexts[0].includes('primary-pinned') && cardTexts[0].includes('锁定指纹/视口'), 'Pinned profile must show locked fingerprint/viewport tag');
   assert(cardTexts[1].includes('预设视口') && cardTexts[1].includes('📱 430×932'), 'Non-pinned mobile profile must distinguish preset viewport badge');
 
   console.log('NODE_VM_P0_CAMERA_PASS');

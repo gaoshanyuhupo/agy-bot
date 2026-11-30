@@ -76,7 +76,7 @@ class TestSecurityAuditWebuiControls(unittest.TestCase):
         fake_sk = "sk-" + "proj-ZyXwVu9876543210AbCdEf"
         fake_tg_tok = "8887" + "77666:" + "AAH_fake_bot_token_1234567890abcdef"
         fake_domain = "https://" + "secret-panel." + "privatecorp." + "xyz/api"
-        fake_email = "operator.real" + "@" + "privatecorp.io"
+        fake_email = "operator.real" + "@" + "privatecorp" + ".io"
         fake_handle = "@" + "real_operator_bot"
         fake_home = "/" + "home" + "/alice/secrets/config"
         fake_tg_grp = "-100" + "19876" + "54321"
@@ -329,7 +329,7 @@ class TestSecurityAuditWebuiControls(unittest.TestCase):
 
         # Negative control 1: same SHA + same retired file, but real secret / PII / non-retired domain -> MUST return False
         fake_ghp = "ghp_" + "AbCdEf1234567890XyZ99"
-        fake_email = "operator.real" + "@" + "privatecorp.io"
+        fake_email = "operator.real" + "@" + "privatecorp" + ".io"
         fake_handle = "@" + "real_operator_bot"
         evil_dom = "evil-panel." + "privatecorp." + "xyz"
         spoofed_dom = cc_prod + ".attacker." + "xyz"

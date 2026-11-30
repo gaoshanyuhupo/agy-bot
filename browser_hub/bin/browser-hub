@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PKG_ROOT=""
+
+if [[ -f "${SCRIPT_DIR}/../../browser_hub/__init__.py" ]]; then
+  PKG_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+elif [[ -n "${HOME:-}" && -f "${HOME}/.local/share/browser-hub/pkg/browser_hub/__init__.py" ]]; then
+  PKG_ROOT="${HOME}/.local/share/browser-hub/pkg"
+else
+  echo "ERROR: Could not locate browser_hub package directory." >&2
+  exit 1
+fi
+
+export PYTHONPATH="${PKG_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+PYTHON_BIN="${BROWSER_HUB_PYTHON:-python3}"
+exec "$PYTHON_BIN" -m browser_hub.cli "$@"

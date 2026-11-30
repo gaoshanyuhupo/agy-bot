@@ -73,7 +73,7 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _USERINFO_IN_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
 
 _SENSITIVE_LOOPBACK_PORTS = frozenset(
-    {22, 23, 25, 53, 80, 443, 3306, 5432, 6379, 8200, 8201, 18795, 18796, 37701}
+    {22, 23, 25, 53, 80, 443, 3306, 5432, 6379, 8200, 8201, 18795, 18796, 18799, 37701}
 )
 _FORBIDDEN_METADATA_HOSTS = frozenset(
     {

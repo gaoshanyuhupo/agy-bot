@@ -1,0 +1,957 @@
+"""Pure-stdlib stdio MCP Server (JSON-RPC 2.0) for `browser_hub`.
+
+Supports both newline-delimited JSON and `Content-Length:` framed stdio transport.
+Exposes 23 audited browser, takeover, profile, and egress pool tools (explicitly never
+exposing arbitrary `run` or `cookies_get`). Cleans up all managed child process groups
+on stdin EOF, SIGINT, or SIGTERM.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import signal
+import sys
+from typing import Any, BinaryIO, Sequence
+
+from . import __version__
+from .adapters.camoufox import CamoufoxAdapter, CamoufoxError
+from .adapters.egress_pool import EgressPoolAdapter, EgressPoolError
+from .adapters.external_chromium import ExternalChromiumAdapter, ExternalChromiumError
+from .config import BrowserHubConfig, ConfigSecurityError, load_config
+from .sanitizer import (
+    DEFAULT_TEXT_MAX_BYTES,
+    redact_secrets_and_paths,
+    reject_cli_token_args,
+)
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+
+TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "browser_status",
+        "description": "Get current browser session status (Camoufox Hub or external Chromium profile).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_start",
+        "description": "Start or reuse a browser session without preempting active sessions or takeover by default.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "url": {"type": "string"},
+                "ephemeral": {"type": "boolean"},
+                "restart": {"type": "boolean"},
+                "os": {"type": "string", "enum": ["windows", "macos", "linux"]},
+                "locale": {"type": "string"},
+                "window": {"type": "string"},
+                "proxy": {"type": "string"},
+                "proxy_bao": {"type": "string"},
+                "confirm_override": {"type": "boolean"},
+                "owner_id": {"type": "string"},
+                "notify_channel": {"type": "string", "enum": ["telegram", "webui", "none"]},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_stop",
+        "description": "Stop a running browser session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "force": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_open",
+        "description": "Navigate the active browser session to a validated http/https/about:blank URL.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "url": {"type": "string"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "wait_until": {"type": "string", "enum": ["load", "domcontentloaded", "networkidle", "commit"]},
+                "timeout_ms": {"type": "integer"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_snapshot",
+        "description": "Capture sanitized, bounded page text/DOM snapshot wrapped as untrusted content.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "selector": {"type": "string"},
+                "max_bytes": {"type": "integer"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_screenshot",
+        "description": "Save a page screenshot inside the controlled 0700 screenshot directory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "filename": {"type": "string"},
+                "full_page": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_click",
+        "description": "Click an element selector or x,y coordinate in the active browser page.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "timeout_ms": {"type": "integer"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_type",
+        "description": "Type or fill text into the active browser page or a specific selector.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": {"type": "string"},
+                "selector": {"type": "string"},
+                "submit": {"type": "boolean"},
+                "delay_ms": {"type": "integer"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_press",
+        "description": "Press a keyboard key in the active browser page.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["key"],
+            "properties": {
+                "key": {"type": "string"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_scroll",
+        "description": "Scroll the active browser viewport.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dx": {"type": "number"},
+                "dy": {"type": "number"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_tabs",
+        "description": "Inspect or manage browser tabs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "new", "switch", "close"]},
+                "tab_index": {"type": "integer"},
+                "url": {"type": "string"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_wait_human",
+        "description": "Request and wait (bounded, default 120s) for human takeover handback without cancelling takeover on timeout.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "reason": {"type": "string"},
+                "timeout_sec": {"type": "number"},
+                "owner_id": {"type": "string"},
+                "notify_channel": {"type": "string", "enum": ["telegram", "webui", "none"]},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_takeover_status",
+        "description": "Poll current human takeover status, generation counters, and sanitized handback note.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_release_takeover",
+        "description": "Release an active human takeover using strict expected_takeover_gen CAS validation.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["expected_takeover_gen"],
+            "properties": {
+                "expected_takeover_gen": {"type": "integer"},
+                "reason": {"type": "string"},
+                "instruction": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_profile_list",
+        "description": "List configured persistent profiles for Camoufox or external Chromium.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_profile_create",
+        "description": "Create or explicitly update a secondary browser profile (never accepts plaintext proxy credentials).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {"type": "string"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "allow_google": {"type": "boolean"},
+                "account": {"type": "string"},
+                "os": {"type": "string", "enum": ["windows", "macos", "linux"]},
+                "locale": {"type": "string"},
+                "lang": {"type": "string"},
+                "tz": {"type": "string"},
+                "window": {"type": "string"},
+                "user_agent": {"type": "string"},
+                "proxy": {"type": "string"},
+                "proxy_bao": {"type": "string"},
+                "proxy_bypass": {"type": "string"},
+                "ephemeral": {"type": "boolean"},
+                "overwrite": {"type": "boolean"},
+                "confirm_google_profile_change": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser_profile_delete",
+        "description": "Delete a stopped secondary browser profile (pinned 'default' profile cannot be deleted).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {"type": "string"},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "purge_data": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "egress_list",
+        "description": "List egress pool nodes and remote slot capacity (remote_slots_max/used/remaining).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_all": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "egress_draw",
+        "description": "Draw and verify clean residential egress node(s) serialized by a cross-process flock.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "country": {"type": "string"},
+                "want": {"type": "integer"},
+                "max_tries": {"type": "integer"},
+                "tiers": {"type": "string"},
+                "min_mbps": {"type": "number"},
+                "exclude_tiers": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "egress_verify",
+        "description": "Re-verify one or more egress pool nodes.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["names"],
+            "properties": {
+                "names": {"type": "array", "items": {"type": "string"}},
+                "country": {"type": "string"},
+                "min_mbps": {"type": "number"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "egress_attach",
+        "description": "Attach a clean egress node to a secondary browser profile (native proxy_bao by default on Chromium).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["name", "profile"],
+            "properties": {
+                "name": {"type": "string"},
+                "profile": {"type": "string"},
+                "engine": {"type": "string", "enum": ["chromium", "external_chromium", "camoufox"]},
+                "via_local_bridge": {"type": "boolean"},
+                "os": {"type": "string", "enum": ["windows", "macos", "linux"]},
+                "locale": {"type": "string"},
+                "tz": {"type": "string"},
+                "window": {"type": "string"},
+                "account": {"type": "string"},
+                "persistent": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "egress_rm",
+        "description": "Remove one or more egress pool nodes and clean up their local bridges.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["names"],
+            "properties": {
+                "names": {"type": "array", "items": {"type": "string"}},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "egress_prune",
+        "description": "Prune stale remote proxies and orphaned local bridges.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+)
+
+ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOL_DEFINITIONS)
+_TOOL_SCHEMA_MAP: dict[str, dict[str, Any]] = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
+
+
+def _validate_schema_value(prop_schema: dict[str, Any], val: Any, path: str) -> None:
+    expected_type = prop_schema.get("type")
+    if expected_type == "boolean":
+        if not isinstance(val, bool):
+            raise ValueError(f"Argument {path!r} must be a boolean")
+    elif expected_type == "integer":
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"Argument {path!r} must be an integer")
+    elif expected_type == "number":
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"Argument {path!r} must be a finite number")
+    elif expected_type == "string":
+        if not isinstance(val, str):
+            raise ValueError(f"Argument {path!r} must be a string")
+    elif expected_type == "array":
+        if not isinstance(val, list):
+            raise ValueError(f"Argument {path!r} must be an array")
+        item_schema = prop_schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(val):
+                _validate_schema_value(item_schema, item, f"{path}[{idx}]")
+    elif expected_type == "object":
+        if not isinstance(val, dict):
+            raise ValueError(f"Argument {path!r} must be an object")
+        _validate_tool_arguments(prop_schema, val)
+
+    enum_vals = prop_schema.get("enum")
+    if enum_vals is not None:
+        if not any(type(val) is type(ev) and val == ev for ev in enum_vals):
+            raise ValueError(f"Argument {path!r} must be one of {enum_vals!r}")
+
+
+def _validate_tool_arguments(schema: dict[str, Any], args: Any) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+
+    properties = schema.get("properties")
+    prop_map = properties if isinstance(properties, dict) else {}
+
+    if schema.get("additionalProperties") is False:
+        unknown = sorted(str(k) for k in args.keys() if k not in prop_map)
+        if unknown:
+            raise ValueError(f"Unknown argument(s) not allowed by schema: {', '.join(unknown)}")
+
+    required = schema.get("required") or ()
+    for req_key in required:
+        if req_key not in args or args[req_key] is None:
+            raise ValueError(f"Missing required argument: {req_key!r}")
+
+    for key, val in args.items():
+        prop_schema = prop_map.get(key)
+        if isinstance(prop_schema, dict):
+            _validate_schema_value(prop_schema, val, str(key))
+
+    return args
+
+
+def _normalize_engine(raw: Any, default_engine: str) -> str:
+    val = str(raw or default_engine or "camoufox").strip().lower()
+    if val in ("chromium", "external_chromium"):
+        return "chromium"
+    if val == "camoufox":
+        return "camoufox"
+    raise ValueError(f"Unsupported browser engine: {val!r}")
+
+
+class BrowserHubMCPServer:
+    """Stateful MCP JSON-RPC 2.0 dispatcher with deterministic process cleanup."""
+
+    def __init__(
+        self,
+        config: BrowserHubConfig | None = None,
+        *,
+        camoufox: CamoufoxAdapter | None = None,
+        chromium: ExternalChromiumAdapter | None = None,
+        egress: EgressPoolAdapter | None = None,
+    ) -> None:
+        self.config = config if config is not None else load_config()
+        self.camoufox = camoufox if camoufox is not None else CamoufoxAdapter(self.config)
+        self.chromium = chromium if chromium is not None else ExternalChromiumAdapter(self.config)
+        self.egress = egress if egress is not None else EgressPoolAdapter(self.config)
+        self._stop_requested = False
+
+    def close(self) -> None:
+        self.chromium.close_all()
+
+    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        if name not in ALLOWED_TOOL_NAMES:
+            raise ValueError(f"Unknown or disallowed tool: {name!r}")
+        raw_args = {} if arguments is None else arguments
+        args = _validate_tool_arguments(_TOOL_SCHEMA_MAP[name], raw_args)
+
+        default_eng = self.config.normalized_default_engine()
+
+        if name == "browser_status":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.status(profile=args.get("profile"))
+            return self.camoufox.status()
+
+        if name == "browser_start":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.start(
+                    profile=args.get("profile"),
+                    url=args.get("url"),
+                    restart=args.get("restart", False),
+                    proxy=args.get("proxy"),
+                    proxy_bao=args.get("proxy_bao"),
+                    confirm_override=args.get("confirm_override", False),
+                )
+            return self.camoufox.start(
+                profile=args.get("profile"),
+                url=args.get("url"),
+                ephemeral=args.get("ephemeral", False),
+                restart=args.get("restart", False),
+                os_name=args.get("os"),
+                locale=args.get("locale"),
+                window=args.get("window"),
+                proxy=args.get("proxy"),
+                proxy_bao=args.get("proxy_bao"),
+                confirm_override=args.get("confirm_override", False),
+                owner_id=args.get("owner_id"),
+                notify_channel=args.get("notify_channel"),
+            )
+
+        if name == "browser_stop":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.stop(profile=args.get("profile"))
+            return self.camoufox.stop(force=args.get("force", False))
+
+        if name == "browser_open":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.open(args.get("url", ""), profile=args.get("profile"))
+            return self.camoufox.open(
+                args.get("url", ""),
+                wait_until=args.get("wait_until", "domcontentloaded"),
+                timeout_ms=args.get("timeout_ms", 45000),
+            )
+
+        if name == "browser_snapshot":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            max_bytes = args.get("max_bytes", DEFAULT_TEXT_MAX_BYTES)
+            if eng == "chromium":
+                return self.chromium.snapshot(profile=args.get("profile"), max_bytes=max_bytes)
+            return self.camoufox.snapshot(selector=args.get("selector", "body"), max_bytes=max_bytes)
+
+        if name == "browser_screenshot":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.screenshot(
+                    profile=args.get("profile"),
+                    filename=args.get("filename"),
+                    full_page=args.get("full_page", False),
+                )
+            return self.camoufox.screenshot(
+                filename=args.get("filename"),
+                full_page=args.get("full_page", False),
+            )
+
+        if name == "browser_click":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.click(args.get("target", ""), profile=args.get("profile"))
+            return self.camoufox.click(
+                args.get("target", ""),
+                timeout_ms=args.get("timeout_ms", 15000),
+            )
+
+        if name == "browser_type":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.type_text(
+                    args.get("text", ""),
+                    profile=args.get("profile"),
+                    selector=args.get("selector"),
+                    submit=args.get("submit", False),
+                )
+            return self.camoufox.type_text(
+                args.get("text", ""),
+                selector=args.get("selector"),
+                submit=args.get("submit", False),
+                delay_ms=args.get("delay_ms", 20),
+            )
+
+        if name == "browser_press":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.press(args.get("key", ""), profile=args.get("profile"))
+            return self.camoufox.press(args.get("key", ""))
+
+        if name == "browser_scroll":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.scroll(
+                    profile=args.get("profile"),
+                    dx=args.get("dx", 0),
+                    dy=args.get("dy", 400),
+                )
+            return self.camoufox.scroll(
+                dx=args.get("dx", 0),
+                dy=args.get("dy", 400),
+                x=args.get("x"),
+                y=args.get("y"),
+            )
+
+        if name == "browser_tabs":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.tabs(
+                    profile=args.get("profile"),
+                    action=args.get("action", "list"),
+                    tab_index=args.get("tab_index"),
+                    url=args.get("url"),
+                )
+            return self.camoufox.tabs(
+                action=args.get("action", "list"),
+                tab_index=args.get("tab_index"),
+                url=args.get("url"),
+            )
+
+        if name == "browser_wait_human":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.wait_human(
+                    profile=args.get("profile"),
+                    hub_status_fn=self.camoufox.raw_status,
+                    hub_wait_human_fn=self.camoufox.wait_human,
+                    reason=args.get("reason", ""),
+                    timeout_sec=args.get("timeout_sec", 120.0),
+                    owner_id=args.get("owner_id"),
+                    notify_channel=args.get("notify_channel"),
+                )
+            return self.camoufox.wait_human(
+                reason=args.get("reason", ""),
+                timeout_sec=args.get("timeout_sec", 120.0),
+                owner_id=args.get("owner_id"),
+                notify_channel=args.get("notify_channel"),
+            )
+
+        if name == "browser_takeover_status":
+            return self.camoufox.takeover_status()
+
+        if name == "browser_release_takeover":
+            return self.camoufox.release_takeover(
+                expected_takeover_gen=args.get("expected_takeover_gen"),
+                reason=args.get("reason", ""),
+                instruction=args.get("instruction"),
+            )
+
+        if name == "browser_profile_list":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.profile_list()
+            return self.camoufox.profile_list()
+
+        if name == "browser_profile_create":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.profile_create(
+                    args.get("name", ""),
+                    proxy=args.get("proxy"),
+                    proxy_bao=args.get("proxy_bao"),
+                    tz=args.get("tz"),
+                    lang=args.get("lang") or args.get("locale"),
+                    window=args.get("window"),
+                    user_agent=args.get("user_agent"),
+                    account=args.get("account"),
+                    proxy_bypass=args.get("proxy_bypass"),
+                    overwrite=args.get("overwrite", False),
+                    confirm_google_profile_change=args.get("confirm_google_profile_change"),
+                )
+            return self.camoufox.profile_create(
+                args.get("name", ""),
+                allow_google=args.get("allow_google", False),
+                account=args.get("account"),
+                os_name=args.get("os"),
+                locale=args.get("locale") or args.get("lang"),
+                window=args.get("window"),
+                proxy=args.get("proxy"),
+                proxy_bao=args.get("proxy_bao"),
+                ephemeral=args.get("ephemeral", False),
+                overwrite=args.get("overwrite", False),
+                confirm_google_profile_change=args.get("confirm_google_profile_change"),
+            )
+
+        if name == "browser_profile_delete":
+            eng = _normalize_engine(args.get("engine"), default_eng)
+            if eng == "chromium":
+                return self.chromium.profile_delete(
+                    args.get("name", ""),
+                    purge_data=args.get("purge_data", False),
+                )
+            return self.camoufox.profile_delete(args.get("name", ""))
+
+        if name == "egress_list":
+            return self.egress.egress_list(include_all=args.get("include_all", False))
+
+        if name == "egress_draw":
+            return self.egress.egress_draw(
+                country=args.get("country", "US"),
+                want=args.get("want", 1),
+                max_tries=args.get("max_tries", 8),
+                tiers=args.get("tiers", "1,2,3"),
+                min_mbps=args.get("min_mbps", 0.5),
+                exclude_tiers=args.get("exclude_tiers", "12,13,14"),
+            )
+
+        if name == "egress_verify":
+            return self.egress.egress_verify(
+                args.get("names", []),
+                country=args.get("country", "US"),
+                min_mbps=args.get("min_mbps", 0.5),
+            )
+
+        if name == "egress_attach":
+            return self.egress.egress_attach(
+                args.get("name", ""),
+                profile=args.get("profile", ""),
+                engine=args.get("engine", "chromium"),
+                via_local_bridge=args.get("via_local_bridge", False),
+                os_name=args.get("os"),
+                locale=args.get("locale"),
+                tz=args.get("tz"),
+                window=args.get("window"),
+                account=args.get("account"),
+                persistent=args.get("persistent", False),
+            )
+
+        if name == "egress_rm":
+            return self.egress.egress_rm(args.get("names", []))
+
+        if name == "egress_prune":
+            return self.egress.egress_prune(dry_run=args.get("dry_run", False))
+
+        raise ValueError(f"Unhandled tool: {name!r}")
+
+    def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(msg, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: must be a JSON object"},
+            }
+
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if not isinstance(method, str) or not method:
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing method"},
+            }
+
+        if method == "notifications/initialized":
+            return None
+
+        if method == "initialize":
+            client_proto = params.get("protocolVersion")
+            proto = str(client_proto) if isinstance(client_proto, str) and client_proto.strip() else MCP_PROTOCOL_VERSION
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "browser-hub", "version": __version__},
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"tools": list(TOOL_DEFINITIONS)},
+            }
+
+        if method == "tools/call":
+            tool_name = params.get("name")
+            tool_args = params.get("arguments")
+            if not isinstance(tool_name, str) or tool_name not in ALLOWED_TOOL_NAMES:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": f"Unknown or disallowed tool: {tool_name!r}",
+                    },
+                }
+            try:
+                result = self.call_tool(tool_name, tool_args)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                        "structuredContent": result,
+                        "isError": False,
+                    },
+                }
+            except (CamoufoxError, ExternalChromiumError, EgressPoolError, ConfigSecurityError, PermissionError, ValueError, FileNotFoundError) as exc:
+                err_payload = {
+                    "ok": False,
+                    "code": getattr(exc, "code", type(exc).__name__.upper()),
+                    "error": redact_secrets_and_paths(str(exc)),
+                }
+                if hasattr(exc, "available"):
+                    err_payload["available"] = bool(getattr(exc, "available"))
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                        "structuredContent": err_payload,
+                        "isError": True,
+                    },
+                }
+            except Exception as exc:
+                err_payload = {
+                    "ok": False,
+                    "code": "INTERNAL_ERROR",
+                    "error": redact_secrets_and_paths(str(exc)),
+                }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                        "structuredContent": err_payload,
+                        "isError": True,
+                    },
+                }
+
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def serve_stdio(
+        self,
+        stdin: BinaryIO | None = None,
+        stdout: BinaryIO | None = None,
+        *,
+        install_signals: bool = True,
+    ) -> int:
+        in_stream = stdin if stdin is not None else sys.stdin.buffer
+        out_stream = stdout if stdout is not None else sys.stdout.buffer
+
+        prev_sigint = None
+        prev_sigterm = None
+
+        def _handle_stop_signal(_signum: int, _frame: Any) -> None:
+            self._stop_requested = True
+            raise SystemExit(0)
+
+        if install_signals:
+            try:
+                prev_sigint = signal.signal(signal.SIGINT, _handle_stop_signal)
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop_signal)
+            except ValueError:
+                install_signals = False
+
+        try:
+            while not self._stop_requested:
+                msg, framing = _read_mcp_message(in_stream)
+                if msg is None:
+                    break
+                if isinstance(msg, dict) and "__parse_error__" in msg:
+                    resp: dict[str, Any] | None = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": str(msg["__parse_error__"])},
+                    }
+                else:
+                    resp = self.handle_message(msg)
+                if resp is not None:
+                    _write_mcp_message(out_stream, resp, framing=framing)
+        except SystemExit:
+            pass
+        finally:
+            self.close()
+            if install_signals:
+                try:
+                    if prev_sigint is not None:
+                        signal.signal(signal.SIGINT, prev_sigint)
+                    if prev_sigterm is not None:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
+                except ValueError:
+                    pass
+        return 0
+
+
+def _read_mcp_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
+    """Read one JSON-RPC message supporting both `Content-Length:` and newline-delimited JSON."""
+    while True:
+        line = stream.readline()
+        if not line:
+            return None, "jsonl"
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        # Detect Content-Length / header framing
+        lower = stripped.lower()
+        if lower.startswith(b"content-length:") or (b":" in stripped and not stripped.startswith(b"{")):
+            headers: dict[str, str] = {}
+            cur_line = stripped
+            while cur_line:
+                if b":" in cur_line:
+                    k, v = cur_line.split(b":", 1)
+                    headers[k.decode("ascii", errors="ignore").strip().lower()] = v.decode(
+                        "ascii", errors="ignore"
+                    ).strip()
+                nxt = stream.readline()
+                if not nxt:
+                    return None, "content-length"
+                cur_line = nxt.strip()
+            raw_len = headers.get("content-length")
+            if raw_len is None or not raw_len.isdigit():
+                return {"__parse_error__": "Missing or invalid Content-Length header"}, "content-length"
+            length = int(raw_len)
+            if length > 16 * 1024 * 1024:
+                return {"__parse_error__": "Message exceeds maximum allowed size"}, "content-length"
+            body = stream.read(length)
+            if len(body) < length:
+                return None, "content-length"
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return {"__parse_error__": f"Parse error: {exc}"}, "content-length"
+            return parsed, "content-length"
+
+        # Newline-delimited JSON mode
+        try:
+            parsed = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return {"__parse_error__": f"Parse error: {exc}"}, "jsonl"
+        return parsed, "jsonl"
+
+
+def _write_mcp_message(stream: BinaryIO, payload: dict[str, Any], *, framing: str = "jsonl") -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if framing == "content-length":
+        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+        stream.write(header + encoded)
+    else:
+        stream.write(encoded + b"\n")
+    stream.flush()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        reject_cli_token_args(raw_argv)
+        cfg = load_config()
+    except (ValueError, PermissionError, ConfigSecurityError) as exc:
+        sys.stderr.write(f"ERROR: {redact_secrets_and_paths(str(exc))}\n")
+        return 2
+    server = BrowserHubMCPServer(cfg)
+    return server.serve_stdio()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

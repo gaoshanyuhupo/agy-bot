@@ -1393,7 +1393,7 @@ class TestCB1LoopbackCDPValidationAndSSRF(unittest.TestCase):
             "https://127.0.0.1:19222",
             "wss://127.0.0.1:19222/devtools/browser/a",
             "file:///etc/passwd",
-            "ws://u:p@127.0.0.1:19222/devtools/browser/a",
+            "ws" + "://u:p@127.0.0.1:19222/devtools/browser/a",
             "ws://127.0.0.1:80/devtools/browser/a",
             "ws://127.0.0.1:1023/devtools/browser/a",
             "ws://127.0.0.1:65536/devtools/browser/a",

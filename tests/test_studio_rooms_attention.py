@@ -2047,6 +2047,53 @@ class TestPhaseBM2RoomsAttentionWorkbench(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([ev[2]["seq"] for ev in msg_evs], [2])
         self.assertEqual(msg_evs[0][2]["text"], "MSG_BBBB")
 
+    async def test_phase4_attention_external_harness_takeover_card_and_restriction(self) -> None:
+        """Phase 4: GET /api/attention pins external_harness browser_takeover card with owner_kind/owner_id and hides on session_restricted."""
+        admin_cli, _admin_csrf = await self._login("admin", TEST_PASS_ADMIN)
+        ro_cli, _ro_csrf = await self._login("viewer", TEST_PASS_RO)
+        try:
+            self.mock_live_state["running"] = True
+            self.mock_live_state["session_restricted"] = False
+            self.mock_live_state["takeover"] = True
+            self.mock_live_state["takeover_reason"] = "等待外部工具人工完成二次验证"
+            self.mock_live_state["owner_kind"] = "external_harness"
+            self.mock_live_state["owner_id"] = "pi-agent"
+            self.mock_live_state["takeover_notify_channel"] = "webui"
+
+            # 1. Admin sees pinned external_harness takeover card with sanitized source metadata
+            r_adm = await admin_cli.get("/api/attention")
+            self.assertEqual(r_adm.status, 200)
+            d_adm = await r_adm.json()
+            self.assertTrue(d_adm["has_browser_takeover"])
+            top = d_adm["items"][0]
+            self.assertEqual(top["kind"], "browser_takeover")
+            self.assertEqual(top["owner_kind"], "external_harness")
+            self.assertEqual(top["owner_id"], "pi-agent")
+            self.assertEqual(top["takeover_notify_channel"], "webui")
+            self.assertIn("外部工具", top["title"])
+            self.assertIn("pi-agent", top["title"])
+            self.assertEqual(top["bot"], "")
+
+            # 2. Readonly viewer must NOT receive external owner_id even if mock does not restrict
+            r_ro = await ro_cli.get("/api/attention")
+            self.assertEqual(r_ro.status, 200)
+            d_ro = await r_ro.json()
+            if d_ro["has_browser_takeover"]:
+                top_ro = d_ro["items"][0]
+                self.assertIsNone(top_ro.get("owner_id"))
+                self.assertNotIn("pi-agent", top_ro["title"])
+
+            # 3. session_restricted=True completely hides the browser_takeover card
+            self.mock_live_state["session_restricted"] = True
+            r_res = await admin_cli.get("/api/attention")
+            self.assertEqual(r_res.status, 200)
+            d_res = await r_res.json()
+            self.assertFalse(d_res["has_browser_takeover"])
+            self.assertFalse(any(i["kind"] == "browser_takeover" for i in d_res["items"]))
+        finally:
+            await admin_cli.close()
+            await ro_cli.close()
+
 
 if __name__ == "__main__":
     unittest.main()

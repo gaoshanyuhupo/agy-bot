@@ -572,74 +572,82 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
                 import sync_live  # noqa: E402
 
                 importlib.reload(sync_live)
-                sync_live.REPO_ROOT = fake_repo
-                sync_live.HOME = fake_home
-                sync_live.MAPPINGS = [
-                    ("bridge/bridge.py", live_bridge / "bridge.py", "file", True),
-                    ("bridge/job_queue.py", live_bridge / "job_queue.py", "file", True),
-                    ("bridge/agent_driver.py", live_bridge / "agent_driver.py", "file", True),
-                    ("bridge/live_streamer.py", live_bridge / "live_streamer.py", "file", True),
-                    ("bridge/studio_ipc_handlers.py", live_bridge / "studio_ipc_handlers.py", "file", True),
-                    ("bridge/memory_guard.py", live_bridge / "memory_guard.py", "file", True),
-                    ("bridge/formatting.py", live_bridge / "formatting.py", "file", True),
-                    ("bridge/access_control.py", live_bridge / "access_control.py", "file", True),
-                    ("bridge/model_failover.py", live_bridge / "model_failover.py", "file", True),
-                    ("bridge/cost_usage.py", live_bridge / "cost_usage.py", "file", True),
-                    ("bridge/scheduler.py", live_bridge / "scheduler.py", "file", True),
-                    ("bridge/bot_bus.py", live_bridge / "bot_bus.py", "file", True),
-                    ("bridge/bot_bus_mcp.py", live_bridge / "bot_bus_mcp.py", "file", True),
-                    ("bridge/github_webhook.py", live_bridge / "github_webhook.py", "file", True),
-                    ("bridge/gateway_adapter.py", live_bridge / "gateway_adapter.py", "file", True),
-                    ("bridge/studio_ipc.py", live_bridge / "studio_ipc.py", "file", True),
-                    ("bridge/google_accounts.py", live_bridge / "google_accounts.py", "file", True),
-                    ("bridge/bot_profiles.py", live_bridge / "bot_profiles.py", "file", True),
-                    ("bridge/claude_mem_mcp_proxy.py", live_bridge / "claude_mem_mcp_proxy.py", "file", True),
-                ]
+                orig_repo_root = sync_live.REPO_ROOT
+                orig_home = sync_live.HOME
+                orig_mappings = sync_live.MAPPINGS
+                try:
+                    sync_live.REPO_ROOT = fake_repo
+                    sync_live.HOME = fake_home
+                    sync_live.MAPPINGS = [
+                        ("bridge/bridge.py", live_bridge / "bridge.py", "file", True),
+                        ("bridge/job_queue.py", live_bridge / "job_queue.py", "file", True),
+                        ("bridge/agent_driver.py", live_bridge / "agent_driver.py", "file", True),
+                        ("bridge/live_streamer.py", live_bridge / "live_streamer.py", "file", True),
+                        ("bridge/studio_ipc_handlers.py", live_bridge / "studio_ipc_handlers.py", "file", True),
+                        ("bridge/memory_guard.py", live_bridge / "memory_guard.py", "file", True),
+                        ("bridge/formatting.py", live_bridge / "formatting.py", "file", True),
+                        ("bridge/access_control.py", live_bridge / "access_control.py", "file", True),
+                        ("bridge/model_failover.py", live_bridge / "model_failover.py", "file", True),
+                        ("bridge/cost_usage.py", live_bridge / "cost_usage.py", "file", True),
+                        ("bridge/scheduler.py", live_bridge / "scheduler.py", "file", True),
+                        ("bridge/bot_bus.py", live_bridge / "bot_bus.py", "file", True),
+                        ("bridge/bot_bus_mcp.py", live_bridge / "bot_bus_mcp.py", "file", True),
+                        ("bridge/github_webhook.py", live_bridge / "github_webhook.py", "file", True),
+                        ("bridge/gateway_adapter.py", live_bridge / "gateway_adapter.py", "file", True),
+                        ("bridge/studio_ipc.py", live_bridge / "studio_ipc.py", "file", True),
+                        ("bridge/google_accounts.py", live_bridge / "google_accounts.py", "file", True),
+                        ("bridge/bot_profiles.py", live_bridge / "bot_profiles.py", "file", True),
+                        ("bridge/claude_mem_mcp_proxy.py", live_bridge / "claude_mem_mcp_proxy.py", "file", True),
+                    ]
 
-                # 1. Pre-deploy py_compile failure aborts before modifying live
-                (fake_repo / "bridge" / "formatting.py").write_text("def bad(:\n", encoding="utf-8")
-                ns = type("Args", (), {"systemd": False, "reload_bridges": False, "no_reload": True, "verify": False, "verify_timeout": 5})()
-                with mock.patch.object(sync_live, "audit_secrets", return_value=0):
-                    rc_bad = sync_live.cmd_deploy(ns)
-                self.assertEqual(1, rc_bad)
-                self.assertIn("LIVE_V1_bridge.py", (live_bridge / "bridge.py").read_text(encoding="utf-8"))
+                    # 1. Pre-deploy py_compile failure aborts before modifying live
+                    (fake_repo / "bridge" / "formatting.py").write_text("def bad(:\n", encoding="utf-8")
+                    ns = type("Args", (), {"systemd": False, "reload_bridges": False, "no_reload": True, "verify": False, "verify_timeout": 5})()
+                    with mock.patch.object(sync_live, "audit_secrets", return_value=0):
+                        rc_bad = sync_live.cmd_deploy(ns)
+                    self.assertEqual(1, rc_bad)
+                    self.assertIn("LIVE_V1_bridge.py", (live_bridge / "bridge.py").read_text(encoding="utf-8"))
 
-                # Restore valid formatting.py, test successful non-blocking deploy + LKG + snapshot
-                shutil.copy2(BRIDGE_DIR / "formatting.py", fake_repo / "bridge" / "formatting.py")
-                with (
-                    mock.patch.object(sync_live, "audit_secrets", return_value=0),
-                    mock.patch.object(sync_live, "_touch_reload_sentinels") as m_touch,
-                ):
-                    ns.no_reload = False
-                    rc_ok = sync_live.cmd_deploy(ns)
-                self.assertEqual(0, rc_ok)
-                m_touch.assert_called_once()
-                # Pre-deploy LKG must still contain V1!
-                self.assertIn("LIVE_V1_bridge.py", (live_bridge / ".rollback/lkg/bridge.py").read_text(encoding="utf-8"))
-                snaps = sorted(backup_root.iterdir())
-                self.assertEqual(1, len(snaps))
+                    # Restore valid formatting.py, test successful non-blocking deploy + LKG + snapshot
+                    shutil.copy2(BRIDGE_DIR / "formatting.py", fake_repo / "bridge" / "formatting.py")
+                    with (
+                        mock.patch.object(sync_live, "audit_secrets", return_value=0),
+                        mock.patch.object(sync_live, "_touch_reload_sentinels") as m_touch,
+                    ):
+                        ns.no_reload = False
+                        rc_ok = sync_live.cmd_deploy(ns)
+                    self.assertEqual(0, rc_ok)
+                    m_touch.assert_called_once()
+                    # Pre-deploy LKG must still contain V1!
+                    self.assertIn("LIVE_V1_bridge.py", (live_bridge / ".rollback/lkg/bridge.py").read_text(encoding="utf-8"))
+                    snaps = sorted(backup_root.iterdir())
+                    self.assertEqual(1, len(snaps))
 
-                # 2. Post-deploy --self-check failure automatically rolls back live files in-place!
-                (fake_repo / "bridge" / "memory_guard.py").write_text(
-                    (BRIDGE_DIR / "memory_guard.py").read_text(encoding="utf-8") + "\nraise RuntimeError('import_fail')\n",
-                    encoding="utf-8",
-                )
-                with (
-                    mock.patch.object(sync_live, "audit_secrets", return_value=0),
-                    mock.patch.object(sync_live, "_touch_reload_sentinels") as m_touch2,
-                ):
-                    ns.no_reload = True
-                    rc_fail = sync_live.cmd_deploy(ns)
-                self.assertEqual(1, rc_fail)
-                m_touch2.assert_not_called()
-                # Live memory_guard.py must have been restored to the valid pre-deploy version (not the crashing import_fail one!)
-                self.assertNotIn("import_fail", (live_bridge / "memory_guard.py").read_text(encoding="utf-8"))
+                    # 2. Post-deploy --self-check failure automatically rolls back live files in-place!
+                    (fake_repo / "bridge" / "memory_guard.py").write_text(
+                        (BRIDGE_DIR / "memory_guard.py").read_text(encoding="utf-8") + "\nraise RuntimeError('import_fail')\n",
+                        encoding="utf-8",
+                    )
+                    with (
+                        mock.patch.object(sync_live, "audit_secrets", return_value=0),
+                        mock.patch.object(sync_live, "_touch_reload_sentinels") as m_touch2,
+                    ):
+                        ns.no_reload = True
+                        rc_fail = sync_live.cmd_deploy(ns)
+                    self.assertEqual(1, rc_fail)
+                    m_touch2.assert_not_called()
+                    # Live memory_guard.py must have been restored to the valid pre-deploy version (not the crashing import_fail one!)
+                    self.assertNotIn("import_fail", (live_bridge / "memory_guard.py").read_text(encoding="utf-8"))
 
-                # 3. Manual rollback restores V1 from first snapshot
-                rb_args = type("RbArgs", (), {"list": False, "to": snaps[0].name, "no_reload": True})()
-                rc_rb = sync_live.cmd_rollback(rb_args)
-                self.assertEqual(0, rc_rb)
-                self.assertIn("LIVE_V1_bridge.py", (live_bridge / "bridge.py").read_text(encoding="utf-8"))
+                    # 3. Manual rollback restores V1 from first snapshot
+                    rb_args = type("RbArgs", (), {"list": False, "to": snaps[0].name, "no_reload": True})()
+                    rc_rb = sync_live.cmd_rollback(rb_args)
+                    self.assertEqual(0, rc_rb)
+                    self.assertIn("LIVE_V1_bridge.py", (live_bridge / "bridge.py").read_text(encoding="utf-8"))
+                finally:
+                    sync_live.REPO_ROOT = orig_repo_root
+                    sync_live.HOME = orig_home
+                    sync_live.MAPPINGS = orig_mappings
 
     def test_worker_continues_consuming_after_failed_reload_self_check(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -714,82 +722,267 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
                 import sync_live  # noqa: E402
 
                 importlib.reload(sync_live)
-                sync_live.REPO_ROOT = fake_repo
-                sync_live.HOME = fake_home
-                sync_live.MAPPINGS = [
-                    ("hooks/hooks.json", live_hooks_json, "file", True),
-                    ("hooks/taint_outbound_guard.py", live_guard_py, "file", True),
-                    ("bridge/memory_guard.py", live_bridge_dir / "memory_guard.py", "file", True),
+                orig_repo_root = sync_live.REPO_ROOT
+                orig_home = sync_live.HOME
+                orig_mappings = sync_live.MAPPINGS
+                try:
+                    sync_live.REPO_ROOT = fake_repo
+                    sync_live.HOME = fake_home
+                    sync_live.MAPPINGS = [
+                        ("hooks/hooks.json", live_hooks_json, "file", True),
+                        ("hooks/taint_outbound_guard.py", live_guard_py, "file", True),
+                        ("bridge/memory_guard.py", live_bridge_dir / "memory_guard.py", "file", True),
+                    ]
+
+                    ns = type(
+                        "Args",
+                        (),
+                        {"systemd": False, "reload_bridges": False, "no_reload": True, "verify": False, "verify_timeout": 5},
+                    )()
+
+                    # 1. Pre-deploy isolated canary FAILS -> exit != 0, 0 bytes written to ~/.gemini/config/
+                    pre_fail_res = {"status": "fail", "ok": False, "summary": "candidate emitted {}"}
+                    with (
+                        mock.patch.object(sync_live, "audit_secrets", return_value=0),
+                        mock.patch.object(sync_live, "_run_hooks_canary", return_value=pre_fail_res) as m_canary,
+                    ):
+                        rc_pre = sync_live.cmd_deploy(ns)
+                    self.assertEqual(1, rc_pre)
+                    m_canary.assert_called_once()
+                    self.assertFalse(m_canary.call_args.kwargs["live_mode"])
+                    # Strictly 0 bytes written to live ~/.gemini/config/
+                    self.assertEqual(v1_hooks_content, live_hooks_json.read_text(encoding="utf-8"))
+                    self.assertEqual(v1_guard_content, live_guard_py.read_text(encoding="utf-8"))
+                    self.assertFalse((live_bridge_dir / "memory_guard.py").exists())
+
+                    # 2. Pre-deploy passes, Post-deploy live canary FAILS -> auto-rollback restores V1 completely!
+                    canary_seq = [
+                        {"status": "pass", "ok": True, "summary": "pre ok"},
+                        {"status": "fail", "ok": False, "summary": "live hooks broken"},
+                    ]
+                    with (
+                        mock.patch.object(sync_live, "audit_secrets", return_value=0),
+                        mock.patch.object(sync_live, "_run_hooks_canary", side_effect=canary_seq) as m_canary2,
+                        mock.patch.object(sync_live, "_touch_reload_sentinels") as m_touch,
+                    ):
+                        rc_post = sync_live.cmd_deploy(ns)
+                    self.assertEqual(1, rc_post)
+                    self.assertEqual(2, m_canary2.call_count)
+                    self.assertFalse(m_canary2.call_args_list[0].kwargs["live_mode"])
+                    self.assertTrue(m_canary2.call_args_list[1].kwargs["live_mode"])
+                    m_touch.assert_not_called()
+                    # Restored to exact V1 contents & newly deployed bridge/memory_guard.py removed!
+                    self.assertEqual(v1_hooks_content, live_hooks_json.read_text(encoding="utf-8"))
+                    self.assertEqual(v1_guard_content, live_guard_py.read_text(encoding="utf-8"))
+                    self.assertFalse((live_bridge_dir / "memory_guard.py").exists())
+
+                    # 3. `verify-hooks` (both --candidate and default live mode) is strictly read-only & reports disabled state
+                    disabled_live_res = {
+                        "status": "disabled",
+                        "ok": True,
+                        "mode": "live",
+                        "guard_enabled": False,
+                        "hooks_json": str(live_hooks_json),
+                        "agy_version": "1.5.14",
+                        "summary": "[DISABLED] taint-outbound-guard.enabled=false",
+                        "cases": [{"name": "tainted_blocked_deny", "status": "disabled", "duration_s": 0.0}],
+                    }
+                    vh_live_args = type("VH", (), {"candidate": False, "require_enabled": False, "agy_bin": None, "json": True})()
+                    import io as _io
+                    import contextlib as _ctx
+                    buf = _io.StringIO()
+                    with (
+                        mock.patch.object(sync_live, "_run_hooks_canary", return_value=disabled_live_res),
+                        _ctx.redirect_stdout(buf),
+                    ):
+                        rc_vh = sync_live.cmd_verify_hooks(vh_live_args)
+                    self.assertEqual(0, rc_vh)
+                    parsed_vh = json.loads(buf.getvalue())
+                    self.assertEqual("disabled", parsed_vh["status"])
+                    self.assertFalse(parsed_vh["guard_enabled"])
+                    # Zero writes to live hooks.json
+                    self.assertEqual(v1_hooks_content, live_hooks_json.read_text(encoding="utf-8"))
+                finally:
+                    sync_live.REPO_ROOT = orig_repo_root
+                    sync_live.HOME = orig_home
+                    sync_live.MAPPINGS = orig_mappings
+
+    def test_phase1b_sync_live_mirror_deploy_v2_snapshot_rollback_v1_compat_and_pull_isolation(self):
+        """Phase 1B: Dual-target mirror deploy, hash-isolated v2 snapshot/rollback, v1 compat, and pull_enabled=False isolation."""
+        if not (SCRIPTS_DIR / "sync_live.py").is_file():
+            self.skipTest("scripts/sync_live.py is private-only and absent in public export")
+        with tempfile.TemporaryDirectory(prefix="sync_live_p1b_") as tmp:
+            root = Path(tmp)
+            fake_repo = root / "repo"
+            fake_home = root / "home"
+            primary_skills = fake_home / "agy-workspace/.agents/skills"
+            mirror_live = fake_home / ".local/share/browser-hub/live_browser"
+            backup_root = fake_home / ".gemini/antigravity-cli/cache/deploy_backups"
+
+            repo_scripts = fake_repo / ".agents/skills/live-browser/scripts"
+            primary_scripts = primary_skills / "live-browser/scripts"
+            repo_scripts.mkdir(parents=True)
+            primary_scripts.mkdir(parents=True)
+            mirror_live.mkdir(parents=True)
+
+            # Seed repo v2 content + runtime artifacts that must be skipped
+            (repo_scripts / "demo_srv.py").write_text("VERSION = 'repo_v2'\n", encoding="utf-8")
+            (mirror_live / "ipc.sock").write_text("sock", encoding="utf-8")
+            (mirror_live / "srv.pid").write_text("12345", encoding="utf-8")
+            (mirror_live / "profile.lock").write_text("lock", encoding="utf-8")
+
+            # Seed distinct original contents in primary vs mirror live targets
+            (primary_scripts / "demo_srv.py").write_text("VERSION = 'primary_v1'\n", encoding="utf-8")
+            (mirror_live / "demo_srv.py").write_text("VERSION = 'mirror_v1'\n", encoding="utf-8")
+
+            env_patch = {
+                "AGY_LIVE_HOME": str(fake_home),
+                "AGY_DEPLOY_BACKUP_DIR": str(backup_root),
+                "AGY_DEPLOY_BACKUP_KEEP": "5",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                import sync_live  # noqa: E402
+
+                importlib.reload(sync_live)
+
+                # 0. Verify default MAPPINGS & SKIP_SUFFIXES registration
+                for suf in (".sock", ".pid", ".lock"):
+                    self.assertIn(suf, sync_live.SKIP_SUFFIXES)
+                mirror_entries = [
+                    sync_live._normalize_mapping(m)
+                    for m in sync_live.MAPPINGS
+                    if m[0] == ".agents/skills/live-browser/scripts"
                 ]
+                self.assertEqual(1, len(mirror_entries))
+                m_rel, m_live, m_kind, m_dep, m_pull = mirror_entries[0]
+                self.assertEqual(".agents/skills/live-browser/scripts", m_rel)
+                self.assertEqual(sync_live.HOME / ".local/share/browser-hub/live_browser", m_live)
+                self.assertEqual("dir", m_kind)
+                self.assertTrue(m_dep)
+                self.assertFalse(m_pull)
 
-                ns = type(
-                    "Args",
-                    (),
-                    {"systemd": False, "reload_bridges": False, "no_reload": True, "verify": False, "verify_timeout": 5},
-                )()
+                # Override with isolated test mappings (4-tuple primary + 5-tuple mirror)
+                orig_repo_root = sync_live.REPO_ROOT
+                orig_home = sync_live.HOME
+                orig_mappings = sync_live.MAPPINGS
+                try:
+                    sync_live.REPO_ROOT = fake_repo
+                    sync_live.HOME = fake_home
+                    sync_live.MAPPINGS = [
+                        (".agents/skills", primary_skills, "dir", True),
+                        (".agents/skills/live-browser/scripts", mirror_live, "dir", True, False),
+                    ]
 
-                # 1. Pre-deploy isolated canary FAILS -> exit != 0, 0 bytes written to ~/.gemini/config/
-                pre_fail_res = {"status": "fail", "ok": False, "summary": "candidate emitted {}"}
-                with (
-                    mock.patch.object(sync_live, "audit_secrets", return_value=0),
-                    mock.patch.object(sync_live, "_run_hooks_canary", return_value=pre_fail_res) as m_canary,
-                ):
-                    rc_pre = sync_live.cmd_deploy(ns)
-                self.assertEqual(1, rc_pre)
-                m_canary.assert_called_once()
-                self.assertFalse(m_canary.call_args.kwargs["live_mode"])
-                # Strictly 0 bytes written to live ~/.gemini/config/
-                self.assertEqual(v1_hooks_content, live_hooks_json.read_text(encoding="utf-8"))
-                self.assertEqual(v1_guard_content, live_guard_py.read_text(encoding="utf-8"))
-                self.assertFalse((live_bridge_dir / "memory_guard.py").exists())
+                    # 1. compute_drift shows both targets independently and ignores .sock/.pid/.lock
+                    diffs = sync_live.compute_drift()
+                    rel_expected = ".agents/skills/live-browser/scripts/demo_srv.py"
+                    self.assertEqual(2, len(diffs))
+                    self.assertEqual([rel_expected, rel_expected], [d[1] for d in diffs])
+                    self.assertEqual({primary_scripts / "demo_srv.py", mirror_live / "demo_srv.py"}, {d[3] for d in diffs})
 
-                # 2. Pre-deploy passes, Post-deploy live canary FAILS -> auto-rollback restores V1 completely!
-                canary_seq = [
-                    {"status": "pass", "ok": True, "summary": "pre ok"},
-                    {"status": "fail", "ok": False, "summary": "live hooks broken"},
-                ]
-                with (
-                    mock.patch.object(sync_live, "audit_secrets", return_value=0),
-                    mock.patch.object(sync_live, "_run_hooks_canary", side_effect=canary_seq) as m_canary2,
-                    mock.patch.object(sync_live, "_touch_reload_sentinels") as m_touch,
-                ):
-                    rc_post = sync_live.cmd_deploy(ns)
-                self.assertEqual(1, rc_post)
-                self.assertEqual(2, m_canary2.call_count)
-                self.assertFalse(m_canary2.call_args_list[0].kwargs["live_mode"])
-                self.assertTrue(m_canary2.call_args_list[1].kwargs["live_mode"])
-                m_touch.assert_not_called()
-                # Restored to exact V1 contents & newly deployed bridge/memory_guard.py removed!
-                self.assertEqual(v1_hooks_content, live_hooks_json.read_text(encoding="utf-8"))
-                self.assertEqual(v1_guard_content, live_guard_py.read_text(encoding="utf-8"))
-                self.assertFalse((live_bridge_dir / "memory_guard.py").exists())
+                    # 2. cmd_deploy updates both targets and creates collision-free v2 snapshot
+                    ns = type(
+                        "Args",
+                        (),
+                        {"systemd": False, "reload_bridges": False, "no_reload": True, "verify": False, "verify_timeout": 5},
+                    )()
+                    with mock.patch.object(sync_live, "audit_secrets", return_value=0):
+                        rc_dep = sync_live.cmd_deploy(ns)
+                    self.assertEqual(0, rc_dep)
+                    self.assertEqual("VERSION = 'repo_v2'\n", (primary_scripts / "demo_srv.py").read_text(encoding="utf-8"))
+                    self.assertEqual("VERSION = 'repo_v2'\n", (mirror_live / "demo_srv.py").read_text(encoding="utf-8"))
 
-                # 3. `verify-hooks` (both --candidate and default live mode) is strictly read-only & reports disabled state
-                disabled_live_res = {
-                    "status": "disabled",
-                    "ok": True,
-                    "mode": "live",
-                    "guard_enabled": False,
-                    "hooks_json": str(live_hooks_json),
-                    "agy_version": "1.5.14",
-                    "summary": "[DISABLED] taint-outbound-guard.enabled=false",
-                    "cases": [{"name": "tainted_blocked_deny", "status": "disabled", "duration_s": 0.0}],
-                }
-                vh_live_args = type("VH", (), {"candidate": False, "require_enabled": False, "agy_bin": None, "json": True})()
-                import io as _io
-                import contextlib as _ctx
-                buf = _io.StringIO()
-                with (
-                    mock.patch.object(sync_live, "_run_hooks_canary", return_value=disabled_live_res),
-                    _ctx.redirect_stdout(buf),
-                ):
-                    rc_vh = sync_live.cmd_verify_hooks(vh_live_args)
-                self.assertEqual(0, rc_vh)
-                parsed_vh = json.loads(buf.getvalue())
-                self.assertEqual("disabled", parsed_vh["status"])
-                self.assertFalse(parsed_vh["guard_enabled"])
-                # Zero writes to live hooks.json
-                self.assertEqual(v1_hooks_content, live_hooks_json.read_text(encoding="utf-8"))
+                    snaps = sorted(backup_root.iterdir())
+                    self.assertEqual(1, len(snaps))
+                    snap_dir = snaps[0]
+                    manifest = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(2, manifest["version"])
+                    self.assertEqual(2, len(manifest["files"]))
+                    backup_rels = [e["backup_rel"] for e in manifest["files"]]
+                    self.assertEqual(2, len(set(backup_rels)), "Same rel across dual targets must use unique backup_rel")
+                    for ent in manifest["files"]:
+                        self.assertEqual(rel_expected, ent["rel"])
+                        self.assertTrue(ent["existed"])
+                        self.assertTrue((snap_dir / "files" / ent["backup_rel"]).is_file())
+
+                    # 3. cmd_rollback restores each target to its exact original distinct content
+                    rb_args = type("RbArgs", (), {"list": False, "to": snap_dir.name, "no_reload": True})()
+                    rc_rb = sync_live.cmd_rollback(rb_args)
+                    self.assertEqual(0, rc_rb)
+                    self.assertEqual(
+                        "VERSION = 'primary_v1'\n", (primary_scripts / "demo_srv.py").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        "VERSION = 'mirror_v1'\n", (mirror_live / "demo_srv.py").read_text(encoding="utf-8")
+                    )
+
+                    # 4. _restore_snapshot remains backward-compatible with legacy version: 1 manifests (no backup_rel)
+                    v1_snap = backup_root / "20260101-000000-v1"
+                    v1_bak_file = v1_snap / "files" / rel_expected
+                    v1_bak_file.parent.mkdir(parents=True, exist_ok=True)
+                    v1_bak_file.write_text("VERSION = 'legacy_v1'\n", encoding="utf-8")
+                    (v1_snap / "manifest.json").write_text(
+                        json.dumps(
+                            {
+                                "version": 1,
+                                "created_at": "2026-01-01T00:00:00+00:00",
+                                "files": [
+                                    {
+                                        "rel": rel_expected,
+                                        "live_path": str(primary_scripts / "demo_srv.py"),
+                                        "existed": True,
+                                    }
+                                ],
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    cnt_v1, rels_v1 = sync_live._restore_snapshot(v1_snap)
+                    self.assertEqual(1, cnt_v1)
+                    self.assertEqual([rel_expected], rels_v1)
+                    self.assertEqual(
+                        "VERSION = 'legacy_v1'\n", (primary_scripts / "demo_srv.py").read_text(encoding="utf-8")
+                    )
+
+                    # Reject path-escaping and absolute backup_rel fail-closed
+                    for bad_rel in ("../../escape.py", "/etc/passwd"):
+                        bad_snap = backup_root / f"20260101-000001-bad-{abs(hash(bad_rel))}"
+                        (bad_snap / "files").mkdir(parents=True, exist_ok=True)
+                        (bad_snap / "manifest.json").write_text(
+                            json.dumps(
+                                {
+                                    "version": 2,
+                                    "files": [
+                                        {
+                                            "backup_rel": bad_rel,
+                                            "rel": rel_expected,
+                                            "live_path": str(primary_scripts / "demo_srv.py"),
+                                            "existed": True,
+                                        }
+                                    ],
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        with self.assertRaises(ValueError):
+                            sync_live._restore_snapshot(bad_snap)
+
+                    # 5. cmd_pull only pulls from pull_enabled=True primary mapping; never overwritten by mirror
+                    (primary_scripts / "demo_srv.py").write_text("VERSION = 'primary_pull_src'\n", encoding="utf-8")
+                    (mirror_live / "demo_srv.py").write_text("VERSION = 'mirror_must_not_pull'\n", encoding="utf-8")
+                    (mirror_live / "mirror_only.py").write_text("MIRROR_ONLY = True\n", encoding="utf-8")
+                    with mock.patch.object(sync_live, "audit_secrets", return_value=0):
+                        rc_pull = sync_live.cmd_pull(type("PullArgs", (), {})())
+                    self.assertEqual(0, rc_pull)
+                    self.assertEqual(
+                        "VERSION = 'primary_pull_src'\n", (repo_scripts / "demo_srv.py").read_text(encoding="utf-8")
+                    )
+                    self.assertFalse((repo_scripts / "mirror_only.py").exists())
+                finally:
+                    sync_live.REPO_ROOT = orig_repo_root
+                    sync_live.HOME = orig_home
+                    sync_live.MAPPINGS = orig_mappings
 
 
 if __name__ == "__main__":

@@ -617,6 +617,7 @@ def create_app(
             bot_key=str(sess["bot"]),
             user_id=int(sess["user_id"]),
             http_session=request.app[HTTP_SESSION_KEY],
+            viewer_role=str(sess.get("role") or ""),
         )
         return web.json_response(data)
 

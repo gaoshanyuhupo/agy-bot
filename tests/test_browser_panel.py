@@ -2139,7 +2139,7 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
                 if args[-1] == "status":
                     return (
                         0,
-                        "Profile: default\nLive view: inactive\nContainer: sg-goutuizi-browser (running, image=goutuizi-chromium:156, cdp=disabled)\n",
+                        "Profile: default\nLive view: inactive\nContainer: ext-chromium-browser (running, image=ext-chromium:156, cdp=disabled)\n",
                         "",
                     )
                 if args[-1] == "stop":
@@ -2163,7 +2163,7 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
 
             with (
                 mock.patch.dict(os.environ, {"AGY_TG_BOT_TOKEN": "123:DUMMY_TOKEN", "AGY_TG_ENV_FILE": ""}, clear=False),
-                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                 mock.patch.object(bridge, "_lb_run_external_cli", side_effect=_fake_cli_case1),
                 mock.patch.object(bridge.subprocess, "Popen", side_effect=_fake_popen_case1),
                 mock.patch.object(bridge, "_live_browser_request", side_effect=_fake_hub_case1),
@@ -2183,7 +2183,7 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
             self.assertEqual([["--profile", "default", "status"], ["--profile", "default", "stop"]], cli_calls)
             self.assertEqual(1, len(popen_cmds))
             cmd1 = popen_cmds[0]
-            self.assertEqual(["/usr/local/bin/goutuizi-browser.sh", "--profile", "default", "live", "--watch"], cmd1[:5])
+            self.assertEqual(["/usr/local/bin/external-browser.sh", "--profile", "default", "live", "--watch"], cmd1[:5])
             self.assertIn("--url", cmd1)
             self.assertIn("https://example.org", cmd1)
             self.assertIn("--user-id", cmd1)
@@ -2197,11 +2197,11 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
             hub_running["active"] = False
             with (
                 mock.patch.dict(os.environ, {"AGY_TG_BOT_TOKEN": "", "AGY_TG_ENV_FILE": ""}, clear=False),
-                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                 mock.patch.object(
                     bridge,
                     "_lb_run_external_cli",
-                    return_value=(0, "Live view: inactive\nContainer: sg-goutuizi-browser (stopped)\n", ""),
+                    return_value=(0, "Live view: inactive\nContainer: ext-chromium-browser (stopped)\n", ""),
                 ),
                 mock.patch.object(bridge.subprocess, "Popen", side_effect=_fake_popen_case1),
                 mock.patch.object(bridge, "_live_browser_request", side_effect=_fake_hub_case1),
@@ -2228,12 +2228,12 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
                 cli_calls_3.append(list(args))
                 return (
                     0,
-                    "Live view: active (pid=5555)\nContainer: sg-goutuizi-browser (running, cdp=127.0.0.1:19222)\n",
+                    "Live view: active (pid=5555)\nContainer: ext-chromium-browser (running, cdp=127.0.0.1:19222)\n",
                     "",
                 )
 
             with (
-                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                 mock.patch.object(bridge, "_lb_run_external_cli", side_effect=_fake_cli_case3),
                 mock.patch.object(bridge.subprocess, "Popen") as popen_mock_3,
                 mock.patch.object(bridge, "_live_browser_request", return_value=(True, {"ok": True, "running": False})),
@@ -2250,16 +2250,17 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
 
             # 4. Early exit with proxy credentials in stderr -> returns scrubbed error message without leaking password
             leaked_err = (
-                b"ERROR: failed via socks5h://bob:TopSecret88"
+                b"ERROR: failed via socks5h"
+                + b"://bob:TopSecret88"
                 + b"@"
                 + b"proxy.example.com:1080 at /home/exampleuser/lock\n"
             )
             with (
-                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                 mock.patch.object(
                     bridge,
                     "_lb_run_external_cli",
-                    return_value=(0, "Live view: inactive\nContainer: sg-goutuizi-browser (stopped)\n", ""),
+                    return_value=(0, "Live view: inactive\nContainer: ext-chromium-browser (stopped)\n", ""),
                 ),
                 mock.patch.object(
                     bridge.subprocess,
@@ -2290,7 +2291,8 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
                     "status_code": 403,
                     "frames_pushed": 0,
                     "error": (
-                        "同步被拒绝: socks5h://alice:BridgeJsonPass77"
+                        "同步被拒绝: socks5h"
+                        + "://alice:BridgeJsonPass77"
                         + "@"
                         + "proxy.example.com:1080 "
                         "Bearer EXAMPLE_BRIDGE_JSON_TOKEN_555 "
@@ -2308,11 +2310,11 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
                 return _FakeWatchPopen(rc=1, stdout_bytes=merged_stdout_bytes, stderr_bytes=b"")
 
             with (
-                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                 mock.patch.object(
                     bridge,
                     "_lb_run_external_cli",
-                    return_value=(0, "Live view: inactive\nContainer: sg-goutuizi-browser (stopped)\n", ""),
+                    return_value=(0, "Live view: inactive\nContainer: ext-chromium-browser (stopped)\n", ""),
                 ),
                 mock.patch.object(bridge.subprocess, "Popen", side_effect=_fake_popen_case5),
                 mock.patch.object(bridge, "_live_browser_request", return_value=(True, {"ok": True, "running": False})),
@@ -2371,11 +2373,11 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
             # 2. Real _lb_run_external_cli (only subprocess.Popen mocked):
             #    - non-zero exit with stderr="" returns "" (NEVER "direct")
             #    - stderr with host path + proxy creds + Bearer token is completely scrubbed
-            raw_proxy = "socks5h://bob:ProxyPass99" + "@" + "proxy.example.com:1080"
+            raw_proxy = "socks5h" + "://bob:ProxyPass99" + "@" + "proxy.example.com:1080"
             raw_bearer = "Bearer " + "EXAMPLE_SECRET_TOKEN_123456"
             dirty_err = f"ERR at /home/exampleuser/lock via {raw_proxy}\nAuthorization: {raw_bearer}\x07"
             with (
-                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                 mock.patch.object(
                     bridge.subprocess,
                     "Popen",
@@ -2407,14 +2409,14 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
             #    self-heal `stop` fails with empty stderr -> falls back to scrubbed out_stop or `stop exited <rc>`
             idle_nocdp_status = (
                 "Profile: default\nLive view: inactive\n"
-                "Container: sg-goutuizi-browser (running, image=goutuizi-chromium:156, cdp=disabled)\n"
+                "Container: ext-chromium-browser (running, image=ext-chromium:156, cdp=disabled)\n"
             )
             out_proxy = "http" + "://u1:OutPass77" + "@" + "proxy.example.com:8080"
             out_bearer = "Bearer " + "EXAMPLE_OUT_TOKEN_987654"
             dirty_out = f"stop failed at /home/exampleuser/cdp.sock via {out_proxy} {out_bearer}\n"
 
             with (
-                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                 mock.patch.object(bridge, "_live_browser_request", return_value=(True, {"ok": True, "running": False})),
                 mock.patch.object(
                     bridge.subprocess,
@@ -2459,7 +2461,7 @@ class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
                 "https://example.com/\x00bad",
             ):
                 with (
-                    mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/goutuizi-browser.sh"),
+                    mock.patch.object(bridge, "_lb_external_cli", return_value="/usr/local/bin/external-browser.sh"),
                     mock.patch.object(bridge, "_live_browser_request") as hub_mock,
                     mock.patch.object(bridge, "_lb_run_external_cli") as cli_mock,
                     mock.patch.object(bridge.subprocess, "Popen") as popen_mock,

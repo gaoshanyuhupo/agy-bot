@@ -1495,10 +1495,10 @@ def _collect_lock_roots(
         lock3_files.add(os.path.abspath(os.path.join(eff_home, "agy-workspace", rel_pf)))
         lock3_files.add(os.path.realpath(os.path.join(eff_home, "agy-workspace", rel_pf)))
     lock3_dirs = {
-        os.path.abspath(os.path.join(eff_home, ".local", "share", "camoufox-profiles", "fisherwseven")),
-        os.path.realpath(os.path.join(eff_home, ".local", "share", "camoufox-profiles", "fisherwseven")),
-        os.path.abspath(os.path.join(eff_home, ".cache", "camoufox-profiles", "fisherwseven")),
-        os.path.realpath(os.path.join(eff_home, ".cache", "camoufox-profiles", "fisherwseven")),
+        os.path.abspath(os.path.join(eff_home, ".local", "share", "camoufox-profiles")),
+        os.path.realpath(os.path.join(eff_home, ".local", "share", "camoufox-profiles")),
+        os.path.abspath(os.path.join(eff_home, ".cache", "camoufox-profiles")),
+        os.path.realpath(os.path.join(eff_home, ".cache", "camoufox-profiles")),
         "/etc/systemd/system",
         os.path.join(repo_abs, "systemd"),
         os.path.join(repo_real, "systemd"),
@@ -1673,7 +1673,7 @@ def _check_path_against_locks(
                     rpc_code=-32003,
                 )
 
-    # --- Lock 3: Protected code files, primary fisherwseven Camoufox profile, systemd units
+    # --- Lock 3: Protected code files, host-pinned Camoufox profiles, systemd units
     for cand in candidates:
         c_posix = cand.replace("\\", "/")
         c_low = c_posix.lower()
@@ -1689,11 +1689,11 @@ def _check_path_against_locks(
                 f"HOST_LOCK3_DENIED: protected host code file access forbidden ({base})",
                 rpc_code=-32003,
             )
-        if "/camoufox-profiles/fisherwseven/" in c_low or c_low.endswith("/camoufox-profiles/fisherwseven"):
+        if "/camoufox-profiles/" in c_low or c_low.endswith("/camoufox-profiles"):
             raise HubError(
                 403,
                 "HOST_LOCK3_DENIED",
-                "HOST_LOCK3_DENIED: primary host-pinned fisherwseven browser profile access forbidden",
+                "HOST_LOCK3_DENIED: protected host Camoufox browser profile access forbidden",
                 rpc_code=-32003,
             )
         for d in lock3_dirs:
