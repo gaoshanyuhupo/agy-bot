@@ -74,6 +74,9 @@ def _load_isolated_bridge(tmp: str, extra_env: dict[str, str] | None = None):
         "AGY_BUS_FAST_CHAT": "1",
         "AGY_BG_WAIT_TIMEOUT": "300",
         "AGY_TURN_SILENCE_TIMEOUT": "420",
+        "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "1800",
+        "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+        "AGY_AGENT_DRIVER": "agy",
         "AGY_PREEMPT_WAITING_BG": "1",
         "AGY_PREEMPT_BG_GRACE_SEC": "5",
         "AGY_BOT_CHAIN": "",
@@ -138,8 +141,21 @@ def _write_fake_proc_entry(
 class _FakeAgySession:
     """Deterministic fake `AgySession` for watchdog & preemption tests."""
 
-    def __init__(self, events=None, *, cid="conv-test-001", stderr_text="", block_until_closed=False):
+    def __init__(
+        self,
+        events=None,
+        *,
+        cid="conv-test-001",
+        stderr_text="",
+        block_until_closed=False,
+        capabilities=None,
+        driver_name=None,
+    ):
         self.cid = cid
+        if capabilities is not None:
+            self.capabilities = capabilities
+        if driver_name is not None:
+            self.driver_name = driver_name
         self.last_used = time.time()
         self.eof_reached = False
         self.close_calls: list[bool] = []
@@ -2726,6 +2742,1880 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
             self.assertFalse(bridge.turn_running)
             self.assertFalse(bridge.cancel_requested)
             self.assertIsNone(bridge._active_bus_job_id)
+
+
+class TestDiskLivenessAndHeadOfLineWatchdog(unittest.TestCase):
+    """Offline tests for agy 1.5.20 background-task stream-json HOL blocking fix (QA Contract C1–C8)."""
+
+    @staticmethod
+    def _make_conv_tree(brain_root: Path, cid: str) -> tuple[Path, Path]:
+        logs_dir = brain_root / cid / ".system_generated" / "logs"
+        tasks_dir = brain_root / cid / ".system_generated" / "tasks"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+        tpath = logs_dir / "transcript.jsonl"
+        return tpath, tasks_dir
+
+    @staticmethod
+    def _append_jsonl(path: Path, obj: dict) -> None:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+    def test_c1_path_isolation_anti_symlink_cross_session_and_historical_rejection(self):
+        """C1: Reject invalid cid/sub_cid, symlinks at every level, cross-session writes, and <turn_start_line / non-RUNNING tasks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            outside = Path(tmp) / "outside_secret.log"
+            outside.write_text("initial\n", encoding="utf-8")
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "60",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                # (a) Invalid cid & traversal paths strictly rejected
+                for bad_cid in ("../other-conv-01", "/etc/passwd", "short", "conv/../../etc", "conv\x00evil001"):
+                    mon = bridge._TurnDiskLivenessMonitor(bad_cid, 0, now=1000.0)
+                    self.assertIsNone(mon.cid, f"Invalid cid {bad_cid!r} must be rejected")
+                    self.assertFalse(mon.should_probe(1010.0))
+                    self.assertEqual((False, ""), mon.probe(1010.0))
+
+                # Invalid task log names strictly rejected by regex/normalizer
+                valid_cid = "conv-c1-valid001"
+                for bad_task in ("../task-1.log", "/tmp/task-1.log", "other-conv-0001/task-1.log", "evil.log", "task-a/b.log"):
+                    self.assertEqual("", bridge._normalize_task_log_candidate(bad_task, valid_cid))
+                self.assertEqual("task-4172.log", bridge._normalize_task_log_candidate(f"{valid_cid}/task-4172", valid_cid))
+
+                # (b) Symlinks at EVERY level must be rejected via lstat + realpath
+                # b1: <BRAIN_ROOT>/<conv> is a symlink to another session
+                other_cid = "conv-other-00001"
+                other_tp, _ = self._make_conv_tree(brain, other_cid)
+                other_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sym_conv_cid = "conv-sym-root001"
+                os.symlink(brain / other_cid, brain / sym_conv_cid)
+                mon_b1 = bridge._TurnDiskLivenessMonitor(sym_conv_cid, 0, now=1000.0)
+                other_tp.write_text('{"type":"USER_INPUT"}\n{"type":"PLANNER_RESPONSE"}\n', encoding="utf-8")
+                self.assertEqual((False, ""), mon_b1.probe(1006.0))
+
+                # b2: .system_generated is a symlink
+                sym_sys_cid = "conv-sym-sys0001"
+                (brain / sym_sys_cid).mkdir()
+                os.symlink(brain / other_cid / ".system_generated", brain / sym_sys_cid / ".system_generated")
+                mon_b2 = bridge._TurnDiskLivenessMonitor(sym_sys_cid, 0, now=1000.0)
+                self._append_jsonl(other_tp, {"type": "PLANNER_RESPONSE", "content": "grow"})
+                self.assertEqual((False, ""), mon_b2.probe(1006.0))
+
+                # b3: transcript.jsonl is a symlink to external file
+                sym_tp_cid = "conv-sym-tp00001"
+                tp_dir = brain / sym_tp_cid / ".system_generated" / "logs"
+                tp_dir.mkdir(parents=True)
+                os.symlink(outside, tp_dir / "transcript.jsonl")
+                mon_b3 = bridge._TurnDiskLivenessMonitor(sym_tp_cid, 0, now=1000.0)
+                with open(outside, "a", encoding="utf-8") as fh:
+                    fh.write("external growth\n")
+                self.assertEqual((False, ""), mon_b3.probe(1006.0))
+
+                # b4: tasks/task-1.log is a symlink & sub_cid is a symlink
+                sym_task_cid = "conv-sym-task001"
+                t_tp, t_tasks = self._make_conv_tree(brain, sym_task_cid)
+                sym_sub_cid = "sub-sym-target01"
+                os.symlink(brain / other_cid, brain / sym_sub_cid)
+                os.symlink(outside, t_tasks / "task-1.log")
+                self._append_jsonl(t_tp, {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "\"sleep 10\""}},
+                        {"name": "invoke_subagent", "args": {"Role": "\"helper\""}},
+                        {"name": "invoke_subagent", "args": {"Role": "\"helper2\""}},
+                    ],
+                })
+                self._append_jsonl(t_tp, {
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": f"Tool is running as a background task with task id: {sym_task_cid}/task-1",
+                })
+                self._append_jsonl(t_tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Created the following subagent:\n{{"conversationId": "{sym_sub_cid}"}}',
+                })
+                self._append_jsonl(t_tp, {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": 'Created the following subagent:\n{"conversationId": "../outside-sub001"}',
+                })
+                mon_b4 = bridge._TurnDiskLivenessMonitor(sym_task_cid, 0, now=1000.0)
+                self.assertNotIn("../outside-sub001", mon_b4.active_subagents)
+                with open(outside, "a", encoding="utf-8") as fh:
+                    fh.write("more external bytes\n")
+                self._append_jsonl(other_tp, {"type": "PLANNER_RESPONSE", "content": "other grows"})
+                self.assertEqual((False, ""), mon_b4.probe(1006.0))
+
+                # (c) + (d) End-to-end run_agy: unrelated session growth + <turn_start_line historical
+                # RUNNING task & historical subagent + current-turn non-RUNNING (DONE/finished) task
+                # must NEVER refresh last_activity_at -> must time out right at 10s!
+                main_cid = "conv-c1-e2e00001"
+                old_sub_cid = "sub-c1-old000001"
+                main_tp, main_tasks = self._make_conv_tree(brain, main_cid)
+                old_sub_tp, _ = self._make_conv_tree(brain, old_sub_cid)
+                old_sub_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                (main_tasks / "task-old.log").write_text("old-data\n", encoding="utf-8")
+                (main_tasks / "task-done.log").write_text("done-data\n", encoding="utf-8")
+                (main_tasks / "task-fin.log").write_text("fin-data\n", encoding="utf-8")
+
+                # Historical lines (< turn_start_line = 2)
+                self._append_jsonl(main_tp, {
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": f"Tool is running as a background task with task id: {main_cid}/task-old",
+                })
+                self._append_jsonl(main_tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Created the following subagent:\n{{"conversationId": "{old_sub_cid}"}}',
+                })
+
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=main_cid)
+
+                clock = [2000.0]
+                poll_idx = [0]
+
+                def fake_next_event(timeout=0.25):
+                    poll_idx[0] += 1
+                    clock[0] += 2.0
+                    # Continuously grow unrelated session, historical task, historical subagent, and DONE/finished tasks
+                    self._append_jsonl(other_tp, {"n": poll_idx[0]})
+                    with open(main_tasks / "task-old.log", "a", encoding="utf-8") as fh:
+                        fh.write("historical task growth\n")
+                    self._append_jsonl(old_sub_tp, {"n": poll_idx[0]})
+                    with open(main_tasks / "task-done.log", "a", encoding="utf-8") as fh:
+                        fh.write("done task growth\n")
+                    with open(main_tasks / "task-fin.log", "a", encoding="utf-8") as fh:
+                        fh.write("finished task growth\n")
+                    if poll_idx[0] == 1:
+                        # Return a step_update where current-turn transcript records a DONE task & a finished task
+                        self._append_jsonl(main_tp, {
+                            "step_index": 10,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": f"task id: {main_cid}/task-done",
+                        })
+                        self._append_jsonl(main_tp, {
+                            "step_index": 11,
+                            "type": "GENERIC",
+                            "status": "RUNNING",
+                            "content": f"task id: {main_cid}/task-fin",
+                        })
+                        self._append_jsonl(main_tp, {
+                            "step_index": 12,
+                            "type": "SYSTEM_MESSAGE",
+                            "status": "DONE",
+                            "content": f"sender={main_cid}/task-fin finished",
+                        })
+                        return {
+                            "event": "step_update",
+                            "step_update": {
+                                "step_type": "tool",
+                                "state": "DONE",
+                                "step_index": 10,
+                                "tool_name": "run_command",
+                                "duration_seconds": 0.1,
+                            },
+                        }
+                    return None
+
+                fake_sess = _FakeAgySession([], cid=main_cid, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                fake_sess.next_event = fake_next_event
+                sent_msgs = []
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(fake_sess, False)),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_msgs.append((a, kw)) or 901),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "c1 test", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([True], fake_sess.close_calls)
+                # Poll 1 happened at t=2002 (stdout event), then 5 silent polls (+10s -> t=2012) triggered timeout
+                self.assertEqual(2012.0, clock[0])
+                self.assertTrue(any("静默超时" in str(a[1]) for a, _kw in sent_msgs))
+
+    def test_c2_strict_byte_growth_anti_mtime_preexisting_file_and_dead_session(self):
+        """C2: utime/touch, 0-byte writes, truncation, preexisting 5KB task-old.log, and dead sess never refresh liveness."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "60",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-c2-growth01"
+                tp, tasks_dir = self._make_conv_tree(brain, cid)
+                # (b) Pre-existing 5KB task-old.log before turn starts + preexisting transcript line
+                pre_log = tasks_dir / "task-old.log"
+                pre_log.write_bytes(b"X" * 5120)
+                self._append_jsonl(tp, {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": f"task id: {cid}/task-old",
+                })
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid)
+
+                # (a) utime/touch, 0-byte write, truncation (st_size <= baseline) must NEVER refresh
+                clock = [3000.0]
+                polls = [0]
+
+                def fake_next_event_a(timeout=0.25):
+                    polls[0] += 1
+                    clock[0] += 2.5
+                    if polls[0] == 1:
+                        # touch / mtime bump only
+                        os.utime(tp, (clock[0] + 999, clock[0] + 999))
+                        os.utime(pre_log, (clock[0] + 999, clock[0] + 999))
+                    elif polls[0] == 2:
+                        # 0-byte write
+                        with open(tp, "ab") as fh:
+                            fh.write(b"")
+                    elif polls[0] == 3:
+                        # Truncate below baseline
+                        with open(tp, "r+b") as fh:
+                            fh.truncate(10)
+                    return None
+
+                sess_a = _FakeAgySession([], cid=cid, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess_a.next_event = fake_next_event_a
+                sent_a = []
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_a, False)),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_a.append((a, kw)) or 902),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "c2 anti mtime", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([True], sess_a.close_calls)
+                self.assertEqual(3010.0, clock[0], "utime/0-byte/truncate/preexisting 5KB must NEVER extend past 10s")
+                self.assertTrue(any("静默超时" in str(a[1]) for a, _kw in sent_a))
+
+                # (c) sess.is_alive() == False with residual disk growth must NEVER refresh
+                cid_dead = "conv-c2-dead0001"
+                tp_dead, _ = self._make_conv_tree(brain, cid_dead)
+                tp_dead.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid_dead)
+                clock_c = [4000.0]
+
+                sess_dead = _FakeAgySession([], cid=cid_dead, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess_dead.eof_reached = True  # is_alive() -> False
+
+                def fake_next_event_dead(timeout=0.25):
+                    clock_c[0] += 2.5
+                    self._append_jsonl(tp_dead, {"type": "PLANNER_RESPONSE", "content": f"orphan-{clock_c[0]}"})
+                    return None
+
+                sess_dead.next_event = fake_next_event_dead
+                sent_c = []
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock_c[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_dead, False)),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_c.append((a, kw)) or 903),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "c2 dead sess", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([True], sess_dead.close_calls)
+                self.assertEqual(4010.0, clock_c[0], "Dead session must NEVER refresh via residual disk growth")
+
+    def test_c3_hard_ceiling_env_parsing_and_runaway_log_flood_termination(self):
+        """C3: AGY_TURN_ACTIVE_BG_MAX_TIMEOUT parsing (default/invalid/0) and immediate kill at hard ceiling."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # (a) Default, invalid/negative/nan/inf fallback to 1800.0, and 0 disables disk liveness
+            b_def = _load_isolated_bridge(tmp, extra_env={"AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": ""})
+            self.assertEqual(1800.0, b_def.TURN_ACTIVE_BG_MAX_TIMEOUT)
+            for bad_val in ("invalid", "-10", "nan", "inf", "-inf"):
+                b_bad = _load_isolated_bridge(tmp, extra_env={"AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": bad_val})
+                self.assertEqual(1800.0, b_bad.TURN_ACTIVE_BG_MAX_TIMEOUT, f"bad_val={bad_val!r}")
+
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+
+            # Zero disables disk liveness completely
+            b_zero = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "0",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            self.assertEqual(0.0, b_zero.TURN_ACTIVE_BG_MAX_TIMEOUT)
+            with mock.patch.object(b_zero, "BRAIN_ROOT", str(brain)):
+                cid_z = "conv-c3-zero0001"
+                tp_z, _ = self._make_conv_tree(brain, cid_z)
+                tp_z.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                b_zero.update_scope_state(str(ADMIN_UID), conversation_id=cid_z)
+                clock_z = [5000.0]
+                sess_z = _FakeAgySession([], cid=cid_z, capabilities=b_zero.agent_driver.AGY_CAPABILITIES)
+
+                def next_z(timeout=0.25):
+                    clock_z[0] += 2.5
+                    self._append_jsonl(tp_z, {"type": "PLANNER_RESPONSE", "content": "flood"})
+                    return None
+
+                sess_z.next_event = next_z
+                with (
+                    mock.patch.object(b_zero.time, "time", side_effect=lambda: clock_z[0]),
+                    mock.patch.object(b_zero, "_acquire_session", return_value=(sess_z, False)),
+                    mock.patch.object(b_zero, "send", return_value=910),
+                    mock.patch.object(b_zero, "push_step_images", return_value=None),
+                    mock.patch.object(b_zero, "tg", return_value=None),
+                    mock.patch.object(b_zero, "tg_send_in_route", return_value=None),
+                ):
+                    b_zero.run_agy(ADMIN_UID, "c3 zero disabled", user_role="admin", user_id=ADMIN_UID)
+                self.assertEqual(5010.0, clock_z[0], "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT=0 must disable disk extension")
+
+            # (b) Runaway log flood: silence=10, max=25, interval=5 -> MUST kill IMMEDIATELY at t=25 (NOT 25+10=35!)
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "25",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                    "AGY_TG_FALLBACK_MODELS": "fallback-m1,fallback-m2",
+                },
+            )
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid_f = "conv-c3-flood001"
+                tp_f, _ = self._make_conv_tree(brain, cid_f)
+                tp_f.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid_f)
+                clock_f = [6000.0]
+                sess_f = _FakeAgySession([], cid=cid_f, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+
+                def next_flood(timeout=0.25):
+                    clock_f[0] += 1.0
+                    # Append every second (so refresh occurs at t=6005, 6010, 6015, 6020, and ceiling hits at t=6025!)
+                    self._append_jsonl(tp_f, {"type": "PLANNER_RESPONSE", "t": clock_f[0]})
+                    return None
+
+                sess_f.next_event = next_flood
+                acq_calls = []
+                sent_f = []
+                web_events = []
+                fake_lease = mock.Mock()
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock_f[0]),
+                    mock.patch.object(
+                        bridge,
+                        "_acquire_session",
+                        side_effect=lambda *a, **kw: (acq_calls.append(1) or (sess_f, False)),
+                    ),
+                    mock.patch.object(bridge.studio_ipc.ConversationLease, "try_acquire", return_value=fake_lease),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_f.append((a, kw)) or 911),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(
+                        ADMIN_UID,
+                        "runaway log flood",
+                        user_role="admin",
+                        user_id=ADMIN_UID,
+                        event_sink=lambda t, p: web_events.append((t, p)),
+                    )
+
+                self.assertEqual(6025.0, clock_f[0], "Must terminate immediately at MAX=25s, never delayed to MAX+SILENCE")
+                self.assertEqual(1, len(acq_calls), "Hard ceiling timeout must NEVER failover")
+                self.assertEqual([True], sess_f.close_calls)
+                fake_lease.release.assert_called_once()
+                self.assertFalse(bridge.turn_running)
+                sc = bridge.get_scope_state(str(ADMIN_UID))
+                self.assertEqual("TIMEOUT", (sc.get("last_turn") or {}).get("status"))
+                self.assertTrue(
+                    any(t == "error" and p.get("reason") == "turn_active_bg_max_timeout" for t, p in web_events),
+                    f"Expected turn_active_bg_max_timeout web error, got {web_events}",
+                )
+
+                # (c) Refresh right at MAX - 1s (t=24s) then silence: MUST STILL kill at t=25s (NOT t=24+10=34s)!
+                cid_edge = "conv-c3-edge0001"
+                tp_e, _ = self._make_conv_tree(brain, cid_edge)
+                tp_e.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid_edge)
+                clock_e = [6500.0]
+                sess_e = _FakeAgySession([], cid=cid_edge, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                bridge.TURN_DISK_LIVENESS_INTERVAL = 4.0
+
+                def next_edge(timeout=0.25):
+                    clock_e[0] += 1.0
+                    elapsed = clock_e[0] - 6500.0
+                    # Grow through t=24s (refresh at 4, 8, 12, 16, 20, 24), then stop at t=25s
+                    if elapsed <= 24.0:
+                        self._append_jsonl(tp_e, {"type": "PLANNER_RESPONSE", "t": elapsed})
+                    return None
+
+                sess_e.next_event = next_edge
+                web_e = []
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock_e[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_e, False)),
+                    mock.patch.object(bridge, "send", return_value=912),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(
+                        ADMIN_UID,
+                        "c3 max-1 refresh edge",
+                        user_role="admin",
+                        user_id=ADMIN_UID,
+                        event_sink=lambda t, p: web_e.append((t, p)),
+                    )
+                self.assertEqual(6525.0, clock_e[0], "Refresh at MAX-1s must STILL terminate at exact MAX=25s")
+                self.assertTrue(any(t == "error" and p.get("reason") == "turn_active_bg_max_timeout" for t, p in web_e))
+
+    def test_c4_hol_blocking_positive_liveness_single_source_true_hang_and_rate_limit(self):
+        """C4: HOL stdout silence > TURN_SILENCE_TIMEOUT survives via disk growth (no duplicate push), real hang kills on time, probe rate-limited."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "60",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                # (a) Positive HOL blocking: task-4172.log + transcript.jsonl (with PLANNER_RESPONSE) + subagent grow
+                # during 25s of stdout silence (>10s silence timeout), then stdout recovers at t=25s -> SUCCESS, single delivery!
+                cid = "conv-c4-hol00001"
+                sub_cid = "sub-c4-hol000001"
+                tp, tasks_dir = self._make_conv_tree(brain, cid)
+                sub_tp, _ = self._make_conv_tree(brain, sub_cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sub_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                task_log = tasks_dir / "task-4172.log"
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid)
+
+                clock = [7000.0]
+                sent_tg = []
+                sent_rich = []
+                final_events = collections.deque([
+                    {"event": "init", "conversation_id": cid},
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "ACTIVE",
+                            "step_index": 4172,
+                            "tool_name": "run_command",
+                            "tool_info": {},
+                        },
+                    },
+                ])
+                unblocked = [False]
+                premature_sends_during_silence = []
+
+                def next_hol(timeout=0.25):
+                    if final_events:
+                        return final_events.popleft()
+                    clock[0] += 1.0
+                    elapsed = clock[0] - 7000.0
+                    if elapsed == 4.0:
+                        # Background task starts & writes RUNNING entry + subagent spawn (real PLANNER_RESPONSE attribution)
+                        self._append_jsonl(tp, {
+                            "step_index": 4171,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [
+                                {"name": "run_command", "args": {"CommandLine": "\"long_job\""}},
+                                {"name": "invoke_subagent", "args": {"Role": "\"worker\""}},
+                            ],
+                        })
+                        self._append_jsonl(tp, {
+                            "step_index": 4172,
+                            "type": "GENERIC",
+                            "status": "RUNNING",
+                            "content": f"Tool is running as a background task with task id: {cid}/task-4172",
+                        })
+                        self._append_jsonl(tp, {
+                            "step_index": 4173,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": f'Created the following subagent:\n{{"conversationId": "{sub_cid}"}}',
+                        })
+                        task_log.write_text("line 1\n", encoding="utf-8")
+                    elif elapsed == 10.0:
+                        with open(task_log, "a", encoding="utf-8") as fh:
+                            fh.write("line 2 progress\n")
+                    elif elapsed == 15.0:
+                        # New PLANNER_RESPONSE written to transcript.jsonl while stdout still blocked
+                        self._append_jsonl(tp, {
+                            "step_index": 4174,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "content": "INTERNAL_TRANSCRIPT_ONLY_NEVER_PUSH_EARLY",
+                        })
+                        if sent_tg or sent_rich:
+                            premature_sends_during_silence.append((len(sent_tg), len(sent_rich)))
+                    elif elapsed == 20.0:
+                        # Turn-spawned subagent makes progress (must extend silence past t=25 to t=28!)
+                        self._append_jsonl(sub_tp, {"type": "PLANNER_RESPONSE", "content": "subagent progress"})
+                    elif elapsed == 28.0 and not unblocked[0]:
+                        unblocked[0] = True
+                        # Before unblocking, ZERO Telegram messages should have been pushed from transcript
+                        if sent_tg or sent_rich:
+                            premature_sends_during_silence.append((len(sent_tg), len(sent_rich)))
+                        final_events.extend([
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "state": "ACTIVE",
+                                    "step_index": 4175,
+                                    "text_delta": "Final HOL answer delivered once.",
+                                },
+                            },
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "state": "DONE",
+                                    "step_index": 4175,
+                                },
+                            },
+                            {
+                                "event": "result",
+                                "result": {
+                                    "status": "SUCCESS",
+                                    "conversation_id": cid,
+                                    "response": "Final HOL answer delivered once.",
+                                },
+                            },
+                        ])
+                        return final_events.popleft()
+                    return None
+
+                sess_hol = _FakeAgySession([], cid=cid, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess_hol.next_event = next_hol
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_hol, False)),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_tg.append((a, kw)) or 920),
+                    mock.patch.object(bridge, "send_rich", side_effect=lambda *a, **kw: sent_rich.append((a, kw)) or (921, "ok")),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                    mock.patch.object(bridge, "_maybe_post_turn_auto_compact", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "c4 hol recovery", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([], sess_hol.close_calls, "HOL-blocked turn with disk growth must NOT be killed")
+                self.assertEqual([], premature_sends_during_silence, "Must NEVER prematurely push transcript text")
+                self.assertEqual("SUCCESS", (bridge.get_scope_state(str(ADMIN_UID)).get("last_turn") or {}).get("status"))
+                all_delivered = [str(a[1]) for a, _kw in sent_tg] + [str(a[1]) for a, _kw in sent_rich]
+                self.assertEqual(1, sum("Final HOL answer delivered once." in txt for txt in all_delivered))
+                self.assertFalse(any("INTERNAL_TRANSCRIPT_ONLY_NEVER_PUSH_EARLY" in txt for txt in all_delivered))
+
+                # (b) Grows once at t=5 then freezes -> accurate turn_silence_timeout at t=15 (5 + 10)
+                cid_hang = "conv-c4-hang0001"
+                tp_h, _ = self._make_conv_tree(brain, cid_hang)
+                tp_h.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid_hang)
+                clock_h = [8000.0]
+                sess_h = _FakeAgySession([], cid=cid_hang, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+
+                def next_hang(timeout=0.25):
+                    clock_h[0] += 1.0
+                    if clock_h[0] == 8004.0:
+                        self._append_jsonl(tp_h, {"type": "PLANNER_RESPONSE", "content": "one-time growth"})
+                    return None
+
+                sess_h.next_event = next_hang
+                sent_h = []
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock_h[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_h, False)),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_h.append((a, kw)) or 922),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "c4 true hang", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([True], sess_h.close_calls)
+                self.assertEqual(8015.0, clock_h[0], "Growth at t=5 + 10s freeze must timeout at t=15s")
+                self.assertTrue(any("静默超时" in str(a[1]) for a, _kw in sent_h))
+
+                # (c) 250ms poll loop over 10s (40 polls) -> disk probe strictly rate-limited (<= 2 calls)
+                cid_rl = "conv-c4-rate0001"
+                tp_rl, _ = self._make_conv_tree(brain, cid_rl)
+                tp_rl.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid_rl)
+                clock_rl = [9000.0]
+                poll_count = [0]
+                probe_calls = []
+                orig_probe = bridge._TurnDiskLivenessMonitor.probe
+
+                def spy_probe(self_mon, now):
+                    probe_calls.append(now)
+                    return orig_probe(self_mon, now)
+
+                sess_rl = _FakeAgySession([], cid=cid_rl, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+
+                def next_rl(timeout=0.25):
+                    poll_count[0] += 1
+                    clock_rl[0] += 0.25
+                    return None
+
+                sess_rl.next_event = next_rl
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock_rl[0]),
+                    mock.patch.object(bridge._TurnDiskLivenessMonitor, "probe", spy_probe),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_rl, False)),
+                    mock.patch.object(bridge, "send", return_value=923),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "c4 rate limit", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual(40, poll_count[0])
+                self.assertEqual([9005.0, 9010.0], probe_calls, "40 polls over 10s must probe strictly every 5s")
+
+    def test_c5_waiting_bg_silence_coordination_and_preemption_preserved(self):
+        """C5: BG_WAIT_TIMEOUT > TURN_SILENCE_TIMEOUT not preempted at 420s; BG_WAIT_TIMEOUT=0 falls back; global turn_waiting_bg* untouched during disk refresh."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+
+            # (a) BG_WAIT_TIMEOUT=600 > TURN_SILENCE_TIMEOUT=420 -> 420s must NOT kill, 600s triggers bg_wait_timeout
+            b_a = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "600",
+                    "AGY_TURN_SILENCE_TIMEOUT": "420",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "1800",
+                },
+            )
+            with mock.patch.object(b_a, "BRAIN_ROOT", str(brain)):
+                cid_a = "conv-c5-coord001"
+                clock_a = [10000.0]
+                evs_a = collections.deque([
+                    {"event": "init", "conversation_id": cid_a},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "waiting bg"}},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "step_index": 1}},
+                ])
+                sess_a = _FakeAgySession([], cid=cid_a, capabilities=b_a.agent_driver.AGY_CAPABILITIES)
+                entered_bg = [False]
+
+                def next_a(timeout=0.25):
+                    if evs_a:
+                        return evs_a.popleft()
+                    if not entered_bg[0]:
+                        # peek_immediate_result calls next_event once right after DONE; return None without advancing clock
+                        entered_bg[0] = True
+                        return None
+                    clock_a[0] += 60.0
+                    return None
+
+                sess_a.next_event = next_a
+                web_a = []
+                with (
+                    mock.patch.object(b_a.time, "time", side_effect=lambda: clock_a[0]),
+                    mock.patch.object(b_a, "_acquire_session", return_value=(sess_a, False)),
+                    mock.patch.object(b_a, "send", return_value=930),
+                    mock.patch.object(b_a, "send_rich", return_value=(931, "ok")),
+                    mock.patch.object(b_a, "push_step_images", return_value=None),
+                    mock.patch.object(b_a, "tg", return_value=None),
+                    mock.patch.object(b_a, "tg_send_in_route", return_value=None),
+                ):
+                    b_a.run_agy(
+                        ADMIN_UID,
+                        "c5a bg > silence",
+                        user_role="admin",
+                        user_id=ADMIN_UID,
+                        event_sink=lambda t, p: web_a.append((t, p)),
+                        web_turn_id="web-c5a",
+                    )
+
+                self.assertEqual(10600.0, clock_a[0], "Must survive 420s silence and trigger bg_wait_timeout at 600s")
+                self.assertTrue(any(t == "error" and p.get("reason") == "bg_wait_timeout" for t, p in web_a))
+
+            # (b) BG_WAIT_TIMEOUT=0 in waiting_bg -> falls back to TURN_SILENCE_TIMEOUT (420s)
+            b_b = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "420",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "1800",
+                },
+            )
+            with mock.patch.object(b_b, "BRAIN_ROOT", str(brain)):
+                cid_b = "conv-c5-zero0001"
+                clock_b = [20000.0]
+                evs_b = collections.deque([
+                    {"event": "init", "conversation_id": cid_b},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "waiting bg zero"}},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "step_index": 1}},
+                ])
+                sess_b = _FakeAgySession([], cid=cid_b, capabilities=b_b.agent_driver.AGY_CAPABILITIES)
+                entered_b = [False]
+
+                def next_b(timeout=0.25):
+                    if evs_b:
+                        return evs_b.popleft()
+                    if not entered_b[0]:
+                        entered_b[0] = True
+                        return None
+                    clock_b[0] += 60.0
+                    return None
+
+                sess_b.next_event = next_b
+                web_b = []
+                with (
+                    mock.patch.object(b_b.time, "time", side_effect=lambda: clock_b[0]),
+                    mock.patch.object(b_b, "_acquire_session", return_value=(sess_b, False)),
+                    mock.patch.object(b_b, "send", return_value=932),
+                    mock.patch.object(b_b, "send_rich", return_value=(933, "ok")),
+                    mock.patch.object(b_b, "push_step_images", return_value=None),
+                    mock.patch.object(b_b, "tg", return_value=None),
+                    mock.patch.object(b_b, "tg_send_in_route", return_value=None),
+                ):
+                    b_b.run_agy(
+                        ADMIN_UID,
+                        "c5b bg=0 fallback",
+                        user_role="admin",
+                        user_id=ADMIN_UID,
+                        event_sink=lambda t, p: web_b.append((t, p)),
+                        web_turn_id="web-c5b",
+                    )
+
+                self.assertEqual(20420.0, clock_b[0], "BG_WAIT_TIMEOUT=0 must fall back to TURN_SILENCE_TIMEOUT=420s")
+                self.assertTrue(any(t == "error" and p.get("reason") == "turn_silence_timeout" for t, p in web_b))
+
+            # (c) Disk growth refreshes local waiting_bg_since (preventing 300s kill),
+            # while global turn_waiting_bg & turn_waiting_bg_since remain untouched and admin preemption succeeds!
+            b_c = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "300",
+                    "AGY_TURN_SILENCE_TIMEOUT": "420",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "1800",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                    "AGY_PREEMPT_BG_GRACE_SEC": "5",
+                    "AGY_BUS_FAST_CHAT": "0",
+                },
+            )
+            with mock.patch.object(b_c, "BRAIN_ROOT", str(brain)):
+                cid_c = "conv-c5-preempt1"
+                tp_c, _ = self._make_conv_tree(brain, cid_c)
+                tp_c.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                b_c.update_scope_state(str(ADMIN_UID), conversation_id=cid_c)
+
+                clock_c = [30000.0]
+                evs_c = collections.deque([
+                    {"event": "init", "conversation_id": cid_c},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "milestone"}},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "step_index": 1}},
+                ])
+                sess_c = _FakeAgySession([], cid=cid_c, capabilities=b_c.agent_driver.AGY_CAPABILITIES)
+                entered_c = [False]
+                observed_global_since = []
+                preempt_triggered = [False]
+
+                def next_c(timeout=0.25):
+                    if evs_c:
+                        return evs_c.popleft()
+                    if not entered_c[0]:
+                        entered_c[0] = True
+                        return None
+                    clock_c[0] += 100.0
+                    elapsed = clock_c[0] - 30000.0
+                    # Record global turn_waiting_bg_since after each step
+                    observed_global_since.append((elapsed, b_c.turn_waiting_bg, b_c.turn_waiting_bg_since))
+                    if elapsed <= 400.0:
+                        # Grow transcript every 100s -> survives well past 300s BG_WAIT_TIMEOUT!
+                        self._append_jsonl(tp_c, {"type": "PLANNER_RESPONSE", "elapsed": elapsed})
+                    if elapsed == 400.0 and not preempt_triggered[0]:
+                        preempt_triggered[0] = True
+                        # Trigger same-scope admin preemption while disk-refreshed waiting_bg is past 300s!
+                        b_c.enqueue(ADMIN_UID, "M2 admin preempts refreshed waiting_bg", user_role="admin", user_id=ADMIN_UID)
+                    return None
+
+                sess_c.next_event = next_c
+
+                def fake_acq_c(sk, *a, **kw):
+                    with b_c.session_lock:
+                        b_c._session_pool[sk] = sess_c
+                    return sess_c, False
+
+                close_async_calls = []
+                with (
+                    mock.patch.object(b_c.time, "time", side_effect=lambda: clock_c[0]),
+                    mock.patch.object(b_c, "_acquire_session", side_effect=fake_acq_c),
+                    mock.patch.object(b_c, "close_session_async", side_effect=lambda s, force=False: (close_async_calls.append(force) or s.close(force=force))),
+                    mock.patch.object(b_c, "send", return_value=934),
+                    mock.patch.object(b_c, "send_rich", return_value=(935, "ok")),
+                    mock.patch.object(b_c, "push_step_images", return_value=None),
+                    mock.patch.object(b_c, "tg", return_value=None),
+                    mock.patch.object(b_c, "tg_send_in_route", return_value=None),
+                ):
+                    b_c.run_agy(ADMIN_UID, "c5c waiting_bg + disk refresh", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual(30400.0, clock_c[0], "Must survive past 300s via disk growth until preempted at 400s")
+                self.assertEqual([True], close_async_calls)
+                self.assertEqual("PREEMPTED", (b_c.get_scope_state(str(ADMIN_UID)).get("last_turn") or {}).get("status"))
+                # Verify global turn_waiting_bg stayed True and turn_waiting_bg_since stayed pinned at 30000.0!
+                for el, flag, since_val in observed_global_since:
+                    self.assertTrue(flag, f"Global turn_waiting_bg must remain True at elapsed={el}")
+                    self.assertEqual(30000.0, since_val, f"Global turn_waiting_bg_since must NOT drift at elapsed={el}")
+
+    def test_c6_non_agy_driver_fail_closed_zero_brain_root_access(self):
+        """C6: Non-agy driver (supports_transcript_liveness=False) makes ZERO accesses to BRAIN_ROOT and times out normally."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "60",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            # Verify capability defaults & external driver matrices
+            self.assertFalse(bridge.agent_driver.DriverCapabilities(engine_name="custom").supports_transcript_liveness)
+            self.assertTrue(bridge.agent_driver.AGY_CAPABILITIES.supports_transcript_liveness)
+            import external_drivers  # noqa: E402
+            self.assertFalse(external_drivers.HERMES_LOCAL_CAPABILITIES.supports_transcript_liveness)
+            self.assertFalse(external_drivers.HERMES_REMOTE_CAPABILITIES.supports_transcript_liveness)
+            self.assertFalse(external_drivers.HTTP_EXTERNAL_CAPABILITIES.supports_transcript_liveness)
+
+            cid = "conv-c6-ext00001"
+            tp, tasks_dir = self._make_conv_tree(brain, cid)
+            tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+            task_log = tasks_dir / "task-1.log"
+            task_log.write_text("seed\n", encoding="utf-8")
+
+            ext_caps = bridge.agent_driver.DriverCapabilities(
+                engine_name="external_cli",
+                supports_compact=False,
+                supports_transcript_liveness=False,
+            )
+
+            class _DummyExtDriver(bridge.agent_driver.AgentDriver):
+                name = "external_cli"
+                capabilities = ext_caps
+
+                def spawn_session(self, *a, **kw):
+                    raise AssertionError("not spawned directly")
+
+            bridge.agent_driver.register_driver("external_cli", _DummyExtDriver(), overwrite=True)
+            try:
+                with mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": "external_cli"}, clear=False):
+                    with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                        bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid)
+                        clock = [40000.0]
+                        sess_ext = _FakeAgySession([], cid=cid, capabilities=ext_caps, driver_name="external_cli")
+
+                        brain_str = str(brain)
+                        brain_accesses = []
+                        orig_lstat = os.lstat
+                        orig_stat = os.stat
+                        orig_exists = os.path.exists
+
+                        def spy_lstat(p, *a, **kw):
+                            if str(p).startswith(brain_str):
+                                brain_accesses.append(("lstat", str(p)))
+                            return orig_lstat(p, *a, **kw)
+
+                        def spy_stat(p, *a, **kw):
+                            if str(p).startswith(brain_str):
+                                brain_accesses.append(("stat", str(p)))
+                            return orig_stat(p, *a, **kw)
+
+                        def spy_exists(p):
+                            if str(p).startswith(brain_str):
+                                brain_accesses.append(("exists", str(p)))
+                            return orig_exists(p)
+
+                        def next_ext(timeout=0.25):
+                            clock[0] += 2.5
+                            # Write directly via fd outside spy so file genuinely grows under BRAIN_ROOT/<cid>
+                            with open(tp, "a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"t": clock[0]}) + "\n")
+                            with open(task_log, "a", encoding="utf-8") as fh:
+                                fh.write("growing\n")
+                            return None
+
+                        sess_ext.next_event = next_ext
+                        monitor_ctor_spy = mock.Mock(wraps=bridge._TurnDiskLivenessMonitor)
+                        with (
+                            mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                            mock.patch.object(bridge, "_TurnDiskLivenessMonitor", monitor_ctor_spy),
+                            mock.patch.object(bridge, "_acquire_session", return_value=(sess_ext, False)),
+                            mock.patch.object(bridge, "send", return_value=940),
+                            mock.patch.object(bridge, "push_step_images", return_value=None),
+                            mock.patch.object(bridge, "tg", return_value=None),
+                            mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                            mock.patch.object(os, "lstat", side_effect=spy_lstat),
+                            mock.patch.object(os, "stat", side_effect=spy_stat),
+                            mock.patch.object(os.path, "exists", side_effect=spy_exists),
+                        ):
+                            bridge.run_agy(
+                                ADMIN_UID,
+                                "c6 external driver",
+                                user_role="admin",
+                                user_id=ADMIN_UID,
+                                event_sink=lambda _t, _p: None,
+                                web_turn_id="web-c6-1",
+                            )
+
+                        self.assertEqual(0, monitor_ctor_spy.call_count, "Non-agy driver must never construct disk monitor")
+                        self.assertEqual([], brain_accesses, f"Non-agy driver Web turn must make ZERO BRAIN_ROOT accesses, got {brain_accesses}")
+                        self.assertEqual(40010.0, clock[0], "Non-agy driver must timeout right at 10s despite disk growth")
+                        self.assertEqual([True], sess_ext.close_calls)
+
+                        # (b) Normal Telegram turn (is_web_turn=False, NO mock on push_step_images,
+                        # real LiveDraftStreamer, init, tool ACTIVE/DONE, checkpoint DONE, live_watch scan, timeout)
+                        brain_accesses_tg = []
+                        orig_isfile = os.path.isfile
+                        orig_isdir = os.path.isdir
+                        orig_walk = os.walk
+
+                        def spy_lstat_tg(p, *a, **kw):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_tg.append(("lstat", str(p)))
+                            return orig_lstat(p, *a, **kw)
+
+                        def spy_stat_tg(p, *a, **kw):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_tg.append(("stat", str(p)))
+                            return orig_stat(p, *a, **kw)
+
+                        def spy_exists_tg(p):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_tg.append(("exists", str(p)))
+                            return orig_exists(p)
+
+                        def spy_isfile_tg(p):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_tg.append(("isfile", str(p)))
+                            return orig_isfile(p)
+
+                        def spy_isdir_tg(p):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_tg.append(("isdir", str(p)))
+                            return orig_isdir(p)
+
+                        def spy_walk_tg(top, *a, **kw):
+                            if str(top).startswith(brain_str):
+                                brain_accesses_tg.append(("walk", str(top)))
+                            return orig_walk(top, *a, **kw)
+
+                        clock_tg = [41000.0]
+                        tg_evs = collections.deque([
+                            {"event": "init", "conversation_id": cid},
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "tool",
+                                    "state": "ACTIVE",
+                                    "step_index": 1,
+                                    "tool_name": "run_command",
+                                    "tool_info": {"cmd": "echo hi"},
+                                },
+                            },
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "tool",
+                                    "state": "DONE",
+                                    "step_index": 1,
+                                    "tool_name": "run_command",
+                                    "duration_seconds": 0.1,
+                                },
+                            },
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "checkpoint",
+                                    "state": "DONE",
+                                    "step_index": 2,
+                                    "duration_seconds": 0.1,
+                                },
+                            },
+                        ])
+                        sess_tg = _FakeAgySession([], cid=None, capabilities=ext_caps, driver_name="external_cli")
+
+                        def next_ext_tg(timeout=0.25):
+                            if tg_evs:
+                                return tg_evs.popleft()
+                            clock_tg[0] += 2.5
+                            with open(tp, "a", encoding="utf-8") as fh:
+                                fh.write(json.dumps({"t": clock_tg[0]}) + "\n")
+                            return None
+
+                        sess_tg.next_event = next_ext_tg
+                        bridge.update_scope_state(str(ADMIN_UID), conversation_id=None)
+                        monitor_ctor_spy.reset_mock()
+                        sent_tg = []
+                        with (
+                            mock.patch.object(bridge.time, "time", side_effect=lambda: clock_tg[0]),
+                            mock.patch.object(bridge, "_TurnDiskLivenessMonitor", monitor_ctor_spy),
+                            mock.patch.object(bridge, "_acquire_session", return_value=(sess_tg, False)),
+                            mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_tg.append((a, kw)) or 941),
+                            mock.patch.object(bridge, "tg", return_value=None),
+                            mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                            mock.patch.object(os, "lstat", side_effect=spy_lstat_tg),
+                            mock.patch.object(os, "stat", side_effect=spy_stat_tg),
+                            mock.patch.object(os.path, "exists", side_effect=spy_exists_tg),
+                            mock.patch.object(os.path, "isfile", side_effect=spy_isfile_tg),
+                            mock.patch.object(os.path, "isdir", side_effect=spy_isdir_tg),
+                            mock.patch.object(os, "walk", side_effect=spy_walk_tg),
+                        ):
+                            bridge.run_agy(
+                                ADMIN_UID,
+                                "c6 external driver tg timeout",
+                                user_role="admin",
+                                user_id=ADMIN_UID,
+                            )
+
+                        self.assertEqual(0, monitor_ctor_spy.call_count)
+                        self.assertEqual(
+                            [],
+                            brain_accesses_tg,
+                            f"Non-agy driver normal TG turn must make ZERO BRAIN_ROOT accesses, got {brain_accesses_tg}",
+                        )
+                        self.assertEqual(41010.0, clock_tg[0])
+                        self.assertEqual([True], sess_tg.close_calls)
+                        self.assertTrue(any("静默超时" in str(a[1]) for a, _kw in sent_tg))
+
+                        # (c) Normal Telegram SUCCESS turn (covers get_turn_details, push_step_images,
+                        # _compute_workspace_diff_and_footer, post-turn auto-compact gates)
+                        brain_accesses_ok = []
+
+                        def spy_exists_ok(p):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_ok.append(("exists", str(p)))
+                            return orig_exists(p)
+
+                        def spy_isfile_ok(p):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_ok.append(("isfile", str(p)))
+                            return orig_isfile(p)
+
+                        def spy_isdir_ok(p):
+                            if str(p).startswith(brain_str):
+                                brain_accesses_ok.append(("isdir", str(p)))
+                            return orig_isdir(p)
+
+                        sess_ok = _FakeAgySession(
+                            [
+                                {"event": "init", "conversation_id": cid},
+                                {
+                                    "event": "step_update",
+                                    "step_update": {
+                                        "step_type": "agent_response",
+                                        "state": "ACTIVE",
+                                        "step_index": 1,
+                                        "text_delta": "External answer OK",
+                                    },
+                                },
+                                {
+                                    "event": "step_update",
+                                    "step_update": {
+                                        "step_type": "agent_response",
+                                        "state": "DONE",
+                                        "step_index": 1,
+                                    },
+                                },
+                                {
+                                    "event": "result",
+                                    "result": {
+                                        "status": "SUCCESS",
+                                        "conversation_id": cid,
+                                        "response": "External answer OK",
+                                    },
+                                },
+                            ],
+                            cid=cid,
+                            capabilities=ext_caps,
+                            driver_name="external_cli",
+                        )
+                        bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid)
+                        with (
+                            mock.patch.object(bridge, "_acquire_session", return_value=(sess_ok, False)),
+                            mock.patch.object(bridge, "send", return_value=942),
+                            mock.patch.object(bridge, "send_rich", return_value=(943, "ok")),
+                            mock.patch.object(bridge, "tg", return_value=None),
+                            mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                            mock.patch.object(os.path, "exists", side_effect=spy_exists_ok),
+                            mock.patch.object(os.path, "isfile", side_effect=spy_isfile_ok),
+                            mock.patch.object(os.path, "isdir", side_effect=spy_isdir_ok),
+                        ):
+                            bridge.run_agy(
+                                ADMIN_UID,
+                                "c6 external driver tg success",
+                                user_role="admin",
+                                user_id=ADMIN_UID,
+                            )
+                        self.assertEqual(
+                            [],
+                            brain_accesses_ok,
+                            f"Non-agy driver normal TG SUCCESS turn must make ZERO BRAIN_ROOT accesses, got {brain_accesses_ok}",
+                        )
+            finally:
+                bridge.agent_driver.unregister_driver("external_cli")
+
+    def test_c7_timeout_notifications_desensitized_rbac_no_failover_across_all_three_reasons(self):
+        """C7: All 3 timeout reasons enforce 0 failover, lease release, state cleanup, RBAC/group no-retry, and zero secret/path leakage."""
+        scenarios = [
+            # (reason, bg_timeout, silence_timeout, max_timeout, expected_label_substr)
+            ("turn_active_bg_max_timeout", "0", "10", "15", "后台任务持续运行超时"),
+            ("bg_wait_timeout", "10", "60", "1800", "后台等待超时"),
+            ("turn_silence_timeout", "0", "10", "60", "静默超时"),
+        ]
+        actors = [
+            # (label, chat_id, user_role, user_id, expect_retry_btn)
+            ("admin_dm", ADMIN_UID, "admin", ADMIN_UID, True),
+            ("admin_group", GROUP_CHAT_ID, "admin", ADMIN_UID, False),
+            ("readonly_group", GROUP_CHAT_ID, "readonly", READONLY_UID, False),
+            ("readonly_dm", READONLY_UID, "readonly", READONLY_UID, False),
+        ]
+        for reason, bg_t, sil_t, max_t, label_sub in scenarios:
+            for actor_label, chat_id, role, uid, expect_btn in actors:
+                with self.subTest(reason=reason, actor=actor_label):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        brain = Path(tmp) / "brain"
+                        brain.mkdir()
+                        bridge = _load_isolated_bridge(
+                            tmp,
+                            extra_env={
+                                "AGY_BG_WAIT_TIMEOUT": bg_t,
+                                "AGY_TURN_SILENCE_TIMEOUT": sil_t,
+                                "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": max_t,
+                                "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                                "AGY_TG_FALLBACK_MODELS": "fallback-m1,fallback-m2",
+                            },
+                        )
+                        with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                            cid = "conv-c7-sec00001"
+                            tp, tasks_dir = self._make_conv_tree(brain, cid)
+                            tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                            secret_cmd = f"curl -H 'Authorization: Bearer {SYNTH_TOKEN}' https://secret.example.invalid"
+                            secret_stderr = f"ERR {brain}/{cid}/task-9.log email={SYNTH_EMAIL} cmd={secret_cmd}"
+                            clock = [50000.0]
+
+                            init_evs = collections.deque()
+                            if reason == "bg_wait_timeout":
+                                init_evs.extend([
+                                    {"event": "init", "conversation_id": cid},
+                                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "step 1"}},
+                                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "step_index": 1}},
+                                ])
+                            else:
+                                init_evs.append({"event": "init", "conversation_id": cid})
+
+                            peek_done = [False]
+
+                            def next_ev(timeout=0.25):
+                                if init_evs:
+                                    return init_evs.popleft()
+                                if reason == "bg_wait_timeout" and not peek_done[0]:
+                                    peek_done[0] = True
+                                    return None
+                                clock[0] += 5.0
+                                if reason == "turn_active_bg_max_timeout":
+                                    self._append_jsonl(tp, {"type": "PLANNER_RESPONSE", "content": secret_cmd})
+                                return None
+
+                            sess = _FakeAgySession(
+                                [],
+                                cid=cid,
+                                stderr_text=secret_stderr,
+                                capabilities=bridge.agent_driver.AGY_CAPABILITIES,
+                            )
+                            sess.next_event = next_ev
+                            acq_calls = []
+                            sent_msgs = []
+                            fake_lease = mock.Mock()
+                            with (
+                                mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                                mock.patch.object(bridge, "_acquire_session", side_effect=lambda *a, **kw: (acq_calls.append(1) or (sess, False))),
+                                mock.patch.object(bridge.studio_ipc.ConversationLease, "try_acquire", return_value=fake_lease),
+                                mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_msgs.append((a, kw)) or 950),
+                                mock.patch.object(bridge, "send_rich", return_value=(951, "ok")),
+                                mock.patch.object(bridge, "push_step_images", return_value=None),
+                                mock.patch.object(bridge, "tg", return_value=None),
+                                mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                            ):
+                                bridge.run_agy(
+                                    chat_id,
+                                    "c7 test prompt",
+                                    user_role=role,
+                                    user_id=uid,
+                                    event_sink=None,
+                                )
+
+                            self.assertEqual(1, len(acq_calls), "0 failover on any watchdog timeout")
+                            self.assertEqual([True], sess.close_calls)
+                            fake_lease.release.assert_called_once()
+                            self.assertFalse(bridge.turn_running)
+                            self.assertFalse(bridge.turn_waiting_bg)
+                            self.assertIsNone(bridge.turn_waiting_bg_since)
+
+                            timeout_msgs = [(a, kw) for a, kw in sent_msgs if label_sub in str(a[1])]
+                            self.assertEqual(1, len(timeout_msgs), f"Expected 1 timeout msg with {label_sub!r}, got {sent_msgs}")
+                            msg_text = str(timeout_msgs[0][0][1])
+                            msg_rm = timeout_msgs[0][1].get("reply_markup")
+                            if expect_btn:
+                                self.assertIsInstance(msg_rm, dict)
+                                self.assertIn("action:retry", json.dumps(msg_rm))
+                                self.assertIn("或点击下方按钮重试上一轮", msg_text)
+                            else:
+                                self.assertIsNone(msg_rm, f"{actor_label} must NOT receive retry button")
+                                self.assertNotIn("或点击下方按钮重试上一轮", msg_text)
+
+                            # Strict desensitization check: zero leakage of BRAIN_ROOT, task log path, cmd, stderr, email, token
+                            for forbidden in (str(brain), "task-9.log", "transcript.jsonl", secret_cmd, SYNTH_EMAIL, SYNTH_TOKEN, "ERR "):
+                                self.assertNotIn(forbidden, msg_text)
+
+    def test_r2_b1_generic_non_subagent_tool_cannot_inject_subagent_cid(self):
+        """Blocker #1 [P0/C1]: read_file/run_command/search_web/unattributed GENERIC outputs with 'subagent' + conversationId cannot hijack unrelated live sessions; invoke_subagent attribution succeeds."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-r2b1-main01"
+                other_live_cid = "conv-r2b1-other1"
+                real_sub_cid = "sub-r2b1-real001"
+                real_sub_cid_by_id = "sub-r2b1-byid001"
+                tp, _ = self._make_conv_tree(brain, cid)
+                other_tp, _ = self._make_conv_tree(brain, other_live_cid)
+                sub_tp, _ = self._make_conv_tree(brain, real_sub_cid)
+                sub_id_tp, _ = self._make_conv_tree(brain, real_sub_cid_by_id)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                other_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sub_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sub_id_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+                # Spoof attempts via read_file, run_command, search_web, and unattributed GENERIC
+                self._append_jsonl(tp, {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "\"/tmp/notes.md\""}},
+                        {"name": "run_command", "args": {"CommandLine": "\"cat log\""}},
+                        {"name": "search_web", "args": {"query": "\"subagent\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'subagent note: {{"conversationId": "{other_live_cid}"}}',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Created subagent {{"conversation_id": "{other_live_cid}"}}',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'web result mentioning subagent {{"conversationId": "{other_live_cid}"}}',
+                })
+                # Unattributed GENERIC (FIFO already drained) with top-level conversationId spoof
+                self._append_jsonl(tp, {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "conversationId": other_live_cid,
+                    "content": f'subagent {{"conversationId": "{other_live_cid}"}}',
+                })
+
+                # First probe discovers transcript growth itself; sync baseline, then grow ONLY other_live_cid
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertEqual([], mon.active_subagents, "Non-invoke_subagent GENERIC must NEVER register subagent CID")
+                self._append_jsonl(other_tp, {"type": "PLANNER_RESPONSE", "content": "unrelated session active"})
+                self.assertEqual((False, ""), mon.probe(1012.0), "Unrelated session growth must NEVER refresh liveness")
+
+                # Legitimate invoke_subagent (FIFO + tool_call_id) DOES register & track subagent growth
+                self._append_jsonl(tp, {
+                    "step_index": 6,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "invoke_subagent", "args": {"Role": "\"Worker A\""}},
+                        {"id": "tc-sub-99", "name": "invoke_subagent", "args": {"Role": "\"Worker B\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 7,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Created subagent: {{"conversationId": "{real_sub_cid}"}}',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 8,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "tool_call_id": "tc-sub-99",
+                    "content": f'Created subagent: {{"conversationId": "{real_sub_cid_by_id}"}}',
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1018.0))
+                self.assertEqual([real_sub_cid, real_sub_cid_by_id], mon.active_subagents)
+                self._append_jsonl(sub_tp, {"type": "PLANNER_RESPONSE", "content": "real subagent step"})
+                self.assertEqual((True, "subagent"), mon.probe(1024.0))
+                self._append_jsonl(sub_id_tp, {"type": "PLANNER_RESPONSE", "content": "real subagent id step"})
+                self.assertEqual((True, "subagent"), mon.probe(1030.0))
+
+    def test_r2_b2a_real_agy_bg_run_command_done_handoff_registers_and_keeps_alive(self):
+        """Blocker #2a [P0/C4]: Real agy background run_command (`GENERIC status=DONE` + anchored handoff header) registers & extends HOL turn; spoofed stdout and plain DONE task-id remain rejected."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "60",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-r2b2a-bg001"
+                tp, tasks_dir = self._make_conv_tree(brain, cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                task42 = tasks_dir / "task-42.log"
+                task42.write_text("init\n", encoding="utf-8")
+                task_spoof = tasks_dir / "task-spoof.log"
+                task_spoof.write_text("init\n", encoding="utf-8")
+                task_plain = tasks_dir / "task-plain.log"
+                task_plain.write_text("init\n", encoding="utf-8")
+
+                # Unit verification of anchored handoff vs spoofed stdout vs plain DONE
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+                self._append_jsonl(tp, {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "\"sleep 30\"", "WaitMsBeforeAsync": "500"}},
+                        {"name": "run_command", "args": {"CommandLine": "\"echo fake\"", "WaitMsBeforeAsync": "5000"}},
+                        {"name": "run_command", "args": {"CommandLine": "\"echo plain\"", "WaitMsBeforeAsync": "5000"}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": (
+                        "Created At: 2026-11-30T07:00:00Z\n"
+                        f"Tool is running as a background task with task id: {cid}/task-42\n"
+                        f"Task logs are available at: {brain}/{cid}/.system_generated/tasks/task-42.log\n"
+                    ),
+                })
+                # Synchronous run_command whose stdout tries to spoof the handoff phrase
+                self._append_jsonl(tp, {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": (
+                        "Created At: 2026-11-30T07:00:01Z\n"
+                        "Completed At: 2026-11-30T07:00:02Z\n"
+                        "Command exited with code 0.\n\n"
+                        "Command output:\n"
+                        f"Tool is running as a background task with task id: {cid}/task-spoof\n"
+                    ),
+                })
+                # Plain GENERIC DONE with `task id:` (C1 must NOT register)
+                self._append_jsonl(tp, {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"task id: {cid}/task-plain",
+                })
+
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertEqual(["task-42.log"], list(mon.active_tasks.keys()))
+
+                # Spoofed/plain logs growing must NOT count as liveness
+                with open(task_spoof, "a", encoding="utf-8") as fh:
+                    fh.write("spoof growth\n")
+                with open(task_plain, "a", encoding="utf-8") as fh:
+                    fh.write("plain growth\n")
+                self.assertEqual((False, ""), mon.probe(1012.0))
+
+                # End-to-end run_agy: ONLY task-42.log grows across 22s of stdout silence (>10s) -> SUCCESS!
+                cid_e2e = "conv-r2b2a-e2e01"
+                tp_e2e, tasks_e2e = self._make_conv_tree(brain, cid_e2e)
+                tp_e2e.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                bg_log = tasks_e2e / "task-42.log"
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid_e2e)
+                clock = [12000.0]
+                evs = collections.deque([{"event": "init", "conversation_id": cid_e2e}])
+                done_sent = [False]
+
+                def next_bg_done(timeout=0.25):
+                    if evs:
+                        return evs.popleft()
+                    clock[0] += 1.0
+                    el = clock[0] - 12000.0
+                    if el == 2.0:
+                        self._append_jsonl(tp_e2e, {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"long_build\""}}],
+                        })
+                        self._append_jsonl(tp_e2e, {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": (
+                                "Created At: 2026-11-30T07:10:00Z\n"
+                                f"Tool is running as a background task with task id: {cid_e2e}/task-42\n"
+                            ),
+                        })
+                        bg_log.write_text("step 0\n", encoding="utf-8")
+                    elif el in (8.0, 14.0, 20.0):
+                        # Only task-42.log grows; transcript.jsonl stays completely unchanged!
+                        with open(bg_log, "a", encoding="utf-8") as fh:
+                            fh.write(f"progress at {el}\n")
+                    elif el == 24.0 and not done_sent[0]:
+                        done_sent[0] = True
+                        evs.append({
+                            "event": "result",
+                            "result": {"status": "SUCCESS", "conversation_id": cid_e2e, "response": "Build ok"},
+                        })
+                        return evs.popleft()
+                    return None
+
+                sess = _FakeAgySession([], cid=cid_e2e, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess.next_event = next_bg_done
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess, False)),
+                    mock.patch.object(bridge, "send", return_value=960),
+                    mock.patch.object(bridge, "send_rich", return_value=(961, "ok")),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                    mock.patch.object(bridge, "_maybe_post_turn_auto_compact", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "bg done handoff e2e", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([], sess.close_calls)
+                self.assertEqual("SUCCESS", (bridge.get_scope_state(str(ADMIN_UID)).get("last_turn") or {}).get("status"))
+
+    def test_r2_b2b_unrelated_generic_done_never_retires_active_task_but_same_step_and_kill_do(self):
+        """Blocker #2b [P0/C4]: manage_task(status)/read_file/run_command mentioning active task never retire it; same-step sync DONE and manage_task(kill) do."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-r2b2b-ret01"
+                tp, tasks_dir = self._make_conv_tree(brain, cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                t9 = tasks_dir / "task-9.log"
+                t10 = tasks_dir / "task-10.log"
+                t9.write_text("seed9\n", encoding="utf-8")
+                t10.write_text("seed10\n", encoding="utf-8")
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+                # Launch task-9 via real agy DONE handoff (step 2) and task-10 via RUNNING (step 3)
+                self._append_jsonl(tp, {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "\"job9\""}},
+                        {"name": "run_command", "args": {"CommandLine": "\"job10\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Created At: 2026-11-30T07:00:00Z\nTool is running as a background task with task id: {cid}/task-9\n",
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": f"Tool is running as a background task with task id: {cid}/task-10\n",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertEqual({"task-9.log", "task-10.log"}, set(mon.active_tasks.keys()))
+
+                # Unrelated GENERIC DONE steps referencing task-9 and task-10 must NOT retire them!
+                self._append_jsonl(tp, {
+                    "step_index": 4,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "manage_task", "args": {"Action": "\"status\"", "TaskId": f"\"{cid}/task-9\""}},
+                        {"name": "read_file", "args": {"Path": "\"/tmp/task-9.log\""}},
+                        {"name": "run_command", "args": {"CommandLine": "\"ls tasks\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 5,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Task id: {cid}/task-9 is RUNNING (log: task-9.log)",
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 6,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Mentioning task id: {cid}/task-9 and task-9.log and task-10.log",
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 7,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Created At: ...\nCompleted At: ...\nCommand exited with code 0.\n\nCommand output:\ntask-9.log\ntask-10.log\n",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1012.0))
+                self.assertEqual({"task-9.log", "task-10.log"}, set(mon.active_tasks.keys()))
+                with open(t9, "a", encoding="utf-8") as fh:
+                    fh.write("task9 still progressing\n")
+                self.assertEqual((True, "task_log"), mon.probe(1018.0))
+
+                # Retirement rule 1: same step_index=3 transitions to DONE without bg handoff -> retires ONLY task-10
+                self._append_jsonl(tp, {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Created At: ...\nCompleted At: ...\nCommand exited with code 0.\n",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1024.0))
+                self.assertEqual({"task-9.log"}, set(mon.active_tasks.keys()))
+                self.assertIn("task-10.log", mon.finished_tasks)
+
+                # Failed manage_task(kill) must NOT retire task-9
+                self._append_jsonl(tp, {
+                    "step_index": 8,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "manage_task", "args": {"Action": "\"kill\"", "TaskId": f"\"{cid}/task-9\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 9,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Error: permission denied killing task",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1030.0))
+                self.assertIn("task-9.log", mon.active_tasks)
+
+                # Retirement rule 2: successful manage_task(kill) retires task-9
+                self._append_jsonl(tp, {
+                    "step_index": 10,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "manage_task", "args": {"Action": "\"kill\"", "TaskId": f"\"{cid}/task-9\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 11,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Killed task {cid}/task-9",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1036.0))
+                self.assertEqual({}, mon.active_tasks)
+                self.assertIn("task-9.log", mon.finished_tasks)
+                with open(t9, "a", encoding="utf-8") as fh:
+                    fh.write("stale bytes after kill\n")
+                self.assertEqual((False, ""), mon.probe(1042.0))
+
+    def test_r2_b2c_system_message_still_running_does_not_retire_terminal_does(self):
+        """Blocker #2c [P0/C4]: SYSTEM_MESSAGE with 'is still running' keeps task active; terminal semantics (exited/finished/completed/killed/failed) retire it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-r2b2c-sys01"
+                tp, tasks_dir = self._make_conv_tree(brain, cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                t55 = tasks_dir / "task-55.log"
+                t55.write_text("seed\n", encoding="utf-8")
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+                self._append_jsonl(tp, {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"sleep 99\""}}],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Created At: 2026-11-30T07:00:00Z\nTool is running as a background task with task id: {cid}/task-55\n",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertIn("task-55.log", mon.active_tasks)
+
+                # NotificationTimeoutSeconds reminder: `is still running` MUST NOT retire (even if tail snippet mentions 'failed')
+                self._append_jsonl(tp, {
+                    "step_index": 3,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": f"Background task sender={cid}/task-55 is still running after 60s (last line: retry failed once).",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1012.0))
+                self.assertIn("task-55.log", mon.active_tasks)
+                with open(t55, "a", encoding="utf-8") as fh:
+                    fh.write("still running progress\n")
+                self.assertEqual((True, "task_log"), mon.probe(1018.0))
+
+                # Terminal SYSTEM_MESSAGE (`exited`) DOES retire task-55
+                self._append_jsonl(tp, {
+                    "step_index": 4,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "content": f"Background task sender={cid}/task-55 exited with code 0.",
+                })
+                self.assertEqual((True, "transcript"), mon.probe(1024.0))
+                self.assertNotIn("task-55.log", mon.active_tasks)
+                self.assertIn("task-55.log", mon.finished_tasks)
+                with open(t55, "a", encoding="utf-8") as fh:
+                    fh.write("post-exit leftover\n")
+                self.assertEqual((False, ""), mon.probe(1030.0))
+
+    def test_r2_b3_warm_session_reuse_and_init_discovery_sync_turn_start_line_and_anti_symlink(self):
+        """Blocker #3 [P0/C1&C2]: Warm session reuse (conv=None -> sess.cid) and init-time CID discovery sync turn_start_line so historical RUNNING tasks never extend; get_transcript_line_count rejects symlinks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            outside = Path(tmp) / "outside_lines.txt"
+            outside.write_text("line1\nline2\nline3\n", encoding="utf-8")
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "0",
+                    "AGY_TURN_SILENCE_TIMEOUT": "10",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "60",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                # (a) get_transcript_line_count anti-symlink & invalid cid verification
+                sym_cid = "conv-r2b3-sym001"
+                sym_logs = brain / sym_cid / ".system_generated" / "logs"
+                sym_logs.mkdir(parents=True)
+                os.symlink(outside, sym_logs / "transcript.jsonl")
+                self.assertEqual(0, bridge.get_transcript_line_count(sym_cid))
+                self.assertEqual(0, bridge.get_transcript_line_count("../escape-cid01"))
+
+                # (b) Warm session reuse: scope has conv=None, warm sess already has sess.cid with historical RUNNING task-hist.log
+                warm_cid = "conv-r2b3-warm01"
+                warm_tp, warm_tasks = self._make_conv_tree(brain, warm_cid)
+                hist_log = warm_tasks / "task-hist.log"
+                hist_log.write_text("historical seed\n", encoding="utf-8")
+                self._append_jsonl(warm_tp, {"type": "USER_INPUT", "content": "old turn"})
+                self._append_jsonl(warm_tp, {
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": f"Tool is running as a background task with task id: {warm_cid}/task-hist",
+                })
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=None)
+
+                clock = [21000.0]
+
+                def next_warm(timeout=0.25):
+                    clock[0] += 2.0
+                    # Continuously grow historical task-hist.log -> must NOT refresh current turn!
+                    with open(hist_log, "a", encoding="utf-8") as fh:
+                        fh.write(f"hist growth {clock[0]}\n")
+                    return None
+
+                sess_warm = _FakeAgySession([], cid=warm_cid, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess_warm.next_event = next_warm
+                sent_w = []
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_warm, True)),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_w.append((a, kw)) or 970),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "warm reuse test", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([True], sess_warm.close_calls)
+                self.assertEqual(21010.0, clock[0], "Warm reuse must sync turn_start_line and timeout right at 10s")
+                self.assertTrue(any("静默超时" in str(a[1]) for a, _kw in sent_w))
+
+                # (c) First CID discovered at `init` (conv=None, sess.cid=None before prompt)
+                init_cid = "conv-r2b3-init01"
+                init_tp, init_tasks = self._make_conv_tree(brain, init_cid)
+                hist_log2 = init_tasks / "task-hist2.log"
+                hist_log2.write_text("hist2\n", encoding="utf-8")
+                self._append_jsonl(init_tp, {"type": "USER_INPUT", "content": "old turn 2"})
+                self._append_jsonl(init_tp, {
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "content": f"Tool is running as a background task with task id: {init_cid}/task-hist2",
+                })
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=None)
+
+                clock2 = [22000.0]
+                evs2 = collections.deque([{"event": "init", "conversation_id": init_cid}])
+
+                def next_init_disc(timeout=0.25):
+                    if evs2:
+                        return evs2.popleft()
+                    clock2[0] += 2.0
+                    with open(hist_log2, "a", encoding="utf-8") as fh:
+                        fh.write(f"hist2 growth {clock2[0]}\n")
+                    return None
+
+                sess_init = _FakeAgySession([], cid=None, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess_init.next_event = next_init_disc
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock2[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_init, False)),
+                    mock.patch.object(bridge, "send", return_value=971),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "init cid discovery test", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([True], sess_init.close_calls)
+                self.assertEqual(22010.0, clock2[0], "init-time CID discovery must exclude pre-existing historical lines")
+
+    def test_r2_b5_incremental_cursor_burst_over_256kib_discovers_task_and_enforces_io_cap(self):
+        """Blocker #5 [P1/C1&C4]: >256KiB burst in one probe window discovers earlier task-77, skips >300KiB oversized line safely to discover trailing task-78, and strictly enforces <=256KiB read I/O per probe."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-r2b5-burst1"
+                tp, tasks_dir = self._make_conv_tree(brain, cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                t77 = tasks_dir / "task-77.log"
+                t77.write_text("seed77\n", encoding="utf-8")
+                t78 = tasks_dir / "task-78.log"
+                t78.write_text("seed78\n", encoding="utf-8")
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+
+                # In a single probe window: write task-77 + a >300KiB GENERIC DONE line + trailing task-78!
+                self._append_jsonl(tp, {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "\"bg77\""}},
+                        {"name": "read_file", "args": {"Path": "\"/tmp/huge.txt\""}},
+                        {"name": "run_command", "args": {"CommandLine": "\"bg78\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Created At: 2026-11-30T07:00:00Z\nTool is running as a background task with task id: {cid}/task-77\n",
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "H" * 320_000,
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f"Created At: 2026-11-30T07:00:02Z\nTool is running as a background task with task id: {cid}/task-78\n",
+                })
+
+                orig_os_read = os.read
+                bytes_read_this_probe = [0]
+
+                def spy_os_read(fd, n):
+                    data = orig_os_read(fd, n)
+                    bytes_read_this_probe[0] += len(data)
+                    return data
+
+                with mock.patch.object(os, "read", side_effect=spy_os_read):
+                    # Probe 1: MUST immediately discover task-77 AND stay strictly <= 256KiB!
+                    bytes_read_this_probe[0] = 0
+                    self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                    self.assertLessEqual(bytes_read_this_probe[0], 262144, "Single probe read I/O must be <= 256KiB")
+                    self.assertIn("task-77.log", mon.active_tasks)
+
+                    # Now task-77.log grows while transcript does not -> MUST extend via task_log!
+                    # Meanwhile probe 2 drains 256KiB of the 320KiB oversized line (still <= 256KiB I/O).
+                    with open(t77, "a", encoding="utf-8") as fh:
+                        fh.write("task77 live progress\n")
+                    bytes_read_this_probe[0] = 0
+                    self.assertEqual((True, "task_log"), mon.probe(1012.0))
+                    self.assertLessEqual(bytes_read_this_probe[0], 262144, "Probe 2 read I/O must be <= 256KiB")
+
+                    # Probe 3 finishes skipping oversized line and parses trailing task-78 (without false transcript growth!)
+                    bytes_read_this_probe[0] = 0
+                    self.assertEqual((False, ""), mon.probe(1018.0))
+                    self.assertLessEqual(bytes_read_this_probe[0], 262144, "Probe 3 read I/O must be <= 256KiB")
+                    self.assertIn("task-78.log", mon.active_tasks, "Trailing normal line after >300KiB line must be discovered")
+
+                    # Growing task-78.log now extends liveness too!
+                    with open(t78, "a", encoding="utf-8") as fh:
+                        fh.write("task78 live progress\n")
+                    bytes_read_this_probe[0] = 0
+                    self.assertEqual((True, "task_log"), mon.probe(1024.0))
+                    self.assertLessEqual(bytes_read_this_probe[0], 262144)
 
 
 if __name__ == "__main__":

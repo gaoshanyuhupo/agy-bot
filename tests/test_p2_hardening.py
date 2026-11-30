@@ -77,6 +77,9 @@ def _load_isolated_bridge(tmpdir: str, extra_env: dict[str, str] | None = None):
         spec.loader.exec_module(bridge)
         bridge.BOT_META.update({"bot_id": 202, "handle": "worker_bot", "resolved": True})
         bridge.MEMORY_TAINT_FILE = Path(taint_file)
+        brain_dir = os.path.join(tmpdir, "brain")
+        os.makedirs(brain_dir, exist_ok=True)
+        bridge.BRAIN_ROOT = brain_dir
         return bridge
 
 

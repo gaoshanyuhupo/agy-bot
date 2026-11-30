@@ -239,6 +239,10 @@ IDLE_SESSION_TTL = int(os.environ.get("AGY_TG_IDLE_TTL", "2700"))
 MAX_WARM_SESSIONS = int(os.environ.get("AGY_TG_MAX_WARM_SESSIONS", "4"))
 BG_WAIT_TIMEOUT = _parse_nonneg_float_env("AGY_BG_WAIT_TIMEOUT", 300.0)
 TURN_SILENCE_TIMEOUT = _parse_nonneg_float_env("AGY_TURN_SILENCE_TIMEOUT", 420.0)
+TURN_ACTIVE_BG_MAX_TIMEOUT = _parse_nonneg_float_env("AGY_TURN_ACTIVE_BG_MAX_TIMEOUT", 1800.0)
+TURN_DISK_LIVENESS_INTERVAL = _parse_nonneg_float_env("AGY_TURN_DISK_LIVENESS_INTERVAL", 5.0)
+if TURN_DISK_LIVENESS_INTERVAL <= 0:
+    TURN_DISK_LIVENESS_INTERVAL = 5.0
 PREEMPT_WAITING_BG = access_control.parse_bool_flag(os.environ.get("AGY_PREEMPT_WAITING_BG", "1"), default=True)
 PREEMPT_BG_GRACE_SEC = _parse_nonneg_float_env("AGY_PREEMPT_BG_GRACE_SEC", 5.0)
 ALBUM_DEBOUNCE_SECONDS = float(os.environ.get("AGY_TG_ALBUM_DEBOUNCE", "1.25"))
@@ -2526,14 +2530,823 @@ is_failover_eligible_error = model_failover.is_failover_eligible_error
 def get_transcript_line_count(cid):
     if not cid:
         return 0
-    tpath = os.path.join(BRAIN_ROOT, cid, ".system_generated/logs/transcript.jsonl")
-    if not os.path.exists(tpath):
+    tpath, st = _safe_stat_under_brain_dir(
+        BRAIN_ROOT, str(cid), (".system_generated", "logs", "transcript.jsonl")
+    )
+    if tpath is None or st is None:
         return 0
     try:
-        with open(tpath) as f:
+        fd, _fst = _open_verified_regular_readonly(tpath, st)
+    except OSError:
+        return 0
+    if fd is None:
+        return 0
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as f:
+            fd = None
             return sum(1 for _ in f)
     except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         return 0
+
+
+_TASK_LOG_NAME_RE = re.compile(r"^task-[A-Za-z0-9_-]{1,64}\.log$")
+_TASK_ID_FIELD_RE = re.compile(r"task\s+id\s*:\s*([^\s\"',;)\]}]+)", re.IGNORECASE)
+_TASK_LOG_TOKEN_RE = re.compile(r"([^\s\"'(=,;)\]}]*task-[A-Za-z0-9_-]{1,64}\.log)")
+_BG_TASK_HANDOFF_RE = re.compile(
+    r"^Tool is running as a background task with task id:\s*([^\s\"',;)\]}]+)\s*$",
+    re.IGNORECASE,
+)
+_TASK_DONE_SENDER_RE = re.compile(r"sender=([^\s/\"']{1,128})/(task-[A-Za-z0-9_-]{1,64})(?=$|\s)")
+_TASK_STILL_RUNNING_RE = re.compile(r"(?:\bstill\s+running\b|仍在运行|正在运行)", re.IGNORECASE)
+_TASK_TERMINAL_STATUS_RE = re.compile(
+    r"\b(?:finished|completed|exited|killed|cancelled|canceled|terminated|failed)\b",
+    re.IGNORECASE,
+)
+_MANAGE_TASK_KILL_ERR_RE = re.compile(
+    r"^\s*(?:error\b|failed\b|tool call failed\b|not found\b|unknown task\b)",
+    re.IGNORECASE,
+)
+_SUBAGENT_CID_RE = re.compile(r'"(?:conversationId|conversation_id)"\s*:\s*"([^"\r\n]{1,128})"')
+_DISK_LIVENESS_MAX_TAIL_BYTES = 262144   # 256 KiB read cap per probe
+_DISK_LIVENESS_MAX_OFFSET_SCAN_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for line-offset scan
+_DISK_LIVENESS_MAX_TASK_LOGS = 16
+_DISK_LIVENESS_MAX_SUBAGENTS = 8
+_DISK_LIVENESS_LOG_COOLDOWN = 60.0
+
+
+def _session_supports_transcript_liveness(sess) -> bool:
+    """Return True strictly when the session's driver declares `supports_transcript_liveness is True` (fail-closed)."""
+    if sess is None:
+        return False
+    s_caps = getattr(sess, "capabilities", None)
+    if s_caps is not None:
+        return getattr(s_caps, "supports_transcript_liveness", False) is True
+    drv_name = getattr(sess, "driver_name", None)
+    if drv_name is not None:
+        try:
+            drv = agent_driver.get_driver(str(drv_name))
+        except Exception:
+            return False
+        d_caps = getattr(drv, "capabilities", None)
+        return bool(d_caps is not None and getattr(d_caps, "supports_transcript_liveness", False) is True)
+    try:
+        drv = agent_driver.get_driver()
+    except Exception:
+        return False
+    d_caps = getattr(drv, "capabilities", None)
+    return bool(d_caps is not None and getattr(d_caps, "supports_transcript_liveness", False) is True)
+
+
+def _active_driver_supports_transcript_liveness(scope_key=None, conv=None) -> bool:
+    """Read-only check whether the warm session or active driver supports `agy` transcript liveness (fail-closed)."""
+    skey = scope_key or PRIMARY_SCOPE_KEY
+    warm = None
+    with session_lock:
+        warm = _session_pool.get(skey)
+    if warm is not None:
+        try:
+            alive = bool(warm.is_alive()) if callable(getattr(warm, "is_alive", None)) else True
+        except Exception:
+            alive = False
+        if alive and (not conv or getattr(warm, "cid", None) in (None, conv)):
+            return _session_supports_transcript_liveness(warm)
+    try:
+        drv = agent_driver.get_driver()
+    except Exception:
+        return False
+    d_caps = getattr(drv, "capabilities", None)
+    return bool(d_caps is not None and getattr(d_caps, "supports_transcript_liveness", False) is True)
+
+
+def _safe_stat_under_brain_dir(brain_root: str, cid: str, rel_parts):
+    """Fail-closed `lstat` + `realpath` boundary check for a regular file under `<BRAIN_ROOT>/<cid>/...`.
+
+    Rejects invalid `cid`, any symlink at `<cid>` or any descendant directory/file,
+    non-regular files (FIFO/socket/dir/device), and any `realpath` escape outside `<brain_real>/<cid>/`.
+    Returns `(real_path, lstat_result)` or `(None, None)`.
+    """
+    if not cid or not studio_ipc.is_valid_cid(cid):
+        return None, None
+    if not brain_root or not rel_parts:
+        return None, None
+    try:
+        brain_real = os.path.realpath(brain_root)
+        if not brain_real or not os.path.isdir(brain_real):
+            return None, None
+    except OSError:
+        return None, None
+
+    parts = [cid] + list(rel_parts)
+    cur = brain_real
+    last_idx = len(parts) - 1
+    st = None
+    for idx, part in enumerate(parts):
+        if (
+            not isinstance(part, str)
+            or not part
+            or part in (".", "..")
+            or "/" in part
+            or "\\" in part
+            or "\x00" in part
+        ):
+            return None, None
+        cur = os.path.join(cur, part)
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None, None
+        if stat.S_ISLNK(st.st_mode):
+            return None, None
+        if idx < last_idx:
+            if not stat.S_ISDIR(st.st_mode):
+                return None, None
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                return None, None
+
+    try:
+        conv_root_expected = os.path.join(brain_real, cid)
+        conv_root_real = os.path.realpath(conv_root_expected)
+        if conv_root_real != conv_root_expected or not conv_root_real.startswith(brain_real + os.sep):
+            return None, None
+        final_real = os.path.realpath(cur)
+        if not final_real.startswith(conv_root_real + os.sep):
+            return None, None
+    except OSError:
+        return None, None
+    return final_real, st
+
+
+def _open_verified_regular_readonly(path: str, expected_st):
+    """Open `path` read-only with `O_NOFOLLOW` and verify `(st_dev, st_ino)` matches `expected_st`."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or fst.st_dev != expected_st.st_dev
+            or fst.st_ino != expected_st.st_ino
+        ):
+            os.close(fd)
+            return None, None
+        return fd, fst
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None, None
+
+
+def _find_line_byte_offset(path: str, expected_st, line_num: int) -> int:
+    """Return byte offset immediately after `line_num` newlines in `path` (bounded, anti-symlink)."""
+    target_lines = max(0, int(line_num or 0))
+    if target_lines <= 0:
+        return 0
+    try:
+        fd, fst = _open_verified_regular_readonly(path, expected_st)
+    except OSError:
+        return int(getattr(expected_st, "st_size", 0) or 0)
+    if fd is None or fst is None:
+        return int(getattr(expected_st, "st_size", 0) or 0)
+    try:
+        if fst.st_size > _DISK_LIVENESS_MAX_OFFSET_SCAN_BYTES:
+            return fst.st_size
+        seen = 0
+        offset = 0
+        chunk_size = 65536
+        while True:
+            buf = os.read(fd, chunk_size)
+            if not buf:
+                return offset
+            nl_count = buf.count(b"\n")
+            if seen + nl_count >= target_lines:
+                need = target_lines - seen
+                pos = -1
+                for _ in range(need):
+                    pos = buf.find(b"\n", pos + 1)
+                    if pos < 0:
+                        return offset + len(buf)
+                return offset + pos + 1
+            seen += nl_count
+            offset += len(buf)
+    except OSError:
+        return int(getattr(expected_st, "st_size", 0) or 0)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _read_incremental_bounded_chunk(
+    path: str,
+    expected_st,
+    scan_offset: int,
+    max_bytes: int = _DISK_LIVENESS_MAX_TAIL_BYTES,
+    *,
+    skipping_oversized: bool = False,
+):
+    """Read at most `max_bytes` forward from `scan_offset` in `path`.
+
+    Returns `(lines, new_offset, new_skipping_oversized, has_more, oversized_head)`:
+    - Strictly enforces `<= max_bytes` total read I/O per call.
+    - Never skips earlier normal lines when a single probe window writes > `max_bytes`.
+    - Safely discards single lines exceeding `max_bytes` without OOM or cursor stall,
+      returning the leading `<= 512` bytes of the discarded line in `oversized_head`
+      so FIFO tool-call attribution stays aligned, and resuming cleanly at the next `\\n`.
+    """
+    base_off = max(0, int(scan_offset or 0))
+    try:
+        fd, fst = _open_verified_regular_readonly(path, expected_st)
+    except OSError:
+        return [], base_off, bool(skipping_oversized), False, b""
+    if fd is None or fst is None:
+        return [], base_off, bool(skipping_oversized), False, b""
+    try:
+        file_size = fst.st_size
+        if file_size <= base_off:
+            return [], base_off, bool(skipping_oversized), False, b""
+        cap = max(1024, int(max_bytes or _DISK_LIVENESS_MAX_TAIL_BYTES))
+        to_read = min(cap, file_size - base_off)
+        os.lseek(fd, base_off, os.SEEK_SET)
+        chunks = []
+        remaining = to_read
+        while remaining > 0:
+            buf = os.read(fd, min(65536, remaining))
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        raw = b"".join(chunks)
+        n_read = len(raw)
+        if n_read == 0:
+            return [], base_off, bool(skipping_oversized), False, b""
+
+        consumed = 0
+        skip_mode = bool(skipping_oversized)
+        if skip_mode:
+            nl = raw.find(b"\n")
+            if nl < 0:
+                new_off = base_off + n_read
+                return [], new_off, True, new_off < file_size, b""
+            consumed = nl + 1
+            skip_mode = False
+
+        rem = raw[consumed:]
+        rem_start = base_off + consumed
+        if not rem:
+            return [], rem_start, False, rem_start < file_size, b""
+
+        last_nl = rem.rfind(b"\n")
+        if last_nl >= 0:
+            complete = rem[:last_nl + 1]
+            new_off = rem_start + last_nl + 1
+            lines = [ln.decode("utf-8", errors="ignore") for ln in complete.splitlines()]
+            return lines, new_off, False, new_off < file_size, b""
+
+        # No newline in `rem`:
+        if consumed > 0:
+            # We already finished discarding an oversized line earlier in this chunk;
+            # leave cursor at the start of `rem` so the next probe parses it intact.
+            return [], rem_start, False, rem_start < file_size, b""
+        if len(rem) >= cap:
+            # Single line exceeds `cap` (256 KiB) with no newline: discard fragment & advance.
+            new_off = base_off + n_read
+            return [], new_off, True, new_off < file_size, rem[:512]
+        # Incomplete trailing line (< cap) at EOF waiting for flush/newline.
+        return [], base_off, False, False, b""
+    except OSError:
+        return [], base_off, bool(skipping_oversized), False, b""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _unwrap_liveness_json_str(val):
+    """Unwrap a single layer of JSON string quoting (real agy 1.5.16+ tool_calls args)."""
+    if isinstance(val, str) and len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+        try:
+            decoded = json.loads(val)
+        except (ValueError, TypeError):
+            return val
+        if isinstance(decoded, str):
+            return decoded
+    return val
+
+
+def _extract_liveness_tool_call_id(obj: dict) -> str:
+    for key in ("tool_call_id", "toolCallId", "call_id", "id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_liveness_tool_call(obj: dict, *, allow_name_key: bool = True):
+    name = str(
+        obj.get("tool_name")
+        or obj.get("toolName")
+        or (obj.get("name") if allow_name_key else "")
+        or ""
+    ).strip()
+    raw_args = obj.get("args")
+    if not isinstance(raw_args, dict):
+        raw_args = obj.get("arguments")
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            raw_args = parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            raw_args = {}
+    if not isinstance(raw_args, dict):
+        return name, {}
+    args = {k: _unwrap_liveness_json_str(v) for k, v in raw_args.items()}
+    return name, args
+
+
+def _normalize_task_log_candidate(raw_token: str, expected_cid: str) -> str:
+    """Validate and normalize a task id/log reference to `<task-...>.log` strictly within `expected_cid`."""
+    if not isinstance(raw_token, str):
+        return ""
+    tok = raw_token.strip().strip("\"'")
+    if not tok or ".." in tok or "\\" in tok or "\x00" in tok or tok.startswith("/"):
+        return ""
+    parts = tok.split("/")
+    fname = ""
+    if len(parts) == 1:
+        fname = parts[0]
+    elif len(parts) == 2:
+        prefix, leaf = parts
+        if prefix == expected_cid or prefix == "tasks":
+            fname = leaf
+        else:
+            return ""
+    elif len(parts) == 3:
+        if (parts[0] == ".system_generated" and parts[1] == "tasks") or (
+            parts[0] == expected_cid and parts[1] == "tasks"
+        ):
+            fname = parts[2]
+        else:
+            return ""
+    elif len(parts) == 4:
+        if parts[0] == expected_cid and parts[1] == ".system_generated" and parts[2] == "tasks":
+            fname = parts[3]
+        else:
+            return ""
+    else:
+        return ""
+    if not fname.endswith(".log"):
+        fname = fname + ".log"
+    if not _TASK_LOG_NAME_RE.fullmatch(fname):
+        return ""
+    return fname
+
+
+def _extract_bg_handoff_task_logs(content: str, cid: str) -> list:
+    """Extract task log name ONLY when `content` opens with the anchored `agy` background handoff header."""
+    if not isinstance(content, str) or not content:
+        return []
+    header = content[:1024]
+    non_empty_checked = 0
+    for raw_line in header.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        non_empty_checked += 1
+        if non_empty_checked > 5:
+            break
+        if line.startswith("Created At:"):
+            continue
+        m = _BG_TASK_HANDOFF_RE.match(line)
+        if m:
+            norm = _normalize_task_log_candidate(m.group(1), cid)
+            return [norm] if norm else []
+        # Any other leading line (e.g. `Completed At:`, `Command exited`, tool stdout) stops immediately.
+        return []
+    return []
+
+
+def _extract_manage_task_kill_target(tool_args: dict, content: str, cid: str) -> str:
+    """Return validated `task-*.log` filename iff `manage_task` succeeded with `Action == 'kill'`."""
+    if not isinstance(tool_args, dict):
+        return ""
+    action = ""
+    for k in ("Action", "action"):
+        v = tool_args.get(k)
+        if isinstance(v, str) and v.strip():
+            action = v.strip().lower()
+            break
+    if action != "kill":
+        return ""
+    if isinstance(content, str) and content.strip():
+        for raw_line in content[:512].splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("Created At:") or line.startswith("Completed At:"):
+                continue
+            if _MANAGE_TASK_KILL_ERR_RE.match(line):
+                return ""
+            break
+    raw_tid = ""
+    for k in ("TaskId", "task_id", "taskId"):
+        v = tool_args.get(k)
+        if isinstance(v, str) and v.strip():
+            raw_tid = v.strip()
+            break
+    return _normalize_task_log_candidate(raw_tid, cid) if raw_tid else ""
+
+
+def _extract_valid_task_log_names(obj: dict, cid: str) -> list:
+    """Extract strictly validated `task-*.log` filenames from a transcript `GENERIC` RUNNING step dict."""
+    found = []
+    seen = set()
+
+    def _add(raw_tok):
+        norm = _normalize_task_log_candidate(raw_tok, cid)
+        if norm and norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+
+    for key in ("task_id", "taskId"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            _add(val)
+
+    content = obj.get("content")
+    if isinstance(content, str) and content:
+        for m in _TASK_ID_FIELD_RE.finditer(content):
+            _add(m.group(1))
+        for m in _TASK_LOG_TOKEN_RE.finditer(content):
+            _add(m.group(1))
+
+    if not found:
+        step_idx = obj.get("step_index")
+        if isinstance(step_idx, int) and not isinstance(step_idx, bool) and step_idx >= 0:
+            _add(f"task-{step_idx}.log")
+    return found
+
+
+class _TurnDiskLivenessMonitor:
+    """Bounded, anti-symlink, read-only disk liveness probe for `agy` turns.
+
+    Detects genuine byte growth (`st_size > baseline`) in:
+    1. `<BRAIN_ROOT>/<cid>/.system_generated/logs/transcript.jsonl`
+    2. Current-turn (`>= turn_start_line`) active background task logs
+       (`<BRAIN_ROOT>/<cid>/.system_generated/tasks/task-*.log`)
+    3. Current-turn (`>= turn_start_line`) `invoke_subagent`-spawned subagent transcripts
+       (`<BRAIN_ROOT>/<sub_cid>/.system_generated/logs/transcript.jsonl`)
+    """
+
+    def __init__(self, cid, turn_start_line: int, *, now: float, probe_interval: float | None = None):
+        self.cid = None
+        self.turn_start_line = max(0, int(turn_start_line or 0))
+        self.turn_start_byte_offset = 0
+        self.scan_byte_offset = 0
+        self._skipping_oversized_line = False
+        self._call_by_id = {}
+        self._pending_generic_calls = []
+        self._step_tool_by_index = {}
+        self._indexed_planner_steps = set()
+        self.baseline_sizes = {}
+        self.active_tasks = {}       # fname -> step_index (or None)
+        self.finished_tasks = set()  # fname completed within this turn
+        self.active_subagents = []   # ordered unique sub_cids spawned in this turn
+        self.last_probe_at = float(now)
+        self.last_log_at = 0.0
+        self.extended = False
+        raw_iv = TURN_DISK_LIVENESS_INTERVAL if probe_interval is None else probe_interval
+        try:
+            iv = float(raw_iv)
+        except (TypeError, ValueError):
+            iv = 5.0
+        self.probe_interval = iv if (math.isfinite(iv) and iv > 0) else 5.0
+        if cid:
+            self.bind_cid(cid, turn_start_line=self.turn_start_line, now=now)
+
+    def _attribute_generic_step(self, obj: dict, norm_sidx) -> tuple:
+        """Attribute a `GENERIC` step to `(tool_name, tool_args)` via ID -> step_index cache -> explicit -> FIFO."""
+        step_tc_id = _extract_liveness_tool_call_id(obj)
+        if step_tc_id and step_tc_id in self._call_by_id:
+            res = self._call_by_id[step_tc_id]
+            if norm_sidx is not None:
+                self._step_tool_by_index[norm_sidx] = res
+            return res
+
+        if norm_sidx is not None and norm_sidx in self._step_tool_by_index:
+            return self._step_tool_by_index[norm_sidx]
+
+        explicit_name, explicit_args = _extract_liveness_tool_call(obj, allow_name_key=False)
+        if explicit_name:
+            if self._pending_generic_calls and self._pending_generic_calls[0][0] == explicit_name:
+                _, pend_args = self._pending_generic_calls.pop(0)
+                if not explicit_args and pend_args:
+                    explicit_args = pend_args
+            res = (explicit_name, explicit_args)
+            if norm_sidx is not None:
+                self._step_tool_by_index[norm_sidx] = res
+            return res
+
+        if self._pending_generic_calls:
+            res = self._pending_generic_calls.pop(0)
+            if norm_sidx is not None:
+                self._step_tool_by_index[norm_sidx] = res
+            return res
+
+        return "", {}
+
+    def _consume_oversized_line_head(self, head: bytes) -> None:
+        """Keep FIFO tool-call attribution synchronized when a single >256 KiB JSONL line is discarded."""
+        if not head:
+            return
+        if re.search(rb'"type"\s*:\s*"(?:USER_INPUT|PLANNER_RESPONSE)"', head):
+            self._pending_generic_calls.clear()
+            return
+        if re.search(rb'"type"\s*:\s*"GENERIC"', head):
+            m_idx = re.search(rb'"step_index"\s*:\s*(\d+)', head)
+            sidx = int(m_idx.group(1)) if m_idx else None
+            if sidx is not None and sidx in self._step_tool_by_index:
+                return
+            if re.search(rb'"(?:tool_call_id|toolCallId|call_id)"\s*:\s*"[^"]+"', head):
+                return
+            if self._pending_generic_calls:
+                res = self._pending_generic_calls.pop(0)
+                if sidx is not None:
+                    self._step_tool_by_index[sidx] = res
+
+    def _scan_turn_targets(self, tpath: str, st) -> None:
+        """Incrementally parse at most 256 KiB from `scan_byte_offset` to refresh active tasks & turn subagents."""
+        lines, new_off, new_skip, _has_more, oversized_head = _read_incremental_bounded_chunk(
+            tpath,
+            st,
+            self.scan_byte_offset,
+            max_bytes=_DISK_LIVENESS_MAX_TAIL_BYTES,
+            skipping_oversized=self._skipping_oversized_line,
+        )
+        self.scan_byte_offset = new_off
+        self._skipping_oversized_line = new_skip
+        if oversized_head:
+            self._consume_oversized_line_head(oversized_head)
+        if not lines:
+            return
+
+        sub_seen = set(self.active_subagents)
+
+        for raw_line in lines:
+            s = raw_line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            etype = obj.get("type")
+            estatus = obj.get("status")
+            step_idx = obj.get("step_index")
+            norm_sidx = step_idx if (isinstance(step_idx, int) and not isinstance(step_idx, bool) and step_idx >= 0) else None
+
+            if etype == "USER_INPUT":
+                self._pending_generic_calls.clear()
+                continue
+
+            if etype == "PLANNER_RESPONSE":
+                tcalls = obj.get("tool_calls")
+                if isinstance(tcalls, list) and tcalls:
+                    if norm_sidx is None or norm_sidx not in self._indexed_planner_steps:
+                        if norm_sidx is not None:
+                            self._indexed_planner_steps.add(norm_sidx)
+                        self._pending_generic_calls.clear()
+                        for tc in tcalls:
+                            if not isinstance(tc, dict):
+                                continue
+                            tc_name, tc_args = _extract_liveness_tool_call(tc, allow_name_key=True)
+                            tc_id = _extract_liveness_tool_call_id(tc)
+                            if tc_id:
+                                self._call_by_id[tc_id] = (tc_name, tc_args)
+                            elif tc_name:
+                                self._pending_generic_calls.append((tc_name, tc_args))
+                continue
+
+            if etype == "GENERIC":
+                tool_name, tool_args = self._attribute_generic_step(obj, norm_sidx)
+                content = obj.get("content") if isinstance(obj.get("content"), str) else ""
+                bg_handoff_tasks = (
+                    _extract_bg_handoff_task_logs(content, self.cid)
+                    if (estatus == "DONE" and tool_name == "run_command")
+                    else []
+                )
+
+                if estatus == "RUNNING":
+                    for fname in _extract_valid_task_log_names(obj, self.cid):
+                        if fname not in self.finished_tasks:
+                            self.active_tasks[fname] = norm_sidx
+                elif bg_handoff_tasks:
+                    # Real `agy` background `run_command` handoff (`status == "DONE"` + anchored header).
+                    for fname in bg_handoff_tasks:
+                        if fname not in self.finished_tasks:
+                            self.active_tasks[fname] = norm_sidx
+                else:
+                    # Retirement rule 1: same `step_index` transitioned from RUNNING -> non-RUNNING synchronously.
+                    if norm_sidx is not None:
+                        for fn, s_i in list(self.active_tasks.items()):
+                            if s_i is not None and s_i == norm_sidx:
+                                self.active_tasks.pop(fn, None)
+                                self.finished_tasks.add(fn)
+                    # Retirement rule 2: explicit successful `manage_task(Action="kill", TaskId=...)`.
+                    if estatus == "DONE" and tool_name == "manage_task" and not obj.get("error"):
+                        killed_fn = _extract_manage_task_kill_target(tool_args, content, self.cid)
+                        if killed_fn:
+                            self.active_tasks.pop(killed_fn, None)
+                            self.finished_tasks.add(killed_fn)
+
+                # Subagent CID extraction: ONLY for `invoke_subagent` or explicit trusted `subagent_cid`.
+                cands = []
+                if tool_name == "invoke_subagent":
+                    for key in ("subagent_cid", "conversationId", "conversation_id"):
+                        v = obj.get(key)
+                        if isinstance(v, str):
+                            cands.append(v)
+                    if content:
+                        cands.extend(_SUBAGENT_CID_RE.findall(content))
+                elif isinstance(obj.get("subagent_cid"), str):
+                    cands.append(obj.get("subagent_cid"))
+
+                for sub_cid in cands:
+                    if (
+                        isinstance(sub_cid, str)
+                        and sub_cid != self.cid
+                        and studio_ipc.is_valid_cid(sub_cid)
+                        and sub_cid not in sub_seen
+                    ):
+                        sub_seen.add(sub_cid)
+                        self.active_subagents.append(sub_cid)
+
+            elif etype == "SYSTEM_MESSAGE":
+                # Retirement rule 3: `SYSTEM_MESSAGE` with `sender=<cid>/task-<N>` and explicit terminal semantics
+                # (never retire on "is still running" reminders).
+                content = obj.get("content") if isinstance(obj.get("content"), str) else ""
+                if (
+                    content
+                    and not _TASK_STILL_RUNNING_RE.search(content)
+                    and _TASK_TERMINAL_STATUS_RE.search(content)
+                ):
+                    for m in _TASK_DONE_SENDER_RE.finditer(content):
+                        sender_cid, task_stem = m.group(1), m.group(2)
+                        if sender_cid == self.cid:
+                            fname = f"{task_stem}.log"
+                            if _TASK_LOG_NAME_RE.fullmatch(fname):
+                                self.active_tasks.pop(fname, None)
+                                self.finished_tasks.add(fname)
+
+        if len(self.active_tasks) > _DISK_LIVENESS_MAX_TASK_LOGS:
+            self.active_tasks = dict(list(self.active_tasks.items())[-_DISK_LIVENESS_MAX_TASK_LOGS:])
+        if len(self.active_subagents) > _DISK_LIVENESS_MAX_SUBAGENTS:
+            self.active_subagents = self.active_subagents[-_DISK_LIVENESS_MAX_SUBAGENTS:]
+
+    def _snapshot_discovered_targets(self, *, update_existing: bool = False) -> None:
+        """Record baseline byte sizes for tracked active task logs and subagent transcripts."""
+        for fname in list(self.active_tasks.keys())[:_DISK_LIVENESS_MAX_TASK_LOGS]:
+            key = f"task:{fname}"
+            if (not update_existing) and (key in self.baseline_sizes):
+                continue
+            _tp, t_st = _safe_stat_under_brain_dir(BRAIN_ROOT, self.cid, (".system_generated", "tasks", fname))
+            sz = t_st.st_size if t_st is not None else 0
+            if update_existing:
+                self.baseline_sizes[key] = max(self.baseline_sizes.get(key, 0), sz)
+            else:
+                self.baseline_sizes[key] = sz
+
+        for sub_cid in self.active_subagents[:_DISK_LIVENESS_MAX_SUBAGENTS]:
+            key = f"sub:{sub_cid}"
+            if (not update_existing) and (key in self.baseline_sizes):
+                continue
+            _sp, s_st = _safe_stat_under_brain_dir(
+                BRAIN_ROOT, sub_cid, (".system_generated", "logs", "transcript.jsonl")
+            )
+            sz = s_st.st_size if s_st is not None else 0
+            if update_existing:
+                self.baseline_sizes[key] = max(self.baseline_sizes.get(key, 0), sz)
+            else:
+                self.baseline_sizes[key] = sz
+
+    def bind_cid(self, cid, *, turn_start_line: int | None = None, now: float | None = None) -> bool:
+        """Bind/rebind monitor to `cid` and establish baseline byte sizes without reporting growth."""
+        if turn_start_line is not None:
+            self.turn_start_line = max(0, int(turn_start_line or 0))
+        self.baseline_sizes.clear()
+        self.active_tasks.clear()
+        self.finished_tasks.clear()
+        self.active_subagents.clear()
+        self._call_by_id.clear()
+        self._pending_generic_calls.clear()
+        self._step_tool_by_index.clear()
+        self._indexed_planner_steps.clear()
+        self.turn_start_byte_offset = 0
+        self.scan_byte_offset = 0
+        self._skipping_oversized_line = False
+        if now is not None:
+            self.last_probe_at = float(now)
+        if not cid or not studio_ipc.is_valid_cid(cid):
+            self.cid = None
+            return False
+        self.cid = cid
+        tpath, st = _safe_stat_under_brain_dir(
+            BRAIN_ROOT, self.cid, (".system_generated", "logs", "transcript.jsonl")
+        )
+        if tpath is not None and st is not None:
+            self.turn_start_byte_offset = _find_line_byte_offset(tpath, st, self.turn_start_line)
+            self.scan_byte_offset = self.turn_start_byte_offset
+            self.baseline_sizes["transcript"] = st.st_size
+            self._scan_turn_targets(tpath, st)
+            self._snapshot_discovered_targets(update_existing=True)
+        else:
+            self.baseline_sizes["transcript"] = 0
+        return True
+
+    def sync_baseline(self, *, now: float) -> None:
+        """Sync baselines upward on real stdout activity so prior active output is never mistaken for silent growth."""
+        self.last_probe_at = float(now)
+        if not self.cid or not studio_ipc.is_valid_cid(self.cid):
+            return
+        tpath, st = _safe_stat_under_brain_dir(
+            BRAIN_ROOT, self.cid, (".system_generated", "logs", "transcript.jsonl")
+        )
+        if tpath is not None and st is not None:
+            prev_t = self.baseline_sizes.get("transcript", 0)
+            if st.st_size > prev_t:
+                self.baseline_sizes["transcript"] = st.st_size
+                self._scan_turn_targets(tpath, st)
+            elif self.scan_byte_offset < st.st_size:
+                self._scan_turn_targets(tpath, st)
+            self._snapshot_discovered_targets(update_existing=True)
+
+    def should_probe(self, now: float) -> bool:
+        return (self.cid is not None) and ((float(now) - self.last_probe_at) >= self.probe_interval)
+
+    def probe(self, now: float):
+        """Perform one rate-limited read-only liveness check. Returns `(grew: bool, source_tag: str)`."""
+        self.last_probe_at = float(now)
+        if not self.cid or not studio_ipc.is_valid_cid(self.cid):
+            return False, ""
+
+        grew = False
+        sources = []
+
+        tpath, st = _safe_stat_under_brain_dir(
+            BRAIN_ROOT, self.cid, (".system_generated", "logs", "transcript.jsonl")
+        )
+        if tpath is not None and st is not None:
+            prev_t = self.baseline_sizes.get("transcript", 0)
+            if st.st_size > prev_t:
+                self.baseline_sizes["transcript"] = st.st_size
+                grew = True
+                sources.append("transcript")
+                self._scan_turn_targets(tpath, st)
+                # Newly discovered targets get their current size as baseline (never double-counting).
+                self._snapshot_discovered_targets(update_existing=False)
+            elif self.scan_byte_offset < st.st_size:
+                # Drain any remaining unread backlog (<= 256 KiB per probe) without counting as growth.
+                self._scan_turn_targets(tpath, st)
+                self._snapshot_discovered_targets(update_existing=False)
+
+        for fname in list(self.active_tasks.keys())[:_DISK_LIVENESS_MAX_TASK_LOGS]:
+            if not _TASK_LOG_NAME_RE.fullmatch(fname):
+                continue
+            _tp, t_st = _safe_stat_under_brain_dir(BRAIN_ROOT, self.cid, (".system_generated", "tasks", fname))
+            if t_st is None:
+                continue
+            key = f"task:{fname}"
+            prev = self.baseline_sizes.get(key, 0)
+            if t_st.st_size > prev:
+                self.baseline_sizes[key] = t_st.st_size
+                grew = True
+                sources.append("task_log")
+
+        for sub_cid in self.active_subagents[:_DISK_LIVENESS_MAX_SUBAGENTS]:
+            if sub_cid == self.cid or not studio_ipc.is_valid_cid(sub_cid):
+                continue
+            _sp, s_st = _safe_stat_under_brain_dir(
+                BRAIN_ROOT, sub_cid, (".system_generated", "logs", "transcript.jsonl")
+            )
+            if s_st is None:
+                continue
+            key = f"sub:{sub_cid}"
+            prev = self.baseline_sizes.get(key, 0)
+            if s_st.st_size > prev:
+                self.baseline_sizes[key] = s_st.st_size
+                grew = True
+                sources.append("subagent")
+
+        return grew, "+".join(dict.fromkeys(sources))
 
 
 _API_ATTEMPT_ERROR_RE = re.compile(r"^\s*API error \(attempt \d+\):")
@@ -2902,13 +3715,13 @@ def try_claim_image(path):
     return _claim_shared_image(rp, st.st_mtime)
 
 
-def _extract_turn_image_context(cid, turn_start_line, turn_tool_texts):
+def _extract_turn_image_context(cid, turn_start_line, turn_tool_texts, *, allow_transcript_read=True):
     """Inspect ONLY this conversation's own tool calls in the current turn to determine:
     1) exact image paths explicitly targeted/created by this bot's tools
     2) whether this bot invoked any screenshot/QR/browser/chart generation tool
     """
     chunks = list(turn_tool_texts or [])
-    if cid:
+    if cid and allow_transcript_read:
         tpath = os.path.join(BRAIN_ROOT, cid, ".system_generated/logs/transcript.jsonl")
         if os.path.isfile(tpath):
             try:
@@ -2964,14 +3777,18 @@ def collect_step_images(
     turn_tool_texts=None,
     turn_start_line=0,
     workdir=None,
+    allow_brain_access=True,
 ):
     """Find newly generated, updated, or explicitly referenced image files belonging strictly to THIS bot's turn."""
     candidates = []
     active_wdir = workdir or current_workdir()
-    allowed_roots = tuple(dict.fromkeys([active_wdir + os.sep, WORKDIR + os.sep, BRAIN_ROOT + os.sep, "/tmp/"]))
+    roots_list = [active_wdir + os.sep, WORKDIR + os.sep, "/tmp/"]
+    if allow_brain_access:
+        roots_list.insert(2, BRAIN_ROOT + os.sep)
+    allowed_roots = tuple(dict.fromkeys(roots_list))
     isolated_roots = tuple(
         r for r in (
-            (os.path.join(BRAIN_ROOT, cid) + os.sep) if cid else None,
+            (os.path.join(BRAIN_ROOT, cid) + os.sep) if (cid and allow_brain_access) else None,
             BOT_OUTBOX_DIR + os.sep,
         )
         if r
@@ -2979,7 +3796,9 @@ def collect_step_images(
     now = time.time()
     my_uid = os.getuid()
 
-    explicit_tool_paths, has_visual_tool, _ = _extract_turn_image_context(cid, turn_start_line, turn_tool_texts)
+    explicit_tool_paths, has_visual_tool, _ = _extract_turn_image_context(
+        cid, turn_start_line, turn_tool_texts, allow_transcript_read=allow_brain_access
+    )
 
     def try_add(raw_path, explicit=False, from_reply_text=False):
         if not raw_path:
@@ -2996,7 +3815,13 @@ def collect_step_images(
         if not from_reply_text and any(seg in rp for seg in _NOISE_ASSET_SEGMENTS):
             return
         # Prevent reading another conversation's brain directory
-        if rp.startswith(BRAIN_ROOT + os.sep) and cid and not rp.startswith(os.path.join(BRAIN_ROOT, cid) + os.sep) and not from_reply_text:
+        if (
+            allow_brain_access
+            and rp.startswith(BRAIN_ROOT + os.sep)
+            and cid
+            and not rp.startswith(os.path.join(BRAIN_ROOT, cid) + os.sep)
+            and not from_reply_text
+        ):
             return
         try:
             st = os.stat(rp)
@@ -3026,7 +3851,10 @@ def collect_step_images(
             try_add(m.group(1), explicit=True, from_reply_text=True)
         for md_m in _MD_ARTIFACT_RE.finditer(step_text):
             md_path = os.path.realpath(md_m.group(1))
-            if (md_path.startswith(BRAIN_ROOT + os.sep) or md_path.startswith(WORKDIR + os.sep)) and os.path.isfile(md_path):
+            if (
+                ((allow_brain_access and md_path.startswith(BRAIN_ROOT + os.sep)) or md_path.startswith(WORKDIR + os.sep))
+                and os.path.isfile(md_path)
+            ):
                 try:
                     with open(md_path, "r", encoding="utf-8", errors="ignore") as mf:
                         md_body = mf.read(32768)
@@ -3040,7 +3868,7 @@ def collect_step_images(
         try_add(tp, explicit=True, from_reply_text=False)
 
     # 3. Per-conversation isolated directories (brain/<cid>/ and /tmp/agy-outbox-<bot>/)
-    if cid:
+    if cid and allow_brain_access:
         cdir = os.path.join(BRAIN_ROOT, cid)
         if os.path.isdir(cdir):
             for root, dirs, fnames in os.walk(cdir):
@@ -3092,6 +3920,7 @@ def push_step_images(
     turn_start_line=0,
     thread_id=None,
     workdir=None,
+    allow_brain_access=True,
 ):
     imgs = collect_step_images(
         step_text,
@@ -3103,6 +3932,7 @@ def push_step_images(
         turn_tool_texts=turn_tool_texts,
         turn_start_line=turn_start_line,
         workdir=workdir,
+        allow_brain_access=allow_brain_access,
     )
     if not imgs:
         return
@@ -3702,7 +4532,12 @@ def _attempt_empty_reply_continuation(
             except Exception:
                 pass
 
-    cont_start_line = get_transcript_line_count(conv or getattr(target_sess, "cid", None))
+    cont_supports_transcript = _session_supports_transcript_liveness(target_sess)
+    cont_start_line = (
+        get_transcript_line_count(conv or getattr(target_sess, "cid", None))
+        if cont_supports_transcript
+        else 0
+    )
     try:
         target_sess.send_user_prompt(_EMPTY_REPLY_CONTINUATION_PROMPT)
     except Exception as exc:
@@ -3763,7 +4598,7 @@ def _attempt_empty_reply_continuation(
         or conv
         or getattr(target_sess, "cid", None)
     )
-    if not cont_resp and eff_cid:
+    if not cont_resp and eff_cid and cont_supports_transcript:
         cont_resp = _recover_turn_reply_from_transcript(eff_cid, cont_start_line)
     return cont_resp, cont_result
 
@@ -3778,9 +4613,10 @@ def _build_empty_success_fallback_summary(
     finished_reason=None,
     started=None,
     attempted_continuation=False,
+    allow_transcript_read=True,
 ):
     """Build a readable Chinese execution summary when a SUCCESS turn still has empty text."""
-    _th_list, tc_list, _ = get_turn_details(cid, start_line)
+    _th_list, tc_list, _ = get_turn_details(cid, start_line) if allow_transcript_read else ([], [], start_line)
     tool_names = []
     for tc in tc_list or []:
         if isinstance(tc, dict):
@@ -3841,6 +4677,7 @@ def _compute_workspace_diff_and_footer(
     fallback_from=None,
     mode=None,
     readonly=False,
+    allow_brain_access=True,
 ):
     dur = time.time() - started
     denied = result.get("denied_actions") or []
@@ -3856,7 +4693,9 @@ def _compute_workspace_diff_and_footer(
 
     # Avoid cross-bot footer/download leakage when a sibling bridge is simultaneously modifying WORKDIR
     if raw_new_files and _other_bridge_is_busy():
-        _, _, turn_blob = _extract_turn_image_context(cid, turn_start_line, turn_tool_texts)
+        _, _, turn_blob = _extract_turn_image_context(
+            cid, turn_start_line, turn_tool_texts, allow_transcript_read=allow_brain_access
+        )
         ref_blob = (turn_blob or "") + "\n" + (step_text or "")
         new_files = [
             rel for rel in raw_new_files
@@ -4954,7 +5793,7 @@ def run_agy(
         _cur_prof_rev, _prof_block = 0, ""
     _cur_conv_ckpts = None
     _detected_compact = False
-    if conv:
+    if conv and _active_driver_supports_transcript_liveness(exec_skey, conv=conv):
         try:
             _ctx_st = get_context_stats(conv)
             _cur_conv_ckpts = int(_ctx_st.get("checkpoints") or 0)
@@ -5071,7 +5910,12 @@ def run_agy(
 
     before_files = snapshot_workspace_files(workdir=workdir)
     undo_manifest = None if session_readonly else snapshot_undo_manifest(workdir)
-    segment_start_line = get_transcript_line_count(conv)
+    turn_supports_transcript = _active_driver_supports_transcript_liveness(exec_skey, conv=conv)
+    segment_start_line = (
+        get_transcript_line_count(conv)
+        if (conv and turn_supports_transcript)
+        else 0
+    )
     started = time.time()
 
     conv_lease = None
@@ -5217,6 +6061,7 @@ def run_agy(
         streamer = LiveDraftStreamer(
             chat_id, started, cid=conv, start_line=segment_start_line,
             enabled=(mode == "auto"), thread_id=norm_tid,
+            enable_transcript_probe=turn_supports_transcript,
         )
 
     sent_images = {}  # realpath -> last_sent_mtime
@@ -5285,7 +6130,7 @@ def run_agy(
             streamer.start()
 
         # Pre-turn guard: if resuming a heavy session already >= auto_compact_tokens, compact cleanly first!
-        if conv and not session_readonly:
+        if conv and not session_readonly and turn_supports_transcript:
             pre_compact_ok, _pre_compact_eng = _check_compact_support(exec_skey, conv=conv)
             if pre_compact_ok:
                 pre_need, pre_stats = should_auto_compact(conv, scope_key=skey)
@@ -5301,12 +6146,13 @@ def run_agy(
                         is_worktree=bool(active_wt_id),
                     )
                     streamer.set_status_override(None)
-                    segment_start_line = get_transcript_line_count(conv)
+                    segment_start_line = get_transcript_line_count(conv) if turn_supports_transcript else 0
                     turn_start_line = segment_start_line
                     streamer.start_line = segment_start_line
 
         result = None
         sess = None
+        sess_supports_transcript = turn_supports_transcript
         watchdog_timeout_reason = None
         watchdog_elapsed_s = 0.0
         empty_pretool_alert_sent = False
@@ -5343,9 +6189,21 @@ def run_agy(
                 except Exception:
                     pass
                 break
+            sess_supports_transcript = _session_supports_transcript_liveness(sess)
+            turn_supports_transcript = sess_supports_transcript
+            _set_probe_fn = getattr(streamer, "set_transcript_probe", None)
+            if callable(_set_probe_fn):
+                _set_probe_fn(sess_supports_transcript)
             if sess.cid and sess.cid != conv:
                 conv = sess.cid
+                if sess_supports_transcript:
+                    segment_start_line = get_transcript_line_count(conv)
+                    turn_start_line = segment_start_line
+                else:
+                    segment_start_line = 0
+                    turn_start_line = 0
                 streamer.set_cid(conv)
+                streamer.start_line = segment_start_line
             if turn_untrusted and persist_sticky_taint and conv:
                 memory_guard.mark_tainted(
                     conv,
@@ -5377,8 +6235,19 @@ def run_agy(
                 raise
 
             got_turn_event = False
-            last_activity_at = time.time()
+            loop_start_ts = time.time()
+            last_stdout_activity_at = loop_start_ts
+            last_activity_at = loop_start_ts
             waiting_bg_since = None
+            disk_liveness_enabled = (
+                TURN_ACTIVE_BG_MAX_TIMEOUT > 0
+                and sess_supports_transcript
+            )
+            disk_liveness = (
+                _TurnDiskLivenessMonitor(conv, turn_start_line, now=loop_start_ts)
+                if disk_liveness_enabled
+                else None
+            )
             with session_lock:
                 if turn_gen == my_turn_gen:
                     turn_waiting_bg = False
@@ -5392,24 +6261,88 @@ def run_agy(
                         chat_id, "", conv, started, before_files, sent_images,
                         live_watch=True, turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                         thread_id=norm_tid, workdir=workdir,
+                        allow_brain_access=sess_supports_transcript,
                     )
                 if ev is None:
                     if _is_my_turn_preempted():
                         break
                     now_wd = time.time()
+                    # Hard ceiling check first: if disk liveness has extended this silence window and
+                    # stdout has been silent >= TURN_ACTIVE_BG_MAX_TIMEOUT, terminate immediately
+                    # (never delay termination to MAX + TURN_SILENCE_TIMEOUT).
                     if (
-                        waiting_bg_since is not None
-                        and BG_WAIT_TIMEOUT > 0
-                        and (now_wd - waiting_bg_since) >= BG_WAIT_TIMEOUT
+                        disk_liveness is not None
+                        and disk_liveness.extended
+                        and TURN_ACTIVE_BG_MAX_TIMEOUT > 0
+                        and (now_wd - last_stdout_activity_at) >= TURN_ACTIVE_BG_MAX_TIMEOUT
                     ):
-                        watchdog_timeout_reason = "bg_wait_timeout"
-                        watchdog_elapsed_s = now_wd - waiting_bg_since
+                        watchdog_timeout_reason = "turn_active_bg_max_timeout"
+                        watchdog_elapsed_s = now_wd - last_stdout_activity_at
                         log(
-                            "Watchdog triggered (bg_wait_timeout: %.1fs >= %.1fs, scope=%s, conv=%s)"
-                            % (watchdog_elapsed_s, BG_WAIT_TIMEOUT, exec_skey, (conv or "none")[:8])
+                            "Watchdog triggered (turn_active_bg_max_timeout: %.1fs >= %.1fs, scope=%s, conv=%s)"
+                            % (watchdog_elapsed_s, TURN_ACTIVE_BG_MAX_TIMEOUT, exec_skey, (conv or "none")[:8])
                         )
                         break
-                    if TURN_SILENCE_TIMEOUT > 0 and (now_wd - last_activity_at) >= TURN_SILENCE_TIMEOUT:
+
+                    # Rate-limited read-only disk liveness probe for agy head-of-line stdout blocking.
+                    if (
+                        disk_liveness is not None
+                        and TURN_ACTIVE_BG_MAX_TIMEOUT > 0
+                        and disk_liveness.should_probe(now_wd)
+                    ):
+                        sess_alive = False
+                        try:
+                            sess_alive = bool(sess.is_alive())
+                        except Exception:
+                            sess_alive = False
+                        if sess_alive:
+                            grew, src_tag = disk_liveness.probe(now_wd)
+                            if grew:
+                                stdout_silent_s = now_wd - last_stdout_activity_at
+                                if stdout_silent_s >= TURN_ACTIVE_BG_MAX_TIMEOUT:
+                                    watchdog_timeout_reason = "turn_active_bg_max_timeout"
+                                    watchdog_elapsed_s = stdout_silent_s
+                                    log(
+                                        "Watchdog triggered (turn_active_bg_max_timeout: %.1fs >= %.1fs, scope=%s, conv=%s)"
+                                        % (
+                                            watchdog_elapsed_s,
+                                            TURN_ACTIVE_BG_MAX_TIMEOUT,
+                                            exec_skey,
+                                            (conv or "none")[:8],
+                                        )
+                                    )
+                                    break
+                                disk_liveness.extended = True
+                                last_activity_at = now_wd
+                                if waiting_bg_since is not None:
+                                    # Refresh local waiting_bg_since only; preserve global turn_waiting_bg*
+                                    # so same-scope admin preemption semantics remain 100% intact.
+                                    waiting_bg_since = now_wd
+                                if (now_wd - disk_liveness.last_log_at) >= _DISK_LIVENESS_LOG_COOLDOWN:
+                                    disk_liveness.last_log_at = now_wd
+                                    log(
+                                        "Disk liveness refreshed watchdog (source=%s, stdout_silent=%.1fs/%.1fs, scope=%s, conv=%s)"
+                                        % (
+                                            src_tag or "disk",
+                                            stdout_silent_s,
+                                            TURN_ACTIVE_BG_MAX_TIMEOUT,
+                                            exec_skey,
+                                            (conv or "none")[:8],
+                                        )
+                                    )
+
+                    # Mutually-exclusive watchdog checks: waiting_bg uses BG_WAIT_TIMEOUT when > 0,
+                    # otherwise fall back to TURN_SILENCE_TIMEOUT.
+                    if waiting_bg_since is not None and BG_WAIT_TIMEOUT > 0:
+                        if (now_wd - waiting_bg_since) >= BG_WAIT_TIMEOUT:
+                            watchdog_timeout_reason = "bg_wait_timeout"
+                            watchdog_elapsed_s = now_wd - waiting_bg_since
+                            log(
+                                "Watchdog triggered (bg_wait_timeout: %.1fs >= %.1fs, scope=%s, conv=%s)"
+                                % (watchdog_elapsed_s, BG_WAIT_TIMEOUT, exec_skey, (conv or "none")[:8])
+                            )
+                            break
+                    elif TURN_SILENCE_TIMEOUT > 0 and (now_wd - last_activity_at) >= TURN_SILENCE_TIMEOUT:
                         watchdog_timeout_reason = "turn_silence_timeout"
                         watchdog_elapsed_s = now_wd - last_activity_at
                         log(
@@ -5424,11 +6357,27 @@ def run_agy(
                     break
 
                 if kind == "init":
-                    last_activity_at = time.time()
+                    ev_ts = time.time()
+                    last_stdout_activity_at = ev_ts
+                    last_activity_at = ev_ts
                     cid = ev.get("conversation_id")
                     if cid:
                         sess.cid = cid
                         conv = cid
+                        if disk_liveness is not None:
+                            disk_liveness.extended = False
+                            if disk_liveness.cid != cid:
+                                # Baseline disk liveness at current EOF when cid is first learned at `init`
+                                # so pre-existing historical tasks/subagents on disk are never adopted,
+                                # without overwriting `turn_start_line` for current-turn recovery/rendering.
+                                init_liveness_line = (
+                                    max(turn_start_line, get_transcript_line_count(cid))
+                                    if sess_supports_transcript
+                                    else turn_start_line
+                                )
+                                disk_liveness.bind_cid(cid, turn_start_line=init_liveness_line, now=ev_ts)
+                            else:
+                                disk_liveness.sync_baseline(now=ev_ts)
                         with session_lock:
                             turn_running_cid = cid
                         if conv_lease is None and studio_ipc.is_valid_cid(cid):
@@ -5462,7 +6411,9 @@ def run_agy(
                 sess.last_used = time.time()
 
                 if kind == "step_update":
-                    last_activity_at = time.time()
+                    ev_ts = time.time()
+                    last_stdout_activity_at = ev_ts
+                    last_activity_at = ev_ts
                     if waiting_bg_since is not None:
                         waiting_bg_since = None
                         with session_lock:
@@ -5475,6 +6426,12 @@ def run_agy(
                     st = su.get("step_type")
                     state_kind = su.get("state")
                     step_idx = su.get("step_index", 0)
+                    if disk_liveness is not None:
+                        was_extended = disk_liveness.extended
+                        disk_liveness.extended = False
+                        disk_liveness.last_probe_at = ev_ts
+                        if was_extended or st != "agent_response" or state_kind == "DONE":
+                            disk_liveness.sync_baseline(now=ev_ts)
 
                     th_delta = su.get("thinking_delta") or su.get("thinking")
                     if th_delta:
@@ -5537,7 +6494,7 @@ def run_agy(
                         elif state_kind == "DONE":
                             streamer.on_tool_done("context_compaction", {}, su.get("duration_seconds"))
                             _emit_web("status", {"message": "上下文压缩完成"})
-                            if conv:
+                            if conv and sess_supports_transcript:
                                 _last_compacted_line[conv] = get_transcript_line_count(conv)
 
                     elif st == "agent_response":
@@ -5567,6 +6524,8 @@ def run_agy(
                                     break
                                 bg_ts = time.time()
                                 waiting_bg_since = bg_ts
+                                last_stdout_activity_at = bg_ts
+                                last_activity_at = bg_ts
                                 with session_lock:
                                     if turn_gen == my_turn_gen and turn_preempted_gen != my_turn_gen:
                                         turn_waiting_bg = True
@@ -5574,8 +6533,11 @@ def run_agy(
                                 continue
 
                             cur_cid = conv or get_scope_value(exec_skey, "conversation_id")
-                            th_list, tc_list, new_end_line = get_turn_details(cur_cid, segment_start_line)
-                            segment_start_line = new_end_line
+                            if sess_supports_transcript:
+                                th_list, tc_list, new_end_line = get_turn_details(cur_cid, segment_start_line)
+                                segment_start_line = new_end_line
+                            else:
+                                th_list, tc_list = [], []
                             header_html = build_thinking_header(th_list, tc_list) if show_thinking else None
 
                             # Peek up to 65ms: if `result` is right behind DONE, coalesce into ONE single sendMessage!
@@ -5598,8 +6560,10 @@ def run_agy(
                             if imm_res is not None and imm_res.get("status") == "ERROR":
                                 imm_cid = imm_res.get("conversation_id") or cur_cid
                                 imm_err = str(imm_res.get("error") or imm_res.get("response") or "")
-                                imm_recovered, imm_rec_text = _inspect_recovered_attempt_error(
-                                    imm_cid, turn_start_line, imm_err
+                                imm_recovered, imm_rec_text = (
+                                    _inspect_recovered_attempt_error(imm_cid, turn_start_line, imm_err)
+                                    if sess_supports_transcript
+                                    else (False, "")
                                 )
                                 if imm_recovered:
                                     log(
@@ -5624,6 +6588,7 @@ def run_agy(
                                     turn_tool_texts=turn_tool_texts, step_text=final_step_text,
                                     workdir=workdir, fallback_from=fb_from, mode=mode,
                                     readonly=session_readonly,
+                                    allow_brain_access=sess_supports_transcript,
                                 )
                                 last_msg_info = streamer.finalize_step(
                                     final_step_text, header_html=header_html,
@@ -5644,6 +6609,7 @@ def run_agy(
                                     chat_id, final_step_text, cur_cid, started, before_files, sent_images,
                                     turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                                     thread_id=norm_tid, workdir=workdir,
+                                    allow_brain_access=sess_supports_transcript,
                                 )
                                 break
                             else:
@@ -5668,6 +6634,7 @@ def run_agy(
                                     chat_id, final_step_text, cur_cid, started, before_files, sent_images,
                                     turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                                     thread_id=norm_tid, workdir=workdir,
+                                    allow_brain_access=sess_supports_transcript,
                                 )
                                 if imm_res is not None:
                                     # Non-SUCCESS terminal result (e.g. WAITING / ERROR)
@@ -5676,13 +6643,19 @@ def run_agy(
                                 streamer.start_next_segment(segment_start_line)
                                 bg_ts = time.time()
                                 waiting_bg_since = bg_ts
+                                last_stdout_activity_at = bg_ts
+                                last_activity_at = bg_ts
                                 with session_lock:
                                     if turn_gen == my_turn_gen and turn_preempted_gen != my_turn_gen:
                                         turn_waiting_bg = True
                                         turn_waiting_bg_since = bg_ts
 
                 elif kind == "result":
-                    last_activity_at = time.time()
+                    ev_ts = time.time()
+                    last_stdout_activity_at = ev_ts
+                    last_activity_at = ev_ts
+                    if disk_liveness is not None:
+                        disk_liveness.extended = False
                     if waiting_bg_since is not None:
                         waiting_bg_since = None
                         with session_lock:
@@ -5720,8 +6693,10 @@ def run_agy(
             if result is not None and result.get("status") == "ERROR":
                 chk_cid = result.get("conversation_id") or conv or get_scope_value(exec_skey, "conversation_id")
                 chk_err = str(result.get("error") or result.get("response") or "")
-                chk_recovered, chk_rec_text = _inspect_recovered_attempt_error(
-                    chk_cid, turn_start_line, chk_err
+                chk_recovered, chk_rec_text = (
+                    _inspect_recovered_attempt_error(chk_cid, turn_start_line, chk_err)
+                    if sess_supports_transcript
+                    else (False, "")
                 )
                 if chk_recovered:
                     log(
@@ -5784,7 +6759,11 @@ def run_agy(
                     turn_tool_texts.clear()
                     active_step_idx = None
                     conv = pre_turn_conv
-                    segment_start_line = get_transcript_line_count(conv)
+                    segment_start_line = (
+                        get_transcript_line_count(conv)
+                        if (conv and sess_supports_transcript)
+                        else 0
+                    )
                     turn_start_line = segment_start_line
                     streamer.start_line = segment_start_line
                     result = None
@@ -5806,7 +6785,11 @@ def run_agy(
                     turn_tool_texts.clear()
                     active_step_idx = None
                     conv = pre_turn_conv
-                    segment_start_line = get_transcript_line_count(conv)
+                    segment_start_line = (
+                        get_transcript_line_count(conv)
+                        if (conv and sess_supports_transcript)
+                        else 0
+                    )
                     turn_start_line = segment_start_line
                     streamer.start_line = segment_start_line
                     result = None
@@ -5866,6 +6849,8 @@ def run_agy(
                 is_group_chat = bool(chat_id is not None and int(chat_id) < 0)
                 if watchdog_timeout_reason == "bg_wait_timeout":
                     wd_label = f"后台等待超时（>{int(BG_WAIT_TIMEOUT)}s 无进展）"
+                elif watchdog_timeout_reason == "turn_active_bg_max_timeout":
+                    wd_label = f"后台任务持续运行超时（>{int(TURN_ACTIVE_BG_MAX_TIMEOUT)}s 未收到流事件）"
                 else:
                     wd_label = f"静默超时（>{int(TURN_SILENCE_TIMEOUT)}s 无新事件）"
                 wd_err_str = f"任务已自动中止并恢复：{wd_label}"
@@ -5881,7 +6866,7 @@ def run_agy(
                         _mirror_web_result_to_tg(user_id, "error", wd_err_str, status="TIMEOUT", cid=conv)
                     return
                 is_admin_turn = (user_role == "admin") and (not session_readonly)
-                wd_kb = retry_kb if is_admin_turn else None
+                wd_kb = retry_kb if (is_admin_turn and not is_group_chat) else None
                 if is_group_chat or wd_kb is None:
                     wd_notice = (
                         f"⏱️ <b>任务{wd_label}，已自动清理卡住的进程并恢复会话。</b>\n"
@@ -6112,8 +7097,9 @@ def run_agy(
                 chat_id, "", conv, started, before_files, sent_images,
                 turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                 thread_id=norm_tid, workdir=workdir,
+                allow_brain_access=sess_supports_transcript,
             )
-            if not session_readonly:
+            if not session_readonly and sess_supports_transcript:
                 _maybe_post_turn_auto_compact(
                     chat_id, conv, mode, active_model, effort,
                     project=project, workdir=workdir, thread_id=norm_tid, scope_key=exec_skey,
@@ -6129,8 +7115,10 @@ def run_agy(
             resp = _latest_step_buffer_text(step_buffers)
         if status == "ERROR":
             post_err = str(result.get("error") or resp or "")
-            post_recovered, post_rec_text = _inspect_recovered_attempt_error(
-                conv, turn_start_line, post_err
+            post_recovered, post_rec_text = (
+                _inspect_recovered_attempt_error(conv, turn_start_line, post_err)
+                if sess_supports_transcript
+                else (False, "")
             )
             if post_recovered:
                 log(
@@ -6146,7 +7134,11 @@ def run_agy(
 
         if status == "SUCCESS" and delivered_steps == 0 and not resp:
             # 1) First try recovering reply text from current turn's transcript slice
-            recovered_txt = _recover_turn_reply_from_transcript(conv, turn_start_line)
+            recovered_txt = (
+                _recover_turn_reply_from_transcript(conv, turn_start_line)
+                if sess_supports_transcript
+                else ""
+            )
             if recovered_txt:
                 log("Empty SUCCESS response recovered from transcript (conv=%s)" % ((conv or "none")[:8],))
                 resp = recovered_txt
@@ -6195,6 +7187,7 @@ def run_agy(
                         finished_reason=finished_reason,
                         started=started,
                         attempted_continuation=attempted_cont,
+                        allow_transcript_read=sess_supports_transcript,
                     )
         with state_lock:
             sc_w = _ensure_scope_locked(exec_skey)
@@ -6251,11 +7244,13 @@ def run_agy(
             turn_tool_texts=turn_tool_texts, step_text=resp,
             workdir=workdir, fallback_from=fb_from, mode=mode,
             readonly=session_readonly,
+            allow_brain_access=sess_supports_transcript,
         )
         push_step_images(
             chat_id, resp, conv, started, before_files, sent_images,
             turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
             thread_id=norm_tid, workdir=workdir,
+            allow_brain_access=sess_supports_transcript,
         )
 
         if status == "SUCCESS":
@@ -6288,7 +7283,7 @@ def run_agy(
                     tg_send_in_route("sendMessage", chat_id, thread_id=norm_tid, **kw)
             else:
                 header_html = None
-                if show_thinking:
+                if show_thinking and sess_supports_transcript:
                     th_list, tc_list, _ = get_turn_details(conv, segment_start_line)
                     header_html = build_thinking_header(th_list, tc_list)
                 out = resp or _build_empty_success_fallback_summary(
@@ -6299,6 +7294,7 @@ def run_agy(
                     turn_tool_texts=turn_tool_texts,
                     finished_reason=finished_reason,
                     started=started,
+                    allow_transcript_read=sess_supports_transcript,
                 )
                 sent_info = send_rich(chat_id, out, header_html=header_html,
                           footer_str=footer_str, reply_markup=reply_markup, thread_id=norm_tid)
@@ -6311,7 +7307,7 @@ def run_agy(
                         relay_mentions=(not session_readonly),
                         source_hop=mention_hop,
                     )
-            if not session_readonly:
+            if not session_readonly and sess_supports_transcript:
                 _maybe_post_turn_auto_compact(
                     chat_id, conv, mode, active_model, effort,
                     project=project, workdir=workdir, thread_id=norm_tid, scope_key=exec_skey,

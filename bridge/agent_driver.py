@@ -427,6 +427,7 @@ class DriverCapabilities:
     supports_stream_json: bool = True
     supports_permission_modes: bool = True
     supports_native_tools: bool = True
+    supports_transcript_liveness: bool = False
 
 
 AGY_CAPABILITIES = DriverCapabilities(
@@ -436,6 +437,7 @@ AGY_CAPABILITIES = DriverCapabilities(
     supports_stream_json=True,
     supports_permission_modes=True,
     supports_native_tools=True,
+    supports_transcript_liveness=True,
 )
 
 

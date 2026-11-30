@@ -72,22 +72,37 @@ class LiveDraftStreamer:
     - Smooth ~4.5 fps (0.22s) non-blocking animated text streaming during `agent_response`
     """
 
-    def __init__(self, chat_id, started, cid=None, start_line=0, enabled=True, thread_id=None, *, host=None):
+    def __init__(
+        self,
+        chat_id,
+        started,
+        cid=None,
+        start_line=0,
+        enabled=True,
+        thread_id=None,
+        *,
+        host=None,
+        enable_transcript_probe=True,
+    ):
         self._host = host
         h = self._get_host()
         norm_tid_fn = _host_attr("_normalize_thread_id", _default_normalize_thread_id, host=h)
-        brain_root = _host_attr(
-            "BRAIN_ROOT",
-            os.path.join(os.path.expanduser("~"), ".gemini/antigravity-cli/brain"),
-            host=h,
-        )
         alloc_fn = _host_attr("alloc_draft_pair", alloc_draft_pair, host=h)
 
         self.chat_id = chat_id
         self.thread_id = norm_tid_fn(thread_id)
         self.started = started
         self.cid = cid
-        self.tpath = os.path.join(brain_root, cid, ".system_generated/logs/transcript.jsonl") if cid else None
+        self.enable_transcript_probe = bool(enable_transcript_probe)
+        if self.enable_transcript_probe and cid:
+            brain_root = _host_attr(
+                "BRAIN_ROOT",
+                os.path.join(os.path.expanduser("~"), ".gemini/antigravity-cli/brain"),
+                host=h,
+            )
+            self.tpath = os.path.join(brain_root, cid, ".system_generated/logs/transcript.jsonl")
+        else:
+            self.tpath = None
         self.start_line = start_line
         self.enabled = enabled
 
@@ -200,9 +215,37 @@ class LiveDraftStreamer:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
+    def set_transcript_probe(self, enabled):
+        flag = bool(enabled)
+        with self.lock:
+            self.enable_transcript_probe = flag
+            if not flag:
+                self.tpath = None
+                return
+            cid = self.cid
+            need_path = bool(cid and not self.tpath)
+        if need_path:
+            h = self._get_host()
+            brain_root = _host_attr(
+                "BRAIN_ROOT",
+                os.path.join(os.path.expanduser("~"), ".gemini/antigravity-cli/brain"),
+                host=h,
+            )
+            with self.lock:
+                if self.enable_transcript_probe and self.cid == cid and not self.tpath:
+                    self.tpath = os.path.join(brain_root, cid, ".system_generated/logs/transcript.jsonl")
+
     def set_cid(self, cid):
         if not cid:
             return
+        with self.lock:
+            if not self.enable_transcript_probe:
+                self.cid = cid
+                self.tpath = None
+                self.start_line = 0
+                return
+            if self.cid == cid and self.tpath:
+                return
         h = self._get_host()
         brain_root = _host_attr(
             "BRAIN_ROOT",
@@ -210,15 +253,21 @@ class LiveDraftStreamer:
             host=h,
         )
         get_lines = _host_attr("get_transcript_line_count", None, host=h)
+        line_cnt = get_lines(cid) if callable(get_lines) else 0
         with self.lock:
+            if not self.enable_transcript_probe:
+                self.cid = cid
+                self.tpath = None
+                self.start_line = 0
+                return
             if self.cid == cid and self.tpath:
                 return
             self.cid = cid
             self.tpath = os.path.join(brain_root, cid, ".system_generated/logs/transcript.jsonl")
-            self.start_line = get_lines(cid) if callable(get_lines) else 0
+            self.start_line = line_cnt
 
     def _refresh_thought_locked(self):
-        if not self.tpath or not os.path.exists(self.tpath):
+        if not self.enable_transcript_probe or not self.tpath or not os.path.exists(self.tpath):
             return
         extract_fn = _host_attr(
             "extract_live_thought_snippet",
@@ -739,6 +788,9 @@ class _NoOpStreamer:
     def set_cid(self, cid):
         if cid:
             self.cid = cid
+
+    def set_transcript_probe(self, enabled):
+        return
 
     def set_status_override(self, template_html):
         self.status_override = template_html
