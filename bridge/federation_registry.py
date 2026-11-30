@@ -67,6 +67,7 @@ VALID_TOKEN_SCOPES = frozenset({TOKEN_SCOPE_FULL, TOKEN_SCOPE_PEEK})
 VALID_AGENT_KINDS = frozenset(
     {
         "agy_local",
+        "pi_local",
         "hermes_local",
         "hermes_remote",
         "muse_remote",
@@ -86,6 +87,8 @@ VALID_TRANSPORTS = frozenset(
 VALID_DRIVERS = frozenset(
     {
         "agy",
+        "pi",
+        "pi_local",
         "hermes_local",
         "hermes_remote",
         "http_external",
@@ -688,6 +691,7 @@ def _normalize_capabilities(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 def _default_driver_and_transport(kind: str) -> Tuple[str, str]:
     mapping = {
         "agy_local": ("agy", "local_cli"),
+        "pi_local": ("pi", "local_cli"),
         "hermes_local": ("hermes_local", "local_cli"),
         "hermes_remote": ("hermes_remote", "hermes_api"),
         "muse_remote": ("http_external", "http_push"),

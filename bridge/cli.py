@@ -25,6 +25,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "bridge.py",
     "job_queue.py",
     "agent_driver.py",
+    "pi_driver.py",
     "live_streamer.py",
     "studio_ipc_handlers.py",
     "memory_guard.py",

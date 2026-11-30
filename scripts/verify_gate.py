@@ -77,6 +77,7 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_scheduler.py",
     "tests/test_memory_guard_and_dream.py",
     "tests/test_p2_hardening.py",
+    "tests/test_pi_driver.py",
     "tests/test_pretool_guard_defenses.py",
     "tests/test_taint_outbound_guard.py",
 )
@@ -89,6 +90,7 @@ SECURITY_TEST_FILES: Tuple[str, ...] = (
     "tests/test_federation_registry.py",
     "tests/test_federation_tg_bridge.py",
     "tests/test_p2_hardening.py",
+    "tests/test_pi_driver.py",
     "tests/test_pretool_guard_defenses.py",
     "tests/test_security_audit_webui.py",
     "tests/test_taint_outbound_guard.py",

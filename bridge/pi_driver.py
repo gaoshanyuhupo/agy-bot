@@ -1,0 +1,1690 @@
+#!/usr/bin/env python3
+"""Native Pluggable Pi Driver (`pi --mode rpc`) for `agy-cli-bot`.
+
+Flat standalone module (no top-level `import bridge`) registered into
+`bridge/agent_driver.py`'s `DriverRegistry` under `"pi"` and alias `"pi_local"`.
+
+Protocol & Security Invariants (C1–C8):
+- C1 (LF-Only Binary Framing): Spawns `pi --mode rpc` with `shell=False`,
+  `start_new_session=True`, and binary pipes (`text=False`). Reads stdout strictly
+  delimited by `b"\\n"` (stripping at most one trailing `b"\\r"`), decoding UTF-8
+  with `errors="replace"` so raw `U+2028`/`U+2029` and embedded `\\r` inside JSON
+  strings never split records, and malformed non-JSON lines are skipped safely.
+- C2 (RPC Run Lifecycle & Settlement): Sends startup `get_state` probe to record
+  `sessionId` and emit `init`; normalizes streaming `message_update` (`text_delta`,
+  `thinking_delta`), `tool_execution_start`/`tool_execution_end` (with
+  `duration_seconds = durationMs / 1000.0`), and defers terminal `result` strictly
+  to `agent_settled` (never prematurely on `agent_end(willRetry=true)`), while
+  immediately settling `prompt` responses with `success: false` or
+  `data.disposition == "handled"`.
+- C3 (Headless Extension UI & `/compact` RPC): Immediately replies
+  `{"type":"extension_ui_response","id":<id>,"cancelled":true}` to blocking dialog
+  methods (`select`, `confirm`, `input`, `editor`), performs zero writes for
+  fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`,
+  `set_editor_text`), and translates `raw_slash=True` `/compact [...]` into a
+  native RPC `{"id": ..., "type": "compact", ...}` command correlated by `id`.
+- C4 (Readonly / Untrusted Fail-Closed CLI): Enforces `--tools read,grep,find,ls`,
+  `--no-mcp`, `--exclude-tools mcp__*`, `--no-extensions`, `--no-approve` for
+  readonly/safe/untrusted/guest contexts, denies unsafe/privileged `extra_args`,
+  never passes `--api-key` in argv, and delegates through `build_base_session_env()`
+  and `enforce_readonly_cli_args()`.
+- C5 (Binary Whitelist, Anti-Symlink & Scalar Injection): Whitelists portable Pi
+  binary paths (allowing whitelisted npm symlinks like `~/.local/bin/pi` while
+  blocking arbitrary symlinks and untrusted `AGY_PI_ALLOWED_BINS`), validates
+  `conv` against strict regex for `--session-id`, validates `session_dir` /
+  `agent_dir` with component-wise `lstat` anti-symlink / anti-traversal checks,
+  and rejects flag/control injection in `model` / `effort`.
+- C6 (Process-Tree Cleanup, Bounded Stderr & Crash Convergence): Drains stderr
+  with bounded chunk reads into a capped `deque(maxlen=80)`, reaps full process
+  trees (including `setsid` descendants) via `agent_driver._kill_process_tree`,
+  and guarantees at most 1 `result(ERROR)` and exactly 1 idempotent `__eof__`.
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import json
+import math
+import os
+import queue
+import re
+import stat
+import subprocess
+import threading
+import time
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
+
+if __package__:
+    from . import agent_driver  # type: ignore
+else:
+    import agent_driver  # type: ignore
+
+
+PI_CAPABILITIES = agent_driver.DriverCapabilities(
+    engine_name="pi",
+    supports_compact=True,
+    supports_resume=True,
+    supports_stream_json=True,
+    supports_permission_modes=True,
+    supports_native_tools=True,
+    supports_transcript_liveness=False,
+)
+
+DEFAULT_PI_ALLOWED_BINS: Tuple[str, ...] = (
+    os.path.join(os.path.expanduser("~"), ".local", "bin", "pi"),
+    "/usr/local/bin/pi",
+    "/usr/bin/pi",
+)
+
+PI_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$")
+PI_VALID_THINKING_LEVELS: FrozenSet[str] = frozenset(
+    {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
+_COMPACT_CMD_RE = re.compile(r"^/compact(?:\s|$)")
+
+_PI_UI_DIALOG_METHODS: FrozenSet[str] = frozenset({"select", "confirm", "input", "editor"})
+_PI_UI_FIRE_AND_FORGET_METHODS: FrozenSet[str] = frozenset(
+    {"notify", "setStatus", "setWidget", "setTitle", "set_editor_text"}
+)
+
+_PI_BIN_FORBIDDEN_CHARS: FrozenSet[str] = frozenset(
+    {"\x00", "\r", "\n", "\t", " ", ";", "|", "&", "$", "`", "'", '"', "(", ")", "<", ">", "*", "?", "[", "]", "\\", "!"}
+)
+
+_PI_EXTRA_ARGS_ALWAYS_FORBIDDEN: FrozenSet[str] = frozenset(
+    {
+        "--approve",
+        "-a",
+        "--api-key",
+        "--extension",
+        "-e",
+        "--tools",
+        "-t",
+        "--exclude-tools",
+        "-xt",
+        "--no-tools",
+        "-nt",
+        "--no-builtin-tools",
+        "-nbt",
+        "--session",
+        "--session-id",
+        "--continue",
+        "-c",
+        "--resume",
+        "-r",
+        "--fork",
+        "--agent-dir",
+        "--session-dir",
+        "--mode",
+        "-p",
+        "--print",
+        "--provider",
+        "--model",
+        "--thinking",
+        "--export",
+        "--list-models",
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-allow-all",
+        "--yolo",
+        "-y",
+        "--full-auto",
+        "--auto-approve",
+        "--accept-edits",
+    }
+)
+
+_PI_EXTRA_ARGS_SHORT_PREFIXES: Tuple[str, ...] = (
+    "-a",
+    "-e",
+    "-t",
+    "-p",
+    "-c",
+    "-r",
+    "-y",
+    "-xt",
+    "-nt",
+    "-nbt",
+)
+
+_PI_READONLY_EXTRA_FORBIDDEN: FrozenSet[str] = frozenset(
+    {
+        "--skill",
+        "--prompt-template",
+        "--system-prompt",
+        "--append-system-prompt",
+        "--mcp",
+        "--mcp-config",
+        "--theme",
+        "--use-theme",
+        "--models",
+    }
+)
+
+_STDERR_MAX_LINE_BYTES = 1024
+_STDERR_MAX_LINES = 80
+_STDERR_TEXT_MAX_CHARS = 1200
+
+
+# ---------------------------------------------------------------- Validation Helpers (C4, C5)
+def _default_pi_allowed_bins() -> Tuple[str, ...]:
+    return (
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "pi"),
+        "/usr/local/bin/pi",
+        "/usr/bin/pi",
+    )
+
+
+def _host_env_is_restricted(host_env: Mapping[str, str]) -> bool:
+    """Return True if the host process environment carries any restricted/untrusted/readonly markers."""
+    if str(host_env.get("AGY_UNTRUSTED_SESSION") or "").strip() == "1":
+        return True
+    if str(host_env.get("AGY_MEMORY_READONLY") or "").strip() == "1":
+        return True
+    if str(host_env.get("AGY_RBAC_ROLE") or "").strip().lower() == "readonly":
+        return True
+    host_trust = str(host_env.get("AGY_TRUST_LEVEL") or "").strip().lower()
+    if host_trust in ("readonly_guest", "remote_untrusted"):
+        return True
+    return False
+
+
+def _build_pi_bin_check_env(
+    sec_ctx: agent_driver.SessionSecurityContext,
+    child_env: Mapping[str, str],
+    host_env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Build controlled env mapping for `validate_pi_binary()` based on `sec_ctx` + host restrictions (B1/C5).
+
+    Never passes raw `os.environ` directly:
+    - If `sec_ctx` is restricted, `sec_ctx.trust_level != "local_admin"`, or `host_env` carries
+      restricted markers (`AGY_UNTRUSTED_SESSION=1`, `AGY_MEMORY_READONLY=1`, `AGY_RBAC_ROLE=readonly`,
+      or untrusted/readonly host `AGY_TRUST_LEVEL`), `AGY_PI_ALLOWED_BINS` is strictly disabled.
+    - Otherwise (`sec_ctx.trust_level == "local_admin"`, non-restricted `sec_ctx`, and clean host env),
+      `AGY_PI_ALLOWED_BINS` is honored even if `os.environ` does not explicitly set `AGY_TRUST_LEVEL`.
+    """
+    h_env = os.environ if host_env is None else host_env
+    host_restricted = _host_env_is_restricted(h_env)
+    allow_override = (
+        (not _is_restricted_context(sec_ctx))
+        and (sec_ctx.trust_level == "local_admin")
+        and (not host_restricted)
+    )
+    out: Dict[str, str] = {
+        "AGY_TRUST_LEVEL": sec_ctx.trust_level,
+        "AGY_RBAC_ROLE": sec_ctx.rbac_role,
+    }
+    if not allow_override:
+        if sec_ctx.untrusted or str(h_env.get("AGY_UNTRUSTED_SESSION") or "").strip() == "1":
+            out["AGY_UNTRUSTED_SESSION"] = "1"
+        if sec_ctx.untrusted or str(h_env.get("AGY_MEMORY_READONLY") or "").strip() == "1":
+            out["AGY_MEMORY_READONLY"] = "1"
+        if sec_ctx.readonly or str(h_env.get("AGY_RBAC_ROLE") or "").strip().lower() == "readonly":
+            out["AGY_RBAC_ROLE"] = "readonly"
+        return out
+
+    extra_bins = str(child_env.get("AGY_PI_ALLOWED_BINS") or h_env.get("AGY_PI_ALLOWED_BINS") or "").strip()
+    if extra_bins:
+        out["AGY_PI_ALLOWED_BINS"] = extra_bins
+    return out
+
+
+def _env_allows_pi_bin_override(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Permit `AGY_PI_ALLOWED_BINS` ONLY in clean `local_admin` environments (C5)."""
+    e = os.environ if env is None else env
+    if str(e.get("AGY_UNTRUSTED_SESSION") or "").strip() == "1":
+        return False
+    if str(e.get("AGY_MEMORY_READONLY") or "").strip() == "1":
+        return False
+    if str(e.get("AGY_RBAC_ROLE") or "").strip().lower() == "readonly":
+        return False
+    trust = str(e.get("AGY_TRUST_LEVEL") or "").strip().lower()
+    if trust != "local_admin":
+        return False
+    return True
+
+
+def validate_pi_binary(
+    binary_path: Optional[str],
+    *,
+    allowed_bins: Optional[Sequence[str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Validate `binary_path` against portable Pi whitelist with npm-symlink support (C5).
+
+    Rules:
+    1. Candidate path must be absolute, contain no `..` path segments, and contain no
+       control characters or shell metacharacters.
+    2. `cand_real = os.path.realpath(cand_abs)` must match the resolved whitelist and
+       point to an executable regular non-symlink file.
+    3. If `cand_abs` is a symlink (e.g. `~/.local/bin/pi -> ../lib/node_modules/.../cli.js`)
+       or traverses any symlink (`cand_abs != cand_real`), `cand_abs` itself MUST appear in
+       the whitelisted absolute-path set (rejects arbitrary `/tmp/evil-symlink`).
+    """
+    defaults = _default_pi_allowed_bins()
+    if binary_path is None:
+        raw = defaults[0]
+    else:
+        raw = str(binary_path).strip()
+    if not raw:
+        raise ValueError("FORBIDDEN_BINARY: pi binary path cannot be empty")
+    if any((ord(ch) < 32 or ord(ch) == 127 or ch in _PI_BIN_FORBIDDEN_CHARS) for ch in raw):
+        raise ValueError(f"FORBIDDEN_BINARY: unsafe characters in pi binary path: {raw!r}")
+    if not os.path.isabs(raw):
+        raise ValueError(f"FORBIDDEN_BINARY: pi binary path must be absolute: {raw!r}")
+    if ".." in raw.split("/"):
+        raise ValueError(f"FORBIDDEN_BINARY: path traversal rejected in pi binary path: {raw!r}")
+
+    e = os.environ if env is None else env
+    whitelist_raw: List[str] = list(defaults)
+    if _env_allows_pi_bin_override(e):
+        env_extra = str(e.get("AGY_PI_ALLOWED_BINS") or "").strip()
+        if env_extra:
+            for item in env_extra.split(":"):
+                s_item = item.strip()
+                if s_item:
+                    whitelist_raw.append(s_item)
+    if allowed_bins:
+        for item in allowed_bins:
+            s_item = str(item or "").strip()
+            if s_item:
+                whitelist_raw.append(s_item)
+
+    allowed_abs_set: set[str] = set()
+    allowed_resolved: set[str] = set()
+    for p in whitelist_raw:
+        if not os.path.isabs(p) or ".." in p.split("/"):
+            continue
+        if any((ord(ch) < 32 or ord(ch) == 127 or ch in _PI_BIN_FORBIDDEN_CHARS) for ch in p):
+            continue
+        norm_p = os.path.normpath(p)
+        allowed_abs_set.add(norm_p)
+        allowed_resolved.add(os.path.realpath(norm_p))
+
+    cand_abs = os.path.normpath(raw)
+    cand_is_link = os.path.islink(cand_abs)
+    if cand_is_link and cand_abs not in allowed_abs_set:
+        raise ValueError(
+            f"FORBIDDEN_BINARY: symlink executable {raw!r} is not explicitly in the Pi binary whitelist"
+        )
+
+    cand_real = os.path.realpath(cand_abs)
+    if cand_abs != cand_real and cand_abs not in allowed_abs_set:
+        raise ValueError(
+            f"FORBIDDEN_BINARY: symlink-traversed executable {raw!r} is not explicitly in the Pi binary whitelist"
+        )
+    if cand_real not in allowed_resolved:
+        raise ValueError(f"FORBIDDEN_BINARY: executable {raw!r} is not in the Pi binary whitelist")
+    if not os.path.isfile(cand_real) or os.path.islink(cand_real) or not os.access(cand_real, os.X_OK):
+        raise ValueError(
+            f"FORBIDDEN_BINARY: resolved executable {cand_real!r} must be an executable regular file"
+        )
+    return cand_real
+
+
+def validate_pi_session_id(conv: Optional[str]) -> str:
+    """Strictly validate Pi `--session-id` value (regex + anti-traversal, C5)."""
+    if conv is None or conv == "":
+        return ""
+    if not isinstance(conv, str):
+        raise ValueError(f"FORBIDDEN_SESSION_ID: invalid session_id type: {type(conv).__name__}")
+    val = conv.strip()
+    if not val:
+        return ""
+    if ".." in val or not PI_SESSION_ID_RE.fullmatch(val):
+        raise ValueError(
+            f"FORBIDDEN_SESSION_ID: invalid Pi session_id {conv!r} "
+            "(expected ^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$ without '..')"
+        )
+    return val
+
+
+def validate_pi_dir_path(raw_path: Optional[str], *, label: str = "dir") -> str:
+    """Validate `session_dir` / `agent_dir` against traversal and symlinks via component-wise `lstat` (C5)."""
+    if raw_path is None or raw_path == "":
+        return ""
+    if not isinstance(raw_path, str):
+        raise ValueError(f"FORBIDDEN_PATH: invalid {label} type: {type(raw_path).__name__}")
+    val = raw_path.strip()
+    if not val:
+        return ""
+    if val.startswith("-"):
+        raise ValueError(f"FORBIDDEN_PATH: {label} cannot start with '-': {raw_path!r}")
+    if "\\" in val or any((ord(ch) < 32 or ord(ch) == 127) for ch in val):
+        raise ValueError(f"FORBIDDEN_PATH: unsafe characters in {label}: {raw_path!r}")
+    if not os.path.isabs(val):
+        raise ValueError(f"FORBIDDEN_PATH: {label} must be an absolute path: {raw_path!r}")
+
+    raw_parts = [seg for seg in val.split("/") if seg != ""]
+    if any(seg in (".", "..") for seg in raw_parts):
+        raise ValueError(f"FORBIDDEN_PATH: path traversal segment rejected in {label}: {raw_path!r}")
+
+    norm = os.path.normpath(val)
+    cur = os.sep
+    for seg in raw_parts:
+        cur = os.path.join(cur, seg)
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            # Remaining leaf directories may not exist yet; ancestor components have all passed lstat.
+            break
+        except OSError as exc:
+            raise ValueError(f"FORBIDDEN_PATH: cannot inspect {label} component {cur!r}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"FORBIDDEN_PATH: symlink rejected in {label}: {cur!r}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"FORBIDDEN_PATH: non-directory component rejected in {label}: {cur!r}")
+    return norm
+
+
+def _validate_pi_scalar(value: Optional[str], *, field_name: str, allow_empty: bool = True) -> str:
+    """Validate scalar CLI option values (`model`, `effort`) against flag/control injection (C5)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid {field_name} type: {type(value).__name__}")
+    s_val = value.strip()
+    if not s_val:
+        if allow_empty:
+            return ""
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: empty {field_name} value")
+    if s_val.startswith("-"):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: {field_name} cannot start with '-': {value!r}")
+    if any((ord(ch) < 32 or ord(ch) == 127) for ch in value):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: control character rejected in {field_name}: {value!r}")
+    if any(ch.isspace() for ch in s_val):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: whitespace rejected in {field_name}: {value!r}")
+    return s_val
+
+
+def _model_has_thinking_suffix(model_str: Optional[str]) -> bool:
+    if not model_str or ":" not in model_str:
+        return False
+    _head, _sep, tail = model_str.rpartition(":")
+    return tail.strip().lower() in PI_VALID_THINKING_LEVELS
+
+
+def _is_restricted_context(sec: agent_driver.SessionSecurityContext) -> bool:
+    return bool(
+        sec.readonly
+        or sec.untrusted
+        or sec.effective_mode == "safe"
+        or (not sec.allow_skip_permissions)
+        or sec.trust_level in ("remote_untrusted", "readonly_guest")
+    )
+
+
+def _extract_assistant_text(content: Any) -> str:
+    """Extract text from a Pi assistant message `content` (string or list of content blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+        return "".join(parts)
+    return ""
+
+
+def _safe_finite_float(val: Any) -> Optional[float]:
+    """Return a finite float if `val` is a non-bool finite int/float, else None (B4/C1)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return f
+
+
+def _safe_finite_int(val: Any) -> Optional[int]:
+    """Return an int if `val` is a non-bool finite int/float, else None (B4/C1)."""
+    f = _safe_finite_float(val)
+    if f is None:
+        return None
+    try:
+        return int(f)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _normalize_usage(raw: Any) -> Dict[str, Any]:
+    """Normalize Pi `usage` object while preserving original finite keys and standard snake_case totals."""
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in raw.items():
+        if isinstance(v, float) and not math.isfinite(v):
+            continue
+        if k == "cost" and isinstance(v, dict):
+            clean_cost: Dict[str, Any] = {}
+            for ck, cv in v.items():
+                cf = _safe_finite_float(cv)
+                if cf is not None:
+                    clean_cost[ck] = cf
+            if clean_cost:
+                out["cost"] = clean_cost
+        else:
+            out[k] = v
+
+    for src_k, dst_k in (
+        ("totalTokens", "total_tokens"),
+        ("input", "input_tokens"),
+        ("output", "output_tokens"),
+        ("cacheRead", "cache_read_tokens"),
+        ("cacheWrite", "cache_write_tokens"),
+    ):
+        if dst_k not in out:
+            iv = _safe_finite_int(raw.get(src_k))
+            if iv is not None:
+                out[dst_k] = iv
+        else:
+            iv = _safe_finite_int(out.get(dst_k))
+            if iv is None:
+                out.pop(dst_k, None)
+            else:
+                out[dst_k] = iv
+
+    if "total_tokens" not in out:
+        in_t = _safe_finite_int(out.get("input_tokens"))
+        out_t = _safe_finite_int(out.get("output_tokens"))
+        if in_t is not None or out_t is not None:
+            out["total_tokens"] = (in_t or 0) + (out_t or 0)
+    return out
+
+
+def _accumulate_usage(acc: Dict[str, Any], delta_raw: Any) -> Dict[str, Any]:
+    """Accumulate provider usage dictionaries across assistant turns within a single prompt run."""
+    norm = _normalize_usage(delta_raw)
+    if not norm:
+        return acc
+    merged = dict(acc)
+    for k in (
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "totalTokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "total_tokens",
+    ):
+        iv = _safe_finite_int(norm.get(k))
+        if iv is not None:
+            prev = _safe_finite_int(merged.get(k)) or 0
+            merged[k] = prev + iv
+    if isinstance(norm.get("cost"), dict):
+        prev_cost = dict(merged.get("cost") or {}) if isinstance(merged.get("cost"), dict) else {}
+        for ck, cv in norm["cost"].items():
+            cf = _safe_finite_float(cv)
+            if cf is not None:
+                prev_v = _safe_finite_float(prev_cost.get(ck)) or 0.0
+                prev_cost[ck] = prev_v + cf
+        if prev_cost:
+            merged["cost"] = prev_cost
+    return merged
+
+
+# ---------------------------------------------------------------- PiSession & PiDriver
+class PiSession(agent_driver.AgentSession):
+    """Persistent `pi --mode rpc` subprocess session with strict LF binary framing and security isolation."""
+
+    driver_name: str = "pi"
+    capabilities: agent_driver.DriverCapabilities = PI_CAPABILITIES
+
+    def __init__(
+        self,
+        conv: Optional[str],
+        mode: Optional[str],
+        model: Optional[str],
+        effort: Optional[str],
+        *,
+        project: Optional[str] = None,
+        workdir: Optional[str] = None,
+        scope_key: Optional[str] = None,
+        readonly: bool = False,
+        untrusted: bool = False,
+        is_worktree: bool = False,
+        trust_level: Optional[str] = None,
+        team_id: str = "",
+        agent_origin: Optional[str] = None,
+        turn_taint_only: bool = False,
+        pi_bin: Optional[str] = None,
+        allowed_bins: Optional[Sequence[str]] = None,
+        extra_args: Optional[Sequence[str]] = None,
+        session_dir: Optional[str] = None,
+        agent_dir: Optional[str] = None,
+        no_session: bool = False,
+        host=None,
+    ):
+        clean_conv = validate_pi_session_id(conv)
+        self.team_id = agent_driver.validate_team_id(team_id)
+        self.extra_args: List[str] = [str(a) for a in (extra_args or ())]
+        self.session_dir = session_dir
+        self.agent_dir = agent_dir
+        self.no_session = bool(no_session)
+
+        sec_ctx = self._init_common_state(
+            clean_conv or None,
+            mode,
+            model,
+            effort,
+            project=project,
+            workdir=workdir,
+            scope_key=scope_key,
+            readonly=readonly,
+            untrusted=untrusted,
+            is_worktree=is_worktree,
+            trust_level=trust_level,
+            agent_origin=agent_origin or "local_bus",
+            turn_taint_only=turn_taint_only,
+            driver_name="pi",
+            capabilities=PI_CAPABILITIES,
+            host=host,
+        )
+        if self.team_id and sec_ctx.team_id != self.team_id:
+            self.security_context = agent_driver.build_session_security_context(
+                mode,
+                scope_key=self.scope_key,
+                readonly=readonly,
+                untrusted=untrusted,
+                trust_level=trust_level,
+                team_id=self.team_id,
+                agent_origin=agent_origin or "local_bus",
+                turn_taint_only=turn_taint_only,
+                host=host,
+            )
+            sec_ctx = self.security_context
+
+        # Build child environment before validating binary/paths so untrusted/readonly/non-admin contexts stay fail-closed.
+        env = agent_driver.build_base_session_env(
+            sec_ctx,
+            scope_key=self.scope_key,
+            host=self._host,
+        )
+        bin_check_env = _build_pi_bin_check_env(sec_ctx, env, os.environ)
+        requested_bin = pi_bin
+        if requested_bin is None:
+            env_pi_bin = str(env.get("AGY_PI_BIN") or os.environ.get("AGY_PI_BIN") or "").strip()
+            requested_bin = env_pi_bin if env_pi_bin else None
+        self.pi_bin = validate_pi_binary(requested_bin, allowed_bins=allowed_bins, env=bin_check_env)
+
+        cmd, env = self._build_command_and_env(env)
+        self._last_cmd: List[str] = list(cmd)
+        self._last_env: Dict[str, str] = dict(env)
+
+        self.event_q: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self.stderr_tail: "collections.deque[str]" = collections.deque(maxlen=_STDERR_MAX_LINES)
+        self.eof_reached = False
+
+        self._stdin_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._eof_lock = threading.Lock()
+
+        self._closed = False
+        self._eof_emitted = False
+        self._init_emitted_cid: Optional[str] = None
+        self._exit_code: Optional[int] = None
+        self._req_seq = 0
+        self._step_seq = 0
+
+        # Active turn state (protected by _state_lock)
+        self._turn_active = False
+        self._turn_kind = ""
+        self._pending_req_id = ""
+        self._result_emitted_for_turn = False
+        self._turn_text_parts: List[str] = []
+        self._turn_last_text_end = ""
+        self._turn_last_assistant_text = ""
+        self._turn_error = ""
+        self._last_assistant_stop_reason = ""
+        self._turn_completed_usage: Dict[str, Any] = {}
+        self._turn_current_usage: Dict[str, Any] = {}
+        self._active_text_step_idx: Optional[int] = None
+        self._tool_steps: Dict[str, Tuple[int, float]] = {}
+        self._compaction_step_idx: Optional[int] = None
+        self._compaction_started_at: Optional[float] = None
+        self._checkpoint_done_emitted = False
+
+        h = agent_driver._resolve_host(self._host)
+        subproc_mod = getattr(h, "subprocess", subprocess) if h is not None else subprocess
+        thread_mod = getattr(h, "threading", threading) if h is not None else threading
+        read_st = (
+            getattr(h, "_read_proc_starttime", agent_driver._read_proc_starttime)
+            if h is not None
+            else agent_driver._read_proc_starttime
+        )
+
+        self.proc: Optional[subprocess.Popen] = subproc_mod.Popen(
+            cmd,
+            cwd=self.workdir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+            bufsize=-1,
+            env=env,
+            start_new_session=True,
+            shell=False,
+        )
+        _pid = getattr(self.proc, "pid", None)
+        self._proc_starttime: Optional[str] = read_st(_pid) if _pid is not None else None
+
+        self._stdout_thread = thread_mod.Thread(target=self._drain_stdout, daemon=True)
+        self._stderr_thread = thread_mod.Thread(target=self._drain_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+        # Startup state probe so Pi reports its sessionId and we emit normalized `init`.
+        try:
+            self._write_rpc({"id": "init-state", "type": "get_state"})
+        except Exception:
+            pass
+
+    def _validate_extra_args(self, restricted: bool) -> None:
+        for tok in self.extra_args:
+            raw = str(tok)
+            if any((ord(ch) < 32 or ord(ch) == 127) for ch in raw):
+                raise ValueError(f"FORBIDDEN_CLI_FLAG: control character rejected in extra_args: {tok!r}")
+            stripped = raw.strip()
+            low = stripped.lower()
+            if low == "--" or stripped.startswith("@"):
+                raise ValueError(
+                    f"FORBIDDEN_CLI_FLAG: positional/file injection arg {tok!r} is forbidden in PiSession extra_args"
+                )
+            flag, _eq, _val = low.partition("=")
+            if (
+                low in _PI_EXTRA_ARGS_ALWAYS_FORBIDDEN
+                or flag in _PI_EXTRA_ARGS_ALWAYS_FORBIDDEN
+                or (
+                    not flag.startswith("--")
+                    and len(flag) > 2
+                    and flag.startswith(_PI_EXTRA_ARGS_SHORT_PREFIXES)
+                )
+            ):
+                raise ValueError(
+                    f"FORBIDDEN_CLI_FLAG: extra_args flag {tok!r} is unconditionally forbidden for PiSession"
+                )
+            if restricted and (low in _PI_READONLY_EXTRA_FORBIDDEN or flag in _PI_READONLY_EXTRA_FORBIDDEN):
+                raise ValueError(
+                    f"FORBIDDEN_CLI_FLAG: extra_args flag {tok!r} is forbidden in readonly/safe/untrusted PiSession"
+                )
+
+    def _build_command_and_env(self, base_env: Dict[str, str]) -> Tuple[List[str], Dict[str, str]]:
+        sec = self.security_context
+        restricted = _is_restricted_context(sec)
+        self._validate_extra_args(restricted)
+
+        env = dict(base_env)
+
+        # Independently validate & sanitize all dir env vars (no blank-string shadowing or unvalidated env leakage, B2/C5)
+        raw_env_pi_sdir = env.get("PI_SESSION_DIR")
+        s_env_pi_sdir = str(raw_env_pi_sdir).strip() if raw_env_pi_sdir is not None else ""
+        if s_env_pi_sdir:
+            s_env_pi_sdir = validate_pi_dir_path(s_env_pi_sdir, label="PI_SESSION_DIR")
+            env["PI_SESSION_DIR"] = s_env_pi_sdir
+        else:
+            env.pop("PI_SESSION_DIR", None)
+
+        raw_env_ca_sdir = env.get("PI_CODING_AGENT_SESSION_DIR")
+        s_env_ca_sdir = str(raw_env_ca_sdir).strip() if raw_env_ca_sdir is not None else ""
+        if s_env_ca_sdir:
+            s_env_ca_sdir = validate_pi_dir_path(s_env_ca_sdir, label="PI_CODING_AGENT_SESSION_DIR")
+            env["PI_CODING_AGENT_SESSION_DIR"] = s_env_ca_sdir
+        else:
+            env.pop("PI_CODING_AGENT_SESSION_DIR", None)
+
+        raw_env_ca_adir = env.get("PI_CODING_AGENT_DIR")
+        s_env_ca_adir = str(raw_env_ca_adir).strip() if raw_env_ca_adir is not None else ""
+        if s_env_ca_adir:
+            s_env_ca_adir = validate_pi_dir_path(s_env_ca_adir, label="PI_CODING_AGENT_DIR")
+            env["PI_CODING_AGENT_DIR"] = s_env_ca_adir
+        else:
+            env.pop("PI_CODING_AGENT_DIR", None)
+
+        eff_session_dir = ""
+        if self.session_dir is not None and (not isinstance(self.session_dir, str) or self.session_dir.strip()):
+            eff_session_dir = validate_pi_dir_path(self.session_dir, label="session_dir")
+        elif s_env_pi_sdir:
+            eff_session_dir = s_env_pi_sdir
+        elif s_env_ca_sdir:
+            eff_session_dir = s_env_ca_sdir
+        if eff_session_dir:
+            env["PI_CODING_AGENT_SESSION_DIR"] = eff_session_dir
+
+        eff_agent_dir = ""
+        if self.agent_dir is not None and (not isinstance(self.agent_dir, str) or self.agent_dir.strip()):
+            eff_agent_dir = validate_pi_dir_path(self.agent_dir, label="agent_dir")
+        elif s_env_ca_adir:
+            eff_agent_dir = s_env_ca_adir
+        if eff_agent_dir:
+            env["PI_CODING_AGENT_DIR"] = eff_agent_dir
+
+        # Validate model (resolve "__follow_dm__" via host when available so CLI matches `_exec_signature`;
+        # empty / "default" / unresolved "__follow_dm__" -> fall back to PI_MODEL env or Pi settings.json)
+        cli_model = ""
+        raw_model = self.model
+        if raw_model is not None and str(raw_model).strip().lower() == "__follow_dm__":
+            resolve_dm = agent_driver._host_attr("_resolve_dm_effective_model", None, host=self._host)
+            if callable(resolve_dm):
+                raw_model = resolve_dm()
+            else:
+                raw_model = None
+        if raw_model is not None and str(raw_model).strip():
+            low_m = str(raw_model).strip().lower()
+            if low_m not in ("default", "__follow_dm__"):
+                cli_model = _validate_pi_scalar(str(raw_model), field_name="model")
+        if not cli_model:
+            env_model = str(env.get("PI_MODEL") or "").strip()
+            if env_model and env_model.lower() not in ("default", "__follow_dm__"):
+                cli_model = _validate_pi_scalar(env_model, field_name="PI_MODEL")
+
+        # Validate effort / thinking level
+        cli_thinking = ""
+        if self.effort is not None and str(self.effort).strip():
+            clean_eff = _validate_pi_scalar(str(self.effort), field_name="effort")
+            eff_low = clean_eff.lower()
+            if eff_low not in PI_VALID_THINKING_LEVELS:
+                raise ValueError(
+                    f"FORBIDDEN_CLI_FLAG: invalid Pi thinking level {self.effort!r} "
+                    f"(allowed: {sorted(PI_VALID_THINKING_LEVELS)})"
+                )
+            if not _model_has_thinking_suffix(cli_model):
+                cli_thinking = eff_low
+
+        cmd: List[str] = [self.pi_bin, "--mode", "rpc"]
+        if restricted:
+            cmd += [
+                "--tools", "read,grep,find,ls",
+                "--no-mcp",
+                "--exclude-tools", "mcp__*",
+                "--no-extensions",
+                "--no-approve",
+            ]
+        if cli_model:
+            cmd += ["--model", cli_model]
+        if cli_thinking:
+            cmd += ["--thinking", cli_thinking]
+        if self.cid:
+            cmd += ["--session-id", validate_pi_session_id(self.cid)]
+        elif self.no_session:
+            cmd.append("--no-session")
+        if eff_session_dir:
+            cmd += ["--session-dir", eff_session_dir]
+        if eff_agent_dir:
+            cmd += ["--agent-dir", eff_agent_dir]
+        if self.extra_args:
+            cmd.extend(self.extra_args)
+
+        # Defense-in-depth: never allow `--api-key` in argv in any mode.
+        for tok in cmd[1:]:
+            low_tok = str(tok).strip().lower()
+            if low_tok == "--api-key" or low_tok.startswith("--api-key="):
+                raise ValueError("FORBIDDEN_CLI_FLAG: --api-key is strictly forbidden in PiSession argv")
+
+        if restricted:
+            enforced_sec = dataclasses.replace(
+                sec,
+                readonly=True,
+                allow_skip_permissions=False,
+                effective_mode="safe",
+            )
+            if self.extra_args:
+                agent_driver.enforce_readonly_cli_args(["pi", *self.extra_args], enforced_sec)
+            cmd = agent_driver.enforce_readonly_cli_args(cmd, enforced_sec)
+        else:
+            cmd = agent_driver.enforce_readonly_cli_args(cmd, sec)
+
+        return cmd, env
+
+    @property
+    def exit_code(self) -> Optional[int]:
+        if self.proc is not None and self.proc.poll() is not None:
+            self._exit_code = self.proc.returncode
+        return self._exit_code
+
+    def is_alive(self) -> bool:
+        return (
+            not self._closed
+            and self.proc is not None
+            and self.proc.poll() is None
+            and not self.eof_reached
+        )
+
+    def _next_req_id(self, prefix: str = "req") -> str:
+        with self._state_lock:
+            self._req_seq += 1
+            return f"{prefix}-{self._req_seq}"
+
+    def _next_step_index(self) -> int:
+        self._step_seq += 1
+        return self._step_seq
+
+    def _ensure_text_step_index(self) -> int:
+        if self._active_text_step_idx is None:
+            self._active_text_step_idx = self._next_step_index()
+        return self._active_text_step_idx
+
+    def _write_rpc(self, payload: Dict[str, Any]) -> None:
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._stdin_lock:
+            p = self.proc
+            if p is None or p.stdin is None or getattr(p.stdin, "closed", False):
+                raise RuntimeError("PiSession stdin is closed")
+            p.stdin.write(raw)
+            p.stdin.flush()
+
+    def _emit_init_if_needed(self, sid: str) -> None:
+        clean_sid = str(sid or "").strip()
+        if not clean_sid:
+            return
+        with self._state_lock:
+            self.cid = clean_sid
+            if self._init_emitted_cid == clean_sid:
+                return
+            self._init_emitted_cid = clean_sid
+        self.event_q.put({"event": "init", "conversation_id": clean_sid})
+
+    def _signal_eof(self) -> None:
+        self.eof_reached = True
+        with self._eof_lock:
+            if not self._eof_emitted:
+                self._eof_emitted = True
+                self.event_q.put({"event": "__eof__"})
+
+    def _emit_turn_result_locked(
+        self,
+        *,
+        status: str,
+        response: str = "",
+        error: str = "",
+        usage: Optional[Dict[str, Any]] = None,
+        finished_reason: str = "",
+    ) -> bool:
+        """Emit terminal `result` at most once per active turn (caller MUST hold `_state_lock`)."""
+        if self._result_emitted_for_turn:
+            return False
+        self._result_emitted_for_turn = True
+        self._turn_active = False
+        self._pending_req_id = ""
+        res_obj: Dict[str, Any] = {
+            "status": status,
+            "conversation_id": self.cid or "",
+            "response": response,
+            "error": error,
+            "usage": dict(usage) if isinstance(usage, dict) else {},
+            "finished_reason": finished_reason,
+        }
+        self.event_q.put({"event": "result", "result": res_obj})
+        return True
+
+    def _has_open_turn_locked(self) -> bool:
+        """Return True iff a turn is currently active and has not yet emitted its terminal result."""
+        return bool(self._turn_active and not self._result_emitted_for_turn)
+
+    def _effective_turn_usage_locked(self) -> Dict[str, Any]:
+        if self._turn_completed_usage:
+            return dict(self._turn_completed_usage)
+        return dict(self._turn_current_usage)
+
+    def send_user_prompt(self, prompt: str, raw_slash: bool = False) -> None:
+        if not self.is_alive():
+            raise RuntimeError("PiSession is not alive")
+        text = str(prompt or "")
+        stripped = text.strip()
+        is_compact = bool(raw_slash and _COMPACT_CMD_RE.match(stripped))
+        compact_instructions = stripped[len("/compact"):].strip() if is_compact else ""
+
+        req_id = self._next_req_id("compact" if is_compact else "prompt")
+        with self._state_lock:
+            self._turn_active = True
+            self._turn_kind = "compact" if is_compact else "prompt"
+            self._pending_req_id = req_id
+            self._result_emitted_for_turn = False
+            self._turn_text_parts = []
+            self._turn_last_text_end = ""
+            self._turn_last_assistant_text = ""
+            self._turn_error = ""
+            self._last_assistant_stop_reason = ""
+            self._turn_completed_usage = {}
+            self._turn_current_usage = {}
+            self._active_text_step_idx = None
+            self._tool_steps = {}
+            self._compaction_step_idx = None
+            self._compaction_started_at = time.monotonic() if is_compact else None
+            self._checkpoint_done_emitted = False
+
+        if is_compact:
+            payload: Dict[str, Any] = {"id": req_id, "type": "compact"}
+            if compact_instructions:
+                payload["customInstructions"] = compact_instructions
+        else:
+            payload = {"id": req_id, "type": "prompt", "message": text}
+
+        try:
+            self._write_rpc(payload)
+        except Exception:
+            with self._state_lock:
+                self._turn_active = False
+                self._pending_req_id = ""
+            raise
+        self.last_used = time.time()
+
+    def _handle_rpc_record(self, record: Dict[str, Any]) -> None:
+        rec_type = str(record.get("type") or "").strip()
+        if not rec_type:
+            return
+
+        # 1. Optional JSON-mode session header
+        if rec_type == "session":
+            sid = str(record.get("id") or record.get("sessionId") or "").strip()
+            if sid:
+                self._emit_init_if_needed(sid)
+            return
+
+        # 2. Headless extension UI subprotocol (C3)
+        if rec_type == "extension_ui_request":
+            method = str(record.get("method") or "")
+            ui_id = record.get("id")
+            if method in _PI_UI_DIALOG_METHODS and ui_id is not None:
+                try:
+                    self._write_rpc(
+                        {
+                            "type": "extension_ui_response",
+                            "id": ui_id,
+                            "cancelled": True,
+                        }
+                    )
+                except Exception:
+                    pass
+            # Fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`, `set_editor_text`) -> zero writes.
+            return
+
+        # 3. Command responses correlated by `id` (C2, C3)
+        if rec_type == "response":
+            resp_id = record.get("id")
+            cmd = str(record.get("command") or "")
+            ok = record.get("success") is True
+            data = record.get("data")
+            err_msg = str(record.get("error") or "")
+
+            if cmd == "get_state" or resp_id == "init-state":
+                if ok and isinstance(data, dict):
+                    sid = str(data.get("sessionId") or data.get("id") or "").strip()
+                    if sid:
+                        self._emit_init_if_needed(sid)
+                return
+
+            if cmd == "compact":
+                with self._state_lock:
+                    if self._turn_active and self._turn_kind == "compact" and (
+                        not self._pending_req_id or resp_id in (None, self._pending_req_id)
+                    ):
+                        if not self._checkpoint_done_emitted:
+                            self._checkpoint_done_emitted = True
+                            step_idx = (
+                                self._compaction_step_idx
+                                if self._compaction_step_idx is not None
+                                else self._next_step_index()
+                            )
+                            dur_s = (
+                                round(max(0.0, time.monotonic() - self._compaction_started_at), 4)
+                                if self._compaction_started_at is not None
+                                else None
+                            )
+                            ck_su: Dict[str, Any] = {
+                                "step_type": "checkpoint",
+                                "state": "DONE",
+                                "step_index": step_idx,
+                            }
+                            if dur_s is not None:
+                                ck_su["duration_seconds"] = dur_s
+                            self.event_q.put({"event": "step_update", "step_update": ck_su})
+
+                        usage = (
+                            _normalize_usage(data.get("usage"))
+                            if isinstance(data, dict) and isinstance(data.get("usage"), dict)
+                            else {}
+                        )
+                        if ok:
+                            summary = str(data.get("summary") or "") if isinstance(data, dict) else ""
+                            self._emit_turn_result_locked(
+                                status="SUCCESS",
+                                response=summary,
+                                error="",
+                                usage=usage,
+                                finished_reason="compact",
+                            )
+                        else:
+                            self._emit_turn_result_locked(
+                                status="ERROR",
+                                response="",
+                                error=err_msg or "compact failed",
+                                usage=usage,
+                                finished_reason="compact_error",
+                            )
+                return
+
+            if cmd == "prompt":
+                with self._state_lock:
+                    if not self._turn_active or self._turn_kind != "prompt":
+                        return
+                    if self._pending_req_id and resp_id is not None and resp_id != self._pending_req_id:
+                        return
+                    if not ok:
+                        self._emit_turn_result_locked(
+                            status="ERROR",
+                            response="",
+                            error=err_msg or "prompt rejected",
+                            usage=self._effective_turn_usage_locked(),
+                            finished_reason="prompt_error",
+                        )
+                        return
+                    disposition = ""
+                    handled_text = ""
+                    if isinstance(data, dict):
+                        disposition = str(data.get("disposition") or "").strip().lower()
+                        handled_text = str(data.get("message") or data.get("text") or "")
+                    if disposition == "handled":
+                        self._emit_turn_result_locked(
+                            status="SUCCESS",
+                            response=handled_text or self._turn_last_assistant_text,
+                            error="",
+                            usage=self._effective_turn_usage_locked(),
+                            finished_reason="handled",
+                        )
+                return
+
+            if cmd == "parse" and not ok:
+                with self._state_lock:
+                    if self._turn_active and not self._result_emitted_for_turn:
+                        self._emit_turn_result_locked(
+                            status="ERROR",
+                            response="",
+                            error=err_msg or "RPC parse error",
+                            usage=self._effective_turn_usage_locked(),
+                            finished_reason="parse_error",
+                        )
+                return
+            return
+
+        # 4. Compaction lifecycle events (only while a prompt or /compact turn is actively open, B5/C2)
+        if rec_type == "compaction_start":
+            with self._state_lock:
+                if not self._has_open_turn_locked():
+                    return
+                step_idx = self._next_step_index()
+                self._compaction_step_idx = step_idx
+                self._compaction_started_at = time.monotonic()
+                self._checkpoint_done_emitted = False
+                self.event_q.put(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "checkpoint",
+                            "state": "ACTIVE",
+                            "step_index": step_idx,
+                        },
+                    }
+                )
+            return
+
+        if rec_type == "compaction_end":
+            with self._state_lock:
+                if not self._has_open_turn_locked():
+                    return
+                step_idx = (
+                    self._compaction_step_idx
+                    if self._compaction_step_idx is not None
+                    else self._next_step_index()
+                )
+                dur_s = (
+                    round(max(0.0, time.monotonic() - self._compaction_started_at), 4)
+                    if self._compaction_started_at is not None
+                    else None
+                )
+                self._checkpoint_done_emitted = True
+                su: Dict[str, Any] = {
+                    "step_type": "checkpoint",
+                    "state": "DONE",
+                    "step_index": step_idx,
+                }
+                if dur_s is not None:
+                    su["duration_seconds"] = dur_s
+                self.event_q.put({"event": "step_update", "step_update": su})
+            return
+
+        # 5. Message streaming events (C1, C2, B5)
+        if rec_type == "message_start":
+            msg = record.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                with self._state_lock:
+                    if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                        return
+                    self._active_text_step_idx = self._next_step_index()
+            return
+
+        if rec_type == "message_update":
+            raw_usage = record.get("usage")
+            ame = record.get("assistantMessageEvent")
+            with self._state_lock:
+                if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                    return
+                if isinstance(raw_usage, dict) and raw_usage:
+                    self._turn_current_usage = _normalize_usage(raw_usage)
+                ev_out: Optional[Dict[str, Any]] = None
+                if isinstance(ame, dict):
+                    ame_type = str(ame.get("type") or "")
+                    if ame_type == "text_delta":
+                        delta = ame.get("delta")
+                        if isinstance(delta, str) and delta != "":
+                            step_idx = self._ensure_text_step_index()
+                            self._turn_text_parts.append(delta)
+                            ev_out = {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "state": "ACTIVE",
+                                    "step_index": step_idx,
+                                    "text_delta": delta,
+                                },
+                            }
+                    elif ame_type == "thinking_delta":
+                        delta = ame.get("delta")
+                        if isinstance(delta, str) and delta != "":
+                            step_idx = self._ensure_text_step_index()
+                            ev_out = {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "state": "ACTIVE",
+                                    "step_index": step_idx,
+                                    "text_delta": "",
+                                    "thinking_delta": delta,
+                                },
+                            }
+                    elif ame_type == "text_end":
+                        content = ame.get("content")
+                        if isinstance(content, str) and content:
+                            self._turn_last_text_end = content
+                    elif ame_type == "error":
+                        err_val = ame.get("error") or ame.get("reason")
+                        if isinstance(err_val, dict):
+                            err_str = str(err_val.get("errorMessage") or err_val.get("message") or err_val)
+                        else:
+                            err_str = str(err_val or "stream error")
+                        self._turn_error = err_str
+                if ev_out is not None:
+                    self.event_q.put(ev_out)
+            return
+
+        if rec_type == "message_end":
+            msg = record.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                extracted = _extract_assistant_text(msg.get("content"))
+                stop_reason = str(msg.get("stopReason") or "").strip().lower()
+                err_msg = str(msg.get("errorMessage") or "").strip()
+                msg_usage = msg.get("usage")
+                with self._state_lock:
+                    if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                        return
+                    if isinstance(msg_usage, dict) and msg_usage:
+                        self._turn_completed_usage = _accumulate_usage(self._turn_completed_usage, msg_usage)
+                    self._last_assistant_stop_reason = stop_reason
+                    if stop_reason in ("error", "aborted") or err_msg:
+                        self._turn_error = err_msg or stop_reason
+                    else:
+                        self._turn_error = ""
+                    if extracted:
+                        self._turn_last_assistant_text = extracted
+                    self._active_text_step_idx = None
+            return
+
+        # 6. Tool execution lifecycle events (C2, B4, B5)
+        if rec_type == "tool_execution_start":
+            call_id = str(record.get("toolCallId") or "")
+            tool_name = str(record.get("toolName") or "tool")
+            args = record.get("args")
+            tool_info = args if isinstance(args, dict) else ({"args": args} if args is not None else {})
+            with self._state_lock:
+                if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                    return
+                step_idx = self._next_step_index()
+                if call_id:
+                    self._tool_steps[call_id] = (step_idx, time.monotonic())
+                self.event_q.put(
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "ACTIVE",
+                            "step_index": step_idx,
+                            "tool_name": tool_name,
+                            "tool_info": tool_info,
+                        },
+                    }
+                )
+            return
+
+        if rec_type == "tool_execution_end":
+            call_id = str(record.get("toolCallId") or "")
+            tool_name = str(record.get("toolName") or "tool")
+            dur_ms = _safe_finite_float(record.get("durationMs"))
+            with self._state_lock:
+                if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                    return
+                tracked = self._tool_steps.pop(call_id, None) if call_id else None
+                if tracked is not None:
+                    step_idx, started_mono = tracked
+                else:
+                    step_idx = self._next_step_index()
+                    started_mono = None
+                duration_seconds: Optional[float] = None
+                if dur_ms is not None and dur_ms >= 0.0:
+                    duration_seconds = dur_ms / 1000.0
+                elif started_mono is not None:
+                    duration_seconds = round(max(0.0, time.monotonic() - started_mono), 4)
+                tool_info: Dict[str, Any] = {
+                    "result": record.get("result"),
+                    "is_error": bool(record.get("isError", False)),
+                }
+                su = {
+                    "step_type": "tool",
+                    "state": "DONE",
+                    "step_index": step_idx,
+                    "tool_name": tool_name,
+                    "tool_info": tool_info,
+                }
+                if duration_seconds is not None:
+                    su["duration_seconds"] = duration_seconds
+                self.event_q.put({"event": "step_update", "step_update": su})
+            return
+
+        # 7. Retry & Run Settlement events (C2, B5)
+        if rec_type == "auto_retry_start":
+            with self._state_lock:
+                if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                    return
+                self._turn_error = ""
+                self._last_assistant_stop_reason = ""
+                self._turn_text_parts = []
+                self._turn_last_text_end = ""
+                self._turn_last_assistant_text = ""
+                self._active_text_step_idx = None
+            return
+
+        if rec_type == "auto_retry_end":
+            with self._state_lock:
+                if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                    return
+                if record.get("success") is False:
+                    final_err = str(record.get("finalError") or "auto retry failed")
+                    self._turn_error = final_err
+                elif record.get("success") is True:
+                    self._turn_error = ""
+                    self._last_assistant_stop_reason = ""
+            return
+
+        if rec_type == "agent_end":
+            messages = record.get("messages")
+            will_retry = bool(record.get("willRetry", False))
+            with self._state_lock:
+                if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                    return
+                if isinstance(messages, list):
+                    had_completed = bool(self._turn_completed_usage)
+                    for msg in messages:
+                        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                            continue
+                        if not had_completed and isinstance(msg.get("usage"), dict) and msg.get("usage"):
+                            self._turn_completed_usage = _accumulate_usage(
+                                self._turn_completed_usage, msg["usage"]
+                            )
+                    for msg in reversed(messages):
+                        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                            continue
+                        extracted = _extract_assistant_text(msg.get("content"))
+                        if extracted:
+                            self._turn_last_assistant_text = extracted
+                        stop_reason = str(msg.get("stopReason") or "").strip().lower()
+                        err_msg = str(msg.get("errorMessage") or "").strip()
+                        if stop_reason:
+                            self._last_assistant_stop_reason = stop_reason
+                        if stop_reason in ("error", "aborted") or err_msg:
+                            self._turn_error = err_msg or stop_reason
+                        elif stop_reason and stop_reason not in ("error", "aborted"):
+                            self._turn_error = ""
+                        break
+                if will_retry:
+                    # Automatic retry pending: never emit terminal result; clear transient state for next attempt.
+                    self._turn_error = ""
+                    self._last_assistant_stop_reason = ""
+                    self._turn_text_parts = []
+                    self._turn_last_text_end = ""
+                    self._turn_last_assistant_text = ""
+                    self._active_text_step_idx = None
+            return
+
+        if rec_type == "agent_settled":
+            aborted = bool(record.get("aborted", False))
+            with self._state_lock:
+                if not self._has_open_turn_locked() or self._turn_kind != "prompt":
+                    return
+                response_text = (
+                    self._turn_last_assistant_text
+                    or self._turn_last_text_end
+                    or "".join(self._turn_text_parts)
+                )
+                usage = self._effective_turn_usage_locked()
+                if aborted:
+                    status = "ERROR"
+                    err_out = self._turn_error or "aborted"
+                    reason = "aborted"
+                elif self._last_assistant_stop_reason in ("error", "aborted"):
+                    status = "ERROR"
+                    err_out = self._turn_error or self._last_assistant_stop_reason
+                    reason = self._last_assistant_stop_reason
+                elif self._turn_error:
+                    status = "ERROR"
+                    err_out = self._turn_error
+                    reason = "error"
+                else:
+                    status = "SUCCESS"
+                    err_out = ""
+                    reason = "agent_settled"
+                self._emit_turn_result_locked(
+                    status=status,
+                    response=response_text,
+                    error=err_out,
+                    usage=usage,
+                    finished_reason=reason,
+                )
+            return
+
+    def _drain_stdout(self) -> None:
+        p = self.proc
+        stream = p.stdout if p is not None else None
+        try:
+            if stream is not None:
+                while True:
+                    # Binary BufferedReader.readline() splits STRICTLY on b"\n" (LF) only —
+                    # never on U+2028, U+2029, or embedded b"\r".
+                    raw_line = stream.readline()
+                    if not raw_line:
+                        break
+                    if raw_line.endswith(b"\n"):
+                        raw_line = raw_line[:-1]
+                    if raw_line.endswith(b"\r"):
+                        raw_line = raw_line[:-1]
+                    if not raw_line:
+                        continue
+                    line_str = raw_line.decode("utf-8", errors="replace")
+                    if not line_str.strip(" \t"):
+                        continue
+                    try:
+                        parsed = json.loads(line_str, strict=False)
+                    except Exception:
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    try:
+                        self._handle_rpc_record(parsed)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        finally:
+            if stream is not None:
+                try:
+                    if not getattr(stream, "closed", False):
+                        stream.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    if p.poll() is None:
+                        p.wait(timeout=0.5)
+                except Exception:
+                    pass
+                self._exit_code = p.returncode
+            with self._state_lock:
+                if self._turn_active and not self._result_emitted_for_turn:
+                    rc = self._exit_code
+                    stderr_snippet = self.get_stderr_text()[:400]
+                    if stderr_snippet:
+                        err_msg = f"pi exited unexpectedly (code={rc}): {stderr_snippet}"
+                    else:
+                        err_msg = f"pi exited unexpectedly (code={rc})"
+                    self._emit_turn_result_locked(
+                        status="ERROR",
+                        response="",
+                        error=err_msg,
+                        usage=self._effective_turn_usage_locked(),
+                        finished_reason="eof",
+                    )
+            self._signal_eof()
+
+    def _drain_stderr(self) -> None:
+        p = self.proc
+        stream = p.stderr if p is not None else None
+        try:
+            if stream is not None:
+                while True:
+                    chunk = stream.readline(_STDERR_MAX_LINE_BYTES)
+                    if not chunk:
+                        break
+                    self.stderr_tail.append(chunk.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        finally:
+            if stream is not None:
+                try:
+                    if not getattr(stream, "closed", False):
+                        stream.close()
+                except Exception:
+                    pass
+
+    def next_event(self, timeout: float = 0.25) -> Optional[Dict[str, Any]]:
+        if self._pushback:
+            return self._pushback.popleft()
+        try:
+            return self.event_q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def get_stderr_text(self) -> str:
+        return "".join(self.stderr_tail)[-_STDERR_TEXT_MAX_CHARS:]
+
+    def close(self, force: bool = False, term_timeout: Optional[float] = None) -> None:
+        p = self.proc
+        h = agent_driver._resolve_host(self._host)
+        kill_tree = (
+            getattr(h, "_kill_process_tree", agent_driver._kill_process_tree)
+            if h is not None
+            else agent_driver._kill_process_tree
+        )
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            pre_descendants: List[Tuple[int, Optional[str]]] = []
+            try:
+                if p is not None:
+                    _pid = getattr(p, "pid", None)
+                    if _pid is not None and p.poll() is None:
+                        try:
+                            for dpid in agent_driver._collect_descendant_pids(_pid):
+                                dst = agent_driver._read_proc_starttime(dpid)
+                                if dst is not None:
+                                    pre_descendants.append((dpid, dst))
+                        except Exception:
+                            pass
+
+                    with self._state_lock:
+                        turn_was_active = self._turn_active
+                    if not force and turn_was_active and p.poll() is None:
+                        try:
+                            self._write_rpc({"id": self._next_req_id("abort"), "type": "abort"})
+                        except Exception:
+                            pass
+
+                    with self._stdin_lock:
+                        try:
+                            if p.stdin is not None and not getattr(p.stdin, "closed", False):
+                                p.stdin.close()
+                        except Exception:
+                            pass
+
+                    exited_cleanly = False
+                    if not force:
+                        graceful_wait = 1.0 if term_timeout is None else min(1.0, max(0.05, float(term_timeout)))
+                        try:
+                            p.wait(timeout=graceful_wait)
+                            exited_cleanly = True
+                        except Exception:
+                            exited_cleanly = False
+
+                    t_out = (1.5 if force else 2.0) if term_timeout is None else float(term_timeout)
+                    if p.poll() is None and (force or not exited_cleanly):
+                        if _pid is not None:
+                            kill_tree(
+                                _pid,
+                                term_timeout=t_out,
+                                proc=p,
+                                expected_root_starttime=self._proc_starttime or "__unavailable__",
+                            )
+                        else:
+                            try:
+                                p.terminate()
+                            except Exception:
+                                pass
+                        try:
+                            if p.poll() is None:
+                                p.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    # Reap any detached setsid descendant captured before root exit if still alive.
+                    for dpid, dst in pre_descendants:
+                        try:
+                            cur_state, cur_st = agent_driver._read_proc_stat_info(dpid)
+                            if cur_st is not None and cur_state not in ("Z", "X") and str(cur_st) == str(dst):
+                                kill_tree(
+                                    dpid,
+                                    term_timeout=min(0.5, max(0.1, t_out)),
+                                    expected_root_starttime=dst,
+                                )
+                        except Exception:
+                            pass
+                    self._exit_code = p.returncode
+            finally:
+                for th in (self._stdout_thread, self._stderr_thread):
+                    if th is not None and th.is_alive() and th is not threading.current_thread():
+                        try:
+                            th.join(timeout=0.5)
+                        except Exception:
+                            pass
+                if p is not None:
+                    with self._stdin_lock:
+                        if p.stdin is not None:
+                            try:
+                                if not getattr(p.stdin, "closed", False):
+                                    p.stdin.close()
+                            except Exception:
+                                pass
+                    if p.stdout is not None and (self._stdout_thread is None or not self._stdout_thread.is_alive()):
+                        try:
+                            if not getattr(p.stdout, "closed", False):
+                                p.stdout.close()
+                        except Exception:
+                            pass
+                    if p.stderr is not None and (self._stderr_thread is None or not self._stderr_thread.is_alive()):
+                        try:
+                            if not getattr(p.stderr, "closed", False):
+                                p.stderr.close()
+                        except Exception:
+                            pass
+                with self._state_lock:
+                    if self._turn_active and not self._result_emitted_for_turn:
+                        self._emit_turn_result_locked(
+                            status="ERROR",
+                            response="",
+                            error="closed",
+                            usage=self._effective_turn_usage_locked(),
+                            finished_reason="closed",
+                        )
+                self._signal_eof()
+
+
+class PiDriver(agent_driver.AgentDriver):
+    """Pluggable native AgentDriver for Pi Coding Agent (`pi --mode rpc`)."""
+
+    name: str = "pi"
+    capabilities: agent_driver.DriverCapabilities = PI_CAPABILITIES
+
+    def spawn_session(
+        self,
+        conv,
+        mode,
+        model,
+        effort,
+        *,
+        project=None,
+        workdir=None,
+        scope_key=None,
+        readonly=False,
+        untrusted=False,
+        is_worktree=False,
+        trust_level=None,
+        team_id: str = "",
+        agent_origin=None,
+        turn_taint_only=False,
+        pi_bin: Optional[str] = None,
+        allowed_bins: Optional[Sequence[str]] = None,
+        extra_args: Optional[Sequence[str]] = None,
+        session_dir: Optional[str] = None,
+        agent_dir: Optional[str] = None,
+        no_session: bool = False,
+        host=None,
+    ) -> PiSession:
+        return PiSession(
+            conv,
+            mode,
+            model,
+            effort,
+            project=project,
+            workdir=workdir,
+            scope_key=scope_key,
+            readonly=readonly,
+            untrusted=untrusted,
+            is_worktree=is_worktree,
+            trust_level=trust_level,
+            team_id=team_id,
+            agent_origin=agent_origin,
+            turn_taint_only=turn_taint_only,
+            pi_bin=pi_bin,
+            allowed_bins=allowed_bins,
+            extra_args=extra_args,
+            session_dir=session_dir,
+            agent_dir=agent_dir,
+            no_session=no_session,
+            host=host,
+        )
+
+
+def register_pi_driver(registry: Optional[agent_driver.DriverRegistry] = None) -> List[str]:
+    """Register `"pi"` and alias `"pi_local"` on `registry`."""
+    reg = registry if registry is not None else agent_driver.default_registry
+    drv = PiDriver()
+    registered: List[str] = []
+    for name in ("pi", "pi_local"):
+        reg.register_driver(name, drv, overwrite=True)
+        registered.append(name)
+    return registered

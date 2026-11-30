@@ -323,6 +323,10 @@ _READONLY_FORBIDDEN_CLI_FLAGS = frozenset(
         "--full-auto",
         "--auto-approve",
         "--accept-edits",
+        "--approve",
+        "--api-key",
+        "--extension",
+        "-e",
     }
 )
 
@@ -337,9 +341,13 @@ _READONLY_FORBIDDEN_APPROVAL_VALS = frozenset(
         "bypass",
         "on-failure",
         "always",
+        "true",
+        "1",
+        "yes",
     }
 )
 
+_READONLY_ALLOWED_APPROVAL_VALS = frozenset({"on-request", "untrusted", "suggest"})
 _READONLY_ALLOWED_SANDBOX_VALS = frozenset({"read-only", "readonly"})
 _READONLY_ALLOWED_PERMISSION_MODES = frozenset({"plan", "default", "readonly"})
 _READONLY_ALLOWED_TOOLS = frozenset(
@@ -347,6 +355,7 @@ _READONLY_ALLOWED_TOOLS = frozenset(
         "read",
         "glob",
         "grep",
+        "find",
         "ls",
         "read_file",
         "list_dir",
@@ -554,7 +563,7 @@ def _check_readonly_config_kv(raw_kv: str, display_tok: str) -> None:
         if val not in _READONLY_ALLOWED_SANDBOX_VALS:
             raise ValueError(f"Forbidden sandbox config in readonly/untrusted session: {display_tok!r}")
     elif key in ("approval_policy", "approval_mode", "ask_for_approval"):
-        if val in _READONLY_FORBIDDEN_APPROVAL_VALS or not val:
+        if val not in _READONLY_ALLOWED_APPROVAL_VALS:
             raise ValueError(f"Forbidden approval config in readonly/untrusted session: {display_tok!r}")
     elif key in ("permission_mode",):
         norm_pm = val.replace("-", "").replace("_", "")
@@ -575,11 +584,15 @@ def _check_readonly_config_kv(raw_kv: str, display_tok: str) -> None:
 
 
 def _check_readonly_allowed_tools(raw_tools: str, display_tok: str) -> None:
-    """Reject any non-readonly/mutating/shell tool in `--allowedTools` / `--tools`."""
+    """Reject any non-readonly/mutating/shell/wildcard/additive tool in `--allowedTools` / `--tools` / `-t`."""
     tokens = [t.strip() for t in re.split(r"[,\s]+", str(raw_tools or "").strip()) if t.strip()]
     if not tokens:
         raise ValueError(f"Forbidden empty tool allowlist flag in readonly/untrusted session: {display_tok!r}")
     for item in tokens:
+        if item.startswith(("+", "-")) or "*" in item:
+            raise ValueError(
+                f"Forbidden wildcard/additive tool {item!r} in readonly/untrusted session: {display_tok!r}"
+            )
         base = item.split("(", 1)[0].strip().lower()
         if base not in _READONLY_ALLOWED_TOOLS:
             raise ValueError(
@@ -587,11 +600,61 @@ def _check_readonly_allowed_tools(raw_tools: str, display_tok: str) -> None:
             )
 
 
+def _is_pi_cli_command(args: Sequence[str]) -> bool:
+    """Return True if `args` targets Pi (`pi`, `pi.js`, `pi.mjs`, `pi.cmd`, `pi-coding-agent`, or `--mode rpc`)."""
+    if not args:
+        return False
+    prog = str(args[0] or "").strip().lower()
+    base = os.path.basename(prog)
+    if base in ("pi", "pi.js", "pi.mjs", "pi.cmd", "pi.exe"):
+        return True
+    for tok in args[:3]:
+        if "pi-coding-agent" in str(tok or "").strip().lower():
+            return True
+    for idx in range(1, len(args)):
+        t = str(args[idx] or "").strip().lower()
+        if t == "--mode=rpc":
+            return True
+        if t == "--mode" and idx + 1 < len(args) and str(args[idx + 1] or "").strip().lower() == "rpc":
+            return True
+    return False
+
+
+def _looks_like_guarded_cli_flag(token: str) -> bool:
+    """Return True if single-token `token` (no whitespace) is a forbidden or policy-checked CLI flag."""
+    s = str(token or "").strip()
+    if not s.startswith("-") or any(ch.isspace() for ch in s):
+        return False
+    low = s.lower()
+    flag = low.partition("=")[0].strip()
+    if low in _READONLY_FORBIDDEN_CLI_FLAGS or flag in _READONLY_FORBIDDEN_CLI_FLAGS:
+        return True
+    if flag in (
+        "--sandbox",
+        "-s",
+        "--ask-for-approval",
+        "-a",
+        "--approval-mode",
+        "--permission-mode",
+        "--config",
+        "-c",
+        "--allowedtools",
+        "--allowed-tools",
+        "--tools",
+        "-t",
+    ):
+        return True
+    if not low.startswith("--") and len(low) > 2 and low.startswith(("-s", "-a", "-t", "-c", "-e")):
+        return True
+    return False
+
+
 def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContext) -> List[str]:
     """Fail-closed guard ensuring readonly or safe-mode sessions NEVER receive bypass or write-enabling CLI flags."""
     args = list(cmd)
     if not (sec_ctx.readonly or not sec_ctx.allow_skip_permissions):
         return args
+    is_pi = _is_pi_cli_command(args)
     n = len(args)
     i = 0
     while i < n:
@@ -600,8 +663,17 @@ def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContex
         if not low:
             i += 1
             continue
-        # Do not inspect the free-text prompt payload following `-p` / `--prompt`
+        # Do not inspect the free-text prompt payload following `-p` / `--prompt` on non-Pi CLIs,
+        # but NEVER skip subsequent tokens on Pi (where `-p` is boolean `--print`) and NEVER skip
+        # a single-token guarded/blacklisted CLI flag on any CLI.
         if low in ("-p", "--prompt"):
+            if is_pi:
+                i += 1
+                continue
+            next_tok = args[i + 1] if i + 1 < n else ""
+            if _looks_like_guarded_cli_flag(str(next_tok or "")):
+                i += 1
+                continue
             i += 2
             continue
         if low.startswith("-p=") or low.startswith("--prompt="):
@@ -611,17 +683,22 @@ def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContex
         if low in _READONLY_FORBIDDEN_CLI_FLAGS:
             raise ValueError(f"Forbidden permission-bypass CLI flag in readonly/untrusted session: {tok!r}")
 
+        if is_pi and low == "-a":
+            raise ValueError(f"Forbidden Pi approval CLI flag in readonly/untrusted session: {tok!r}")
+
         flag, eq, val = low.partition("=")
         if eq:
             flag_s = flag.strip()
             val_s = val.strip().strip("'\"")
             if flag_s in _READONLY_FORBIDDEN_CLI_FLAGS:
                 raise ValueError(f"Forbidden permission-bypass CLI flag in readonly/untrusted session: {tok!r}")
+            if is_pi and flag_s == "-a":
+                raise ValueError(f"Forbidden Pi approval CLI flag in readonly/untrusted session: {tok!r}")
             if flag_s in ("--sandbox", "-s"):
                 if val_s not in _READONLY_ALLOWED_SANDBOX_VALS:
                     raise ValueError(f"Forbidden sandbox CLI flag in readonly/untrusted session: {tok!r}")
             elif flag_s in ("--ask-for-approval", "-a", "--approval-mode"):
-                if val_s in _READONLY_FORBIDDEN_APPROVAL_VALS or not val_s:
+                if val_s not in _READONLY_ALLOWED_APPROVAL_VALS:
                     raise ValueError(f"Forbidden approval CLI flag in readonly/untrusted session: {tok!r}")
             elif flag_s == "--permission-mode":
                 norm_pm = val_s.replace("-", "").replace("_", "")
@@ -631,8 +708,16 @@ def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContex
                 _check_readonly_config_kv(str(tok).split("=", 1)[1], str(tok))
             elif flag_s.startswith("-c") and len(flag_s) > 2:
                 _check_readonly_config_kv(str(tok)[2:], str(tok))
-            elif flag_s in ("--allowedtools", "--allowed-tools", "--tools"):
+            elif flag_s in ("--allowedtools", "--allowed-tools", "--tools", "-t"):
                 _check_readonly_allowed_tools(val_s, str(tok))
+            elif not flag_s.startswith("--") and flag_s.startswith("-e") and len(flag_s) > 2:
+                raise ValueError(f"Forbidden extension CLI flag in readonly/untrusted session: {tok!r}")
+            elif not flag_s.startswith("--") and flag_s.startswith("-a") and len(flag_s) > 2:
+                if is_pi:
+                    raise ValueError(f"Forbidden Pi approval CLI flag in readonly/untrusted session: {tok!r}")
+                attached = low[2:].lstrip("=").strip("'\"")
+                if attached not in _READONLY_ALLOWED_APPROVAL_VALS:
+                    raise ValueError(f"Forbidden short approval CLI flag in readonly/untrusted session: {tok!r}")
             i += 1
             continue
 
@@ -649,7 +734,7 @@ def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContex
         if low in ("--ask-for-approval", "-a", "--approval-mode"):
             next_tok = args[i + 1] if i + 1 < n else ""
             next_low = str(next_tok or "").strip().strip("'\"").lower()
-            if next_low in _READONLY_FORBIDDEN_APPROVAL_VALS or not next_low:
+            if next_low not in _READONLY_ALLOWED_APPROVAL_VALS:
                 raise ValueError(
                     f"Forbidden approval CLI flag in readonly/untrusted session: {tok!r} {next_tok!r}"
                 )
@@ -669,22 +754,29 @@ def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContex
             _check_readonly_config_kv(str(next_tok or ""), f"{tok!r} {next_tok!r}")
             i += 2
             continue
-        if low in ("--allowedtools", "--allowed-tools", "--tools"):
+        if low in ("--allowedtools", "--allowed-tools", "--tools", "-t"):
             next_tok = args[i + 1] if i + 1 < n else ""
             _check_readonly_allowed_tools(str(next_tok or ""), f"{tok!r} {next_tok!r}")
             i += 2
             continue
 
-        # Attached short-flag forms: `-sworkspace-write`, `-anever`, `-capproval_policy=never`
-        if low.startswith("-s") and len(low) > 2:
+        # Attached short-flag forms: `-sworkspace-write`, `-anever`, `-capproval_policy=never`, `-tbash`, `-e/tmp/x.ts`
+        if not low.startswith("--") and low.startswith("-s") and len(low) > 2:
             attached = low[2:].lstrip("=").strip("'\"")
             if attached not in _READONLY_ALLOWED_SANDBOX_VALS:
                 raise ValueError(f"Forbidden short sandbox CLI flag in readonly/untrusted session: {tok!r}")
-        elif low.startswith("-a") and len(low) > 2:
+        elif not low.startswith("--") and low.startswith("-a") and len(low) > 2:
+            if is_pi:
+                raise ValueError(f"Forbidden Pi approval CLI flag in readonly/untrusted session: {tok!r}")
             attached = low[2:].lstrip("=").strip("'\"")
-            if attached in _READONLY_FORBIDDEN_APPROVAL_VALS or not attached:
+            if attached not in _READONLY_ALLOWED_APPROVAL_VALS:
                 raise ValueError(f"Forbidden short approval CLI flag in readonly/untrusted session: {tok!r}")
-        elif low.startswith("-c") and len(low) > 2:
+        elif not low.startswith("--") and low.startswith("-e") and len(low) > 2:
+            raise ValueError(f"Forbidden extension CLI flag in readonly/untrusted session: {tok!r}")
+        elif not low.startswith("--") and low.startswith("-t") and len(low) > 2:
+            attached = str(tok)[2:].lstrip("=").strip("'\"")
+            _check_readonly_allowed_tools(attached, str(tok))
+        elif not low.startswith("--") and low.startswith("-c") and len(low) > 2:
             attached_raw = str(tok)[2:].lstrip("=")
             if "=" in attached_raw:
                 _check_readonly_config_kv(attached_raw, str(tok))
@@ -1686,6 +1778,7 @@ class DriverRegistry:
         if register_builtin:
             self._drivers["agy"] = AgyDriver()
             self._register_builtin_external_drivers()
+            self._register_builtin_pi_driver()
 
     def _register_builtin_external_drivers(self) -> None:
         """Lazily register built-in external agent drivers (`hermes_local`, `hermes_remote`, `http_external` + aliases)."""
@@ -1698,6 +1791,20 @@ class DriverRegistry:
             return
         try:
             _ext_drv.register_external_drivers(self)
+        except Exception:
+            pass
+
+    def _register_builtin_pi_driver(self) -> None:
+        """Lazily register built-in native Pi RPC driver (`pi` and alias `pi_local`)."""
+        try:
+            if __package__:
+                from . import pi_driver as _pi_drv  # type: ignore
+            else:
+                import pi_driver as _pi_drv  # type: ignore
+        except ImportError:
+            return
+        try:
+            _pi_drv.register_pi_driver(self)
         except Exception:
             pass
 

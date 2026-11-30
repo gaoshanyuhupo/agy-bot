@@ -1946,10 +1946,20 @@ _BUILTIN_NATIVE_EFFORTS = {
 }
 
 
+def _is_pi_driver_active(driver=None) -> bool:
+    """Return True when the active (or explicit) agent driver is native Pi (`pi` / `pi_local`)."""
+    try:
+        return agent_driver.resolve_driver_name(driver) in ("pi", "pi_local")
+    except Exception:
+        return False
+
+
 def _resolve_native_model_and_effort(model, effort, native_models=None):
     """Coordinate Google native model slug with `/effort` to avoid `agy` CLI RC=1 rejections."""
     eff = (effort or "").strip().lower() or None
     raw_model = (model or "").strip() or None
+    if _is_pi_driver_active():
+        return raw_model, eff
     nlist = list(native_models) if native_models is not None else _cached_native_models_only()
 
     if raw_model is None:
@@ -2026,6 +2036,9 @@ def _describe_model_provider(model):
 def _compute_exec_signature(model, effort):
     if model == MODEL_FOLLOW_DM:
         model = _resolve_dm_effective_model()
+    if _is_pi_driver_active():
+        cli_m, cli_e = _resolve_native_model_and_effort(model, effort)
+        return ("pi", cli_m or "", cli_e or "")
     res = _describe_model_provider(model)
     if res.is_gateway:
         with _gateway_lock:
@@ -2040,6 +2053,18 @@ def _resolve_exec_target(model, effort):
     """Resolve effective CLI model/effort and subprocess gateway env for `model` + `effort`."""
     if model == MODEL_FOLLOW_DM:
         model = _resolve_dm_effective_model()
+    if _is_pi_driver_active():
+        cli_m, cli_e = _resolve_native_model_and_effort(model, effort)
+        return {
+            "kind": "pi",
+            "cli_model": cli_m,
+            "cli_effort": cli_e,
+            "env_set": {},
+            "gateway_id": None,
+            "upstream_model": cli_m,
+            "effort": cli_e,
+            "signature": ("pi", cli_m or "", cli_e or ""),
+        }
     res = _describe_model_provider(model)
     if res.is_gateway:
         srv = _get_gateway_adapter()
@@ -10519,6 +10544,8 @@ def _resolve_model_slug_input(cand_raw, models=None):
     raw = (cand_raw or "").strip()
     if not raw:
         return ""
+    if _is_pi_driver_active():
+        return raw
     try:
         all_models = agy_models() if models is None else list(models)
     except Exception as e:
@@ -12853,6 +12880,8 @@ def _resolve_agent_driver_spec(driver_token):
         "pull_worker": ("http_a2a", "pull_worker", "pull_worker"),
         "agy_local": ("agy_local", "agy", "local_cli"),
         "agy": ("agy_local", "agy", "local_cli"),
+        "pi_local": ("pi_local", "pi", "local_cli"),
+        "pi": ("pi_local", "pi", "local_cli"),
         "mcp_inbound_only": ("mcp_inbound_only", "mcp_inbound_only", "mcp_inbound"),
     }
     if tok not in mapping:
