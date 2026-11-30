@@ -298,6 +298,186 @@ _IGNORED_BOT_ENV_KEYS = frozenset(
     {"bak", "tmp", "example", "sample", "orig", "old", "swp", "dist", "disabled"}
 )
 _BOT_ENV_KEY_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+_ALLOWED_OWNER_KINDS = frozenset({"agy_bot", "external_harness", "human"})
+_OWNER_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,31}\Z", re.ASCII)
+_ALLOWED_NOTIFY_CHANNELS = frozenset({"telegram", "webui", "none"})
+_EXTERNAL_HARNESS_FORBIDDEN_FIELDS = frozenset(
+    {
+        "bot",
+        "bot_id",
+        "owner_bot",
+        "owner_bot_id",
+        "user_id",
+        "chat_id",
+        "chat_scope",
+        "source",
+        "from_card",
+        "message_id",
+    }
+)
+_AMBIENT_TG_IDENTITY_ENV_KEYS = (
+    "AGY_LIVE_USER_ID",
+    "AGY_BOT_CHAT_ID",
+    "AGY_BOT_HANDLE",
+    "AGY_BOT_CHAT_SCOPE",
+    "AGY_CHAT_SCOPE",
+)
+
+
+def validate_owner_kind(raw: Any) -> str | None:
+    """Strictly validate optional `owner_kind` (`agy_bot` | `external_harness` | `human`).
+
+    Rejects uppercase, leading/trailing whitespace, control characters, empty strings,
+    non-strings, and unknown values.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in _ALLOWED_OWNER_KINDS:
+        raise ValueError(
+            f"Invalid owner_kind {raw!r}; allowed: {', '.join(sorted(_ALLOWED_OWNER_KINDS))}"
+        )
+    return raw
+
+
+def validate_owner_id(raw: Any) -> str | None:
+    """Strictly validate optional `owner_id` matching `^[a-z0-9][a-z0-9._-]{0,31}$`."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _OWNER_ID_RE.fullmatch(raw):
+        raise ValueError(f"Invalid owner_id {raw!r}; must match ^[a-z0-9][a-z0-9._-]{{0,31}}$")
+    return raw
+
+
+def validate_notify_channel(raw: Any) -> str | None:
+    """Strictly validate optional `notify_channel` (`telegram` | `webui` | `none`).
+
+    Rejects uppercase, leading/trailing whitespace, control characters, empty strings,
+    non-strings, and unknown values.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in _ALLOWED_NOTIFY_CHANNELS:
+        raise ValueError(
+            f"Invalid notify_channel {raw!r}; allowed: {', '.join(sorted(_ALLOWED_NOTIFY_CHANNELS))}"
+        )
+    return raw
+
+
+def resolve_notify_settings(
+    notify_channel: Any = None,
+    *,
+    no_notify: bool = False,
+    notify: bool | None = None,
+) -> tuple[str | None, bool | None]:
+    """Validate `notify_channel` and resolve `(takeover_notify_channel, effective_notify)`.
+
+    - `notify_channel="none"` -> suppresses TG Live Card (`effective_notify=False`), forwards `"none"`.
+    - `notify_channel="webui"` -> suppresses TG Live Card (`effective_notify=False`), forwards `"webui"`.
+    - `notify_channel="telegram"` with `no_notify=True` or `notify=False` -> fail-closed `ValueError`.
+    - `notify_channel in ("webui", "none")` with explicit `notify=True` -> fail-closed `ValueError`.
+    - `notify_channel=None` -> preserves legacy `--no-notify` / `notify` semantics.
+    """
+    clean_channel = validate_notify_channel(notify_channel)
+    if not isinstance(no_notify, bool):
+        raise ValueError("no_notify must be a boolean")
+    if notify is not None and not isinstance(notify, bool):
+        raise ValueError("notify must be a boolean or None")
+    explicit_notify: bool | None = False if no_notify else notify
+
+    if clean_channel is None:
+        return None, explicit_notify
+    if clean_channel == "telegram":
+        if explicit_notify is False:
+            raise ValueError(
+                "Conflicting notification flags: --notify-channel telegram cannot be combined with --no-notify / notify=False"
+            )
+        return "telegram", True
+    if explicit_notify is True:
+        raise ValueError(
+            f"Conflicting notification flags: --notify-channel {clean_channel} cannot be combined with notify=True"
+        )
+    return clean_channel, False
+
+
+def _find_ambient_tg_env_keys(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return sorted non-empty Telegram/Bot identity env var names (never values) present in `env`."""
+    e = os.environ if env is None else env
+    hits: list[str] = []
+    for key, val in e.items():
+        if not isinstance(key, str):
+            continue
+        if (key.startswith("AGY_TG_") or key in _AMBIENT_TG_IDENTITY_ENV_KEYS) and str(val or "").strip():
+            hits.append(key)
+    return sorted(hits)
+
+
+def assert_pure_external_harness_payload(payload: Mapping[str, Any]) -> None:
+    """Fail closed if an `external_harness` request payload or query dict carries any TG/Bot spoof field."""
+    bad_keys = sorted(str(k) for k in payload.keys() if str(k) in _EXTERNAL_HARNESS_FORBIDDEN_FIELDS)
+    if bad_keys:
+        raise ValueError(
+            f"T2 Anti-Spoofing: external_harness request forbids Telegram/Bot identity field(s): {', '.join(bad_keys)}"
+        )
+
+
+def validate_owner_identity_preflight(
+    *,
+    owner_kind: str | None = None,
+    explicit_bot: Any = None,
+    explicit_user_id: Any = None,
+    explicit_chat_id: Any = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Validate owner kind against explicit CLI flags and ambient Telegram/Bot env vars (fail-closed).
+
+    Returns resolved `bot` target (`str | None`):
+    - `external_harness`: rejects ANY explicit `--bot`/`--user-id`/`chat_id` or non-empty
+      `AGY_TG_*` / ambient TG identity env var (never strips and continues); returns `None`.
+    - `human`: in a clean standalone environment with no `--bot`/`--user-id`/`chat_id` and no
+      ambient TG env vars, returns `None` (avoids fabricating default bot fields); when explicit
+      bot/TG identity or ambient TG env vars are present, enforces standard bot/TG validation.
+    - `agy_bot` or `None`: enforces existing `resolve_bot_target()` and `resolve_tg_identity()`.
+    """
+    clean_kind = validate_owner_kind(owner_kind)
+    if clean_kind == "external_harness":
+        if explicit_bot is not None:
+            raise ValueError("T2 Anti-Spoofing: --owner-kind external_harness forbids --bot")
+        if explicit_user_id is not None or explicit_chat_id is not None:
+            raise ValueError("T2 Anti-Spoofing: --owner-kind external_harness forbids --user-id / chat_id")
+        tg_env_hits = _find_ambient_tg_env_keys(env=env)
+        if tg_env_hits:
+            raise ValueError(
+                "T2 Anti-Spoofing: --owner-kind external_harness rejected in Telegram/Bot environment "
+                f"({', '.join(tg_env_hits)})"
+            )
+        return None
+
+    if clean_kind == "human":
+        has_ambient_tg = bool(_find_ambient_tg_env_keys(env=env))
+        if (
+            explicit_bot is None
+            and explicit_user_id is None
+            and explicit_chat_id is None
+            and not has_ambient_tg
+        ):
+            return None
+        resolved_bot = resolve_bot_target(explicit_bot, env=env)
+        if explicit_user_id is not None or explicit_chat_id is not None:
+            resolve_tg_identity(
+                explicit_user_id=explicit_user_id,
+                explicit_chat_id=explicit_chat_id,
+                env=env,
+            )
+        return resolved_bot
+
+    resolved_bot = resolve_bot_target(explicit_bot, env=env)
+    if explicit_user_id is not None or explicit_chat_id is not None:
+        resolve_tg_identity(
+            explicit_user_id=explicit_user_id,
+            explicit_chat_id=explicit_chat_id,
+            env=env,
+        )
+    return resolved_bot
 
 
 def _parse_env_file_bot_key(raw_env_file: Any) -> str | None:
@@ -408,18 +588,35 @@ class LiveBrowserClient:
         *,
         user_id: int | str | None = None,
         chat_id: int | str | None = None,
+        owner_kind: str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.base_url, self.token = _load_hub_conn()
-        self.bot = resolve_bot_target(bot)
+        self._owner_kind: str | None = validate_owner_kind(owner_kind)
+        self._env: Mapping[str, str] | None = env
+        self.bot: str | None = validate_owner_identity_preflight(
+            owner_kind=self._owner_kind,
+            explicit_bot=bot,
+            explicit_user_id=user_id,
+            explicit_chat_id=chat_id,
+            env=env,
+        )
         self._explicit_user_id: Any = None
         self._explicit_chat_id: Any = None
         if user_id is not None or chat_id is not None:
             # Validate explicit arguments immediately at construction time
-            resolve_tg_identity(explicit_user_id=user_id, explicit_chat_id=chat_id)
+            resolve_tg_identity(explicit_user_id=user_id, explicit_chat_id=chat_id, env=env)
             self._explicit_user_id = user_id
             self._explicit_chat_id = chat_id
         self.session = requests.Session()
         self.session.trust_env = False  # Always direct to 127.0.0.1
+
+    def _omit_bot_identity(self) -> bool:
+        return getattr(self, "_owner_kind", None) == "external_harness" or self.bot is None
+
+    def _assert_pure_external_harness_payload(self, payload: Mapping[str, Any]) -> None:
+        if getattr(self, "_owner_kind", None) == "external_harness":
+            assert_pure_external_harness_payload(payload)
 
     def _identity_payload(
         self,
@@ -427,9 +624,20 @@ class LiveBrowserClient:
         user_id: Any = None,
         chat_id: Any = None,
     ) -> dict[str, Any]:
+        owner_kind = getattr(self, "_owner_kind", None)
+        env = getattr(self, "_env", None)
         eff_uid = user_id if user_id is not None else self._explicit_user_id
         eff_cid = chat_id if chat_id is not None else self._explicit_chat_id
-        return resolve_tg_identity(explicit_user_id=eff_uid, explicit_chat_id=eff_cid)
+        if owner_kind == "external_harness":
+            validate_owner_identity_preflight(
+                owner_kind="external_harness",
+                explicit_bot=None,
+                explicit_user_id=eff_uid,
+                explicit_chat_id=eff_cid,
+                env=env,
+            )
+            return {}
+        return resolve_tg_identity(explicit_user_id=eff_uid, explicit_chat_id=eff_cid, env=env)
 
     @property
     def user_id(self) -> int | None:
@@ -468,7 +676,11 @@ class LiveBrowserClient:
         ident = self._identity_payload(user_id=user_id, chat_id=chat_id)
         kwargs: dict[str, Any] = {"headers": self._headers(), "timeout": 5.0}
         if ident:
-            kwargs["params"] = {"bot": self.bot, **ident}
+            params: dict[str, Any] = {**ident}
+            if not self._omit_bot_identity():
+                params["bot"] = self.bot
+            self._assert_pure_external_harness_payload(params)
+            kwargs["params"] = params
         r = self.session.get(f"{self.base_url}/internal/status", **kwargs)
         r.raise_for_status()
         return r.json()
@@ -496,7 +708,9 @@ class LiveBrowserClient:
         expected_session_gen: int | None = None,
     ) -> dict[str, Any]:
         ident = self._identity_payload(user_id=user_id, chat_id=chat_id)
-        payload: dict[str, Any] = {"url": url, "bot": self.bot, "notify": notify, **ident}
+        payload: dict[str, Any] = {"url": url, "notify": notify, **ident}
+        if not self._omit_bot_identity():
+            payload["bot"] = self.bot
         if expected_session_gen is not None:
             payload["expected_session_gen"] = expected_session_gen
         if profile is not None:
@@ -525,6 +739,7 @@ class LiveBrowserClient:
             payload["restart"] = True
         if allow_override is not False:
             payload["allow_override"] = allow_override
+        self._assert_pure_external_harness_payload(payload)
         r = self.session.post(
             f"{self.base_url}/internal/start",
             headers=self._headers(),
@@ -538,7 +753,11 @@ class LiveBrowserClient:
         if self.is_alive() and self.token:
             kwargs: dict[str, Any] = {"headers": self._headers(), "timeout": 5.0}
             if ident:
-                kwargs["params"] = {"bot": self.bot, **ident}
+                params: dict[str, Any] = {**ident}
+                if not self._omit_bot_identity():
+                    params["bot"] = self.bot
+                self._assert_pure_external_harness_payload(params)
+                kwargs["params"] = params
             r = self.session.get(f"{self.base_url}/internal/profiles", **kwargs)
             return r.json()
         raw_env_scope = (
@@ -574,6 +793,7 @@ class LiveBrowserClient:
 
     def create_profile(self, name: str, overwrite: bool = False, **kwargs: Any) -> dict[str, Any]:
         payload = {"name": name, "overwrite": overwrite, **{k: v for k, v in kwargs.items() if v is not None}}
+        self._assert_pure_external_harness_payload(payload)
         if self.is_alive() and self.token:
             r = self.session.post(
                 f"{self.base_url}/internal/profiles",
@@ -611,11 +831,14 @@ class LiveBrowserClient:
         ident = self._identity_payload(user_id=user_id, chat_id=chat_id)
         req_kwargs: dict[str, Any] = {"headers": self._headers(), "timeout": 20.0}
         if ident or force or expected_session_gen is not None:
-            body: dict[str, Any] = {"bot": self.bot, **ident}
+            body: dict[str, Any] = {**ident}
+            if not self._omit_bot_identity():
+                body["bot"] = self.bot
             if force:
                 body["force"] = True
             if expected_session_gen is not None:
                 body["expected_session_gen"] = expected_session_gen
+            self._assert_pure_external_harness_payload(body)
             req_kwargs["json"] = body
         r = self.session.post(f"{self.base_url}/internal/stop", **req_kwargs)
         return r.json()
@@ -631,11 +854,14 @@ class LiveBrowserClient:
         call_uid = kwargs.pop("user_id", None)
         call_cid = kwargs.pop("chat_id", None)
         ident = self._identity_payload(user_id=call_uid, chat_id=call_cid)
-        payload: dict[str, Any] = {"action": action, "bot": self.bot, **ident, **kwargs}
+        payload: dict[str, Any] = {"action": action, **ident, **kwargs}
+        if not self._omit_bot_identity():
+            payload.setdefault("bot", self.bot)
         if expected_session_gen is not None:
             payload["expected_session_gen"] = expected_session_gen
         if action == "wait_human" and "timeout" in payload and payload["timeout"] is not None:
             payload["timeout"] = _validate_positive_timeout(payload["timeout"])
+        self._assert_pure_external_harness_payload(payload)
         r = self.session.post(
             f"{self.base_url}/internal/action",
             headers=self._headers(),
@@ -648,7 +874,10 @@ class LiveBrowserClient:
         call_uid = kwargs.pop("user_id", None)
         call_cid = kwargs.pop("chat_id", None)
         ident = self._identity_payload(user_id=call_uid, chat_id=call_cid)
-        payload: dict[str, Any] = {"bot": self.bot, **ident, **kwargs}
+        payload: dict[str, Any] = {**ident, **kwargs}
+        if not self._omit_bot_identity():
+            payload.setdefault("bot", self.bot)
+        self._assert_pure_external_harness_payload(payload)
         r = self.session.post(
             f"{self.base_url}/internal/config",
             headers=self._headers(),
@@ -675,10 +904,46 @@ class SyncLiveBridge:
         chat_id: int | None = None,
         allow_google: bool = False,
         profile_name: str | None = None,
+        owner_kind: str | None = None,
+        owner_id: str | None = None,
+        notify_channel: str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.raw_ctx = raw_ctx
-        self.client = LiveBrowserClient(bot=bot_hint, user_id=user_id, chat_id=chat_id)
-        self.notify = (os.environ.get("AGY_LIVE_NOTIFY", "1") != "0") if notify is None else notify
+        clean_owner_kind = validate_owner_kind(owner_kind)
+        clean_owner_id = validate_owner_id(owner_id)
+        clean_notify_channel, resolved_notify = resolve_notify_settings(
+            notify_channel,
+            notify=notify,
+        )
+        resolved_bot = validate_owner_identity_preflight(
+            owner_kind=clean_owner_kind,
+            explicit_bot=bot_hint,
+            explicit_user_id=user_id,
+            explicit_chat_id=chat_id,
+            env=env,
+        )
+        self._owner_kind: str | None = clean_owner_kind
+        self._owner_id: str | None = clean_owner_id
+        self._notify_channel: str | None = clean_notify_channel
+        if clean_owner_kind is not None or env is not None:
+            self.client = LiveBrowserClient(
+                bot=None if clean_owner_kind == "external_harness" else resolved_bot,
+                user_id=user_id,
+                chat_id=chat_id,
+                owner_kind=clean_owner_kind,
+                env=env,
+            )
+        else:
+            self.client = LiveBrowserClient(bot=bot_hint, user_id=user_id, chat_id=chat_id)
+        if clean_owner_kind is not None:
+            self.client._owner_kind = clean_owner_kind
+        if env is not None:
+            self.client._env = env
+        if clean_owner_kind == "external_harness" or (clean_owner_kind == "human" and resolved_bot is None):
+            self.client.bot = None
+        env_map = os.environ if env is None else env
+        self.notify = (env_map.get("AGY_LIVE_NOTIFY", "1") != "0") if resolved_notify is None else resolved_notify
         self.enabled = self.client.is_alive() and bool(self.client.token)
         self.active_idx = 0
         self._in_checkpoint = False
@@ -708,10 +973,20 @@ class SyncLiveBridge:
             try:
                 ident = self.client._identity_payload()
                 start_body: dict[str, Any] = {
-                    "bot": self.client.bot,
                     "ai_status": "已启动同步浏览器会话",
-                    **ident,
                 }
+                if self._owner_kind == "external_harness":
+                    start_body["owner_kind"] = "external_harness"
+                else:
+                    if self.client.bot is not None:
+                        start_body["bot"] = self.client.bot
+                    start_body.update(ident)
+                    if self._owner_kind is not None:
+                        start_body["owner_kind"] = self._owner_kind
+                if self._owner_id is not None:
+                    start_body["owner_id"] = self._owner_id
+                if self._notify_channel is not None:
+                    start_body["takeover_notify_channel"] = self._notify_channel
                 if ident and _parse_strict_positive_int(ident.get("user_id")) is None:
                     # Group / non-private / invalid TG identity: never send live cards
                     self.notify = False
@@ -723,6 +998,8 @@ class SyncLiveBridge:
                     start_body["pinned_launch"] = True
                 if allow_google is True:
                     start_body["allow_google"] = True
+                if self._owner_kind == "external_harness":
+                    assert_pure_external_harness_payload(start_body)
                 resp = self.client.session.post(
                     f"{self.client.base_url}/internal/sync/start",
                     headers=self.client._headers(),
@@ -807,6 +1084,8 @@ class SyncLiveBridge:
                 stop_body["lease_id"] = self._sync_lease_id
             if self._sync_session_gen is not None:
                 stop_body["session_gen"] = self._sync_session_gen
+            if getattr(self, "_owner_kind", None) == "external_harness":
+                assert_pure_external_harness_payload(stop_body)
             self.client.session.post(
                 f"{self.client.base_url}/internal/sync/stop",
                 headers=self._sync_headers(),
@@ -928,6 +1207,8 @@ class SyncLiveBridge:
                 "session_gen": item_sgen,
                 "takeover_gen": item_tgen,
             }
+            if getattr(self, "_owner_kind", None) == "external_harness":
+                assert_pure_external_harness_payload(body)
             try:
                 resp = self.client.session.post(
                     f"{self.client.base_url}/internal/sync/toast",
@@ -1005,12 +1286,17 @@ class SyncLiveBridge:
             return
         try:
             body = dict(payload)
+            if getattr(self, "_owner_kind", None) == "external_harness":
+                for forbidden_k in _EXTERNAL_HARNESS_FORBIDDEN_FIELDS:
+                    body.pop(forbidden_k, None)
             lease_id = getattr(self, "_sync_lease_id", None)
             if lease_id:
                 body["lease_id"] = lease_id
             sync_sgen = getattr(self, "_sync_session_gen", None)
             if sync_sgen is not None:
                 body["session_gen"] = sync_sgen
+            if getattr(self, "_owner_kind", None) == "external_harness":
+                assert_pure_external_harness_payload(body)
             resp = self.client.session.post(
                 f"{self.client.base_url}/internal/sync/clipboard",
                 headers=self._sync_headers(),
@@ -1086,8 +1372,8 @@ class SyncLiveBridge:
                     except Exception:
                         pass
 
+                is_harness = getattr(self, "_owner_kind", None) == "external_harness"
                 params: dict[str, str] = {
-                    "bot": self.client.bot if self.notify else "",
                     "url": page.url,
                     "title": tabs[self.active_idx]["title"] if tabs else "",
                     "vw": str(vw),
@@ -1095,6 +1381,8 @@ class SyncLiveBridge:
                     "ai_status": ai_status,
                     "tabs": json.dumps(tabs, ensure_ascii=False),
                 }
+                if not is_harness and self.client.bot is not None:
+                    params["bot"] = self.client.bot if self.notify else ""
                 lease_id = getattr(self, "_sync_lease_id", None)
                 if lease_id:
                     params["lease_id"] = str(lease_id)
@@ -1111,6 +1399,8 @@ class SyncLiveBridge:
                 rejected_snap = list(getattr(self, "_rejected_tab_cmds", None) or [])
                 if rejected_snap:
                     params["reject_tab_cmds"] = ",".join(rejected_snap)
+                if is_harness:
+                    assert_pure_external_harness_payload(params)
 
                 qs = urllib.parse.urlencode(params)
                 resp = self.client.session.post(
@@ -1937,8 +2227,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--bot",
-        default="auto",
-        help="Bot target: auto (default; automatically binds to the spawning bridge bot from AGY_TG_ENV_FILE/AGY_TG_BOT_TOKEN; omit inside Telegram turns) or any bridge .env.<key> name for standalone CLI.",
+        default=None,
+        help="Bot target: omit or 'auto' (default; automatically binds to the spawning bridge bot from AGY_TG_ENV_FILE/AGY_TG_BOT_TOKEN; omit inside Telegram turns and external_harness sessions) or any bridge .env.<key> name for standalone CLI.",
     )
     p.add_argument("--user-id", default=None, help="Explicit positive Telegram admin user ID for private DM ownership.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2087,6 +2377,30 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Request Google domain access for a host-whitelisted external profile directory.",
     )
+    p_cdp.add_argument(
+        "--owner-kind",
+        dest="owner_kind",
+        default=None,
+        help="Optional session owner kind (agy_bot | external_harness | human).",
+    )
+    p_cdp.add_argument(
+        "--owner-id",
+        dest="owner_id",
+        default=None,
+        help="Optional session owner identifier (^[a-z0-9][a-z0-9._-]{0,31}$).",
+    )
+    p_cdp.add_argument(
+        "--notify-channel",
+        dest="notify_channel",
+        default=None,
+        help="Optional takeover notification channel (telegram | webui | none).",
+    )
+    p_cdp.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit a single JSON result object on stdout (no human text).",
+    )
 
     return p
 
@@ -2104,9 +2418,17 @@ def main(argv: list[str] | None = None) -> int:
                 cdp_mod.validate_navigation_url(args.url)
             if cdp_mode == "wait_human" or args.timeout is not None:
                 cdp_mod.validate_timeout(args.timeout)
-            resolve_bot_target(args.bot)
-            if args.user_id is not None:
-                resolve_tg_identity(explicit_user_id=args.user_id)
+            owner_kind = validate_owner_kind(args.owner_kind)
+            owner_id = validate_owner_id(args.owner_id)
+            notify_channel, effective_notify = resolve_notify_settings(
+                args.notify_channel,
+                no_notify=bool(args.no_notify),
+            )
+            validate_owner_identity_preflight(
+                owner_kind=owner_kind,
+                explicit_bot=args.bot,
+                explicit_user_id=args.user_id,
+            )
             cdp_mod.maybe_reexec_into_playwright_python([str(Path(__file__).resolve()), *raw_argv])
             out = cdp_mod.run_cdp_live_bridge(
                 args.cdp_url,
@@ -2116,10 +2438,13 @@ def main(argv: list[str] | None = None) -> int:
                 url=args.url,
                 bot=args.bot,
                 user_id=args.user_id,
-                notify=False if args.no_notify else None,
+                notify=effective_notify,
                 profile=args.profile,
                 profile_dir=args.profile_dir,
                 allow_google=bool(args.allow_google),
+                owner_kind=owner_kind,
+                owner_id=owner_id,
+                notify_channel=notify_channel,
             )
         else:
             cli = LiveBrowserClient(bot=args.bot, user_id=args.user_id)
@@ -2201,8 +2526,13 @@ def main(argv: list[str] | None = None) -> int:
                 out = cli.update_config(ensure_card=True, force_new=args.new)
             else:
                 raise SystemExit(f"Unknown command: {args.cmd}")
-    except (ValueError, KeyError, RuntimeError, TimeoutError) as exc:
-        out = {"ok": False, "error": str(exc)}
+    except (ValueError, KeyError, RuntimeError, TimeoutError, OSError, requests.RequestException) as exc:
+        out = {"ok": False, "error": str(exc) or type(exc).__name__}
+    except Exception as exc:
+        if args.cmd == "attach-cdp" and getattr(args, "json", False):
+            out = {"ok": False, "error": str(exc) or type(exc).__name__}
+        else:
+            raise
 
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if out.get("ok", True) else 1

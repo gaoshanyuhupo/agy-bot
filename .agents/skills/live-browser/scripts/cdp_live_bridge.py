@@ -540,6 +540,9 @@ def run_cdp_live_bridge(
     profile: str | None = None,
     profile_dir: str | Path | None = None,
     allow_google: bool = False,
+    owner_kind: str | None = None,
+    owner_id: str | None = None,
+    notify_channel: str | None = None,
     connect_timeout_ms: int = 15000,
     active_tick_seconds: float = ACTIVE_TAKEOVER_TICK_SECONDS,
     watch_idle_tick_seconds: float = WATCH_IDLE_TICK_SECONDS,
@@ -554,7 +557,8 @@ def run_cdp_live_bridge(
     """Attach a loopback CDP browser to Live Browser Hub and drive frame sync + human takeover.
 
     Raises `ValueError` immediately (0 HTTP / 0 CDP calls) for invalid loopback URLs,
-    invalid timeouts, invalid navigation URLs, invalid explicit user IDs, or cross-bot
+    invalid timeouts, invalid navigation URLs, invalid ownership/notification flags,
+    T2 external_harness anti-spoofing violations, invalid explicit user IDs, or cross-bot
     overrides inside an active Telegram bridge turn.
     """
     if mode not in ("wait_human", "watch"):
@@ -574,9 +578,18 @@ def run_cdp_live_bridge(
     # Pure local pre-flight validations BEFORE any network, Hub HTTP, or CDP calls.
     parse_loopback_cdp_url(cdp_url, allow_http=True)
     nav_url = validate_navigation_url(url) if url is not None else None
-    resolved_bot = ctl.resolve_bot_target(bot, env=env)
-    if user_id is not None:
-        ctl.resolve_tg_identity(explicit_user_id=user_id, env=env)
+    clean_owner_kind = ctl.validate_owner_kind(owner_kind)
+    clean_owner_id = ctl.validate_owner_id(owner_id)
+    clean_notify_channel, eff_notify = ctl.resolve_notify_settings(
+        notify_channel,
+        notify=notify,
+    )
+    resolved_bot = ctl.validate_owner_identity_preflight(
+        owner_kind=clean_owner_kind,
+        explicit_bot=bot,
+        explicit_user_id=user_id,
+        env=env,
+    )
 
     active_tick = validate_timeout(active_tick_seconds, default=ACTIVE_TAKEOVER_TICK_SECONDS)
     watch_tick = min(
@@ -634,16 +647,24 @@ def run_cdp_live_bridge(
             }
 
         factory = ctl.SyncLiveBridge if bridge_factory is None else bridge_factory
-        bridge = factory(
-            ctx,
-            bot_hint=resolved_bot,
-            notify=notify,
-            user_id=user_id,
-            profile_dir=profile_dir,
-            pinned_launch=False,
-            allow_google=bool(allow_google),
-            profile_name=profile,
-        )
+        bridge_kwargs: dict[str, Any] = {
+            "bot_hint": resolved_bot,
+            "notify": eff_notify,
+            "user_id": user_id,
+            "profile_dir": profile_dir,
+            "pinned_launch": False,
+            "allow_google": bool(allow_google),
+            "profile_name": profile,
+        }
+        if clean_owner_kind is not None:
+            bridge_kwargs["owner_kind"] = clean_owner_kind
+        if clean_owner_id is not None:
+            bridge_kwargs["owner_id"] = clean_owner_id
+        if clean_notify_channel is not None:
+            bridge_kwargs["notify_channel"] = clean_notify_channel
+        if env is not None:
+            bridge_kwargs["env"] = env
+        bridge = factory(ctx, **bridge_kwargs)
 
         if not getattr(bridge, "enabled", False):
             skip_final_checkpoint = True

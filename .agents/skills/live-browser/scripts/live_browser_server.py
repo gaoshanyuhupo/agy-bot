@@ -14528,25 +14528,95 @@ async def internal_config(request: web.Request) -> web.Response:
             await _rollback_acquired_takeover("发卡前权限已撤销，已自动回滚接管状态")
             err_msg = "当前操作未获授权，请前往私聊查看与操作" if is_group_scope else err_rv
             return web.json_response({"ok": False, "error": err_msg}, status=403)
-        bot_key = auth_ctx.get("bot_key") if auth_ctx.get("is_tg") else hub.resolve_bot_key(body.get("bot"))
-        pref_uid = auth_ctx.get("chat_id") if auth_ctx.get("is_tg") else _parse_positive_int(body.get("user_id"))
-        if bot_key is None:
-            card_sent = False
-            card_error = "无法识别目标 Bot 身份"
-        else:
-            try:
-                card_res = await hub.tg.ensure_card(
-                    bot_key, force_new=bool(body.get("force_new", False)), preferred_user_id=pref_uid
+        if hub.owner_kind == "external_harness" and not auth_ctx.get("is_tg"):
+            # T2 Anti-Spoofing: never fall back to 2A Notifier when request carries TG/bot identity fields.
+            if _has_external_harness_spoof_fields({**body, "owner_kind": "external_harness"}):
+                card_sent = False
+                card_error = "Telegram/Bot 调用方禁止伪造 external_harness 归属"
+            elif hub.takeover_notify_channel != "telegram":
+                card_sent = False
+                card_error = "当前会话通知通道未启用 Telegram 卡片推送"
+            else:
+                hub_cfg = load_browser_hub_config()
+                has_explicit_notifier_bot = isinstance(hub_cfg, dict) and (
+                    (hub_cfg.get("bot_key") is not None and bool(str(hub_cfg.get("bot_key")).strip()))
+                    or (
+                        hub_cfg.get("token_bao_ref") is not None
+                        and bool(str(hub_cfg.get("token_bao_ref")).strip())
+                    )
                 )
-                if card_res is not None:
-                    card_sent = True
-                    card_error = None
+                bot_key = (
+                    _resolve_notifier_bot_key(hub_cfg)
+                    if has_explicit_notifier_bot
+                    else hub.resolve_bot_key(None)
+                )
+                pref_uid: int | None = None
+                if bot_key is None:
+                    card_sent = False
+                    card_error = "无法识别目标 Bot 身份"
+                elif (
+                    isinstance(hub_cfg, dict)
+                    and "default_chat_id" in hub_cfg
+                    and hub_cfg.get("default_chat_id") is not None
+                ):
+                    cand_uid = _parse_positive_int(hub_cfg.get("default_chat_id"))
+                    if cand_uid is None or _check_live_user_role(bot_key, cand_uid) != "admin":
+                        card_sent = False
+                        card_error = "通知目标用户未授权或不是管理员"
+                    else:
+                        pref_uid = cand_uid
                 else:
                     card_sent = False
-                    card_error = _sanitize_card_error(hub.tg.last_card_error or "Telegram 实况卡片发送失败")
-            except Exception as exc:
+                    card_error = "未找到已授权的管理员私聊目标"
+
+                if (
+                    card_sent is None
+                    and bot_key is not None
+                    and pref_uid is not None
+                    and _check_live_user_role(bot_key, pref_uid) == "admin"
+                ):
+                    if not hub._has_verified_session_owner():
+                        hub.session_owner = (bot_key, pref_uid)
+                    try:
+                        card_res = await hub.tg.ensure_card(
+                            bot_key,
+                            force_new=bool(body.get("force_new", False)),
+                            preferred_user_id=pref_uid,
+                        )
+                        if card_res is not None:
+                            card_sent = True
+                            card_error = None
+                        else:
+                            card_sent = False
+                            card_error = _sanitize_card_error(
+                                hub.tg.last_card_error or "Telegram 实况卡片发送失败"
+                            )
+                    except Exception as exc:
+                        card_sent = False
+                        card_error = _sanitize_card_error(f"Telegram 实况卡片发送异常: {exc}")
+                elif card_sent is None:
+                    card_sent = False
+                    card_error = "通知目标用户未授权或不是管理员"
+        else:
+            bot_key = auth_ctx.get("bot_key") if auth_ctx.get("is_tg") else hub.resolve_bot_key(body.get("bot"))
+            pref_uid = auth_ctx.get("chat_id") if auth_ctx.get("is_tg") else _parse_positive_int(body.get("user_id"))
+            if bot_key is None:
                 card_sent = False
-                card_error = _sanitize_card_error(f"Telegram 实况卡片发送异常: {exc}")
+                card_error = "无法识别目标 Bot 身份"
+            else:
+                try:
+                    card_res = await hub.tg.ensure_card(
+                        bot_key, force_new=bool(body.get("force_new", False)), preferred_user_id=pref_uid
+                    )
+                    if card_res is not None:
+                        card_sent = True
+                        card_error = None
+                    else:
+                        card_sent = False
+                        card_error = _sanitize_card_error(hub.tg.last_card_error or "Telegram 实况卡片发送失败")
+                except Exception as exc:
+                    card_sent = False
+                    card_error = _sanitize_card_error(f"Telegram 实况卡片发送异常: {exc}")
 
         if not card_sent and acquired_takeover is not None:
             has_active_viewer = False

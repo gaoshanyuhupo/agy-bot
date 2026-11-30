@@ -244,7 +244,10 @@ class TestMultiBotCredentialsAndPrivateRouting(unittest.TestCase):
             (bdir / ".env.example").write_text("AGY_TG_BOT_TOKEN=998:BAD_EX_TOKEN\n", encoding="utf-8")
             (bdir / ".env.sg.tmp").write_text("AGY_TG_BOT_TOKEN=997:BAD_TMP_TOKEN\n", encoding="utf-8")
 
-            with mock.patch.object(srv, "_BRIDGE_DIR", bdir):
+            with (
+                mock.patch.object(srv, "_BRIDGE_DIR", bdir),
+                mock.patch.object(srv, "DEFAULT_BROWSER_HUB_CONFIG_FILE", bdir / "missing_hub_config.json"),
+            ):
                 bots, id_map, allowed, by_bot = srv.load_bot_credentials_detailed()
 
             self.assertEqual({"main", "sg", "worker3"}, set(bots.keys()))
@@ -797,7 +800,10 @@ class TestP0SecurityIsolationAndPrivateRouting(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.object(srv, "_BRIDGE_DIR", bdir):
+            with (
+                mock.patch.object(srv, "_BRIDGE_DIR", bdir),
+                mock.patch.object(srv, "DEFAULT_BROWSER_HUB_CONFIG_FILE", bdir / "missing_hub_config.json"),
+            ):
                 bots, _id_map, allowed, by_bot, roles = srv.load_bot_credentials_with_rbac()
 
             self.assertEqual({"main", "sg"}, set(bots.keys()))
