@@ -121,6 +121,14 @@ except ImportError:
     from bridge import agent_driver
 
 try:
+    import pi_driver
+except ImportError:
+    try:
+        from bridge import pi_driver
+    except ImportError:
+        pi_driver = None
+
+try:
     import live_streamer
 except ImportError:
     from bridge import live_streamer
@@ -1846,6 +1854,7 @@ _gateway_adapter_srv = None
 _native_models_lock = threading.Lock()
 _native_models_cache = (0.0, [])  # (fetched_ts, [(slug, desc), ...])
 _MODEL_CB_MAP = {}  # "ms:<12hex>" -> model_id
+_PI_PROVIDER_CB_MAP = {}  # "<10hex>" -> pi provider_id
 _TEAM_BOT_CB_MAP = {}  # "<8hex>" -> normalized bot handle
 
 
@@ -2024,6 +2033,14 @@ def _describe_model_provider(model):
     """Resolve whether `model` targets Google native or a configured gateway without starting servers."""
     if model == MODEL_FOLLOW_DM:
         model = _resolve_dm_effective_model()
+    if _is_pi_driver_active():
+        return gateway_adapter.ModelResolution(
+            kind="pi",
+            raw_model=model,
+            gateway_id=None,
+            upstream_model=model,
+            gateway=None,
+        )
     gws = _get_gateways_map()
     return gateway_adapter.resolve_model_target(
         model,
@@ -10434,7 +10451,7 @@ def _model_cb_digest(model_id):
     digest = hashlib.sha1(model_id.encode("utf-8")).hexdigest()[:12]
     tok = f"ms:{digest}"
     _MODEL_CB_MAP[tok] = model_id
-    if len(_MODEL_CB_MAP) > 2000:
+    if len(_MODEL_CB_MAP) > 4000:
         for old_k in list(_MODEL_CB_MAP.keys())[:500]:
             if old_k != tok:
                 _MODEL_CB_MAP.pop(old_k, None)
@@ -10458,6 +10475,55 @@ def _resolve_model_cb_token(tok):
             log("_resolve_model_cb_token refresh failed: %r" % e)
         resolved = _MODEL_CB_MAP.get(key)
     return resolved
+
+
+def _pi_provider_cb_token(provider_id):
+    """Return deterministic 10-hex callback token for a Pi provider ID and register it in `_PI_PROVIDER_CB_MAP`."""
+    pid = str(provider_id or "")
+    tok = hashlib.sha1(pid.encode("utf-8")).hexdigest()[:10]
+    _PI_PROVIDER_CB_MAP[tok] = pid
+    if len(_PI_PROVIDER_CB_MAP) > 1000:
+        for old_k in list(_PI_PROVIDER_CB_MAP.keys())[:250]:
+            if old_k != tok:
+                _PI_PROVIDER_CB_MAP.pop(old_k, None)
+    return tok
+
+
+def _get_pi_providers_catalog():
+    """Return validated Pi providers from `models.json` and register short provider callback tokens."""
+    if pi_driver is None:
+        return []
+    try:
+        provs = pi_driver.list_pi_providers()
+    except Exception as e:
+        log("_get_pi_providers_catalog failed: %r" % e)
+        provs = []
+    for p in provs:
+        pid = p.get("id")
+        if pid:
+            _pi_provider_cb_token(pid)
+    return provs
+
+
+def _resolve_pi_provider_cb_token(tok, providers=None):
+    """Resolve `<10hex>` provider token back to a live Pi provider ID, rebuilding from catalog if needed."""
+    key = str(tok or "").strip().lower()
+    if len(key) != 10 or any(ch not in "0123456789abcdef" for ch in key):
+        return None
+    if providers is not None:
+        for p in providers:
+            pid = p.get("id")
+            if pid and _pi_provider_cb_token(pid) == key:
+                return pid
+        return None
+    resolved = _PI_PROVIDER_CB_MAP.get(key)
+    if resolved is not None:
+        return resolved
+    for p in _get_pi_providers_catalog():
+        pid = p.get("id")
+        if pid and _pi_provider_cb_token(pid) == key:
+            return pid
+    return None
 
 
 def _team_bot_token(handle):
@@ -10498,7 +10564,18 @@ def _resolve_team_bot_token(tok):
 
 
 def agy_models(include_gateways=True, force_refresh=False):
-    """Return combined `(model_id, display_desc)` list across Google native and enabled gateways."""
+    """Return combined `(model_id, display_desc)` list across Google native and enabled gateways (or Pi catalog)."""
+    if _is_pi_driver_active():
+        if pi_driver is None:
+            return []
+        try:
+            combined = pi_driver.list_pi_models()
+        except Exception as e:
+            log("agy_models pi catalog fetch failed: %r" % e)
+            combined = []
+        for slug, _desc in combined:
+            _model_callback_data(slug)
+        return combined
     try:
         native = agy_native_models(use_cache=not force_refresh)
     except Exception as e:
@@ -10531,8 +10608,13 @@ def agy_models(include_gateways=True, force_refresh=False):
 
 
 def _warmup_models_cache():
-    """Pre-warm native and gateway model catalogs in a daemon thread after startup."""
+    """Pre-warm native and gateway model catalogs (or Pi catalog) in a daemon thread after startup."""
     try:
+        if _is_pi_driver_active():
+            provs = _get_pi_providers_catalog()
+            models = agy_models(include_gateways=False, force_refresh=False)
+            log("Pi model catalog pre-warmed (%d provider(s), %d model(s))" % (len(provs), len(models)))
+            return
         models = agy_models(include_gateways=True, force_refresh=False)
         log("Model catalog pre-warmed (%d model(s))" % len(models))
     except Exception as e:
@@ -10819,6 +10901,8 @@ def _is_active_model_entry(slug, cur_model):
         return False
     if slug == cur_model:
         return True
+    if _is_pi_driver_active():
+        return False
     parsed_slug = gateway_adapter.parse_gateway_model_ref(slug)
     parsed_cur = gateway_adapter.parse_gateway_model_ref(cur_model)
     if parsed_slug and parsed_cur:
@@ -10938,8 +11022,241 @@ def make_status_keyboard(scope_key=None):
     ]}
 
 
+def _make_model_mode_footer_rows(cur_model, include_follow=False):
+    """Build standard Default / Follow-DM footer button row(s) shared by model panels."""
+    if include_follow:
+        is_default = (cur_model is None or str(cur_model).strip() == "")
+        is_follow = (cur_model == MODEL_FOLLOW_DM)
+        return [[
+            {"text": ("✓ " if is_default else "") + "⚙️ 默认", "callback_data": "model:default"},
+            {"text": ("✓ " if is_follow else "") + "🔗 跟随私聊", "callback_data": "model:follow"},
+        ]]
+    is_default = (cur_model is None or str(cur_model).strip() == "")
+    def_label = "✓ ⚙️ 默认 (Reset)" if is_default else "⚙️ Reset to Default (Clear)"
+    return [[{"text": def_label, "callback_data": "model:default"}]]
+
+
+def _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, *, is_group=False):
+    eff_label = html_mod.escape(eff_model or "(pi default)")
+    if m_mode == bot_bus.MODEL_MODE_FOLLOW:
+        lines.append(f"\nCurrent: <b>🔗 跟随私聊</b> → <b>{eff_label}</b>")
+    elif m_mode == bot_bus.MODEL_MODE_DEFAULT:
+        lines.append(f"\nCurrent: <b>⚙️ 默认</b> → <b>{eff_label}</b>")
+    else:
+        lines.append(f"\nCurrent: <b>{eff_label}</b>")
+    lines.append(f"Fallback: <code>{html_mod.escape(fb_desc)}</code>")
+    if is_group:
+        lines.append(
+            "<i>Tip: <code>/model &lt;provider&gt;</code> · <code>/model search &lt;kw&gt;</code> · "
+            "<code>/model &lt;provider&gt;/&lt;id&gt;</code> · <code>/model follow</code> · "
+            "<code>/model default</code></i>"
+        )
+    else:
+        lines.append(
+            "<i>Tip: <code>/model &lt;provider&gt;</code> · <code>/model search &lt;kw&gt;</code> · "
+            "<code>/model &lt;provider&gt;/&lt;id&gt;</code> · <code>/model default</code></i>"
+        )
+
+
+def _render_pi_provider_home_panel(skey, page=0, page_size=16, providers=None):
+    """Render Pi provider-grouped home panel (`mp:home` / `mp:home:<page>`)."""
+    provs = _get_pi_providers_catalog() if providers is None else list(providers)
+    sc = get_scope_state(skey)
+    cur_raw = sc.get("model")
+    is_group = _is_group_scope_key(skey)
+    m_mode, m_cfg, eff_model = _resolve_scope_model_info(skey)
+    fb_desc = model_failover.describe_fallback_config(sc.get("fallback_models"), FALLBACK_MODELS_RAW)
+    active_slug = m_cfg if m_mode == bot_bus.MODEL_MODE_CUSTOM else None
+
+    total_models = sum(int(p.get("count") or len(p.get("models") or ())) for p in provs)
+    psize = max(1, int(page_size or 16))
+    total_pages = max(1, math.ceil(len(provs) / psize)) if provs else 1
+    cur_page = max(0, min(int(page or 0), total_pages - 1))
+    page_provs = provs[cur_page * psize : (cur_page + 1) * psize]
+
+    page_note = f" · Page {cur_page + 1}/{total_pages}" if total_pages > 1 else ""
+    lines = [f"<b>🤖 Pi Models — 中转站分组</b> ({len(provs)} 站 / {total_models} 模型{page_note}):"]
+    if page_provs:
+        lines.append("点击下方中转站浏览并切换模型：")
+    else:
+        lines.append("· <i>(no Pi models available; you can type /model &lt;provider&gt;/&lt;id&gt;)</i>")
+
+    _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
+
+    buttons = []
+    row = []
+    for p in page_provs:
+        pid = str(p.get("id") or "")
+        if not pid:
+            continue
+        pname = str(p.get("name") or pid)
+        cnt = int(p.get("count") or len(p.get("models") or ()))
+        ptok = _pi_provider_cb_token(pid)
+        is_act_prov = bool(active_slug and active_slug.startswith(pid + "/"))
+        mark = "✓ " if is_act_prov else ""
+        pname_short = (pname[:20] + "…") if len(pname) > 21 else pname
+        row.append({
+            "text": f"{mark}📡 {pname_short} ({cnt})"[:64],
+            "callback_data": f"mp:p:{ptok}:0",
+        })
+        if len(row) >= 2:
+            buttons.append(row)
+            row = []
+    if row:
+        buttons.append(row)
+
+    if total_pages > 1:
+        nav_row = []
+        if cur_page > 0:
+            nav_row.append({"text": "⬅️ 上一页", "callback_data": f"mp:home:{cur_page - 1}"})
+        nav_row.append({"text": f"📄 {cur_page + 1}/{total_pages}", "callback_data": f"mp:home:{cur_page}"})
+        if cur_page + 1 < total_pages:
+            nav_row.append({"text": "下一页 ➡️", "callback_data": f"mp:home:{cur_page + 1}"})
+        buttons.append(nav_row)
+
+    buttons.extend(_make_model_mode_footer_rows(cur_raw, include_follow=is_group))
+    return "\n".join(lines), {"inline_keyboard": buttons}
+
+
+def _render_pi_provider_models_panel(skey, provider_id, page=0, page_size=10, providers=None):
+    """Render paginated model selection panel for a single Pi provider (`mp:p:<10hex>:<page>`)."""
+    provs = _get_pi_providers_catalog() if providers is None else list(providers)
+    prov = None
+    for p in provs:
+        if p.get("id") == provider_id:
+            prov = p
+            break
+    if prov is None:
+        return _render_pi_provider_home_panel(skey, page=0, providers=provs)
+
+    pid = str(prov["id"])
+    pname = str(prov.get("name") or pid)
+    ptok = _pi_provider_cb_token(pid)
+    p_models = list(prov.get("models") or ())
+
+    sc = get_scope_state(skey)
+    cur_raw = sc.get("model")
+    is_group = _is_group_scope_key(skey)
+    m_mode, m_cfg, eff_model = _resolve_scope_model_info(skey)
+    fb_desc = model_failover.describe_fallback_config(sc.get("fallback_models"), FALLBACK_MODELS_RAW)
+    active_slug = m_cfg if m_mode == bot_bus.MODEL_MODE_CUSTOM else None
+
+    psize = max(1, int(page_size or 10))
+    total_pages = max(1, math.ceil(len(p_models) / psize)) if p_models else 1
+    cur_page = max(0, min(int(page or 0), total_pages - 1))
+    page_items = p_models[cur_page * psize : (cur_page + 1) * psize]
+
+    page_note = f" · Page {cur_page + 1}/{total_pages}" if total_pages > 1 else ""
+    id_note = f" (<code>{html_mod.escape(pid)}</code>)" if pname != pid else ""
+    lines = [f"<b>📡 {html_mod.escape(pname)}</b>{id_note} · {len(p_models)} models{page_note}:"]
+
+    buttons = []
+    for m in page_items:
+        slug = str(m.get("slug") or "")
+        mid = str(m.get("id") or "")
+        mname = str(m.get("name") or mid)
+        if not slug or not mid:
+            continue
+        is_act = _is_active_model_entry(slug, active_slug)
+        mark = "✓" if is_act else "·"
+        if mname != mid:
+            lines.append(f"{mark} <code>{html_mod.escape(mid)}</code> — {html_mod.escape(mname)}")
+        else:
+            lines.append(f"{mark} <code>{html_mod.escape(mid)}</code>")
+        btn_mark = "✓ " if is_act else ""
+        buttons.append([{"text": f"{btn_mark}{mid}"[:64], "callback_data": _model_callback_data(slug)}])
+
+    if not page_items:
+        lines.append("· <i>(no models in this provider)</i>")
+
+    _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
+
+    if total_pages > 1:
+        nav_row = []
+        if cur_page > 0:
+            nav_row.append({"text": "⬅️ 上一页", "callback_data": f"mp:p:{ptok}:{cur_page - 1}"})
+        nav_row.append({"text": f"📄 {cur_page + 1}/{total_pages}", "callback_data": f"mp:p:{ptok}:{cur_page}"})
+        if cur_page + 1 < total_pages:
+            nav_row.append({"text": "下一页 ➡️", "callback_data": f"mp:p:{ptok}:{cur_page + 1}"})
+        buttons.append(nav_row)
+
+    buttons.append([{"text": "🔙 返回中转站列表", "callback_data": "mp:home"}])
+    buttons.extend(_make_model_mode_footer_rows(cur_raw, include_follow=is_group))
+    return "\n".join(lines), {"inline_keyboard": buttons}
+
+
+def _render_pi_model_search_panel(skey, keyword, providers=None, limit=10):
+    """Render case-insensitive search results across Pi `models.json` catalog."""
+    provs = _get_pi_providers_catalog() if providers is None else list(providers)
+    kw_raw = str(keyword or "").strip()
+    kw_low = kw_raw.lower()
+
+    sc = get_scope_state(skey)
+    cur_raw = sc.get("model")
+    is_group = _is_group_scope_key(skey)
+    m_mode, m_cfg, eff_model = _resolve_scope_model_info(skey)
+    fb_desc = model_failover.describe_fallback_config(sc.get("fallback_models"), FALLBACK_MODELS_RAW)
+    active_slug = m_cfg if m_mode == bot_bus.MODEL_MODE_CUSTOM else None
+
+    matches = []
+    if kw_low:
+        for p in provs:
+            pid = str(p.get("id") or "")
+            pname = str(p.get("name") or pid)
+            for m in p.get("models") or ():
+                slug = str(m.get("slug") or "")
+                mid = str(m.get("id") or "")
+                mname = str(m.get("name") or mid)
+                if (
+                    kw_low in slug.lower()
+                    or kw_low in mid.lower()
+                    or kw_low in mname.lower()
+                    or kw_low in pid.lower()
+                    or kw_low in pname.lower()
+                ):
+                    matches.append((pid, pname, slug, mid, mname))
+
+    lim = max(1, int(limit or 10))
+    shown = matches[:lim]
+    lines = [f"<b>🔎 Pi Model Search:</b> <code>{html_mod.escape(kw_raw)}</code> (匹配 {len(matches)} 条):"]
+
+    buttons = []
+    for pid, pname, slug, mid, mname in shown:
+        is_act = _is_active_model_entry(slug, active_slug)
+        mark = "✓" if is_act else "·"
+        if mname != mid:
+            lines.append(f"{mark} <code>{html_mod.escape(slug)}</code> — {html_mod.escape(mname)}")
+        else:
+            lines.append(f"{mark} <code>{html_mod.escape(slug)}</code>")
+        btn_mark = "✓ " if is_act else ""
+        buttons.append([{"text": f"{btn_mark}[{pid}] {mid}"[:64], "callback_data": _model_callback_data(slug)}])
+
+    if not shown:
+        lines.append(f"· <i>未找到匹配 <code>{html_mod.escape(kw_raw)}</code> 的模型</i>")
+    elif len(matches) > lim:
+        lines.append(f"<i>仅显示前 {lim} / 共 {len(matches)} 条，可输入更精确关键词缩小范围</i>")
+
+    _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
+
+    buttons.append([{"text": "🔙 返回中转站列表", "callback_data": "mp:home"}])
+    buttons.extend(_make_model_mode_footer_rows(cur_raw, include_follow=is_group))
+    return "\n".join(lines), {"inline_keyboard": buttons}
+
+
 # ---------------------------------------------------------------- commands
-def _render_model_panel(skey, page=0, page_size=10, models=None):
+def _render_model_panel(skey, page=0, page_size=10, models=None, provider_id=None):
+    if _is_pi_driver_active() and models is None:
+        provs = _get_pi_providers_catalog()
+        if provider_id:
+            return _render_pi_provider_models_panel(
+                skey,
+                provider_id,
+                page=page,
+                page_size=page_size,
+                providers=provs,
+            )
+        return _render_pi_provider_home_panel(skey, page=page, providers=provs)
+
     if models is None:
         try:
             all_models = agy_models()
@@ -11070,15 +11387,50 @@ def cmd_model(chat_id, arg, thread_id=None, scope_key=None):
         new_val = MODEL_FOLLOW_DM
     elif head in ("default", "reset", "clear", "none", "默认"):
         new_val = None
+    elif _is_pi_driver_active() and head in ("search", "find", "?"):
+        kw = parts[1].strip() if len(parts) > 1 else ""
+        if not kw:
+            send(
+                chat_id,
+                "用法：<code>/model search &lt;关键词&gt;</code>（大小写不敏感匹配中转站与模型名）",
+                parse_mode="HTML",
+                thread_id=thread_id,
+            )
+            return
+        text, kb = _render_pi_model_search_panel(skey, kw)
+        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
+        return
+    elif _is_pi_driver_active():
+        if len(parts) == 1:
+            provs = _get_pi_providers_catalog()
+            if any(p.get("id") == parts[0] for p in provs):
+                text, kb = _render_pi_provider_models_panel(skey, parts[0], page=0, providers=provs)
+                send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
+                return
+        try:
+            if pi_driver is None:
+                raise ValueError("pi_driver unavailable")
+            new_val = pi_driver.validate_pi_model_slug(raw_arg)
+        except ValueError:
+            send(
+                chat_id,
+                f"❌ 无效的 Pi 模型名：<code>{html_mod.escape(raw_arg)}</code>\n"
+                "请使用 <code>/model &lt;provider&gt;/&lt;model_id&gt;</code>、<code>/model &lt;provider&gt;</code> "
+                "或 <code>/model search &lt;关键词&gt;</code>。",
+                parse_mode="HTML",
+                thread_id=thread_id,
+            )
+            return
     else:
         new_val = _resolve_model_slug_input(parts[0])
 
     _apply_scope_model_change(skey, new_val, reason="model_change")
     if new_val == MODEL_FOLLOW_DM:
         eff = _resolve_effective_model(skey)
+        def_lbl = "(pi default)" if _is_pi_driver_active() else "(agy default)"
         send(
             chat_id,
-            f"model → 🔗 跟随私聊 (当前生效: {eff or '(agy default)'}，将随私聊切换自动同步)",
+            f"model → 🔗 跟随私聊 (当前生效: {eff or def_lbl}，将随私聊切换自动同步)",
             thread_id=thread_id,
         )
     elif new_val is None:
@@ -17181,6 +17533,15 @@ def handle_callback(cb):
                 tg("answerCallbackQuery", callback_query_id=cb_id,
                    text="Model button expired; please re-run /model", show_alert=True)
                 return
+            if _is_pi_driver_active():
+                try:
+                    if pi_driver is None:
+                        raise ValueError("pi_driver unavailable")
+                    resolved_target = pi_driver.validate_pi_model_slug(resolved_target)
+                except ValueError:
+                    tg("answerCallbackQuery", callback_query_id=cb_id,
+                       text="Invalid Pi model identifier", show_alert=True)
+                    return
             new_model = resolved_target
         else:
             target = data[6:]
@@ -17193,6 +17554,15 @@ def handle_callback(cb):
             elif target == "default":
                 new_model = None
             else:
+                if _is_pi_driver_active():
+                    try:
+                        if pi_driver is None:
+                            raise ValueError("pi_driver unavailable")
+                        target = pi_driver.validate_pi_model_slug(target)
+                    except ValueError:
+                        tg("answerCallbackQuery", callback_query_id=cb_id,
+                           text="Invalid Pi model identifier", show_alert=True)
+                        return
                 new_model = target
         _apply_scope_model_change(skey, new_model, reason="callback_model")
         if new_model == MODEL_FOLLOW_DM:
@@ -17205,20 +17575,67 @@ def handle_callback(cb):
             toast_txt = f"Model set to: {new_model}"
         tg("answerCallbackQuery", callback_query_id=cb_id, text=toast_txt)
         if msg_id:
-            text, kb = _render_model_panel(skey, page=0)
+            rendered = None
+            if _is_pi_driver_active() and isinstance(new_model, str) and "/" in new_model and new_model != MODEL_FOLLOW_DM:
+                sel_pid = new_model.split("/", 1)[0]
+                provs = _get_pi_providers_catalog()
+                for p in provs:
+                    if p.get("id") == sel_pid:
+                        sel_page = 0
+                        for idx, m in enumerate(p.get("models") or ()):
+                            if m.get("slug") == new_model:
+                                sel_page = idx // 10
+                                break
+                        rendered = _render_pi_provider_models_panel(skey, sel_pid, page=sel_page, providers=provs)
+                        break
+            if rendered is None:
+                text, kb = _render_model_panel(skey, page=0)
+            else:
+                text, kb = rendered
             r_ed = tg("editMessageText", chat_id=chat_id, message_id=msg_id,
                       text=text, parse_mode="HTML", reply_markup=kb)
             if not _tg_ok(r_ed):
                 tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg_id, reply_markup=kb)
 
     elif data.startswith("mp:"):
-        try:
-            page_num = max(0, int(data[3:]))
-        except ValueError:
-            page_num = 0
+        # Strictly read-only pagination/navigation callback: NEVER mutates scope/bot state.
+        sub_mp = data[3:]
         tg("answerCallbackQuery", callback_query_id=cb_id)
         if msg_id:
-            text, kb = _render_model_panel(skey, page=page_num)
+            if _is_pi_driver_active():
+                if sub_mp == "home":
+                    text, kb = _render_model_panel(skey, page=0)
+                elif sub_mp.startswith("home:"):
+                    try:
+                        page_num = max(0, int(sub_mp[5:]))
+                    except ValueError:
+                        page_num = 0
+                    text, kb = _render_model_panel(skey, page=page_num)
+                elif sub_mp.startswith("p:"):
+                    rest_p = sub_mp[2:]
+                    ptok, sep_p, page_raw = rest_p.partition(":")
+                    try:
+                        page_num = max(0, int(page_raw)) if sep_p else 0
+                    except ValueError:
+                        page_num = 0
+                    provs = _get_pi_providers_catalog()
+                    pid = _resolve_pi_provider_cb_token(ptok, providers=provs)
+                    if pid:
+                        text, kb = _render_pi_provider_models_panel(skey, pid, page=page_num, providers=provs)
+                    else:
+                        text, kb = _render_pi_provider_home_panel(skey, page=0, providers=provs)
+                else:
+                    try:
+                        page_num = max(0, int(sub_mp))
+                    except ValueError:
+                        page_num = 0
+                    text, kb = _render_model_panel(skey, page=page_num)
+            else:
+                try:
+                    page_num = max(0, int(sub_mp))
+                except ValueError:
+                    page_num = 0
+                text, kb = _render_model_panel(skey, page=page_num)
             tg("editMessageText", chat_id=chat_id, message_id=msg_id,
                text=text, parse_mode="HTML", reply_markup=kb)
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import html as html_mod
 import importlib
 import json
 import math
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1325,6 +1327,156 @@ class TestC5BinaryWhitelistAntiSymlinkAndScalarInjection(unittest.TestCase):
             finally:
                 sess_suf.close(force=True)
 
+    def test_c5d_pi_session_model_and_pi_model_env_strict_validation(self):
+        """B1/C5: PiSession `--model` and `PI_MODEL` enforce strict slug validation without pre-strip control bypass."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pi = _write_fake_pi_script(tmp, "fake_pi_c5d", "import sys\nwhile sys.stdin.buffer.readline(): pass\n")
+            hostile_payloads = (
+                "../evil",
+                "prov/../evil",
+                "prov/--api-key",
+                "prov/sub/--api-key",
+                "prov\\evil",
+                "/etc/passwd",
+                "prov//evil",
+                "prov/evil/",
+                "prov/.",
+                "./evil",
+                "prov/m1\n",
+                "\tprov/m1",
+                "prov/m1\r",
+                "\n",
+                "\r\n",
+                "\t",
+                "default\n",
+                "__follow_dm__\n",
+                " prov/m1",
+                "prov/m1 ",
+                "   ",
+                123,
+            )
+            with mock.patch("subprocess.Popen") as m_popen:
+                with mock.patch.dict(os.environ, {"PI_MODEL": ""}):
+                    for bad_model in hostile_payloads:
+                        with self.subTest(channel="model", payload=bad_model):
+                            with self.assertRaises(ValueError):
+                                pi_driver.PiSession(
+                                    None, "auto", bad_model, None, workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi]
+                                )
+                    # Control-char-only effort must also fail closed (no `.strip()` swallowing `\n`)
+                    for bad_eff in ("\n", "\t", "high\n", "\thigh", 123):
+                        with self.subTest(channel="effort", payload=bad_eff):
+                            with self.assertRaises(ValueError):
+                                pi_driver.PiSession(
+                                    None, "auto", None, bad_eff, workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi]
+                                )
+
+                # Poisoned PI_MODEL must fail closed both as fallback (model="default"/None) and when model is valid
+                for bad_env_model in (
+                    "../evil",
+                    "prov/../evil",
+                    "prov/--api-key",
+                    "prov\\evil",
+                    "/etc/passwd",
+                    "prov//evil",
+                    "prov/evil/",
+                    "prov/m1\n",
+                    "\tprov/m1",
+                    "\n",
+                    "default\n",
+                    " prov/m1",
+                ):
+                    for ctor_model in (None, "default", "openai/o3-high"):
+                        with self.subTest(channel="PI_MODEL", ctor_model=ctor_model, payload=bad_env_model):
+                            with mock.patch.dict(os.environ, {"PI_MODEL": bad_env_model}):
+                                with self.assertRaises(ValueError):
+                                    pi_driver.PiSession(
+                                        None,
+                                        "auto",
+                                        ctor_model,
+                                        None,
+                                        workdir=tmp,
+                                        pi_bin=fake_pi,
+                                        allowed_bins=[fake_pi],
+                                    )
+
+                # Host-resolved `__follow_dm__` returning a hostile model must also fail closed
+                for bad_dm_model in ("prov/../evil", "prov/m1\n", "\n", "prov/--api-key"):
+                    fake_host = types.SimpleNamespace(
+                        WORKDIR=tmp,
+                        _resolve_dm_effective_model=lambda _m=bad_dm_model: _m,
+                    )
+                    with self.subTest(channel="follow_dm", payload=bad_dm_model):
+                        with mock.patch.dict(os.environ, {"PI_MODEL": ""}):
+                            with self.assertRaises(ValueError):
+                                pi_driver.PiSession(
+                                    None,
+                                    "auto",
+                                    "__follow_dm__",
+                                    None,
+                                    workdir=tmp,
+                                    pi_bin=fake_pi,
+                                    allowed_bins=[fake_pi],
+                                    host=fake_host,
+                                )
+
+                m_popen.assert_not_called()
+
+            # Legitimate multi-slash + `:high` effort suffix & bare single-segment model IDs pass cleanly
+            with mock.patch.dict(os.environ, {"PI_MODEL": ""}):
+                sess_multi = pi_driver.PiSession(
+                    None,
+                    "auto",
+                    "relay-alpha/org/sub/model-x:high",
+                    "xhigh",
+                    workdir=tmp,
+                    pi_bin=fake_pi,
+                    allowed_bins=[fake_pi],
+                )
+                try:
+                    self.assertEqual(
+                        sess_multi._last_cmd[sess_multi._last_cmd.index("--model") + 1],
+                        "relay-alpha/org/sub/model-x:high",
+                    )
+                    self.assertNotIn("--thinking", sess_multi._last_cmd)
+                finally:
+                    sess_multi.close(force=True)
+
+                sess_bare = pi_driver.PiSession(
+                    None,
+                    "auto",
+                    "gpt-5",
+                    "medium",
+                    workdir=tmp,
+                    pi_bin=fake_pi,
+                    allowed_bins=[fake_pi],
+                )
+                try:
+                    self.assertEqual(sess_bare._last_cmd[sess_bare._last_cmd.index("--model") + 1], "gpt-5")
+                    self.assertEqual(sess_bare._last_cmd[sess_bare._last_cmd.index("--thinking") + 1], "medium")
+                finally:
+                    sess_bare.close(force=True)
+
+            # Valid multi-slash + `:high` via PI_MODEL fallback also passes cleanly
+            with mock.patch.dict(os.environ, {"PI_MODEL": "relay-alpha/org/sub/model-x:high"}):
+                sess_env_multi = pi_driver.PiSession(
+                    None,
+                    "auto",
+                    "default",
+                    "xhigh",
+                    workdir=tmp,
+                    pi_bin=fake_pi,
+                    allowed_bins=[fake_pi],
+                )
+                try:
+                    self.assertEqual(
+                        sess_env_multi._last_cmd[sess_env_multi._last_cmd.index("--model") + 1],
+                        "relay-alpha/org/sub/model-x:high",
+                    )
+                    self.assertNotIn("--thinking", sess_env_multi._last_cmd)
+                finally:
+                    sess_env_multi.close(force=True)
+
 
 class TestC6ProcessTreeBoundedStderrAndCrashConvergence(unittest.TestCase):
     """C6: Process-tree + setsid grandchild cleanup, >1MB bounded stderr, and crash/close convergence."""
@@ -1703,6 +1855,751 @@ class TestC8RegistryWiringFederationSyncAndZeroProtectedEdits(unittest.TestCase)
             resolved_live = pi_driver.validate_pi_binary(default_pi)
             self.assertTrue(os.path.isfile(resolved_live))
             self.assertFalse(os.path.islink(resolved_live))
+
+
+class TestPiModelCatalogAndPanelContract(unittest.TestCase):
+    """Prod-Release QA Pre-Flight Contract (C1–C8) for PiDriver native /model catalog & grouped panel."""
+
+    @staticmethod
+    def _write_pi_models_json(agent_dir: str, payload: dict) -> str:
+        os.makedirs(agent_dir, exist_ok=True)
+        path = os.path.join(agent_dir, "models.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return path
+
+    @staticmethod
+    def _collect_callbacks(kb: dict) -> list[str]:
+        out: list[str] = []
+        for row in (kb or {}).get("inline_keyboard", []):
+            for btn in row:
+                cb = btn.get("callback_data")
+                if cb is not None:
+                    out.append(str(cb))
+        return out
+
+    def test_c1_pure_readonly_no_command_exec_and_zero_secret_leak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            pwn_marker = os.path.join(tmp, "pwned_pi_catalog")
+            secret_auth = "Bearer " + "MOCK_SECRET_TOKEN_987654"
+            secret_url = "https://user:pass@relay.example.com/v1?key=mock_query_tok_42"
+            secret_oauth = "MOCK_OAUTH_TOKEN_XYZ"
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "relay-alpha": {
+                            "name": "Relay Alpha",
+                            "apiKey": f"!touch {pwn_marker}",
+                            "headers": {"Authorization": secret_auth},
+                            "baseUrl": secret_url,
+                            "oauth": {"refreshToken": secret_oauth},
+                            "models": [
+                                {
+                                    "id": "model-alpha-1",
+                                    "name": "Alpha One",
+                                    "input": ["text", "image"],
+                                    "contextWindow": 200000,
+                                    "maxTokens": 16384,
+                                    "reasoning": True,
+                                    "apiKey": f"!touch {pwn_marker}",
+                                }
+                            ],
+                        }
+                    }
+                },
+            )
+            env = {"PI_CODING_AGENT_DIR": agent_dir, "HOME": tmp}
+            catalog = pi_driver.load_pi_model_catalog(env=env)
+            provs = pi_driver.list_pi_providers(env=env)
+            models = pi_driver.list_pi_models(env=env)
+
+            self.assertFalse(os.path.exists(pwn_marker), "models.json !command must never execute")
+            self.assertFalse(os.path.exists("/tmp/pwned_pi_catalog"))
+            self.assertEqual(len(provs), 1)
+            self.assertEqual(provs[0]["id"], "relay-alpha")
+            self.assertEqual(models, [("relay-alpha/model-alpha-1", "[Relay Alpha] Alpha One")])
+
+            serialized = json.dumps(catalog, ensure_ascii=False)
+            for forbidden in (
+                "apiKey",
+                "headers",
+                "baseUrl",
+                "oauth",
+                "MOCK_SECRET_TOKEN_987654",
+                "relay.example.com",
+                "mock_query_tok_42",
+                "MOCK_OAUTH_TOKEN_XYZ",
+                "!touch",
+            ):
+                self.assertNotIn(forbidden, serialized)
+
+            # Panel rendering & callback_data must also contain zero credentials/URLs
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_AGENT_DRIVER": "pi", "PI_CODING_AGENT_DIR": agent_dir})
+            with mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": "pi", "PI_CODING_AGENT_DIR": agent_dir}):
+                home_txt, home_kb = bridge._render_model_panel("111")
+                prov_txt, prov_kb = bridge._render_model_panel("111", provider_id="relay-alpha")
+                search_txt, search_kb = bridge._render_pi_model_search_panel("111", "alpha")
+                all_rendered = "\n".join(
+                    [home_txt, prov_txt, search_txt]
+                    + self._collect_callbacks(home_kb)
+                    + self._collect_callbacks(prov_kb)
+                    + self._collect_callbacks(search_kb)
+                )
+                for forbidden in (
+                    "MOCK_SECRET_TOKEN_987654",
+                    "relay.example.com",
+                    "mock_query_tok_42",
+                    "MOCK_OAUTH_TOKEN_XYZ",
+                    "!touch",
+                ):
+                    self.assertNotIn(forbidden, all_rendered)
+
+            # Updating models.json refreshes immediately without restarting bridge
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "relay-alpha": {
+                            "name": "Relay Alpha",
+                            "models": [{"id": "model-alpha-1"}, {"id": "model-alpha-2"}],
+                        }
+                    }
+                },
+            )
+            refreshed = pi_driver.list_pi_models(env=env)
+            self.assertEqual([s for s, _ in refreshed], ["relay-alpha/model-alpha-1", "relay-alpha/model-alpha-2"])
+
+    def test_c2_anti_symlink_traversal_fifo_size_and_corrupt_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Plant a valid default ~/.pi/agent/models.json to prove invalid env NEVER falls back to default
+            default_agent = os.path.join(tmp, ".pi", "agent")
+            self._write_pi_models_json(
+                default_agent,
+                {"providers": {"relay-default": {"models": [{"id": "fallback-should-not-load"}]}}},
+            )
+
+            # (a1) Traversal & relative PI_CODING_AGENT_DIR / PI_AGENT_DIR -> fail-closed empty (no fallback)
+            for bad_env in (
+                {"HOME": tmp, "PI_CODING_AGENT_DIR": os.path.join(tmp, "a", "..", "b")},
+                {"HOME": tmp, "PI_CODING_AGENT_DIR": "relative/pi-agent"},
+                {"HOME": tmp, "PI_AGENT_DIR": "../escape"},
+                {"HOME": tmp, "PI_AGENT_DIR": "relative/agent"},
+            ):
+                self.assertIsNone(pi_driver.resolve_pi_models_json_path(env=bad_env))
+                self.assertEqual(pi_driver.load_pi_model_catalog(env=bad_env), {"providers": []})
+
+            # (a2) Symlinked ancestor directory
+            real_target = os.path.join(tmp, "real_target")
+            self._write_pi_models_json(real_target, {"providers": {"relay-x": {"models": [{"id": "m1"}]}}})
+            sym_parent = os.path.join(tmp, "sym_parent")
+            os.symlink(real_target, sym_parent)
+            env_sym_dir = {"HOME": tmp, "PI_CODING_AGENT_DIR": sym_parent}
+            self.assertIsNone(pi_driver.resolve_pi_models_json_path(env=env_sym_dir))
+            self.assertEqual(pi_driver.load_pi_model_catalog(env=env_sym_dir), {"providers": []})
+
+            # (b1) models.json is a symlink (to temp file and to /etc/passwd)
+            sym_dir = os.path.join(tmp, "dir_with_sym_file")
+            os.makedirs(sym_dir, exist_ok=True)
+            os.symlink(os.path.join(real_target, "models.json"), os.path.join(sym_dir, "models.json"))
+            self.assertIsNone(pi_driver.resolve_pi_models_json_path(env={"HOME": tmp, "PI_CODING_AGENT_DIR": sym_dir}))
+            self.assertEqual(pi_driver.list_pi_models(env={"HOME": tmp, "PI_CODING_AGENT_DIR": sym_dir}), [])
+
+            sym_etc_dir = os.path.join(tmp, "dir_with_etc_sym")
+            os.makedirs(sym_etc_dir, exist_ok=True)
+            os.symlink("/etc/passwd", os.path.join(sym_etc_dir, "models.json"))
+            self.assertEqual(pi_driver.load_pi_model_catalog(env={"HOME": tmp, "PI_CODING_AGENT_DIR": sym_etc_dir}), {"providers": []})
+
+            # (b2) models.json is a directory
+            dir_as_file = os.path.join(tmp, "dir_as_models_json")
+            os.makedirs(os.path.join(dir_as_file, "models.json"), exist_ok=True)
+            self.assertEqual(pi_driver.load_pi_model_catalog(env={"HOME": tmp, "PI_CODING_AGENT_DIR": dir_as_file}), {"providers": []})
+
+            # (b3) models.json is a FIFO (must not block)
+            fifo_dir = os.path.join(tmp, "dir_with_fifo")
+            os.makedirs(fifo_dir, exist_ok=True)
+            os.mkfifo(os.path.join(fifo_dir, "models.json"))
+            t0 = time.monotonic()
+            self.assertEqual(pi_driver.load_pi_model_catalog(env={"HOME": tmp, "PI_CODING_AGENT_DIR": fifo_dir}), {"providers": []})
+            self.assertLess(time.monotonic() - t0, 1.0, "FIFO models.json must fail closed without blocking")
+
+            # (c1) Oversized models.json (> 5 MiB)
+            big_dir = os.path.join(tmp, "dir_oversized")
+            os.makedirs(big_dir, exist_ok=True)
+            with open(os.path.join(big_dir, "models.json"), "wb") as f:
+                f.write(b'{"providers":{}}' + b" " * (pi_driver.PI_MODELS_JSON_MAX_BYTES + 64))
+            self.assertEqual(pi_driver.load_pi_model_catalog(env={"HOME": tmp, "PI_CODING_AGENT_DIR": big_dir}), {"providers": []})
+
+            # (c2) Truncated JSON, bad UTF-8, non-dict schemas
+            bad_payloads = [
+                b'{"providers": {"relay-a": {"apiKey": "MOCK_TRUNC_SECRET_1", "models": [',
+                b"\xff\xfe\xfd",
+                b'["not-a-dict"]',
+                b'{"providers": []}',
+                b'{"providers": {"relay-a": {"models": "bad"}}}',
+                b'{"providers": {"relay-a": "not-a-dict"}}',
+            ]
+            for idx, raw_bytes in enumerate(bad_payloads):
+                bdir = os.path.join(tmp, f"bad_json_{idx}")
+                os.makedirs(bdir, exist_ok=True)
+                with open(os.path.join(bdir, "models.json"), "wb") as f:
+                    f.write(raw_bytes)
+                self.assertEqual(pi_driver.load_pi_model_catalog(env={"HOME": tmp, "PI_CODING_AGENT_DIR": bdir}), {"providers": []})
+
+            # Bridge warmup & /model rendering degrade cleanly with broken catalog
+            broken_dir = os.path.join(tmp, "bad_json_0")
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_AGENT_DRIVER": "pi", "PI_CODING_AGENT_DIR": broken_dir})
+            with mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": "pi", "PI_CODING_AGENT_DIR": broken_dir}):
+                bridge._warmup_models_cache()
+                txt, kb = bridge._render_model_panel("111")
+                self.assertIn("no Pi models available", txt)
+                self.assertTrue(self._collect_callbacks(kb))
+
+    def test_c3_rbac_readonly_guest_cannot_mutate_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "relay-alpha": {"models": [{"id": "m1"}, {"id": "m2"}]},
+                        "relay-beta": {"models": [{"id": "m3"}]},
+                    }
+                },
+            )
+            extra = {
+                "AGY_AGENT_DRIVER": "pi",
+                "PI_CODING_AGENT_DIR": agent_dir,
+                "AGY_TG_ALLOWED_CHATS": "-100999,100",
+                "AGY_TG_ADMIN_USERS": "100",
+                "AGY_TG_READONLY_USERS": "200",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            with mock.patch.dict(os.environ, extra):
+                skey = bridge.scope_key_for(-100999, None)
+                bridge.update_scope_state(skey, model="relay-alpha/m2")
+                ptok = bridge._pi_provider_cb_token("relay-alpha")
+                mtok = bridge._model_callback_data("relay-alpha/m1")
+
+                tg_calls = []
+
+                def fake_tg(method, **kwargs):
+                    tg_calls.append((method, kwargs))
+                    return {"ok": True, "result": {}}
+
+                with mock.patch.object(bridge, "tg", side_effect=fake_tg):
+                    with mock.patch.object(
+                        bridge, "_apply_scope_model_change", side_effect=AssertionError("readonly must never mutate")
+                    ):
+                        # Read-only mp:* browsing works
+                        for mp_cb in ("mp:home", "mp:home:0", f"mp:p:{ptok}:0"):
+                            bridge.handle_callback(
+                                {
+                                    "id": "cb-ro-ok",
+                                    "from": {"id": 200},
+                                    "message": {"chat": {"id": -100999}, "message_id": 77},
+                                    "data": mp_cb,
+                                }
+                            )
+                        # Forged mp:* payloads remain 100% read-only with 0 state mutation
+                        for forged_mp in (
+                            "mp:set:relay-alpha/m1",
+                            f"mp:{mtok}",
+                            "mp:default",
+                            "mp:p:notfound:0",
+                        ):
+                            bridge.handle_callback(
+                                {
+                                    "id": "cb-ro-forged-mp",
+                                    "from": {"id": 200},
+                                    "message": {"chat": {"id": -100999}, "message_id": 77},
+                                    "data": forged_mp,
+                                }
+                            )
+                        # Write callbacks ms:*, model:* are blocked by RBAC
+                        for forbidden_cb in (mtok, "model:default", "model:follow", "model:relay-alpha/m1"):
+                            tg_calls.clear()
+                            bridge.handle_callback(
+                                {
+                                    "id": "cb-ro-deny",
+                                    "from": {"id": 200},
+                                    "message": {"chat": {"id": -100999}, "message_id": 77},
+                                    "data": forbidden_cb,
+                                }
+                            )
+                            self.assertTrue(
+                                any(m == "answerCallbackQuery" and kw.get("show_alert") for m, kw in tg_calls),
+                                f"Expected RBAC alert denial for readonly callback {forbidden_cb!r}",
+                            )
+
+                self.assertEqual(bridge.get_scope_state(skey).get("model"), "relay-alpha/m2")
+
+                # Parameterized /model <arg> commands are denied for readonly while bare /model is allowed
+                import access_control  # noqa: E402
+
+                self.assertTrue(access_control.is_command_allowed_for_role("readonly", "/model", "")[0])
+                for cmd_arg in ("relay-alpha/m1", "default", "fallback m1", "relay-alpha", "search m1"):
+                    self.assertFalse(
+                        access_control.is_command_allowed_for_role("readonly", "/model", cmd_arg)[0],
+                        f"Expected readonly denial for /model {cmd_arg!r}",
+                    )
+
+    def test_c4_callback_data_64b_limit_malformed_callbacks_and_html_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            long_pid = "relay-超长中转站🚀-" + ("甲" * 64)
+            long_mid = "team/org/v1/" + ("model-ultra-" + "x" * 130)
+            xss_prov_name = '<script>alert(1)</script>&<b>Relay</b>'
+            xss_model_name = '<img src=x onerror=1>&<b>Model</b>'
+
+            providers_payload = {
+                long_pid: {
+                    "name": xss_prov_name,
+                    "models": [
+                        {"id": long_mid, "name": xss_model_name},
+                        *[
+                            {"id": f"team/org/v1/model-{i:02d}", "name": f"Model {i}"}
+                            for i in range(15)
+                        ],
+                    ],
+                }
+            }
+            # Add 18 more providers so home panel spans >1 page
+            for idx in range(18):
+                providers_payload[f"relay-extra-{idx:02d}"] = {
+                    "name": f"Extra Relay {idx:02d}",
+                    "models": [{"id": f"m-{idx:02d}"}],
+                }
+            self._write_pi_models_json(agent_dir, {"providers": providers_payload})
+
+            extra = {
+                "AGY_AGENT_DRIVER": "pi",
+                "PI_CODING_AGENT_DIR": agent_dir,
+                "AGY_TG_ALLOWED_CHATS": "111",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            with mock.patch.dict(os.environ, extra):
+                home_txt, home_kb = bridge._render_model_panel("111", page=9999)
+                home0_txt, home0_kb = bridge._render_model_panel("111", page=0)
+                prov_txt, prov_kb = bridge._render_model_panel("111", provider_id=long_pid, page=9999)
+                prov0_txt, prov0_kb = bridge._render_model_panel("111", provider_id=long_pid, page=0)
+                search_kw = "<script>alert(1)</script>&<b>"
+                search_txt, search_kb = bridge._render_pi_model_search_panel("111", search_kw)
+
+                # Every single callback_data across all rendered panels MUST be <= 64 UTF-8 bytes
+                for kb in (home_kb, home0_kb, prov_kb, prov0_kb, search_kb):
+                    cbs = self._collect_callbacks(kb)
+                    self.assertTrue(cbs)
+                    for cb in cbs:
+                        self.assertLessEqual(
+                            len(cb.encode("utf-8")),
+                            64,
+                            f"callback_data exceeded 64 UTF-8 bytes: {cb!r}",
+                        )
+
+                # HTML escaping verification
+                self.assertNotIn("<script>alert(1)</script>", prov0_txt)
+                self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;&amp;&lt;b&gt;Relay&lt;/b&gt;", prov0_txt)
+                self.assertNotIn("<img src=x onerror=1>", prov0_txt)
+                self.assertIn("&lt;img src=x onerror=1&gt;&amp;&lt;b&gt;Model&lt;/b&gt;", prov0_txt)
+                self.assertNotIn("<script>alert(1)</script>", search_txt)
+                self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;&amp;&lt;b&gt;", search_txt)
+                self.assertTrue(home_txt)
+
+                # Token recovery after in-memory map clear (restart simulation)
+                ptok = bridge._pi_provider_cb_token(long_pid)
+                long_slug = f"{long_pid}/{long_mid}"
+                mtok = bridge._model_callback_data(long_slug)
+                bridge._PI_PROVIDER_CB_MAP.clear()
+                bridge._MODEL_CB_MAP.clear()
+
+                tg_calls = []
+                with mock.patch.object(bridge, "tg", side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1]):
+                    # Rebuild provider token on demand
+                    bridge.handle_callback(
+                        {
+                            "id": "cb-p-rebuild",
+                            "from": {"id": 111},
+                            "message": {"chat": {"id": 111}, "message_id": 10},
+                            "data": f"mp:p:{ptok}:0",
+                        }
+                    )
+                    edits = [kw for m, kw in tg_calls if m == "editMessageText"]
+                    self.assertTrue(edits)
+                    self.assertIn(html_mod.escape(long_mid), edits[-1]["text"])
+
+                    # Rebuild model token on demand and select long slashed model
+                    tg_calls.clear()
+                    bridge.handle_callback(
+                        {
+                            "id": "cb-m-rebuild",
+                            "from": {"id": 111},
+                            "message": {"chat": {"id": 111}, "message_id": 10},
+                            "data": mtok,
+                        }
+                    )
+                    self.assertEqual(bridge.get_scope_state("111").get("model"), long_slug)
+
+                    # Malformed/expired callbacks degrade safely with zero crash and zero unintended mutation
+                    for bad_mp in ("mp:p:notfound:0", f"mp:p:{ptok}:-5", f"mp:p:{ptok}:NaN"):
+                        tg_calls.clear()
+                        bridge.handle_callback(
+                            {
+                                "id": "cb-bad-mp",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 10},
+                                "data": bad_mp,
+                            }
+                        )
+                        self.assertTrue(any(m == "editMessageText" for m, _ in tg_calls))
+                    self.assertEqual(bridge.get_scope_state("111").get("model"), long_slug)
+
+                    tg_calls.clear()
+                    bridge.handle_callback(
+                        {
+                            "id": "cb-bad-ms",
+                            "from": {"id": 111},
+                            "message": {"chat": {"id": 111}, "message_id": 10},
+                            "data": "ms:000000000000",
+                        }
+                    )
+                    self.assertTrue(
+                        any(m == "answerCallbackQuery" and kw.get("show_alert") for m, kw in tg_calls)
+                    )
+                    self.assertEqual(bridge.get_scope_state("111").get("model"), long_slug)
+
+    def test_c5_slashed_model_id_fidelity_and_zero_agy_gateway_crosstalk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "relay_gw": {
+                            "name": "Relay GW",
+                            "models": [
+                                {"id": "team/gpt-6.1-sol", "name": "GPT 6.1 Sol"},
+                                {"id": "org/sub/claude-5", "name": "Claude 5"},
+                            ],
+                        },
+                        "relay_beta": {
+                            "name": "Relay Beta",
+                            "models": [
+                                {"id": "team/gpt-6.1-sol", "name": "Beta Sol"},
+                            ],
+                        },
+                    }
+                },
+            )
+            # Also plant a conflicting gateways.json with the same provider ID `relay_gw`
+            gw_file = os.path.join(tmp, "gateways.json")
+            with open(gw_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gateways": [
+                            {
+                                "id": "relay_gw",
+                                "name": "Legacy GW",
+                                "base_url": "https://relay.example.invalid/v1",
+                                "api_key": "MOCK_GW_KEY_001",
+                                "enabled": True,
+                                "models": ["team/gpt-6.1-sol"],
+                            }
+                        ]
+                    },
+                    f,
+                )
+
+            extra = {
+                "AGY_AGENT_DRIVER": "pi",
+                "PI_CODING_AGENT_DIR": agent_dir,
+                "AGY_TG_GATEWAYS_FILE": gw_file,
+                "AGY_TG_ALLOWED_CHATS": "111",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            with mock.patch.dict(os.environ, extra):
+                with (
+                    mock.patch.object(
+                        bridge, "agy_native_models", side_effect=AssertionError("agy_native_models forbidden in Pi mode")
+                    ),
+                    mock.patch.object(
+                        bridge, "_get_gateways_map", side_effect=AssertionError("gateways.json forbidden in Pi mode")
+                    ),
+                    mock.patch.object(
+                        bridge.gateway_adapter,
+                        "load_gateways_config",
+                        side_effect=AssertionError("load_gateways_config forbidden in Pi mode"),
+                    ),
+                ):
+                    listed = bridge.agy_models()
+                    self.assertIn(("relay_gw/team/gpt-6.1-sol", "[Relay GW] GPT 6.1 Sol"), listed)
+                    self.assertIn(("relay_gw/org/sub/claude-5", "[Relay GW] Claude 5"), listed)
+
+                    bridge._warmup_models_cache()
+
+                    res = bridge._describe_model_provider("relay_gw/team/gpt-6.1-sol")
+                    self.assertFalse(res.is_gateway)
+                    self.assertIsNone(res.gateway_id)
+
+                    sent_msgs = []
+                    with mock.patch.object(
+                        bridge,
+                        "send",
+                        side_effect=lambda cid, txt, **kw: (sent_msgs.append((txt, kw)), 1)[1],
+                    ):
+                        # Switch to multi-slash model via /model <provider>/<model_id>
+                        bridge.cmd_model(111, "relay_gw/team/gpt-6.1-sol")
+                        self.assertEqual(bridge.get_scope_state("111").get("model"), "relay_gw/team/gpt-6.1-sol")
+                        self.assertTrue(sent_msgs)
+                        self.assertIn("relay_gw/team/gpt-6.1-sol", sent_msgs[-1][0])
+                        self.assertNotIn("[Gateway:", sent_msgs[-1][0])
+
+                        # Exact active match (no cross-provider false positive)
+                        self.assertTrue(
+                            bridge._is_active_model_entry("relay_gw/team/gpt-6.1-sol", "relay_gw/team/gpt-6.1-sol")
+                        )
+                        self.assertFalse(
+                            bridge._is_active_model_entry("relay_beta/team/gpt-6.1-sol", "relay_gw/team/gpt-6.1-sol")
+                        )
+                        self.assertFalse(
+                            bridge._is_active_model_entry("team/gpt-6.1-sol", "relay_gw/team/gpt-6.1-sol")
+                        )
+
+                        # /model <provider> opens provider panel directly without mutating scope model
+                        sent_msgs.clear()
+                        bridge.cmd_model(111, "relay_gw")
+                        self.assertEqual(bridge.get_scope_state("111").get("model"), "relay_gw/team/gpt-6.1-sol")
+                        prov_txt, prov_kw = sent_msgs[-1]
+                        self.assertIn("✓ <code>team/gpt-6.1-sol</code>", prov_txt)
+                        self.assertIn("<code>org/sub/claude-5</code>", prov_txt)
+                        self.assertNotIn("[gw:", prov_txt)
+                        self.assertIn("mp:home", self._collect_callbacks(prov_kw["reply_markup"]))
+
+                        # /model search <kw> and /model find <kw> match case-insensitively
+                        sent_msgs.clear()
+                        bridge.cmd_model(111, "search GPT-6.1")
+                        search_txt, search_kw = sent_msgs[-1]
+                        self.assertIn("relay_gw/team/gpt-6.1-sol", search_txt)
+                        self.assertIn("relay_beta/team/gpt-6.1-sol", search_txt)
+                        self.assertTrue(
+                            any(cb.startswith("ms:") for cb in self._collect_callbacks(search_kw["reply_markup"]))
+                        )
+
+    def test_c6_cli_flag_and_scalar_injection_filtering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "--approve": {"models": [{"id": "m1"}]},
+                        "-y": {"models": [{"id": "m1"}]},
+                        "bad\nid": {"models": [{"id": "m1"}]},
+                        "bad prov": {"models": [{"id": "m1"}]},
+                        "prov/slash": {"models": [{"id": "m1"}]},
+                        "prov..dot": {"models": [{"id": "m1"}]},
+                        "prov\x00nul": {"models": [{"id": "m1"}]},
+                        "relay-clean": {
+                            "name": "Relay Clean",
+                            "models": [
+                                {"id": "--approve"},
+                                {"id": "-y"},
+                                {"id": "bad\nid"},
+                                {"id": "bad model"},
+                                {"id": "nul\x00id"},
+                                {"id": "/leading-slash"},
+                                {"id": "trailing-slash/"},
+                                {"id": "empty//seg"},
+                                {"id": "team/--yolo"},
+                                {"id": "team/../escape"},
+                                {"id": "team/good-model", "name": "Good Model"},
+                            ],
+                        },
+                    }
+                },
+            )
+            env = {"PI_CODING_AGENT_DIR": agent_dir, "HOME": tmp}
+            models = pi_driver.list_pi_models(env=env)
+            self.assertEqual(models, [("relay-clean/team/good-model", "[Relay Clean] Good Model")])
+
+            extra = {
+                "AGY_AGENT_DRIVER": "pi",
+                "PI_CODING_AGENT_DIR": agent_dir,
+                "AGY_TG_ALLOWED_CHATS": "111",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            with mock.patch.dict(os.environ, extra):
+                bridge.update_scope_state("111", model="relay-clean/team/good-model")
+                sent_msgs = []
+                with mock.patch.object(
+                    bridge, "send", side_effect=lambda cid, txt, **kw: (sent_msgs.append(txt), 1)[1]
+                ):
+                    for bad_arg in (
+                        "--approve",
+                        "-y",
+                        "relay-clean/--yolo",
+                        "relay-clean/team/--yolo",
+                        "bad model",
+                        "bad\nid",
+                        "relay-clean/nul\x00id",
+                        "relay-clean/../escape",
+                    ):
+                        sent_msgs.clear()
+                        bridge.cmd_model(111, bad_arg)
+                        self.assertTrue(sent_msgs, f"Expected error reply for {bad_arg!r}")
+                        self.assertIn("无效", sent_msgs[-1])
+                        self.assertEqual(
+                            bridge.get_scope_state("111").get("model"),
+                            "relay-clean/team/good-model",
+                            f"Scope state must not change on invalid input {bad_arg!r}",
+                        )
+
+                # Forged model:* callbacks with hostile flags are also rejected
+                tg_calls = []
+                with mock.patch.object(bridge, "tg", side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1]):
+                    for bad_cb in ("model:--approve", "model:relay-clean/--yolo"):
+                        tg_calls.clear()
+                        bridge.handle_callback(
+                            {
+                                "id": "cb-bad-model",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 10},
+                                "data": bad_cb,
+                            }
+                        )
+                        self.assertTrue(
+                            any(m == "answerCallbackQuery" and kw.get("show_alert") for m, kw in tg_calls)
+                        )
+                        self.assertEqual(bridge.get_scope_state("111").get("model"), "relay-clean/team/good-model")
+
+    def test_c7_agy_non_pi_zero_regression_and_agent_driver_short_flag_eq_symmetry(self):
+        # (a) Non-Pi `agy` driver retains 100% existing /model behavior
+        with tempfile.TemporaryDirectory() as tmp:
+            gw_file = os.path.join(tmp, "gateways.json")
+            with open(gw_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gateways": [
+                            {
+                                "id": "gw_alpha",
+                                "name": "GW Alpha",
+                                "base_url": "https://relay.example.invalid/v1",
+                                "api_key": "MOCK_GW_KEY_002",
+                                "enabled": True,
+                                "models": ["alpha-1"],
+                            }
+                        ]
+                    },
+                    f,
+                )
+            extra = {
+                "AGY_AGENT_DRIVER": "agy",
+                "AGY_TG_GATEWAYS_FILE": gw_file,
+                "AGY_TG_ALLOWED_CHATS": "111",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            fake_native = [(f"native-model-{i:02d}", f"Native Model {i:02d}") for i in range(12)]
+            with mock.patch.dict(os.environ, extra):
+                self.assertFalse(bridge._is_pi_driver_active())
+                with (
+                    mock.patch.object(bridge, "agy_native_models", return_value=fake_native),
+                    mock.patch.object(
+                        bridge._gateway_runtime, "list_gateway_models", return_value=["alpha-1"]
+                    ),
+                ):
+                    all_m = bridge.agy_models()
+                    self.assertIn(("native-model-00", "Native Model 00"), all_m)
+                    self.assertIn(("alpha-1", "[GW Alpha] alpha-1"), all_m)
+
+                    txt0, kb0 = bridge._render_model_panel("111", page=0)
+                    self.assertIn("<b>🤖 Models</b>", txt0)
+                    cbs0 = self._collect_callbacks(kb0)
+                    self.assertIn("mp:1", cbs0)
+                    self.assertNotIn("mp:home", cbs0)
+
+                    # Gateway detection and cmd_model [Gateway: ...] tag stay intact in agy mode
+                    res = bridge._describe_model_provider("gw_alpha/alpha-1")
+                    self.assertTrue(res.is_gateway)
+                    self.assertEqual(res.gateway_id, "gw_alpha")
+
+                    sent = []
+                    with mock.patch.object(bridge, "send", side_effect=lambda cid, t, **kw: (sent.append(t), 1)[1]):
+                        bridge.cmd_model(111, "gw_alpha/alpha-1")
+                        self.assertIn("[Gateway: gw_alpha]", sent[-1])
+
+                    # mp:1 pagination and ms:<12hex> selection work cleanly in agy mode
+                    tg_calls = []
+                    with mock.patch.object(
+                        bridge, "tg", side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1]
+                    ):
+                        bridge.handle_callback(
+                            {
+                                "id": "cb-agy-p1",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 22},
+                                "data": "mp:1",
+                            }
+                        )
+                        edits = [kw for m, kw in tg_calls if m == "editMessageText"]
+                        self.assertTrue(edits)
+                        self.assertIn("Page 2/2", edits[-1]["text"])
+
+                        ms_tok = bridge._model_callback_data("native-model-00")
+                        bridge.handle_callback(
+                            {
+                                "id": "cb-agy-ms",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 22},
+                                "data": ms_tok,
+                            }
+                        )
+                        self.assertEqual(bridge.get_scope_state("111").get("model"), "native-model-00")
+
+        # (b) agent_driver.enforce_readonly_cli_args `-t*`/`-s*` with `=` symmetry
+        sec_readonly = agent_driver.build_session_security_context("auto", scope_key="111", readonly=True)
+        sec_untrusted = agent_driver.build_session_security_context("safe", scope_key="111", untrusted=True)
+        for sec in (sec_readonly, sec_untrusted):
+            for base_cmd in (["/usr/local/bin/pi", "--mode", "rpc"], ["/usr/local/bin/codex", "exec"]):
+                for bad_flag in (
+                    "-tbash=1",
+                    "-sdanger-full-access=1",
+                    "-t=bash",
+                    "-s=danger-full-access",
+                ):
+                    with self.assertRaises(ValueError, msg=f"Expected rejection for {bad_flag!r}"):
+                        agent_driver.enforce_readonly_cli_args(base_cmd + [bad_flag], sec)
+                # Safe readonly values still pass
+                for ok_flag in ("-sread-only", "-s=read-only", "-tread,grep", "-t=read,grep"):
+                    out = agent_driver.enforce_readonly_cli_args(base_cmd + [ok_flag], sec)
+                    self.assertEqual(out[-1], ok_flag)
+
+    def test_c8_catalog_exports_and_flat_module_boundary(self):
+        for fn_name in (
+            "resolve_pi_models_json_path",
+            "load_pi_model_catalog",
+            "list_pi_providers",
+            "list_pi_models",
+            "validate_pi_provider_id",
+            "validate_pi_model_id",
+            "validate_pi_model_slug",
+        ):
+            self.assertTrue(callable(getattr(pi_driver, fn_name, None)), f"Missing pi_driver.{fn_name}")
+
+        # Verify bridge/pi_driver.py stays free of personal relay names or bridge circular imports
+        src = (BRIDGE_DIR / "pi_driver.py").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="bridge/pi_driver.py")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "bridge")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "bridge":
+                    self.assertNotIn("bridge", [a.name for a in node.names])
 
 
 if __name__ == "__main__":

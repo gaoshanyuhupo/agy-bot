@@ -167,6 +167,14 @@ _STDERR_MAX_LINE_BYTES = 1024
 _STDERR_MAX_LINES = 80
 _STDERR_TEXT_MAX_CHARS = 1200
 
+PI_MODELS_JSON_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB upper bound for models.json
+_PI_PROVIDER_ID_MAX_CHARS = 256
+_PI_MODEL_ID_MAX_CHARS = 512
+_PI_DISPLAY_NAME_MAX_CHARS = 256
+_PI_CATALOG_CACHE_MAX_ENTRIES = 16
+_PI_CATALOG_CACHE_LOCK = threading.Lock()
+_PI_CATALOG_CACHE: Dict[Tuple[str, int, int, int, int], Dict[str, Any]] = {}
+
 
 # ---------------------------------------------------------------- Validation Helpers (C4, C5)
 def _default_pi_allowed_bins() -> Tuple[str, ...]:
@@ -380,11 +388,13 @@ def validate_pi_dir_path(raw_path: Optional[str], *, label: str = "dir") -> str:
 
 
 def _validate_pi_scalar(value: Optional[str], *, field_name: str, allow_empty: bool = True) -> str:
-    """Validate scalar CLI option values (`model`, `effort`) against flag/control injection (C5)."""
+    """Validate scalar CLI option values (`effort`) against flag/control injection (C5)."""
     if value is None:
         return ""
     if not isinstance(value, str):
         raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid {field_name} type: {type(value).__name__}")
+    if any((ord(ch) < 32 or ord(ch) == 127) for ch in value):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: control character rejected in {field_name}: {value!r}")
     s_val = value.strip()
     if not s_val:
         if allow_empty:
@@ -392,11 +402,355 @@ def _validate_pi_scalar(value: Optional[str], *, field_name: str, allow_empty: b
         raise ValueError(f"FORBIDDEN_CLI_FLAG: empty {field_name} value")
     if s_val.startswith("-"):
         raise ValueError(f"FORBIDDEN_CLI_FLAG: {field_name} cannot start with '-': {value!r}")
-    if any((ord(ch) < 32 or ord(ch) == 127) for ch in value):
-        raise ValueError(f"FORBIDDEN_CLI_FLAG: control character rejected in {field_name}: {value!r}")
     if any(ch.isspace() for ch in s_val):
         raise ValueError(f"FORBIDDEN_CLI_FLAG: whitespace rejected in {field_name}: {value!r}")
     return s_val
+
+
+def validate_pi_provider_id(raw: Any) -> str:
+    """Validate a Pi provider ID (no leading '-', no whitespace/control chars, no '/', no '..')."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("FORBIDDEN_PI_PROVIDER: provider id must be a non-empty string")
+    if len(raw) > _PI_PROVIDER_ID_MAX_CHARS:
+        raise ValueError("FORBIDDEN_PI_PROVIDER: provider id exceeds maximum length")
+    if any((ord(ch) < 32 or ord(ch) == 127) for ch in raw):
+        raise ValueError("FORBIDDEN_PI_PROVIDER: control character rejected in provider id")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("FORBIDDEN_PI_PROVIDER: whitespace rejected in provider id")
+    if raw.startswith("-"):
+        raise ValueError("FORBIDDEN_PI_PROVIDER: provider id cannot start with '-'")
+    if "/" in raw or "\\" in raw or ".." in raw or raw == ".":
+        raise ValueError("FORBIDDEN_PI_PROVIDER: forbidden path characters in provider id")
+    return raw
+
+
+def validate_pi_model_id(raw: Any) -> str:
+    """Validate a Pi model ID (allows internal '/' segments, rejects leading '-', empty segments, '..', control/whitespace)."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("FORBIDDEN_PI_MODEL: model id must be a non-empty string")
+    if len(raw) > _PI_MODEL_ID_MAX_CHARS:
+        raise ValueError("FORBIDDEN_PI_MODEL: model id exceeds maximum length")
+    if any((ord(ch) < 32 or ord(ch) == 127) for ch in raw):
+        raise ValueError("FORBIDDEN_PI_MODEL: control character rejected in model id")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("FORBIDDEN_PI_MODEL: whitespace rejected in model id")
+    if raw.startswith("-"):
+        raise ValueError("FORBIDDEN_PI_MODEL: model id cannot start with '-'")
+    if "\\" in raw or ".." in raw:
+        raise ValueError("FORBIDDEN_PI_MODEL: forbidden path sequence in model id")
+    if raw.startswith("/") or raw.endswith("/"):
+        raise ValueError("FORBIDDEN_PI_MODEL: model id cannot start or end with '/'")
+    for seg in raw.split("/"):
+        if not seg or seg in (".", "..") or seg.startswith("-"):
+            raise ValueError("FORBIDDEN_PI_MODEL: invalid path segment in model id")
+    return raw
+
+
+def validate_pi_model_slug(raw: Any) -> str:
+    """Validate a Pi model slug (`<provider>/<model_id>` or bare `<model_id>`) against flag/control injection."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("FORBIDDEN_PI_MODEL: model slug must be a non-empty string")
+    if any((ord(ch) < 32 or ord(ch) == 127) for ch in raw):
+        raise ValueError("FORBIDDEN_PI_MODEL: control character rejected in model slug")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError("FORBIDDEN_PI_MODEL: whitespace rejected in model slug")
+    if raw.startswith("-"):
+        raise ValueError("FORBIDDEN_PI_MODEL: model slug cannot start with '-'")
+    if "\\" in raw or ".." in raw or raw.startswith("/") or raw.endswith("/"):
+        raise ValueError("FORBIDDEN_PI_MODEL: forbidden path sequence in model slug")
+    if "/" in raw:
+        prov, mid = raw.split("/", 1)
+        validate_pi_provider_id(prov)
+        validate_pi_model_id(mid)
+        return f"{prov}/{mid}"
+    validate_pi_model_id(raw)
+    return raw
+
+
+def _validate_pi_cli_model(value: Any, *, field_name: str) -> str:
+    """Strictly validate Pi CLI/env model values (`--model` / `PI_MODEL`) with zero `.strip()` bypass (C5/B1).
+
+    - `None` or exact `""` -> returns `""` (unset).
+    - Non-`str` values or any ASCII control char (`ord(ch) < 32 or ord(ch) == 127`, including leading/trailing
+      `\\n`/`\\r`/`\\t` or pure `\\n`) are rejected fail-closed BEFORE checking `default` / `__follow_dm__`.
+    - Exact `"default"` / `"__follow_dm__"` (case-insensitive, no whitespace/control chars) -> returns `""`.
+    - All other values must pass `validate_pi_model_slug()` (allowing multi-slash model IDs & `:effort` suffixes
+      while blocking `..`, `\\`, leading/trailing `/`, empty segments `//`, segment-leading `-`, whitespace,
+      control characters, and overlength IDs).
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid {field_name} type: {type(value).__name__}")
+    if any((ord(ch) < 32 or ord(ch) == 127) for ch in value):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: control character rejected in {field_name}: {value!r}")
+    if value == "":
+        return ""
+    if value.lower() in ("default", "__follow_dm__"):
+        return ""
+    try:
+        return validate_pi_model_slug(value)
+    except ValueError as exc:
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid {field_name}: {exc}") from exc
+
+
+def _sanitize_pi_display_name(raw: Any, *, fallback: str) -> str:
+    if isinstance(raw, str):
+        cleaned = "".join((" " if (ord(ch) < 32 or ord(ch) == 127) else ch) for ch in raw)
+        cleaned = " ".join(cleaned.split()).strip()
+        if cleaned:
+            return cleaned[:_PI_DISPLAY_NAME_MAX_CHARS]
+    return fallback[:_PI_DISPLAY_NAME_MAX_CHARS]
+
+
+def _sanitize_pi_input_modalities(raw: Any) -> List[str]:
+    if not isinstance(raw, list):
+        return []
+    out: List[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            s = item.strip()
+            if s and not any((ord(ch) < 32 or ord(ch) == 127) for ch in s):
+                out.append(s[:64])
+    return out
+
+
+def _clone_pi_catalog(catalog: Dict[str, Any]) -> Dict[str, Any]:
+    provs_out: List[Dict[str, Any]] = []
+    for p in catalog.get("providers", ()):
+        models_out: List[Dict[str, Any]] = []
+        for m in p.get("models", ()):
+            models_out.append(
+                {
+                    "id": m["id"],
+                    "slug": m["slug"],
+                    "name": m["name"],
+                    "input": list(m.get("input") or ()),
+                    "contextWindow": m.get("contextWindow"),
+                    "maxTokens": m.get("maxTokens"),
+                    "reasoning": m.get("reasoning"),
+                }
+            )
+        provs_out.append(
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "count": len(models_out),
+                "models": models_out,
+            }
+        )
+    return {"providers": provs_out}
+
+
+def resolve_pi_models_json_path(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Resolve and strictly validate Pi `models.json` path (anti-traversal, anti-symlink, fail-closed).
+
+    Precedence:
+    1. `PI_CODING_AGENT_DIR` (if non-empty; invalid path returns `None` with NO fallback to default).
+    2. `PI_AGENT_DIR` (if non-empty; invalid path returns `None` with NO fallback to default).
+    3. Default `<HOME>/.pi/agent` (also verified component-wise against symlinks).
+    """
+    e = os.environ if env is None else env
+    raw_ca = str(e.get("PI_CODING_AGENT_DIR") or "").strip() if isinstance(e, Mapping) else ""
+    raw_ad = str(e.get("PI_AGENT_DIR") or "").strip() if isinstance(e, Mapping) else ""
+
+    if raw_ca:
+        try:
+            agent_dir = validate_pi_dir_path(raw_ca, label="PI_CODING_AGENT_DIR")
+        except ValueError:
+            return None
+    elif raw_ad:
+        try:
+            agent_dir = validate_pi_dir_path(raw_ad, label="PI_AGENT_DIR")
+        except ValueError:
+            return None
+    else:
+        raw_home = str(e.get("HOME") or "").strip() if isinstance(e, Mapping) else ""
+        if not raw_home:
+            raw_home = os.path.expanduser("~")
+        default_dir = os.path.join(raw_home, ".pi", "agent")
+        try:
+            agent_dir = validate_pi_dir_path(default_dir, label="pi_agent_dir")
+        except ValueError:
+            return None
+
+    if not agent_dir:
+        return None
+    try:
+        dir_st = os.lstat(agent_dir)
+    except OSError:
+        return None
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+        return None
+
+    models_path = os.path.join(agent_dir, "models.json")
+    try:
+        file_st = os.lstat(models_path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
+        return None
+    if file_st.st_size < 0 or file_st.st_size > PI_MODELS_JSON_MAX_BYTES:
+        return None
+    return models_path
+
+
+def load_pi_model_catalog(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Pure read-only, anti-symlink, size-bounded Pi `models.json` catalog loader.
+
+    Security guarantees:
+    - Never executes any `!command` or shell expression.
+    - Strictly ignores and never retains `apiKey`, `headers`, `baseUrl`, or `oauth`.
+    - Opens `models.json` with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, validates `S_ISREG` and
+      size <= 5 MiB, reads at most `5 MiB + 1` bytes, and safely degrades to `{"providers": []}`
+      on any I/O, symlink/FIFO, size, UTF-8, JSON, or schema error without leaking file contents.
+    """
+    models_path = resolve_pi_models_json_path(env=env)
+    if not models_path:
+        return {"providers": []}
+
+    has_nofollow = hasattr(os, "O_NOFOLLOW")
+    pre_lstat: Optional[os.stat_result] = None
+    if not has_nofollow:
+        try:
+            pre_lstat = os.lstat(models_path)
+        except OSError:
+            return {"providers": []}
+        if stat.S_ISLNK(pre_lstat.st_mode) or not stat.S_ISREG(pre_lstat.st_mode):
+            return {"providers": []}
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(models_path, open_flags)
+    except OSError:
+        return {"providers": []}
+
+    cache_key: Optional[Tuple[str, int, int, int, int]] = None
+    raw_chunks: List[bytes] = []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"providers": []}
+        if pre_lstat is not None and (pre_lstat.st_dev != st.st_dev or pre_lstat.st_ino != st.st_ino):
+            return {"providers": []}
+        if st.st_size < 0 or st.st_size > PI_MODELS_JSON_MAX_BYTES:
+            return {"providers": []}
+
+        cache_key = (models_path, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+        with _PI_CATALOG_CACHE_LOCK:
+            cached = _PI_CATALOG_CACHE.get(cache_key)
+        if cached is not None:
+            return _clone_pi_catalog(cached)
+
+        limit = PI_MODELS_JSON_MAX_BYTES + 1
+        total_read = 0
+        while total_read < limit:
+            chunk = os.read(fd, min(65536, limit - total_read))
+            if not chunk:
+                break
+            raw_chunks.append(chunk)
+            total_read += len(chunk)
+        if total_read > PI_MODELS_JSON_MAX_BYTES:
+            return {"providers": []}
+    except OSError:
+        return {"providers": []}
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        raw_text = b"".join(raw_chunks).decode("utf-8")
+        doc = json.loads(raw_text)
+    except Exception:
+        return {"providers": []}
+
+    if not isinstance(doc, dict):
+        return {"providers": []}
+    provs_raw = doc.get("providers")
+    if not isinstance(provs_raw, dict):
+        return {"providers": []}
+
+    providers_out: List[Dict[str, Any]] = []
+    for raw_pid, raw_pobj in provs_raw.items():
+        try:
+            pid = validate_pi_provider_id(raw_pid)
+        except ValueError:
+            continue
+        if not isinstance(raw_pobj, dict):
+            continue
+        raw_models = raw_pobj.get("models")
+        if not isinstance(raw_models, list):
+            continue
+        pname = _sanitize_pi_display_name(raw_pobj.get("name"), fallback=pid)
+        seen_mids: set[str] = set()
+        models_out: List[Dict[str, Any]] = []
+        for mobj in raw_models:
+            if not isinstance(mobj, dict):
+                continue
+            try:
+                mid = validate_pi_model_id(mobj.get("id"))
+            except ValueError:
+                continue
+            if mid in seen_mids:
+                continue
+            seen_mids.add(mid)
+            mname = _sanitize_pi_display_name(mobj.get("name"), fallback=mid)
+            inp = _sanitize_pi_input_modalities(mobj.get("input"))
+            ctx_win = _safe_finite_int(mobj.get("contextWindow"))
+            if ctx_win is not None and ctx_win < 0:
+                ctx_win = None
+            max_tok = _safe_finite_int(mobj.get("maxTokens"))
+            if max_tok is not None and max_tok < 0:
+                max_tok = None
+            reasoning = mobj.get("reasoning") if isinstance(mobj.get("reasoning"), bool) else None
+            models_out.append(
+                {
+                    "id": mid,
+                    "slug": f"{pid}/{mid}",
+                    "name": mname,
+                    "input": inp,
+                    "contextWindow": ctx_win,
+                    "maxTokens": max_tok,
+                    "reasoning": reasoning,
+                }
+            )
+        if models_out:
+            providers_out.append(
+                {
+                    "id": pid,
+                    "name": pname,
+                    "count": len(models_out),
+                    "models": models_out,
+                }
+            )
+
+    catalog = {"providers": providers_out}
+    if cache_key is not None:
+        with _PI_CATALOG_CACHE_LOCK:
+            if len(_PI_CATALOG_CACHE) >= _PI_CATALOG_CACHE_MAX_ENTRIES:
+                _PI_CATALOG_CACHE.clear()
+            _PI_CATALOG_CACHE[cache_key] = catalog
+    return _clone_pi_catalog(catalog)
+
+
+def list_pi_providers(env: Optional[Mapping[str, str]] = None) -> List[Dict[str, Any]]:
+    """Return validated, credential-free Pi provider entries (each with `id`, `name`, `count`, `models`)."""
+    return list(load_pi_model_catalog(env=env).get("providers") or ())
+
+
+def list_pi_models(env: Optional[Mapping[str, str]] = None) -> List[Tuple[str, str]]:
+    """Return flattened `[(slug, desc), ...]` catalog from Pi `models.json` (`slug = <provider>/<model_id>`)."""
+    out: List[Tuple[str, str]] = []
+    for prov in list_pi_providers(env=env):
+        pname = prov.get("name") or prov.get("id") or ""
+        for m in prov.get("models") or ():
+            slug = m.get("slug") or ""
+            mname = m.get("name") or m.get("id") or ""
+            if slug:
+                out.append((slug, f"[{pname}] {mname}"))
+    return out
 
 
 def _model_has_thinking_suffix(model_str: Optional[str]) -> bool:
@@ -565,6 +919,10 @@ class PiSession(agent_driver.AgentSession):
         host=None,
     ):
         clean_conv = validate_pi_session_id(conv)
+        if model is not None and not isinstance(model, str):
+            raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid model type: {type(model).__name__}")
+        if effort is not None and not isinstance(effort, str):
+            raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid effort type: {type(effort).__name__}")
         self.team_id = agent_driver.validate_team_id(team_id)
         self.extra_args: List[str] = [str(a) for a in (extra_args or ())]
         self.session_dir = session_dir
@@ -768,37 +1126,47 @@ class PiSession(agent_driver.AgentSession):
         if eff_agent_dir:
             env["PI_CODING_AGENT_DIR"] = eff_agent_dir
 
+        # Independently validate PI_MODEL env var (fail-closed even when self.model is set, preventing unvalidated env leakage)
+        raw_env_model = env.get("PI_MODEL")
+        env_cli_model = _validate_pi_cli_model(raw_env_model, field_name="PI_MODEL")
+        if env_cli_model:
+            env["PI_MODEL"] = env_cli_model
+        else:
+            env.pop("PI_MODEL", None)
+
         # Validate model (resolve "__follow_dm__" via host when available so CLI matches `_exec_signature`;
-        # empty / "default" / unresolved "__follow_dm__" -> fall back to PI_MODEL env or Pi settings.json)
-        cli_model = ""
+        # exact empty / "default" / unresolved "__follow_dm__" -> fall back to validated PI_MODEL env or Pi settings.json)
         raw_model = self.model
-        if raw_model is not None and str(raw_model).strip().lower() == "__follow_dm__":
-            resolve_dm = agent_driver._host_attr("_resolve_dm_effective_model", None, host=self._host)
-            if callable(resolve_dm):
-                raw_model = resolve_dm()
-            else:
-                raw_model = None
-        if raw_model is not None and str(raw_model).strip():
-            low_m = str(raw_model).strip().lower()
-            if low_m not in ("default", "__follow_dm__"):
-                cli_model = _validate_pi_scalar(str(raw_model), field_name="model")
+        if raw_model is not None:
+            if not isinstance(raw_model, str):
+                raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid model type: {type(raw_model).__name__}")
+            if any((ord(ch) < 32 or ord(ch) == 127) for ch in raw_model):
+                raise ValueError(f"FORBIDDEN_CLI_FLAG: control character rejected in model: {raw_model!r}")
+            if raw_model.lower() == "__follow_dm__":
+                resolve_dm = agent_driver._host_attr("_resolve_dm_effective_model", None, host=self._host)
+                if callable(resolve_dm):
+                    raw_model = resolve_dm()
+                else:
+                    raw_model = None
+        cli_model = _validate_pi_cli_model(raw_model, field_name="model")
         if not cli_model:
-            env_model = str(env.get("PI_MODEL") or "").strip()
-            if env_model and env_model.lower() not in ("default", "__follow_dm__"):
-                cli_model = _validate_pi_scalar(env_model, field_name="PI_MODEL")
+            cli_model = env_cli_model
 
         # Validate effort / thinking level
         cli_thinking = ""
-        if self.effort is not None and str(self.effort).strip():
-            clean_eff = _validate_pi_scalar(str(self.effort), field_name="effort")
-            eff_low = clean_eff.lower()
-            if eff_low not in PI_VALID_THINKING_LEVELS:
-                raise ValueError(
-                    f"FORBIDDEN_CLI_FLAG: invalid Pi thinking level {self.effort!r} "
-                    f"(allowed: {sorted(PI_VALID_THINKING_LEVELS)})"
-                )
-            if not _model_has_thinking_suffix(cli_model):
-                cli_thinking = eff_low
+        if self.effort is not None:
+            if not isinstance(self.effort, str):
+                raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid effort type: {type(self.effort).__name__}")
+            clean_eff = _validate_pi_scalar(self.effort, field_name="effort")
+            if clean_eff:
+                eff_low = clean_eff.lower()
+                if eff_low not in PI_VALID_THINKING_LEVELS:
+                    raise ValueError(
+                        f"FORBIDDEN_CLI_FLAG: invalid Pi thinking level {self.effort!r} "
+                        f"(allowed: {sorted(PI_VALID_THINKING_LEVELS)})"
+                    )
+                if not _model_has_thinking_suffix(cli_model):
+                    cli_thinking = eff_low
 
         cmd: List[str] = [self.pi_bin, "--mode", "rpc"]
         if restricted:

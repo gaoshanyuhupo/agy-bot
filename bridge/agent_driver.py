@@ -710,6 +710,13 @@ def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContex
                 _check_readonly_config_kv(str(tok)[2:], str(tok))
             elif flag_s in ("--allowedtools", "--allowed-tools", "--tools", "-t"):
                 _check_readonly_allowed_tools(val_s, str(tok))
+            elif not flag_s.startswith("--") and flag_s.startswith("-s") and len(flag_s) > 2:
+                attached = low[2:].lstrip("=").strip("'\"")
+                if attached not in _READONLY_ALLOWED_SANDBOX_VALS:
+                    raise ValueError(f"Forbidden short sandbox CLI flag in readonly/untrusted session: {tok!r}")
+            elif not flag_s.startswith("--") and flag_s.startswith("-t") and len(flag_s) > 2:
+                attached = str(tok).strip()[2:].lstrip("=").strip("'\"")
+                _check_readonly_allowed_tools(attached, str(tok))
             elif not flag_s.startswith("--") and flag_s.startswith("-e") and len(flag_s) > 2:
                 raise ValueError(f"Forbidden extension CLI flag in readonly/untrusted session: {tok!r}")
             elif not flag_s.startswith("--") and flag_s.startswith("-a") and len(flag_s) > 2:
