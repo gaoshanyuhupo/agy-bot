@@ -599,6 +599,7 @@ state = {
     "auto_compact_tokens": DEFAULT_AUTO_COMPACT_TOKENS,
     "auto_compact_v2_migrated": True,
     "in_flight": None,
+    "last_turn_finished_ts": 0.0,
     "groups_enabled": None,
     "extra_group_chats": [],
     "primary_scope": PRIMARY_SCOPE_KEY,
@@ -644,6 +645,18 @@ def _recompute_allowed_chats():
     return new_allowed
 
 
+def _safe_ts(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(fv) or math.isinf(fv) or fv <= 0:
+        return None
+    return fv
+
+
 def _sync_top_level_mirrors_locked():
     """Keep top-level legacy keys synchronized with primary scope & active in-flight marker."""
     scopes = state.setdefault("scopes", {})
@@ -654,11 +667,21 @@ def _sync_top_level_mirrors_locked():
                   "effort", "thinking", "auto_compact", "auto_compact_tokens"):
             state[k] = prim.get(k)
     active_inf = None
+    max_finished_ts = _safe_ts(state.get("last_turn_finished_ts")) or 0.0
     for sc in scopes.values():
-        if isinstance(sc, dict) and isinstance(sc.get("in_flight"), dict):
+        if not isinstance(sc, dict):
+            continue
+        if active_inf is None and isinstance(sc.get("in_flight"), dict):
             active_inf = sc["in_flight"]
-            break
+        lt = sc.get("last_turn")
+        if isinstance(lt, dict):
+            for k in ("finished_at", "finished_ts"):
+                ts_v = _safe_ts(lt.get(k))
+                if ts_v is not None and ts_v > max_finished_ts:
+                    max_finished_ts = ts_v
     state["in_flight"] = active_inf
+    if max_finished_ts > 0:
+        state["last_turn_finished_ts"] = max_finished_ts
 
 
 def _is_group_scope_key(scope_key):
@@ -3699,15 +3722,59 @@ def snapshot_workspace_files(workdir=None):
     return files
 
 
+def _build_img_ref_re(home_dir):
+    home_prefix = re.escape(str(home_dir or "").rstrip("/") + "/")
+    return re.compile(
+        rf"(?:file://)?((?:{home_prefix}[^\s()`\"'\\,;|&<>]+|(?:\$\{{HOME\}}|\$HOME|~)/[^\s()`\"'\\,;|&<>]+|/tmp/[^\s()`\"'\\,;|&<>]+|[A-Za-z0-9_./\-]+)\.(?:png|jpg|jpeg|webp|gif))",
+        re.IGNORECASE,
+    )
+
+
 _HOME_RE_PREFIX = re.escape(HOME.rstrip("/") + "/")
-_IMG_REF_RE = re.compile(
-    rf"(?:file://)?((?:{_HOME_RE_PREFIX}[^\s)`\"'\\]+|/tmp/[^\s)`\"'\\]+|[A-Za-z0-9_./\-]+)\.(?:png|jpg|jpeg|webp|gif))",
-    re.IGNORECASE,
-)
+_IMG_REF_RE_HOME = HOME
+_IMG_REF_RE = _build_img_ref_re(HOME)
 _MD_ARTIFACT_RE = re.compile(
     rf"file://({_HOME_RE_PREFIX}[^\s)`\"'\\]+\.md)",
     re.IGNORECASE,
 )
+_HOME_TOKEN_IN_TEXT_RE = re.compile(r"(^|[\s\"'(=,:;])(?:\$\{HOME\}|\$HOME|~)/")
+
+
+def _get_img_ref_re():
+    if HOME == _IMG_REF_RE_HOME:
+        return _IMG_REF_RE
+    return _build_img_ref_re(HOME)
+
+
+def _expand_bridge_path(raw_path):
+    """Safely expand ONLY leading `~/`, `$HOME/`, or `${HOME}/` against `HOME`
+    (never expands arbitrary environment variables; rejects `..` traversal segments).
+    """
+    p = str(raw_path or "").strip()
+    if not p:
+        return ""
+    home_clean = str(HOME or "").rstrip("/")
+    if p in ("~", "$HOME", "${HOME}"):
+        return home_clean or "/"
+    rel = None
+    if p.startswith("~/"):
+        rel = p[2:]
+    elif p.startswith("$HOME/"):
+        rel = p[6:]
+    elif p.startswith("${HOME}/"):
+        rel = p[8:]
+    if rel is not None:
+        if ".." in rel.replace("\\", "/").split("/"):
+            return ""
+        return os.path.join(home_clean or "/", rel)
+    return p
+
+
+def _expand_home_refs_in_text(text):
+    if not text:
+        return ""
+    home_prefix = str(HOME or "").rstrip("/") + "/"
+    return _HOME_TOKEN_IN_TEXT_RE.sub(lambda m: m.group(1) + home_prefix, text)
 
 
 def _claim_shared_image(rp, mtime):
@@ -3783,29 +3850,104 @@ def _extract_turn_image_context(cid, turn_start_line, turn_tool_texts, *, allow_
     combined = "\n".join(chunks).replace('\\"', '"').replace("\\/", "/")
     explicit_tool_paths = []
     if combined:
-        for m in _IMG_REF_RE.finditer(combined):
+        img_ref_re = _get_img_ref_re()
+        for m in img_ref_re.finditer(combined):
             explicit_tool_paths.append(m.group(1))
     has_visual_tool = bool(combined and _VISUAL_TOOL_KEYWORDS_RE.search(combined))
     return explicit_tool_paths, has_visual_tool, combined
 
 
-def _other_bridge_is_busy():
-    """Check whether a sibling bridge state file currently has an `in_flight` turn."""
+def _is_bridge_state_filename(fn):
+    """Return True only for sibling bridge state JSON filenames (excluding queue/reload/temp sidecars)."""
+    if not (fn.startswith(".agy-tg-bridge") and fn.endswith(".json")):
+        return False
+    low = fn.lower()
+    if low.endswith((".queue.json", ".reload_pending.json", ".tmp.json", ".bak.json")):
+        return False
+    if ".json." in low:
+        return False
+    return True
+
+
+def _other_bridge_is_busy(since_ts=0.0):
+    """Check whether a sibling bridge state file currently has an `in_flight` turn
+    or overlapped with `[since_ts, now]` (when `since_ts > 0`).
+    """
+    now = time.time()
+    since = _safe_ts(since_ts) or 0.0
+    upper_ts = max(now, since) + 300.0
     try:
         my_state = os.path.realpath(STATE_FILE)
-        for fn in os.listdir(HOME):
-            if not (fn.startswith(".agy-tg-bridge") and fn.endswith(".json")):
-                continue
+        entries = os.listdir(HOME)
+    except Exception:
+        return False
+
+    for fn in entries:
+        if not _is_bridge_state_filename(fn):
+            continue
+        try:
             sp = os.path.realpath(os.path.join(HOME, fn))
             if sp == my_state:
                 continue
             with open(sp, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            inf = data.get("in_flight")
-            if isinstance(inf, dict) and (time.time() - float(inf.get("started_at") or 0)) < 1800:
+            if not isinstance(data, dict):
+                continue
+        except Exception:
+            continue
+
+        # 1. Check top-level and per-scope active `in_flight` markers
+        inf_candidates = []
+        top_inf = data.get("in_flight")
+        if isinstance(top_inf, dict):
+            inf_candidates.append(top_inf)
+        scopes = data.get("scopes")
+        if isinstance(scopes, dict):
+            for sc in scopes.values():
+                if isinstance(sc, dict) and isinstance(sc.get("in_flight"), dict):
+                    inf_candidates.append(sc["in_flight"])
+        for inf in inf_candidates:
+            inf_started = _safe_ts(inf.get("started_at"))
+            if inf_started is not None and (now - inf_started) < 1800:
                 return True
-    except Exception:
-        pass
+
+        # 2. When `since > 0`, check overlap with `[since, now]` via top-level & scope last_turn timestamps
+        if since > 0:
+            for top_key in (
+                "last_turn_finished_ts",
+                "last_turn_finished_at",
+                "last_turn_updated_at",
+                "last_activity_ts",
+            ):
+                top_ts = _safe_ts(data.get(top_key))
+                if top_ts is not None and since <= top_ts <= upper_ts:
+                    return True
+
+            lt_candidates = []
+            top_lt = data.get("last_turn")
+            if isinstance(top_lt, dict):
+                lt_candidates.append(top_lt)
+            if isinstance(scopes, dict):
+                for sc in scopes.values():
+                    if isinstance(sc, dict) and isinstance(sc.get("last_turn"), dict):
+                        lt_candidates.append(sc["last_turn"])
+            for lt in lt_candidates:
+                lt_end_vals = [
+                    ts
+                    for k in ("finished_at", "finished_ts", "ended_at", "completed_at", "updated_at")
+                    if (ts := _safe_ts(lt.get(k))) is not None
+                ]
+                if lt_end_vals:
+                    lt_end = max(lt_end_vals)
+                    if since <= lt_end <= upper_ts:
+                        return True
+                lt_start = _safe_ts(lt.get("started_at"))
+                if lt_start is not None:
+                    if since <= lt_start <= upper_ts:
+                        return True
+                    if str(lt.get("status") or "").strip().upper() == "RUNNING" and (now - lt_start) < 1800:
+                        return True
+
     return False
 
 
@@ -3823,20 +3965,42 @@ def collect_step_images(
 ):
     """Find newly generated, updated, or explicitly referenced image files belonging strictly to THIS bot's turn."""
     candidates = []
+    candidate_rps = set()
     active_wdir = workdir or current_workdir()
-    roots_list = [active_wdir + os.sep, WORKDIR + os.sep, "/tmp/"]
+    active_wdir_rp = os.path.realpath(active_wdir)
+    workdir_rp = os.path.realpath(WORKDIR)
+    brain_root_rp = os.path.realpath(BRAIN_ROOT) if allow_brain_access else ""
+    outbox_rp = os.path.realpath(BOT_OUTBOX_DIR)
+    upload_rp = os.path.realpath(UPLOADDIR)
+    active_wdir_prefix = active_wdir_rp.rstrip(os.sep) + os.sep
+    roots_list = [active_wdir_prefix, workdir_rp.rstrip(os.sep) + os.sep, "/tmp/"]
     if allow_brain_access:
-        roots_list.insert(2, BRAIN_ROOT + os.sep)
+        roots_list.insert(2, brain_root_rp.rstrip(os.sep) + os.sep)
     allowed_roots = tuple(dict.fromkeys(roots_list))
     isolated_roots = tuple(
         r for r in (
-            (os.path.join(BRAIN_ROOT, cid) + os.sep) if (cid and allow_brain_access) else None,
-            BOT_OUTBOX_DIR + os.sep,
+            (os.path.realpath(os.path.join(brain_root_rp, cid)).rstrip(os.sep) + os.sep) if (cid and allow_brain_access) else None,
+            outbox_rp.rstrip(os.sep) + os.sep,
         )
         if r
     )
+    before_map = before_files or {}
+    before_rp_map = {}
+    for bf_k, bf_v in before_map.items():
+        try:
+            before_rp_map[os.path.realpath(bf_k)] = bf_v
+        except Exception:
+            pass
+
+    def _is_unchanged_before_file(fp, rp, st_mtime):
+        prev_m = before_map.get(fp)
+        if prev_m is None:
+            prev_m = before_rp_map.get(rp)
+        return prev_m is not None and st_mtime <= (float(prev_m) + 0.5)
+
     now = time.time()
     my_uid = os.getuid()
+    img_ref_re = _get_img_ref_re()
 
     explicit_tool_paths, has_visual_tool, _ = _extract_turn_image_context(
         cid, turn_start_line, turn_tool_texts, allow_transcript_read=allow_brain_access
@@ -3845,9 +4009,14 @@ def collect_step_images(
     def try_add(raw_path, explicit=False, from_reply_text=False):
         if not raw_path:
             return
-        p = raw_path if os.path.isabs(raw_path) else os.path.join(active_wdir, raw_path)
+        expanded = _expand_bridge_path(raw_path)
+        if not expanded:
+            return
+        if ".." in expanded.replace("\\", "/").split("/"):
+            return
+        p = expanded if os.path.isabs(expanded) else os.path.join(active_wdir, expanded)
         rp = os.path.realpath(p)
-        if "/.system_generated/" in rp or (UPLOADDIR + os.sep) in (rp + os.sep):
+        if "/.system_generated/" in rp or (upload_rp.rstrip(os.sep) + os.sep) in (rp + os.sep):
             return
         if not any(rp.startswith(r) for r in allowed_roots):
             return
@@ -3859,9 +4028,9 @@ def collect_step_images(
         # Prevent reading another conversation's brain directory
         if (
             allow_brain_access
-            and rp.startswith(BRAIN_ROOT + os.sep)
+            and rp.startswith(brain_root_rp.rstrip(os.sep) + os.sep)
             and cid
-            and not rp.startswith(os.path.join(BRAIN_ROOT, cid) + os.sep)
+            and not rp.startswith(os.path.realpath(os.path.join(brain_root_rp, cid)).rstrip(os.sep) + os.sep)
             and not from_reply_text
         ):
             return
@@ -3878,36 +4047,70 @@ def collect_step_images(
         prev_sent = sent_mtimes.get(rp)
         if prev_sent is not None and st.st_mtime <= (prev_sent + 0.8):
             return
-        # Only allow pre-existing older files when explicitly linked in the model's reply text/artifact
-        if not from_reply_text and st.st_mtime < (turn_started - 1.5):
-            return
+        # Only allow pre-existing older/unchanged files when explicitly linked in the model's reply text/artifact
+        if not from_reply_text:
+            if st.st_mtime < (turn_started - 1.5):
+                return
+            if _is_unchanged_before_file(p, rp, st.st_mtime):
+                return
         is_isolated = any(rp.startswith(ir) for ir in isolated_roots)
         if not is_isolated and not _claim_shared_image(rp, st.st_mtime):
             return
         if (rp, st.st_mtime) not in candidates:
             candidates.append((rp, st.st_mtime))
+            candidate_rps.add(rp)
 
     # 1. Explicit references in THIS bot's reply text or linked .md artifacts
     if step_text:
-        for m in _IMG_REF_RE.finditer(step_text):
+        for m in img_ref_re.finditer(step_text):
             try_add(m.group(1), explicit=True, from_reply_text=True)
         for md_m in _MD_ARTIFACT_RE.finditer(step_text):
             md_path = os.path.realpath(md_m.group(1))
             if (
-                ((allow_brain_access and md_path.startswith(BRAIN_ROOT + os.sep)) or md_path.startswith(WORKDIR + os.sep))
+                ((allow_brain_access and md_path.startswith(brain_root_rp.rstrip(os.sep) + os.sep)) or md_path.startswith(workdir_rp.rstrip(os.sep) + os.sep))
                 and os.path.isfile(md_path)
             ):
                 try:
                     with open(md_path, "r", encoding="utf-8", errors="ignore") as mf:
                         md_body = mf.read(32768)
-                    for im in _IMG_REF_RE.finditer(md_body):
+                    for im in img_ref_re.finditer(md_body):
                         try_add(im.group(1), explicit=True, from_reply_text=True)
                 except Exception:
                     pass
 
-    # 2. Explicit image output paths found in THIS bot's own tool calls during this turn (e.g. qrencode -o qr.png)
+    # 2. Explicit image output paths found in THIS bot's own ACTIVE tool calls during this turn
+    #    (e.g. `qrencode -o qr.png`, `cp ~/.cache/.../cap.png ~/agy-workspace/cap.png`)
     for tp in explicit_tool_paths:
         try_add(tp, explicit=True, from_reply_text=False)
+
+    # 2b. Directory-target copy attribution in `active_wdir`:
+    #     e.g. `cp ~/.cache/browser-hub/screenshots/demo_cap.png ~/agy-workspace/` where the
+    #     source is under `/.cache/` and destination only names a directory, landing at `active_wdir/demo_cap.png`.
+    seen_basenames = set()
+    for tp in explicit_tool_paths:
+        exp_tp = _expand_bridge_path(tp)
+        bname = os.path.basename(exp_tp)
+        if (
+            not bname
+            or bname in (".", "..")
+            or "/" in bname
+            or "\\" in bname
+            or "\x00" in bname
+            or bname in seen_basenames
+            or os.path.splitext(bname)[1].lower() not in IMAGE_EXTS
+        ):
+            continue
+        seen_basenames.add(bname)
+        cand = os.path.join(active_wdir, bname)
+        try:
+            if os.path.islink(cand) or not os.path.isfile(cand):
+                continue
+            cand_rp = os.path.realpath(cand)
+        except OSError:
+            continue
+        if not cand_rp.startswith(active_wdir_prefix) or cand_rp in candidate_rps:
+            continue
+        try_add(cand, explicit=True, from_reply_text=False)
 
     # 3. Per-conversation isolated directories (brain/<cid>/ and /tmp/agy-outbox-<bot>/)
     if cid and allow_brain_access:
@@ -3930,18 +4133,22 @@ def collect_step_images(
         except Exception:
             pass
 
-    # 4. Shared top-level workspace & /tmp fallback ONLY when THIS bot's turn actually invoked a visual/QR/browser tool
-    #    (Never walks nested subdirectories like cloud-mail/..., preventing cross-bot & build-asset leakage!)
-    if has_visual_tool:
-        for shared_dir in tuple(dict.fromkeys([active_wdir, WORKDIR, "/tmp"])):
+    # 4. Shared top-level `active_wdir` & `/tmp` fallback ONLY when THIS bot's turn actually invoked
+    #    a visual/QR/browser tool AND no sibling bridge is concurrently active or overlapped this turn.
+    #    Never scans default `WORKDIR` when `realpath(active_wdir) != realpath(WORKDIR)`.
+    if has_visual_tool and not _other_bridge_is_busy(since_ts=turn_started):
+        scan_dirs = [active_wdir]
+        if active_wdir_rp != os.path.realpath("/tmp"):
+            scan_dirs.append("/tmp")
+        for shared_dir in scan_dirs:
             try:
                 with os.scandir(shared_dir) as it:
                     for entry in it:
                         if entry.is_file(follow_symlinks=False) and os.path.splitext(entry.name)[1].lower() in IMAGE_EXTS:
                             fp = entry.path
-                            if shared_dir in (active_wdir, WORKDIR):
+                            if shared_dir == active_wdir:
                                 st_m = entry.stat().st_mtime
-                                if fp in before_files and st_m <= before_files.get(fp, 0) + 0.5:
+                                if _is_unchanged_before_file(fp, os.path.realpath(fp), st_m):
                                     continue
                             try_add(fp, explicit=False, from_reply_text=False)
             except Exception:
@@ -4734,15 +4941,29 @@ def _compute_workspace_diff_and_footer(
     ]
 
     # Avoid cross-bot footer/download leakage when a sibling bridge is simultaneously modifying WORKDIR
-    if raw_new_files and _other_bridge_is_busy():
+    # or overlapped this turn's `[started, now]` window.
+    if raw_new_files and _other_bridge_is_busy(since_ts=started):
         _, _, turn_blob = _extract_turn_image_context(
             cid, turn_start_line, turn_tool_texts, allow_transcript_read=allow_brain_access
         )
         ref_blob = (turn_blob or "") + "\n" + (step_text or "")
-        new_files = [
-            rel for rel in raw_new_files
-            if (rel in ref_blob) or (os.path.basename(rel) in ref_blob)
-        ]
+        expanded_ref_blob = _expand_home_refs_in_text(ref_blob)
+        active_wdir_rp = os.path.realpath(active_wdir)
+        new_files = []
+        for rel in raw_new_files:
+            abs_fp = os.path.join(active_wdir, rel)
+            abs_rp = os.path.realpath(abs_fp)
+            rel_rp = os.path.relpath(abs_rp, active_wdir_rp)
+            bname = os.path.basename(rel)
+            if (
+                (rel in ref_blob)
+                or (rel in expanded_ref_blob)
+                or (rel_rp in expanded_ref_blob)
+                or (abs_fp in expanded_ref_blob)
+                or (abs_rp in expanded_ref_blob)
+                or (bname in ref_blob)
+            ):
+                new_files.append(rel)
     else:
         new_files = raw_new_files
     new_files.sort()
@@ -6052,6 +6273,7 @@ def run_agy(
             "prompt": base_prompt,
             "display": base_prompt[:120],
             "started_at": int(started),
+            "updated_at": round(started, 3),
             "status": "RUNNING",
             "conv": conv,
         },
@@ -6483,14 +6705,14 @@ def run_agy(
                     if st == "tool":
                         tinfo = su.get("tool_info")
                         tname = su.get("tool_name") or ""
-                        if tname or tinfo:
-                            try:
-                                turn_tool_texts.append(
-                                    tname + " " + json.dumps(tinfo or {}, ensure_ascii=False)[:4000]
-                                )
-                            except Exception:
-                                pass
                         if state_kind == "ACTIVE":
+                            if tname or tinfo:
+                                try:
+                                    turn_tool_texts.append(
+                                        tname + " " + json.dumps(tinfo or {}, ensure_ascii=False)[:4000]
+                                    )
+                                except Exception:
+                                    pass
                             attempt_tools += 1
                             streamer.on_tool_start(tname, tinfo)
                             _emit_web("tool_use", {
@@ -7486,6 +7708,14 @@ def run_agy(
             _write_chat_sync_safe(final_sync_cid, final_sync_status)
         if recycle is not None:
             close_session_async(recycle, force=False)
+        finished_ts = round(time.time(), 3)
+        with state_lock:
+            sc_w = _ensure_scope_locked(exec_skey)
+            if isinstance(sc_w.get("last_turn"), dict):
+                sc_w["last_turn"]["finished_at"] = finished_ts
+                sc_w["last_turn"]["updated_at"] = finished_ts
+            prev_fin = _safe_ts(state.get("last_turn_finished_ts")) or 0.0
+            state["last_turn_finished_ts"] = max(prev_fin, finished_ts)
         update_scope_state(exec_skey, in_flight=None)
         save_state()
 

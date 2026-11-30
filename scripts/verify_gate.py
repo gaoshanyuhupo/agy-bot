@@ -60,6 +60,7 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_benchmark_digest.py",
     "tests/test_bridge_anti_hang.py",
     "tests/test_bridge_core.py",
+    "tests/test_bridge_media_isolation.py",
     "tests/test_bridge_modularization.py",
     "tests/test_bridge_p0.py",
     "tests/test_bot_bus.py",

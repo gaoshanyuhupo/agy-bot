@@ -1102,13 +1102,14 @@ def run_one_shot_session(
             st = su.get("step_type")
             sidx = su.get("step_index", 0)
             if st == "tool":
-                tname = su.get("tool_name") or ""
-                tinfo = su.get("tool_info")
-                if tname or tinfo:
-                    try:
-                        turn_tool_texts.append(tname + " " + json.dumps(tinfo or {}, ensure_ascii=False)[:3000])
-                    except Exception:
-                        pass
+                if su.get("state") == "ACTIVE":
+                    tname = su.get("tool_name") or ""
+                    tinfo = su.get("tool_info")
+                    if tname or tinfo:
+                        try:
+                            turn_tool_texts.append(tname + " " + json.dumps(tinfo or {}, ensure_ascii=False)[:3000])
+                        except Exception:
+                            pass
             elif st == "agent_response":
                 delta = su.get("text_delta") or ""
                 if delta:
