@@ -3208,6 +3208,35 @@ class TestLiveBrowserProfiles(unittest.TestCase):
                             "SyncLiveBridge must honor server google_allowed=False fail-closed",
                         )
 
+            # Clean host without any pinned profile: dedicated_only MUST still fail-closed google_allowed=False
+            with (
+                mock.patch.object(srv, "web", self._make_fake_web()),
+                mock.patch.object(srv, "discover_pinned_host_profile", return_value=None),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("BROWSER_HUB_GOOGLE_POLICY", None)
+                os.environ.pop("AGY_LIVE_BROWSER_GOOGLE_POLICY", None)
+                r_clean_ded = await srv.internal_sync_start(
+                    self._make_internal_req(
+                        hub,
+                        body={"profile": "ext-ord", "profile_dir": str(ext_dir), "persistent": True},
+                    )
+                )  # type: ignore[arg-type]
+                self.assertEqual(200, r_clean_ded.status)
+                self.assertEqual("dedicated_only", r_clean_ded.data["google_policy"])
+                self.assertFalse(r_clean_ded.data["google_allowed"])
+
+                os.environ["BROWSER_HUB_GOOGLE_POLICY"] = "all_open"
+                r_clean_open = await srv.internal_sync_start(
+                    self._make_internal_req(
+                        hub,
+                        body={"profile": "ext-ord", "profile_dir": str(ext_dir), "persistent": True},
+                    )
+                )  # type: ignore[arg-type]
+                self.assertEqual(200, r_clean_open.status)
+                self.assertEqual("all_open", r_clean_open.data["google_policy"])
+                self.assertTrue(r_clean_open.data["google_allowed"])
+
         asyncio.run(_verify_sync_server_policy())
 
     def test_phase1b_pinned_profile_scripts_precedence_neutral_probe_and_fail_closed(self) -> None:

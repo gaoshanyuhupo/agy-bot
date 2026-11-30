@@ -14824,13 +14824,7 @@ async def internal_sync_start(request: web.Request) -> web.Response:
         hub.takeover_notify_channel = sync_notify_channel
 
         cur_google_policy = get_google_policy()
-        try:
-            host_has_pinned_sync = discover_pinned_host_profile() is not None
-        except Exception:
-            host_has_pinned_sync = True  # fail-closed
-        if not host_has_pinned_sync:
-            sync_google_allowed = True
-        elif pinned_verified or allow_google_verified:
+        if pinned_verified or allow_google_verified:
             sync_google_allowed = True
         elif locals().get("sync_dir_collided"):
             sync_google_allowed = False
