@@ -994,19 +994,19 @@ class TestRealAgyPreToolUseE2E(unittest.TestCase):
                         "-p",
                         rendered_prompt,
                         "--model",
-                        "gemini-3.8-flash-low",
+                        "gemini-4-carbon-low",
                         "--output-format",
                         "stream-json",
                         "--disable-slash-commands",
                         "--print-timeout",
-                        "35s",
+                        "60s",
                         *extra_cli_args,
                     ],
                     cwd=str(root),
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=50,
+                    timeout=70,
                 )
                 out_text = proc.stdout or ""
                 # Gracefully skip if CI/environment has no live OAuth token / network

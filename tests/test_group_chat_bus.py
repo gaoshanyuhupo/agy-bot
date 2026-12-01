@@ -1380,10 +1380,11 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
             ]
 
-            # 1. `/ model`, `/Model`, `@bot_two /model`, `@bot_two / model` all pop the model keyboard in DM
+            # 1. `/ model`, `/Model`, `@bot_two /model`, `@bot_two / model` all pop the unified model keyboard in DM
             for raw_text in ("/ model", "/Model", "/  Model", "@bot_two /model", "@bot_two / model"):
                 sent = []
                 with (
+                    mock.patch.object(bridge, "agy_native_models", return_value=sample_models),
                     mock.patch.object(bridge, "agy_models", return_value=sample_models),
                     mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent.append((a, kw)) or 101),
                 ):
@@ -1398,7 +1399,8 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 self.assertEqual(1, len(sent), f"Failed for input {raw_text!r}")
                 self.assertIn("reply_markup", sent[0][1])
                 kb = sent[0][1]["reply_markup"]["inline_keyboard"]
-                self.assertTrue(len(kb) >= 3)
+                self.assertTrue(len(kb) >= 2)
+                self.assertEqual("model:default", kb[-1][0]["callback_data"])
                 self.assertIn("Models", sent[0][0][1])
 
             # 2. Non-command paths & other-bot mentions do NOT trigger cmd_model or unknown bridge command

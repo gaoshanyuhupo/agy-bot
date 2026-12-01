@@ -1,6 +1,6 @@
 # AI-INSTALL: Zero-Guesswork Deployment & Verification Guide
 
-This document is structured for both **AI coding agents** (Antigravity CLI, Claude Code, Codex, OpenClaw) and **human operators** to install, configure, run, and verify `agy-bot` deterministically in one pass.
+This document is structured for both **AI coding agents** (Antigravity CLI, Pi CLI, Claude Code, Codex) and **human operators** to install, configure, run, and verify `agy-bot` deterministically in one pass.
 
 ---
 
@@ -10,23 +10,35 @@ Verify the host satisfies the minimum runtime contract before writing any config
 
 ```bash
 python3 --version          # Must be >= 3.11
-which agy || ls -la "$HOME/.local/bin/agy"
+which agy || ls -la "$HOME/.local/bin/agy"   # Required for AGY_AGENT_DRIVER=agy
+which pi  || ls -la "$HOME/.local/bin/pi"    # Required for AGY_AGENT_DRIVER=pi
 git --version
 ```
 
 - **Python**: `>= 3.11` (stdlib `fcntl`, `sqlite3`, `zoneinfo` + `requests >= 2.31.0`).
-- **Antigravity CLI (`agy`)**: installed and authenticated on the host (`$HOME/.local/bin/agy` or in `$PATH`).
+- **Agent Driver**:
+  - `AGY_AGENT_DRIVER=agy` (default): Google Antigravity CLI (`agy`) installed on the host.
+  - `AGY_AGENT_DRIVER=pi`: Pi CLI (`pi --mode rpc`) with `$HOME/.pi/agent/models.json` (zero plaintext API keys — reference env vars or vault commands).
 - **Telegram Bot Token(s)**: obtained from BotFather (`1234567890:REPLACE_WITH_TELEGRAM_BOT_TOKEN`).
 - **Allowed Chat ID(s)**: your Telegram user ID (e.g. `123456789`) or supergroup chat ID (e.g. `-1001234567890`).
 
 ---
 
-## 2. Install Package (`agy-bot` CLI)
+## 2. Install Package (`agy-bot` CLI & Optional Extras)
 
 ```bash
 python3 -m venv "$HOME/agy-tg-bridge/venv"
 "$HOME/agy-tg-bridge/venv/bin/pip" install --upgrade pip
+
+# Core bridge only:
 "$HOME/agy-tg-bridge/venv/bin/pip" install -e .
+
+# Optional extras:
+#   studio   -> aiohttp>=3.9,<4.0 (AGY Studio WebUI sidecar)
+#   channels -> aiohttp>=3.9.0    (Discord / Slack / DingTalk / WeCom WS runners)
+#   feishu   -> lark-oapi>=1.4.0  (Feishu / Lark native WebSocket mode)
+"$HOME/agy-tg-bridge/venv/bin/pip" install -e ".[studio,channels,feishu]"
+
 "$HOME/agy-tg-bridge/venv/bin/agy-bot" --help
 ```
 
@@ -34,22 +46,28 @@ python3 -m venv "$HOME/agy-tg-bridge/venv"
 
 ## 3. Bootstrap Configuration (`agy-bot setup`)
 
-### Option A: Single-Bot Quickstart
+`agy-bot setup` uses anti-symlink checks (`dir_fd` + `O_NOFOLLOW`), atomic `0600` file writes (`O_CREAT | O_EXCL` + `fchmod` + `os.replace`), and strict CR/LF/NUL control-character rejection across all inputs.
 
-Preview first (`--check-only` writes zero files):
+### Option A: Single-Bot Quickstart (`--driver agy`)
+
+Preview first (`--check-only` writes zero files and creates zero directories):
 
 ```bash
 "$HOME/agy-tg-bridge/venv/bin/agy-bot" setup \
   --target-dir "$HOME/agy-tg-bridge" \
+  --driver agy \
+  --google-policy dedicated_only \
   --non-interactive \
   --check-only
 ```
 
-Initialize runtime files, `.env` (`chmod 0600`), and an optional systemd unit:
+Initialize runtime files, `.env` (`0600`), and an optional systemd unit:
 
 ```bash
 "$HOME/agy-tg-bridge/venv/bin/agy-bot" setup \
   --target-dir "$HOME/agy-tg-bridge" \
+  --driver agy \
+  --google-policy dedicated_only \
   --non-interactive \
   --allowed-chats "123456789" \
   --workdir "$HOME/agy-workspace" \
@@ -57,9 +75,26 @@ Initialize runtime files, `.env` (`chmod 0600`), and an optional systemd unit:
   --systemd-out "$HOME/agy-tg-bridge/systemd-units"
 ```
 
-### Option B: Multi-Bot Team Setup (`--bots` + `--systemd-out`)
+### Option B: PiDriver Quickstart (`--driver pi`)
 
-Generate a Coordinator + Workers team sharing a single `AGY_BOT_BUS_DIR` and `AGY_TG_ALLOWED_CHATS`, with isolated `STATE_FILE` / `RELOAD_FILE` and `chmod 0600` on every `.env*` file:
+Bootstrap a PiDriver worker (`AGY_AGENT_DRIVER=pi`, `PI_MODEL`, and a zero-secret `$HOME/.pi/agent/models.json` skeleton if absent — existing `models.json` files are always preserved):
+
+```bash
+"$HOME/agy-tg-bridge/venv/bin/agy-bot" setup \
+  --target-dir "$HOME/agy-tg-bridge" \
+  --driver pi \
+  --pi-model "example-openai/example-model" \
+  --pi-agent-dir "$HOME/.pi/agent" \
+  --non-interactive \
+  --allowed-chats "123456789" \
+  --workdir "$HOME/agy-workspace"
+```
+
+Edit `$HOME/.pi/agent/models.json` to reference environment variables or vault commands (never plaintext API keys). Example endpoint format uses RFC 2606 domains (`https://api.example.com/v1`).
+
+### Option C: Multi-Bot Team + Multi-Channel Guidance (`--bots` + `--channels`)
+
+Generate a Coordinator + Workers team sharing a single `AGY_BOT_BUS_DIR` and `AGY_TG_ALLOWED_CHATS`, with isolated `STATE_FILE` / `RELOAD_FILE` and atomic `0600` permissions on every `.env*` file:
 
 ```bash
 "$HOME/agy-tg-bridge/venv/bin/agy-bot" setup \
@@ -70,6 +105,8 @@ Generate a Coordinator + Workers team sharing a single `AGY_BOT_BUS_DIR` and `AG
   --allowed-chats "-1001234567890,123456789" \
   --workdir "$HOME/agy-workspace" \
   --bus-dir "$HOME/.gemini/antigravity-cli/bot-bus" \
+  --channels "telegram,discord,slack,feishu,email" \
+  --channel-config "$HOME/.config/agy-tg-bridge/channels.json" \
   --fallback-models "gemini-3.8-flash-high,claude-sonnet-5-5" \
   --systemd-out "$HOME/agy-tg-bridge/systemd-units"
 ```
@@ -80,13 +117,13 @@ Generated artifacts:
 - `$HOME/agy-tg-bridge/.env.qa` (`AGY_TG_BOT_ROLE=worker`)
 - `$HOME/agy-tg-bridge/systemd-units/agy-tg-bridge*.service` (`Restart=on-failure`, `NoNewPrivileges=true`, `EnvironmentFile=`)
 
-> **Important**: `setup` never overwrites an existing `.env*` unless `--force` is passed. Replace `REPLACE_WITH_*` tokens manually or inject via your secret manager.
+> **Important**: `setup` never overwrites an existing `.env*` unless `--force` is passed, and always refuses symlink targets fail-closed. Replace `REPLACE_WITH_*` placeholders manually or inject via your secret manager.
 
 ---
 
 ## 4. Automated Verification Gate (`agy-bot doctor`)
 
-Run offline diagnostics and auto-fix safe directory/permission issues:
+Run driver-aware offline diagnostics and optionally auto-fix safe local directory/permission issues (`--fix` rejects symlink `.env` files fail-closed):
 
 ```bash
 "$HOME/agy-tg-bridge/venv/bin/agy-bot" doctor \
@@ -95,10 +132,15 @@ Run offline diagnostics and auto-fix safe directory/permission issues:
   --json
 ```
 
-Expected JSON gate checks:
-- `"status": "ok"` (or `"warn"` if optional items remain)
-- `"summary.fail": 0`
-- `env_file` mode verified as `0o600`
+Diagnostic coverage:
+- `python_version` / `dependencies` / `env_file` (anti-symlink + `0600`)
+- `agent_driver`: validates `AGY_AGENT_DRIVER` (`agy` | `pi`, fail-closed on unknown values)
+  - `agy` mode checks `agy_cli` (does not fail if `pi` / `models.json` is absent)
+  - `pi` mode checks `pi_cli` and `pi_models` (validates `models.json` schema without leaking secrets; does not fail if `agy` is absent)
+- `bot_token` / `allowed_chats` / `dir_permissions` / `gateways`
+- `studio`: reports `aiohttp` and `webui/dist` readiness and validates `AGY_STUDIO_AUTH_MODE`
+- `browser_hub`: validates `BROWSER_HUB_GOOGLE_POLICY` (`dedicated_only` | `persistent_open` | `all_open`, fail-closed on invalid values)
+- `channels`: reports `aiohttp` & `lark-oapi` availability and validates configured IM channels (all `bridge/.env.example` placeholders are cleanly treated as unconfigured)
 
 After populating a real `AGY_TG_BOT_TOKEN`, verify Telegram Bot API connectivity (`getMe`):
 
@@ -111,27 +153,77 @@ After populating a real `AGY_TG_BOT_TOKEN`, verify Telegram Bot API connectivity
 
 ---
 
-## 5. Docker & Docker Compose Deployment
+## 5. Multi-Stage Non-Root Docker & Docker Compose Stack
 
-Build the non-root container image (zero `.env` files baked into image):
+The `Dockerfile` uses a strict 2-stage build:
+- **Stage 1 (`node:22-slim`)**: `npm ci` + `npm run build` producing only `webui/dist`.
+- **Stage 2 (`python:3.12-slim`)**: strict whitelist `COPY` (zero `host-private/`, `.git/`, `systemd/`, `.env*`, or `node_modules/`), installs Core + `studio` (`aiohttp`), optional `--build-arg INSTALL_CHANNELS_EXTRA=1` for `channels` + `feishu`, runs as non-root `USER agy` (UID/GID `1000`), and includes a zero-secret `HEALTHCHECK`.
+
+Build the image:
 
 ```bash
+# Default image (Core + AGY Studio WebUI + aiohttp):
 docker build -t agy-bot:latest .
+
+# Optional image with extra IM channel dependencies (aiohttp + lark-oapi):
+docker build --build-arg INSTALL_CHANNELS_EXTRA=1 -t agy-bot:channels .
 ```
 
-Prepare runtime env files (`chmod 0600`) from `bridge/.env.example`, then launch Coordinator + Worker via `docker-compose.example.yml`:
+### Docker Compose Topology (`docker-compose.example.yml`)
+
+All services enforce `read_only: true`, `cap_drop: ["ALL"]`, `security_opt: ["no-new-privileges:true"]`, `tmpfs: ["/tmp"]`, `env_file` with `required: false`, independent `AGY_TG_STATE_FILE` paths, and loopback-locked host ports (`127.0.0.1:<port>:<port>`):
+
+- **Default stack** (no `--profile`): `agy-coordinator` + `agy-studio` (`http://127.0.0.1:18796`, healthcheck `GET /healthz`)
+- **`--profile team`**: adds `agy-worker` sharing `agy-bot-bus`
+- **`--profile pi`**: adds `agy-pi-worker` (`AGY_AGENT_DRIVER=pi`, named volume `agy-pi-state:/app/.pi/agent`)
+- **`--profile federation`**: adds `agy-federation-hub` (`http://127.0.0.1:18799`, healthcheck `GET /hub/v1/health`, `AGY_FEDERATION_HUB_ALLOW_NON_LOOPBACK=1` inside container while host port stays locked to `127.0.0.1:18799`)
+- **`--profile channels`**: adds `agy-channels` (`bridge/channel_manager.py` unified 9-channel runner)
+
+Validate and start:
 
 ```bash
+# Validate Compose schema without requiring local .env* files:
+docker compose -f docker-compose.example.yml config --quiet
+docker compose -f docker-compose.example.yml \
+  --profile team --profile pi --profile federation --profile channels \
+  config --quiet
+
+# Prepare runtime env files (chmod 0600) and start default stack:
 cp bridge/.env.example .env.coordinator && chmod 0600 .env.coordinator
-cp bridge/.env.example .env.worker && chmod 0600 .env.worker
-# Edit .env.coordinator and .env.worker with real BOT_TOKEN and ALLOWED_CHATS
 docker compose -f docker-compose.example.yml up -d
+
+# Start with optional profiles:
+docker compose -f docker-compose.example.yml --profile team --profile pi up -d
 docker compose -f docker-compose.example.yml ps
 ```
 
 ---
 
-## 6. Optional Feature Enablement
+## 6. Unified Multi-IM Channels (9 Supported Channels)
+
+`bridge/channel_manager.py` and `bridge/channel_runners.py` support 9 fail-closed IM channels with `allow_from` RBAC, DM Pairing, bounded LRU dedup, and untrusted taint enforcement:
+
+| # | Channel | Transport | Optional Extra |
+|---|---|---|---|
+| 1 | `telegram` | Bot API long-polling / Webhook adapter | Core (`requests`) |
+| 2 | `webhook` | HMAC-SHA256 Signed Webhook (`channel_gateway.py`) | Core (stdlib) |
+| 3 | `discord` | Outbound Discord Gateway WS v10 | `pip install '.[channels]'` (`aiohttp`) |
+| 4 | `slack` | Outbound Slack Socket Mode | `pip install '.[channels]'` (`aiohttp`) |
+| 5 | `dingtalk` | Outbound DingTalk Stream WS | `pip install '.[channels]'` (`aiohttp`) |
+| 6 | `wecom` | Outbound WeCom AI Bot WS | `pip install '.[channels]'` (`aiohttp`) |
+| 7 | `weixin` | Personal WeChat `ilinkai` HTTP long-polling | Core (`requests`) |
+| 8 | `feishu` | Feishu / Lark WS (`lark-oapi`) + Webhook fallback | `pip install '.[feishu]'` (`lark-oapi`) |
+| 9 | `email` | IMAP4_SSL + SMTP_SSL/STARTTLS | Core (stdlib) |
+
+Validate a unified channels JSON config (never prints secrets):
+
+```bash
+python3 bridge/channel_manager.py --config "$HOME/.config/agy-tg-bridge/channels.json" --check-config
+```
+
+---
+
+## 7. Optional Feature Enablement
 
 ### A. Group / User RBAC Isolation
 
@@ -161,25 +253,15 @@ Or per chat/topic live inside Telegram:
 /model fallback off
 ```
 
-### C. Live-Browser Multi-Fingerprint Panel (`/browser`)
+### C. Live-Browser & Browser Hub (`/browser`)
 
 1. Start the local Live-Browser daemon (listens on `127.0.0.1:18795` by default and writes `local.token` under `$HOME/.config/agy-live-browser/` with mode `0600`).
-2. Optionally set `AGY_LIVE_BROWSER_URL=http://127.0.0.1:18795` and `AGY_LIVE_BROWSER_CONFIG_DIR=$HOME/.config/agy-live-browser` in the bridge `.env`.
-3. Use `/browser` in Telegram to view status, inspect masked egress profiles, switch fingerprints (`🔄 切到 ...`), stop the browser, or open the Mini App in private chat (`https://` `public_url` required).
+2. Keep `BROWSER_HUB_GOOGLE_POLICY=dedicated_only` (default fail-closed policy) unless you explicitly opt into `persistent_open` or `all_open`.
+3. Optionally set `AGY_LIVE_BROWSER_URL=http://127.0.0.1:18795` and `AGY_LIVE_BROWSER_CONFIG_DIR=$HOME/.config/agy-live-browser` in the bridge `.env`.
 
-### D. Upstream Benchmark Digest (`scripts/benchmark_digest.py`)
+### D. Fail-Closed GitHub Webhook Receiver (`bridge/github_webhook.py`)
 
-Monitor a configurable list of benchmark repositories (non-draft releases, merged PRs, and default-branch commits) with `0o600` incremental state and zero-noise `[SILENT]` output when unchanged:
-
-```bash
-python3 scripts/benchmark_digest.py \
-  --repos-file "$HOME/.gemini/antigravity-cli/cache/benchmark_repos.json" \
-  --first-run-silent
-```
-
-### E. Fail-Closed GitHub Webhook Receiver (`bridge/github_webhook.py`)
-
-Receive HMAC-SHA256 verified GitHub events on `127.0.0.1:18798` and forward filtered alerts to Bot Bus (`--notify-bot` + `--chat-id`):
+Receive HMAC-SHA256 verified GitHub events on `127.0.0.1:18798` and forward filtered alerts to Bot Bus:
 
 ```bash
 python3 bridge/github_webhook.py --print-systemd
@@ -190,11 +272,11 @@ python3 bridge/github_webhook.py --check-config --bao-ref REPLACE_WITH_BAO_SECRE
 
 ---
 
-## 7. Secret Hygiene & Pre-Commit Audit
+## 8. Secret Hygiene & Pre-Commit Audit
 
-- **Never** commit `.env`, `.env.*`, `*.token`, `*.pem`, or real IDs/domains.
-- Keep all `.env*` files at `0600`.
-- When using OpenBao or another vault, store only vault path references or inject secrets at runtime.
+- **Never** commit `.env`, `.env.*`, `*.token`, `*.pem`, `*.key`, or real IDs/domains.
+- Keep all `.env*` and `models.json` files at `0600` (non-symlink regular files).
+- Use RFC 2606 domains (`example.com`, `example.org`, `example.net`) in all documentation and examples.
 - Run the repository security gate before committing or publishing:
 
 ```bash

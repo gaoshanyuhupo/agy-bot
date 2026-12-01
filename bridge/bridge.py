@@ -15,26 +15,23 @@ Key Real-Time Architecture:
 - Persistent warm `--input-format stream-json --output-format stream-json` process pool
 """
 from collections import deque
+import codecs
 import datetime
 import fcntl
 import hashlib
 import html as html_mod
-import ipaddress
 import json
 import math
 import os
 import py_compile
 import random
 import re
-import secrets
 import shlex
 import shutil
 import signal
 import socket
 import sqlite3
-import ssl
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -176,6 +173,39 @@ agent_driver.bind_host(_BRIDGE_HOST)
 live_streamer.bind_host(_BRIDGE_HOST)
 studio_ipc_handlers.bind_host(_BRIDGE_HOST)
 
+try:
+    import tg_transport
+except ImportError:
+    from bridge import tg_transport
+
+try:
+    import browser_panel
+except ImportError:
+    from bridge import browser_panel
+
+try:
+    import channel_adapter  # noqa: F401
+except ImportError:
+    from bridge import channel_adapter  # noqa: F401
+
+try:
+    import channel_gateway  # noqa: F401
+except ImportError:
+    from bridge import channel_gateway  # noqa: F401
+
+try:
+    import channel_runners  # noqa: F401
+except ImportError:
+    from bridge import channel_runners  # noqa: F401
+
+try:
+    import channel_manager  # noqa: F401
+except ImportError:
+    from bridge import channel_manager  # noqa: F401
+
+tg_transport.bind_host(_BRIDGE_HOST)
+browser_panel.bind_host(_BRIDGE_HOST)
+
 # Load local .env file if present
 _env_file = os.environ.get("AGY_TG_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 if os.path.isfile(_env_file):
@@ -298,6 +328,52 @@ _active_bus_job_id = None
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_MD_EXTS = (".md",)
+_MD_MAX_FILE_BYTES = 15 * 1024 * 1024
+_AUTO_SEND_MD_DEFAULT_MAX = 3
+_AUTO_SEND_MD_MAX_CAP = 10
+_AUTO_SEND_MD_INIT_ENV = os.environ.get("AGY_TG_AUTO_SEND_MD")
+AUTO_SEND_MD = (
+    str(_AUTO_SEND_MD_INIT_ENV if _AUTO_SEND_MD_INIT_ENV is not None else "1")
+    .strip()
+    .lower()
+    not in ("0", "false", "no", "off")
+)
+
+
+def _parse_auto_send_md_max(raw):
+    if raw is None:
+        return _AUTO_SEND_MD_DEFAULT_MAX
+    s = str(raw).strip()
+    if not s:
+        return _AUTO_SEND_MD_DEFAULT_MAX
+    try:
+        val = int(s)
+    except (TypeError, ValueError):
+        return _AUTO_SEND_MD_DEFAULT_MAX
+    if val < 0:
+        return _AUTO_SEND_MD_DEFAULT_MAX
+    return min(val, _AUTO_SEND_MD_MAX_CAP)
+
+
+_AUTO_SEND_MD_MAX_INIT_ENV = os.environ.get("AGY_TG_AUTO_SEND_MD_MAX")
+AUTO_SEND_MD_MAX = _parse_auto_send_md_max(_AUTO_SEND_MD_MAX_INIT_ENV)
+
+
+def _is_auto_send_md_enabled():
+    cur_env = os.environ.get("AGY_TG_AUTO_SEND_MD")
+    if cur_env != _AUTO_SEND_MD_INIT_ENV:
+        if cur_env is None or not str(cur_env).strip():
+            return True
+        return str(cur_env).strip().lower() not in ("0", "false", "no", "off")
+    return bool(AUTO_SEND_MD)
+
+
+def _get_auto_send_md_max():
+    cur_env = os.environ.get("AGY_TG_AUTO_SEND_MD_MAX")
+    if cur_env != _AUTO_SEND_MD_MAX_INIT_ENV:
+        return _parse_auto_send_md_max(cur_env)
+    return _parse_auto_send_md_max(AUTO_SEND_MD_MAX)
 
 # Timeouts: (connect_timeout, read_timeout)
 FAST_TIMEOUT = (3.5, 6.0)
@@ -316,24 +392,8 @@ if os.environ.get("AGY_TG_FORCE_IPV4", "1").strip().lower() not in ("0", "false"
 _http_session_lock = threading.Lock()
 
 
-def _build_http_session():
-    """Create a fresh requests.Session with bounded connection pooling."""
-    sess = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=16)
-    sess.mount("https://", adapter)
-    sess.mount("http://", adapter)
-    return sess
-
-
-def _reset_http_session(reason=None):
-    """Atomically swap `http_session` without closing in-flight worker connections."""
-    global http_session
-    new_sess = _build_http_session()
-    with _http_session_lock:
-        http_session = new_sess
-    if reason:
-        log("Rebuilt http_session connection pool (%s)" % reason)
-    return new_sess
+_build_http_session = tg_transport._build_http_session
+_reset_http_session = tg_transport._reset_http_session
 
 
 http_session = _build_http_session()
@@ -1099,377 +1159,27 @@ _TG_FLOOD_LOGGED_UNTIL = {}
 _TG_SECRET_REDACT_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{8,}")
 
 
-def _sanitize_tg_log_text(raw, max_len=300):
-    text = str(raw or "").replace("\r", " ").replace("\n", " ").strip()
-    if BOT_TOKEN:
-        text = text.replace(BOT_TOKEN, "[REDACTED]")
-    text = _TG_SECRET_REDACT_RE.sub("bot[REDACTED]", text)
-    return text[:max_len]
-
-
-def _is_tg_control_read_method(method):
-    """Control-plane / read-only Bot API methods (getUpdates, getMe, getFile, ...) are never blocked."""
-    m = str(method or "").strip()
-    if not m:
-        return True
-    return m.startswith("get")
-
-
-def _tg_json(resp):
-    """Safely parse a Telegram HTTP response as a dict without raising on HTML/5xx bodies."""
-    if resp is None:
-        return {}
-    try:
-        data = resp.json()
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _tg_ok(resp):
-    return bool(_tg_json(resp).get("ok"))
-
-
-def _tg_is_429(resp):
-    if resp is None:
-        return False
-    if getattr(resp, "status_code", None) == 429:
-        return True
-    return _tg_json(resp).get("error_code") == 429
-
-
-def _parse_positive_retry_after_int(raw):
-    """Parse a positive finite retry_after value as int (>=1), rejecting bool/NaN/inf/<=0."""
-    if raw is None or isinstance(raw, bool):
-        return None
-    val = None
-    if isinstance(raw, (int, float)):
-        val = float(raw)
-    elif isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-        try:
-            val = float(s)
-        except ValueError:
-            try:
-                from email.utils import parsedate_to_datetime
-
-                dt = parsedate_to_datetime(s)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=datetime.timezone.utc)
-                val = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
-            except Exception:
-                return None
-    else:
-        return None
-    if not math.isfinite(val) or val <= 0:
-        return None
-    return max(1, int(math.ceil(val)))
-
-
-def _tg_retry_after(resp):
-    if not _tg_is_429(resp):
-        return None
-    data = _tg_json(resp)
-    params = data.get("parameters")
-    has_raw_param = isinstance(params, dict) and ("retry_after" in params)
-    raw_param = params.get("retry_after") if has_raw_param else None
-    parsed = _parse_positive_retry_after_int(raw_param)
-    if parsed is not None:
-        return parsed
-    headers = getattr(resp, "headers", None)
-    if headers is not None:
-        hdr_val = None
-        if hasattr(headers, "get"):
-            hdr_val = headers.get("Retry-After")
-            if hdr_val is None:
-                hdr_val = headers.get("retry-after")
-        if hdr_val is None and hasattr(headers, "items"):
-            for k, v in headers.items():
-                if str(k).lower() == "retry-after":
-                    hdr_val = v
-                    break
-        parsed_hdr = _parse_positive_retry_after_int(hdr_val)
-        if parsed_hdr is not None:
-            return parsed_hdr
-    if has_raw_param and not isinstance(raw_param, bool) and isinstance(raw_param, (int, float)) and raw_param == 0:
-        return 1
-    return 2
-
-
-def _tg_flood_key(chat_id=None):
-    if chat_id is None or isinstance(chat_id, bool):
-        return _TG_FLOOD_GLOBAL_KEY
-    s = str(chat_id).strip()
-    if not s:
-        return _TG_FLOOD_GLOBAL_KEY
-    return f"chat:{s}"
-
-
-def _tg_is_global_rate_limit(resp):
-    desc = str(_tg_json(resp).get("description", "")).lower()
-    return "global" in desc and ("limit" in desc or "too many" in desc)
-
-
-def _tg_flood_remaining(chat_id=None, *, now=None):
-    """Return remaining outbound FloodWait cooldown seconds for `chat_id` (or global)."""
-    cur = time.monotonic() if now is None else float(now)
-    key = _tg_flood_key(chat_id)
-    check_keys = (key, _TG_FLOOD_GLOBAL_KEY) if key != _TG_FLOOD_GLOBAL_KEY else (_TG_FLOOD_GLOBAL_KEY,)
-    with _TG_FLOOD_LOCK:
-        rem = 0.0
-        for ck in check_keys:
-            until = _TG_FLOOD_UNTIL.get(ck, 0.0)
-            if until <= cur:
-                if ck in _TG_FLOOD_UNTIL:
-                    _TG_FLOOD_UNTIL.pop(ck, None)
-                    _TG_FLOOD_LOGGED_UNTIL.pop(ck, None)
-            else:
-                rem = max(rem, until - cur)
-        return rem
-
-
-def _tg_record_flood_wait(retry_after, *, chat_id=None, method="", resp=None, is_global=False):
-    """Record full untruncated outbound FloodWait cooldown window in monotonic time and log warning."""
-    wait_s = _parse_positive_retry_after_int(retry_after)
-    if wait_s is None:
-        wait_s = 2
-    use_global = bool(is_global or (resp is not None and _tg_is_global_rate_limit(resp)))
-    key = _TG_FLOOD_GLOBAL_KEY if (use_global or chat_id is None) else _tg_flood_key(chat_id)
-    now = time.monotonic()
-    deadline = now + float(wait_s)
-    should_log = False
-    with _TG_FLOOD_LOCK:
-        prev = _TG_FLOOD_UNTIL.get(key, 0.0)
-        if deadline > prev:
-            _TG_FLOOD_UNTIL[key] = deadline
-            last_logged = _TG_FLOOD_LOGGED_UNTIL.get(key, 0.0)
-            if deadline > last_logged + 0.5:
-                _TG_FLOOD_LOGGED_UNTIL[key] = deadline
-                should_log = True
-    if should_log:
-        target = "global" if key == _TG_FLOOD_GLOBAL_KEY else key
-        err_snip = _sanitize_tg_log_text(_tg_json(resp).get("description", "")) if resp is not None else ""
-        suffix = f" ({err_snip})" if err_snip else ""
-        log(
-            "WARNING: Telegram HTTP 429 FloodWait on %s [%s]: retry_after=%ss; pausing outbound calls%s"
-            % (method or "outbound", target, wait_s, suffix)
-        )
-    return wait_s
-
-
-def _tg_clear_flood_wait(chat_id=None):
-    with _TG_FLOOD_LOCK:
-        if chat_id is None:
-            _TG_FLOOD_UNTIL.clear()
-            _TG_FLOOD_LOGGED_UNTIL.clear()
-        else:
-            key = _tg_flood_key(chat_id)
-            _TG_FLOOD_UNTIL.pop(key, None)
-            _TG_FLOOD_LOGGED_UNTIL.pop(key, None)
-
-
 POLL_BACKOFF_BASE = 2.0
 POLL_BACKOFF_MAX = 30.0
 
-
-def _sleep_interruptible(seconds):
-    deadline = time.time() + max(0.0, float(seconds))
-    while not shutting_down:
-        rem = deadline - time.time()
-        if rem <= 0:
-            return True
-        time.sleep(min(0.5, rem))
-    return False
-
-
-def _sleep_wait_429(seconds):
-    return _sleep_interruptible(seconds)
-
-
-def _poll_backoff_seconds(streak):
-    """Compute capped exponential backoff (2s -> 4s -> 8s -> 16s -> max 30s)."""
-    if streak <= 0:
-        return 0.0
-    return min(POLL_BACKOFF_MAX, POLL_BACKOFF_BASE * (2 ** min(int(streak) - 1, 10)))
-
-
-def tg(method, _timeout=None, _retry_429=True, _max_429_wait=12, **params):
-    """Call Telegram Bot API with configurable timeout, interruptible 429 retry, and shared cooldown."""
-    to = _timeout or DEFAULT_TIMEOUT
-    is_read_ctrl = _is_tg_control_read_method(method)
-    chat_id = params.get("chat_id")
-    if not is_read_ctrl and _tg_flood_remaining(chat_id) > 0:
-        return None
-    try:
-        r = http_session.post(API + "/" + method, json=params, timeout=to)
-        slept = 0.0
-        for _ in range(2):
-            if not _tg_is_429(r) or not _retry_429:
-                break
-            wait_s = _tg_retry_after(r) or 2
-            if slept + wait_s > _max_429_wait:
-                break
-            log("tg %s hit 429 (retry_after=%ss); waiting to retry..." % (method, wait_s))
-            if not _sleep_wait_429(wait_s + 0.25):
-                break
-            slept += wait_s + 0.25
-            r = http_session.post(API + "/" + method, json=params, timeout=to)
-        if not is_read_ctrl and _tg_is_429(r):
-            wait_s = _tg_retry_after(r) or 2
-            _tg_record_flood_wait(wait_s, chat_id=chat_id, method=method, resp=r)
-        return r
-    except Exception as e:
-        log("tg %s failed: %s" % (method, _sanitize_tg_log_text(e)))
-        return None
-
-
-def tg_send_in_route(method, chat_id, thread_id=None, _timeout=None, _retry_429=True, _max_429_wait=12, **params):
-    """Call Telegram Bot API targeting `chat_id` (and optional topic `thread_id`),
-    retrying once without `message_thread_id` if the topic no longer exists and
-    retrying without `reply_to_message_id` if Telegram returns 400 message not found.
-    """
-    norm_tid = _normalize_thread_id(thread_id)
-    kw = dict(params)
-    kw["chat_id"] = chat_id
-    if norm_tid is not None:
-        kw["message_thread_id"] = norm_tid
-    if not kw.get("reply_to_message_id"):
-        kw.pop("reply_to_message_id", None)
-    else:
-        kw["reply_to_message_id"] = int(kw["reply_to_message_id"])
-
-    r = tg(method, _timeout=_timeout, _retry_429=_retry_429, _max_429_wait=_max_429_wait, **kw)
-    if _tg_is_429(r) or _tg_flood_remaining(chat_id) > 0:
-        return r
-    if norm_tid is not None and r is not None:
-        j = _tg_json(r)
-        if not j.get("ok") and "thread not found" in str(j.get("description", "")).lower():
-            log("tg_send_in_route %s thread_id=%s failed (%s); retrying without thread_id"
-                % (method, norm_tid, _format_tg_err(r)))
-            kw.pop("message_thread_id", None)
-            r = tg(method, _timeout=_timeout, _retry_429=_retry_429, _max_429_wait=_max_429_wait, **kw)
-            if _tg_is_429(r) or _tg_flood_remaining(chat_id) > 0:
-                return r
-
-    if kw.get("reply_to_message_id") and not _tg_ok(r):
-        j = _tg_json(r)
-        desc = str(j.get("description", "")).lower()
-        status_code = getattr(r, "status_code", None)
-        log("tg_send_in_route %s reply_to_message_id=%s failed (%s)"
-            % (method, kw.get("reply_to_message_id"), _format_tg_err(r)))
-        if status_code == 400 and (
-            "message not found" in desc
-            or "reply message not found" in desc
-            or "message to be replied not found" in desc
-            or "replied" in desc
-        ):
-            kw.pop("reply_to_message_id", None)
-            r = tg(method, _timeout=_timeout, _retry_429=_retry_429, _max_429_wait=_max_429_wait, **kw)
-            if not _tg_ok(r):
-                log("tg_send_in_route %s fallback without reply failed (%s)" % (method, _format_tg_err(r)))
-    elif not _tg_ok(r):
-        log("tg_send_in_route %s failed (%s)" % (method, _format_tg_err(r)))
-    return r
-
-
-def send_file(chat_id, filepath, caption=None, thread_id=None):
-    """Send document or photo (if image) via multipart/form-data."""
-    if _tg_flood_remaining(chat_id) > 0:
-        return None
-    filename = os.path.basename(filepath)
-    ext = os.path.splitext(filename)[1].lower()
-    is_image = ext in IMAGE_EXTS
-    method = "sendPhoto" if is_image else "sendDocument"
-    field = "photo" if is_image else "document"
-    norm_tid = _normalize_thread_id(thread_id)
-    try:
-        if is_image and os.path.getsize(filepath) > 9.5 * 1024 * 1024:
-            method, field = "sendDocument", "document"
-        for attempt_tid in ((norm_tid, None) if norm_tid is not None else (None,)):
-            with open(filepath, "rb") as f:
-                files = {field: (filename, f)}
-                data = {"chat_id": chat_id}
-                if attempt_tid is not None:
-                    data["message_thread_id"] = attempt_tid
-                if caption:
-                    data["caption"] = caption[:1024]
-                r = http_session.post(API + "/" + method, data=data, files=files, timeout=(10, 120))
-            if _tg_is_429(r):
-                wait_s = _tg_retry_after(r) or 2
-                _tg_record_flood_wait(wait_s, chat_id=chat_id, method=method, resp=r)
-                return r
-            if attempt_tid is not None and r is not None:
-                j = _tg_json(r)
-                if not j.get("ok") and "thread not found" in str(j.get("description", "")).lower():
-                    continue
-            return r
-    except Exception as e:
-        log("send_file %s failed: %s" % (filepath, _sanitize_tg_log_text(e)))
-        return None
-
-
-def send_media_group(chat_id, filepaths, caption=None, thread_id=None):
-    """Send 2..10 static images in a single Telegram album (`sendMediaGroup`).
-    Returns True if accepted by Telegram, else False so caller can fall back per-file.
-    """
-    if _tg_flood_remaining(chat_id) > 0:
-        return False
-    paths = list(filepaths or [])[:10]
-    if len(paths) < 2:
-        return False
-    norm_tid = _normalize_thread_id(thread_id)
-    media_items = []
-    files = {}
-    opened = []
-    try:
-        for idx, fp in enumerate(paths):
-            key = f"file_{idx}"
-            fobj = open(fp, "rb")
-            opened.append(fobj)
-            files[key] = (os.path.basename(fp), fobj)
-            item = {"type": "photo", "media": f"attach://{key}"}
-            if idx == 0 and caption:
-                item["caption"] = caption[:1024]
-            media_items.append(item)
-
-        data = {
-            "chat_id": chat_id,
-            "media": json.dumps(media_items, ensure_ascii=False),
-        }
-        if norm_tid is not None:
-            data["message_thread_id"] = norm_tid
-        r = http_session.post(API + "/sendMediaGroup", data=data, files=files, timeout=(10, 120))
-        if r is not None:
-            if _tg_is_429(r):
-                wait_s = _tg_retry_after(r) or 2
-                _tg_record_flood_wait(wait_s, chat_id=chat_id, method="sendMediaGroup", resp=r)
-                return False
-            j = _tg_json(r)
-            if j.get("ok"):
-                return True
-            if norm_tid is not None and "thread not found" in str(j.get("description", "")).lower():
-                data.pop("message_thread_id", None)
-                for fobj in opened:
-                    fobj.seek(0)
-                r2 = http_session.post(API + "/sendMediaGroup", data=data, files=files, timeout=(10, 120))
-                if _tg_is_429(r2):
-                    wait_s = _tg_retry_after(r2) or 2
-                    _tg_record_flood_wait(wait_s, chat_id=chat_id, method="sendMediaGroup", resp=r2)
-                    return False
-                if _tg_ok(r2):
-                    return True
-            log("sendMediaGroup rejected (%s); will fallback per-file" % _sanitize_tg_log_text(j.get("description", r.status_code)))
-    except Exception as e:
-        log("sendMediaGroup error: %s" % _sanitize_tg_log_text(e))
-    finally:
-        for fobj in opened:
-            try:
-                fobj.close()
-            except Exception:
-                pass
-    return False
+_sanitize_tg_log_text = tg_transport._sanitize_tg_log_text
+_is_tg_control_read_method = tg_transport._is_tg_control_read_method
+_tg_json = tg_transport._tg_json
+_tg_ok = tg_transport._tg_ok
+_tg_is_429 = tg_transport._tg_is_429
+_parse_positive_retry_after_int = tg_transport._parse_positive_retry_after_int
+_tg_retry_after = tg_transport._tg_retry_after
+_tg_flood_key = tg_transport._tg_flood_key
+_tg_is_global_rate_limit = tg_transport._tg_is_global_rate_limit
+_tg_flood_remaining = tg_transport._tg_flood_remaining
+_tg_record_flood_wait = tg_transport._tg_record_flood_wait
+_tg_clear_flood_wait = tg_transport._tg_clear_flood_wait
+_sleep_wait_429 = tg_transport._sleep_wait_429
+_poll_backoff_seconds = tg_transport._poll_backoff_seconds
+tg = tg_transport.tg
+tg_send_in_route = tg_transport.tg_send_in_route
+send_file = tg_transport.send_file
+send_media_group = tg_transport.send_media_group
 
 
 def _current_bot_handle():
@@ -1751,122 +1461,9 @@ _UNJOINED_GROUP_ERR_MARKERS = (
 )
 
 
-def _is_unjoined_group_cleanup_error(resp):
-    """Return True only when Telegram explicitly reports the bot is not in / cannot access a group chat."""
-    if resp is None:
-        return False
-    status_code = getattr(resp, "status_code", None)
-    data = _tg_json(resp)
-    desc = str(data.get("description") or "").strip().lower()
-    if status_code == 403:
-        return True
-    if status_code == 400 and desc and any(marker in desc for marker in _UNJOINED_GROUP_ERR_MARKERS):
-        return True
-    return False
-
-
-def register_bot_commands(force=False):
-    """Register scoped Telegram command menus: full menu in DMs, clean team-only menu in groups."""
-    global _LAST_REGISTERED_CMD_ROLE, _LAST_REGISTERED_CMD_GROUPS
-    global _cmd_reg_fail_streak, _cmd_reg_next_retry_ts
-    role = _current_bot_role()
-    groups_enabled = _is_groups_enabled()
-    with _cmd_reg_lock:
-        if not force and _LAST_REGISTERED_CMD_ROLE == role and _LAST_REGISTERED_CMD_GROUPS == groups_enabled:
-            return True
-        # Invalidate any prior cached state before calling Telegram APIs so a failed/aborted
-        # forced refresh always triggers a real retry on the next non-forced call.
-        _LAST_REGISTERED_CMD_ROLE = None
-        _LAST_REGISTERED_CMD_GROUPS = None
-        max_retry_after = 0
-
-        def _track_429(resp):
-            nonlocal max_retry_after
-            ra = _tg_retry_after(resp)
-            if ra:
-                max_retry_after = max(max_retry_after, int(ra))
-            return resp
-
-        try:
-            # Clear broad/legacy fallback scopes & per-chat overrides (both group & private)
-            # so stale per-chat menus never shadow `all_private_chats` or `all_group_chats`.
-            res_def = _track_429(tg("deleteMyCommands", _timeout=15, scope={"type": "default"}))
-            ok_def = _tg_ok(res_def)
-            _track_429(tg("deleteMyCommands", _timeout=15, scope={"type": "all_chat_administrators"}))
-            ok_cleanup = True
-            for cid in sorted(ALLOWED):
-                try:
-                    cid_int = int(cid)
-                except Exception:
-                    continue
-                if cid_int != 0:
-                    res_chat = _track_429(tg("deleteMyCommands", _timeout=15, scope={"type": "chat", "chat_id": cid_int}))
-                    if not _tg_ok(res_chat):
-                        if cid_int < 0 and _is_unjoined_group_cleanup_error(res_chat):
-                            log("register_bot_commands skipping cleanup for unjoined group %s (%s)"
-                                % (cid_int, _format_tg_err(res_chat)))
-                            continue
-                        ok_cleanup = False
-                    res_admin = _track_429(tg("deleteMyCommands", _timeout=15, scope={"type": "chat_administrators", "chat_id": cid_int}))
-                    if cid_int < 0 and not _tg_ok(res_admin):
-                        if _is_unjoined_group_cleanup_error(res_admin):
-                            log("register_bot_commands skipping admin cleanup for unjoined group %s (%s)"
-                                % (cid_int, _format_tg_err(res_admin)))
-                        else:
-                            ok_cleanup = False
-
-            res_priv = _track_429(tg(
-                "setMyCommands",
-                _timeout=15,
-                commands=_PRIVATE_COMMANDS,
-                scope={"type": "all_private_chats"},
-            ))
-            ok_priv = _tg_ok(res_priv)
-            if groups_enabled and role in ("coordinator", "peer"):
-                res_grp = _track_429(tg(
-                    "setMyCommands",
-                    _timeout=15,
-                    commands=_GROUP_TEAM_COMMANDS,
-                    scope={"type": "all_group_chats"},
-                ))
-                ok_grp = _tg_ok(res_grp)
-                grp_cnt = len(_GROUP_TEAM_COMMANDS)
-            else:
-                res_grp = _track_429(tg(
-                    "deleteMyCommands",
-                    _timeout=15,
-                    scope={"type": "all_group_chats"},
-                ))
-                ok_grp = _tg_ok(res_grp)
-                grp_cnt = 0
-
-            if ok_def and ok_cleanup and ok_priv and ok_grp:
-                _LAST_REGISTERED_CMD_ROLE = role
-                _LAST_REGISTERED_CMD_GROUPS = groups_enabled
-                _cmd_reg_fail_streak = 0
-                _cmd_reg_next_retry_ts = 0.0
-                log("Bot commands registered (role=%s, groups=%s, dm=%d, group=%d)"
-                    % (role, "on" if groups_enabled else "off", len(_PRIVATE_COMMANDS), grp_cnt))
-                return True
-            _cmd_reg_fail_streak += 1
-            backoff_s = min(300.0, 30.0 * (2 ** min(_cmd_reg_fail_streak - 1, 4)))
-            wait_s = max(backoff_s, float(max_retry_after + 2) if max_retry_after else 0.0)
-            _cmd_reg_next_retry_ts = time.time() + wait_s
-            log(
-                "register_bot_commands incomplete (role=%s, groups=%s, def=%s, cleanup=%s, priv=%s, grp=%s, retry_in=%ds)"
-                % (role, "on" if groups_enabled else "off", ok_def, ok_cleanup, ok_priv, ok_grp, int(wait_s))
-            )
-            return False
-        except Exception as e:
-            _cmd_reg_fail_streak += 1
-            backoff_s = min(300.0, 30.0 * (2 ** min(_cmd_reg_fail_streak - 1, 4)))
-            _cmd_reg_next_retry_ts = time.time() + backoff_s
-            log("register_bot_commands failed: %s (retry_in=%ds)" % (e, int(backoff_s)))
-            return False
-
-
-def register_bot_commands_async(force=True):
-    threading.Thread(target=register_bot_commands, kwargs={"force": force}, daemon=True).start()
+_is_unjoined_group_cleanup_error = tg_transport._is_unjoined_group_cleanup_error
+register_bot_commands = tg_transport.register_bot_commands
+register_bot_commands_async = tg_transport.register_bot_commands_async
 
 
 # ---------------------------------------------------------------- gateway & model/effort routing
@@ -1876,7 +1473,7 @@ _gateway_runtime = gateway_adapter.GatewayRuntimeState()
 _gateway_adapter_srv = None
 _native_models_lock = threading.Lock()
 _native_models_cache = (0.0, [])  # (fetched_ts, [(slug, desc), ...])
-_MODEL_CB_MAP = {}  # "ms:<12hex>" -> model_id
+_MODEL_CB_MAP = {}  # (driver, "ms:<12hex>") -> model_id
 _PI_PROVIDER_CB_MAP = {}  # "<10hex>" -> pi provider_id
 _TEAM_BOT_CB_MAP = {}  # "<8hex>" -> normalized bot handle
 
@@ -1978,12 +1575,17 @@ _BUILTIN_NATIVE_EFFORTS = {
 }
 
 
+def _active_driver_name(driver=None) -> str:
+    """Return normalized active (or explicit) agent driver name (`agy`, `pi`, etc.)."""
+    try:
+        return agent_driver.resolve_driver_name(driver)
+    except Exception:
+        return "agy"
+
+
 def _is_pi_driver_active(driver=None) -> bool:
     """Return True when the active (or explicit) agent driver is native Pi (`pi` / `pi_local`)."""
-    try:
-        return agent_driver.resolve_driver_name(driver) in ("pi", "pi_local")
-    except Exception:
-        return False
+    return _active_driver_name(driver) in ("pi", "pi_local")
 
 
 def _resolve_native_model_and_effort(model, effort, native_models=None):
@@ -2052,11 +1654,11 @@ def _resolve_native_model_and_effort(model, effort, native_models=None):
     return raw_model, eff
 
 
-def _describe_model_provider(model):
+def _describe_model_provider(model, driver=None):
     """Resolve whether `model` targets Google native or a configured gateway without starting servers."""
     if model == MODEL_FOLLOW_DM:
         model = _resolve_dm_effective_model()
-    if _is_pi_driver_active():
+    if _is_pi_driver_active(driver):
         return gateway_adapter.ModelResolution(
             kind="pi",
             raw_model=model,
@@ -2275,230 +1877,12 @@ md_to_html = formatting.md_to_html
 split_markdown = formatting.split_markdown
 
 
-def _extract_msg_id(resp):
-    if isinstance(resp, int) and not isinstance(resp, bool):
-        return resp
-    if isinstance(resp, dict):
-        if resp.get("ok"):
-            return (resp.get("result") or {}).get("message_id")
-        return resp.get("message_id")
-    j = _tg_json(resp)
-    if j.get("ok"):
-        return (j.get("result") or {}).get("message_id")
-    return None
-
-
-def _format_tg_err(resp):
-    """Format Telegram API failure without falling into `bool(requests.Response)` 4xx falsiness."""
-    if resp is None:
-        return "network"
-    return f"HTTP {resp.status_code}: {_sanitize_tg_log_text(getattr(resp, 'text', '') or '', max_len=300)}"
-
-
-def send(chat_id, text, parse_mode=None, reply_markup=None, thread_id=None, _max_429_wait=45, reply_to_message_id=None, disable_web_page_preview=False):
-    """Send text with chunking and HTML parse fallback if needed. Returns last message_id."""
-    text = (text or "(empty response)").strip() or "(empty response)"
-    last_mid = None
-    for i in range(0, len(text), 4000):
-        if _tg_flood_remaining(chat_id) > 0:
-            break
-        chunk = text[i:i + 4000]
-        is_first = (i == 0)
-        is_last = (i + 4000 >= len(text))
-        kw = {"text": chunk}
-        if parse_mode:
-            kw["parse_mode"] = parse_mode
-        if reply_markup and is_last:
-            kw["reply_markup"] = reply_markup
-        if reply_to_message_id and is_first:
-            kw["reply_to_message_id"] = reply_to_message_id
-        if disable_web_page_preview:
-            kw["disable_web_page_preview"] = True
-            kw["link_preview_options"] = {"is_disabled": True}
-        r = tg_send_in_route("sendMessage", chat_id, thread_id=thread_id, _max_429_wait=_max_429_wait, **kw)
-        mid = _extract_msg_id(r)
-        if not mid and (_tg_is_429(r) or _tg_flood_remaining(chat_id) > 0):
-            log("send aborted due to 429 FloodWait cooldown: %s" % _format_tg_err(r))
-            break
-        if not mid and parse_mode == "HTML":
-            desc = str(_tg_json(r).get("description", "")).lower()
-            if "parse entities" in desc or "can't find end" in desc or "byte offset" in desc:
-                log("send HTML failed (%s), retrying plain text" % _format_tg_err(r))
-                plain_kw = {"text": re.sub(r"<[^>]+>", "", html_mod.unescape(chunk))[:4090] or chunk[:4090]}
-                if reply_markup and is_last:
-                    plain_kw["reply_markup"] = reply_markup
-                if reply_to_message_id and is_first:
-                    plain_kw["reply_to_message_id"] = reply_to_message_id
-                if disable_web_page_preview:
-                    plain_kw["disable_web_page_preview"] = True
-                    plain_kw["link_preview_options"] = {"is_disabled": True}
-                r = tg_send_in_route("sendMessage", chat_id, thread_id=thread_id, _max_429_wait=_max_429_wait, **plain_kw)
-                mid = _extract_msg_id(r)
-                if not mid and (_tg_is_429(r) or _tg_flood_remaining(chat_id) > 0):
-                    log("send plain fallback aborted due to 429 FloodWait cooldown: %s" % _format_tg_err(r))
-                    break
-        if mid:
-            last_mid = mid
-        else:
-            log("send failed: %s" % _format_tg_err(r))
-    return last_mid
-
-
-def send_rich_chunk(chat_id, chunk, prefix_html="", footer_html="", reply_markup=None, thread_id=None, _max_429_wait=65, reply_to_message_id=None):
-    """Send a single markdown chunk as HTML, returning (msg_id, sent_html_or_none)."""
-    if _tg_flood_remaining(chat_id) > 0:
-        return None, None
-    rendered = md_to_html(chunk)
-    full_html = prefix_html + rendered + footer_html
-    if full_html and len(full_html) <= 4090:
-        params = {
-            "text": full_html,
-            "parse_mode": "HTML",
-            "link_preview_options": {"is_disabled": True},
-        }
-        if reply_markup:
-            params["reply_markup"] = reply_markup
-        if reply_to_message_id:
-            params["reply_to_message_id"] = reply_to_message_id
-        r = tg_send_in_route(
-            "sendMessage", chat_id, thread_id=thread_id, _max_429_wait=_max_429_wait, **params
-        )
-        mid = _extract_msg_id(r)
-        if mid:
-            return mid, full_html
-        if _tg_is_429(r) or _tg_flood_remaining(chat_id) > 0:
-            log("send_rich_chunk aborted due to 429 FloodWait cooldown: %s" % _format_tg_err(r))
-            return None, None
-        log("send_rich_chunk HTML failed: %s, falling back to plain text" % _format_tg_err(r))
-
-    if _tg_flood_remaining(chat_id) > 0:
-        return None, None
-    plain = chunk
-    if footer_html:
-        plain += "\n\n" + re.sub(r"<[^>]+>", "", html_mod.unescape(footer_html)).strip()
-    kw = {"text": plain[:4090] or "(empty)"}
-    if reply_markup:
-        kw["reply_markup"] = reply_markup
-    if reply_to_message_id:
-        kw["reply_to_message_id"] = reply_to_message_id
-    r = tg_send_in_route(
-        "sendMessage", chat_id, thread_id=thread_id, _max_429_wait=_max_429_wait, **kw
-    )
-    mid = _extract_msg_id(r)
-    if not mid:
-        log("send_rich_chunk plain fallback failed: %s" % _format_tg_err(r))
-    return mid, None
-
-
-def _rescue_deliver_text(chat_id, text, thread_id=None):
-    """Save unsent reply text to BOT_OUTBOX_DIR and send as a document if sendMessage keeps failing."""
-    os.makedirs(BOT_OUTBOX_DIR, exist_ok=True)
-    rescue_path = os.path.join(BOT_OUTBOX_DIR, f"reply_{int(time.time())}.md")
-    try:
-        with open(rescue_path, "w", encoding="utf-8") as rf:
-            rf.write(text)
-    except Exception as e:
-        log("_rescue_deliver_text write error: %s" % e)
-        return None
-    if _tg_flood_remaining(chat_id) > 0:
-        log("_rescue_deliver_text saved locally to %s; skipping sendDocument upload during 429 cooldown" % rescue_path)
-        return rescue_path
-    sent = send_file(chat_id, rescue_path, caption="📄 回复受群频控或长度限制，已转为完整文件发送", thread_id=thread_id)
-    if _tg_ok(sent):
-        return rescue_path
-    return rescue_path
-
-
-def send_rich(chat_id, text, header_html=None, footer_str=None, reply_markup=None, thread_id=None, reply_to_message_id=None):
-    """HTML-rendered send with paragraph/code chunking, collapsible thinking header, and optional footer."""
-    if not text or not text.strip():
-        text = "(empty response)"
-    chunks = split_markdown(text, max_len=3000)
-    footer_html = ("\n\n" + html_mod.escape(footer_str)) if footer_str else ""
-    is_group = bool(chat_id and int(chat_id) < 0)
-
-    last_info = (None, None)
-    delivered_chunks = 0
-    total_chunks = len(chunks)
-    start_idx = 0
-    pending_reply_mid = reply_to_message_id
-    flood_aborted = _tg_flood_remaining(chat_id) > 0
-    if header_html and not flood_aborted:
-        first_rendered = md_to_html(chunks[0])
-        tail = footer_html if len(chunks) == 1 else ""
-        if len(header_html) + len(first_rendered) + len(tail) <= 4050:
-            last_info = send_rich_chunk(
-                chat_id, chunks[0],
-                prefix_html=header_html,
-                footer_html=tail,
-                reply_markup=reply_markup if len(chunks) == 1 else None,
-                thread_id=thread_id,
-                reply_to_message_id=pending_reply_mid,
-            )
-            pending_reply_mid = None
-            if last_info[0]:
-                delivered_chunks += 1
-            elif _tg_flood_remaining(chat_id) > 0:
-                flood_aborted = True
-            start_idx = 1
-        else:
-            if len(header_html) <= 4090:
-                hr = tg_send_in_route(
-                    "sendMessage", chat_id, thread_id=thread_id, _max_429_wait=65,
-                    text=header_html, parse_mode="HTML", link_preview_options={"is_disabled": True},
-                    reply_to_message_id=pending_reply_mid,
-                )
-                pending_reply_mid = None
-                if not _extract_msg_id(hr):
-                    log("send_rich header HTML failed: %s" % _format_tg_err(hr))
-                    if _tg_is_429(hr) or _tg_flood_remaining(chat_id) > 0:
-                        flood_aborted = True
-            else:
-                plain_hdr = re.sub(r"<[^>]+>", "", html_mod.unescape(header_html))[:4090]
-                if plain_hdr:
-                    hr = tg_send_in_route(
-                        "sendMessage", chat_id, thread_id=thread_id, _max_429_wait=65, text=plain_hdr,
-                        reply_to_message_id=pending_reply_mid,
-                    )
-                    pending_reply_mid = None
-                    if _tg_is_429(hr) or _tg_flood_remaining(chat_id) > 0:
-                        flood_aborted = True
-            start_idx = 0
-
-    if not flood_aborted:
-        for idx in range(start_idx, len(chunks)):
-            if _tg_flood_remaining(chat_id) > 0:
-                flood_aborted = True
-                break
-            if idx > start_idx and is_group:
-                time.sleep(0.35)
-            is_last = (idx == len(chunks) - 1)
-            info = send_rich_chunk(
-                chat_id, chunks[idx],
-                footer_html=footer_html if is_last else "",
-                reply_markup=reply_markup if is_last else None,
-                thread_id=thread_id,
-                reply_to_message_id=pending_reply_mid if idx == start_idx else None,
-            )
-            pending_reply_mid = None
-            if info[0]:
-                last_info = info
-                delivered_chunks += 1
-            elif _tg_flood_remaining(chat_id) > 0:
-                flood_aborted = True
-                break
-
-    if delivered_chunks < total_chunks and text.strip():
-        if flood_aborted or _tg_flood_remaining(chat_id) > 0:
-            log("send_rich aborted (%d/%d chunks) in chat %s due to active 429 cooldown; saving locally without network upload"
-                % (delivered_chunks, total_chunks, chat_id))
-            _rescue_deliver_text(chat_id, text, thread_id=thread_id)
-        else:
-            log("send_rich partial/failed delivery (%d/%d chunks) in chat %s; triggering document rescue"
-                % (delivered_chunks, total_chunks, chat_id))
-            _rescue_deliver_text(chat_id, text, thread_id=thread_id)
-
-    return last_info
+_extract_msg_id = tg_transport._extract_msg_id
+_format_tg_err = tg_transport._format_tg_err
+send = tg_transport.send
+send_rich_chunk = tg_transport.send_rich_chunk
+_rescue_deliver_text = tg_transport._rescue_deliver_text
+send_rich = tg_transport.send_rich
 
 
 format_tool_label = formatting.format_tool_label
@@ -3730,20 +3114,415 @@ def _build_img_ref_re(home_dir):
     )
 
 
+def _build_md_ref_re(home_dir=None):
+    """Build dynamic regex for explicit `.md` path references (plain, backtick, `~/`, `$HOME/`,
+    `${HOME}/`, `file:///...#L1-L20`). Preserves leading scheme/var/tilde/traversal prefixes so unsafe
+    references like `$SECRET/foo.md`, `~otheruser/foo.md`, `../foo.md`, `https://.../foo.md`, or
+    `ssh://host/tmp/foo.md` are never stripped down to a relative basename.
+    """
+    _ = home_dir  # retained for parity with `_build_img_ref_re(home_dir)`
+    return re.compile(
+        r"(?:^|(?<=[\s(\[\{`\"'=,:;<>|：，。（【「『]))"
+        r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)?"
+        r"(?P<path>(?:\$\{[A-Za-z0-9_]+\}|[^\s()\[\]{}`\"'\\,;|&<>#：，。（）【】「」『』])+?\.md)"
+        r"(?:#[^\s()\[\]{}`\"'\\,;|&<>：，。（）【】「」『』]*)?"
+        r"(?![A-Za-z0-9_\-/]|\.[A-Za-z0-9_-])",
+        re.IGNORECASE,
+    )
+
+
 _HOME_RE_PREFIX = re.escape(HOME.rstrip("/") + "/")
 _IMG_REF_RE_HOME = HOME
 _IMG_REF_RE = _build_img_ref_re(HOME)
+_MD_REF_RE_HOME = HOME
+_MD_REF_RE = _build_md_ref_re(HOME)
 _MD_ARTIFACT_RE = re.compile(
     rf"file://({_HOME_RE_PREFIX}[^\s)`\"'\\]+\.md)",
     re.IGNORECASE,
 )
 _HOME_TOKEN_IN_TEXT_RE = re.compile(r"(^|[\s\"'(=,:;])(?:\$\{HOME\}|\$HOME|~)/")
 
+_MD_EXCLUDED_BASENAMES = frozenset({
+    "readme.md",
+    "readme.en.md",
+    "agents.md",
+    "claude.md",
+    "skill.md",
+    "memory.md",
+    "soul.md",
+    "rules.md",
+    "changelog.md",
+    "contributing.md",
+    "license.md",
+    "security.md",
+    "code_of_conduct.md",
+    "glossary.md",
+    "todo.md",
+})
+
+_MD_EXCLUDED_DIR_NAMES = frozenset({
+    ".agents",
+    ".claude",
+    ".git",
+    "scratch",
+    "docs",
+    "bots",
+    ".config",
+    ".pi",
+    "agy-tg-bridge",
+    ".system_generated",
+    "node_modules",
+    "venv",
+    ".venv",
+})
+
+_MD_EXCLUDED_SUBPATHS = (
+    "/.gemini/config/",
+)
+
+_MD_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_MD_UNSAFE_ENV_VAR_RE = re.compile(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)")
+
+_MD_SECRET_PATTERNS = (
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("telegram_bot_token", re.compile(r"(?<![0-9])\d{8,12}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])")),
+    ("github_pat", re.compile(r"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}(?![A-Za-z0-9])")),
+    ("github_fine_grained_pat", re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])")),
+    ("vault_token", re.compile(r"(?<![A-Za-z0-9])hv[sbr]\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")),
+    ("aws_access_key", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("sk_api_key", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")),
+)
+_MD_AUTH_BEARER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])Authorization\s*:\s*Bearer\s+([A-Za-z0-9._~+/=-]{20,})(?![A-Za-z0-9._~+/=-])"
+)
+_MD_BEARER_PLACEHOLDER_MARKERS = (
+    "replace_with",
+    "your_token",
+    "your-token",
+    "your_api_key",
+    "your-api-key",
+    "example",
+    "placeholder",
+    "dummy",
+    "changeme",
+    "sample_token",
+    "fake_token",
+    "redacted",
+    "masked",
+    "xxxx",
+)
+
 
 def _get_img_ref_re():
     if HOME == _IMG_REF_RE_HOME:
         return _IMG_REF_RE
     return _build_img_ref_re(HOME)
+
+
+def _get_md_ref_re():
+    if HOME == _MD_REF_RE_HOME:
+        return _MD_REF_RE
+    return _build_md_ref_re(HOME)
+
+
+def _iter_md_refs_in_text(text):
+    if not text:
+        return
+    md_re = _get_md_ref_re()
+    for m in md_re.finditer(text):
+        scheme = m.group("scheme")
+        path_tok = m.group("path")
+        if not path_tok:
+            continue
+        if scheme:
+            if scheme.lower() != "file://":
+                continue
+            yield scheme + path_tok
+        else:
+            yield path_tok
+
+
+def _normalize_and_expand_md_path(raw_path):
+    """Strictly validate and normalize a candidate `.md` path.
+    Rejects NUL bytes, `..` traversal, non-`file://` URL schemes, unwhitelisted `$VAR` / `~otheruser`.
+    Expands ONLY leading `~/`, `$HOME/`, `${HOME}/` against `HOME`.
+    """
+    p = str(raw_path or "").strip()
+    if not p or "\x00" in p:
+        return ""
+    scheme_m = _MD_URI_SCHEME_RE.match(p)
+    if scheme_m:
+        if scheme_m.group(0).lower() != "file://":
+            return ""
+        rest = p[7:]
+        if not rest.startswith("/"):
+            return ""
+        if "#" in rest:
+            rest = rest.split("#", 1)[0]
+        p = urllib.parse.unquote(rest)
+        if not p or "\x00" in p:
+            return ""
+    else:
+        if "#" in p:
+            p = p.split("#", 1)[0]
+    p = p.strip()
+    if not p or "\x00" in p:
+        return ""
+    if _MD_URI_SCHEME_RE.match(p):
+        return ""
+    if ".." in p.replace("\\", "/").split("/"):
+        return ""
+    if p.startswith("~") and not p.startswith("~/"):
+        return ""
+    if p.startswith("$") and not (p.startswith("$HOME/") or p.startswith("${HOME}/")):
+        return ""
+    expanded = _expand_bridge_path(p)
+    if not expanded or "\x00" in expanded:
+        return ""
+    if ".." in expanded.replace("\\", "/").split("/"):
+        return ""
+    if _MD_UNSAFE_ENV_VAR_RE.search(expanded):
+        return ""
+    if os.path.splitext(expanded)[1].lower() not in _MD_EXTS:
+        return ""
+    return expanded
+
+
+def _is_placeholder_bearer_token(token):
+    tok = str(token or "").strip()
+    if len(tok) < 20:
+        return True
+    if len(set(tok.lower())) <= 3:
+        return True
+    low = tok.lower()
+    return any(marker in low for marker in _MD_BEARER_PLACEHOLDER_MARKERS)
+
+
+def _open_regular_file_nofollow(abs_canonical_path):
+    """Walk from `/` via `dir_fd` using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on every
+    intermediate directory component, then open the leaf file with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`.
+    Prevents both leaf-symlink and parent-directory-symlink TOCTOU swaps as well as FIFO blocking.
+    Caller owns and must close the returned file descriptor.
+    """
+    if not abs_canonical_path or "\x00" in abs_canonical_path or not os.path.isabs(abs_canonical_path):
+        raise OSError("path must be an absolute canonical path")
+    parts = [seg for seg in abs_canonical_path.split("/") if seg]
+    if not parts or any(seg in (".", "..") for seg in parts):
+        raise OSError("invalid canonical path components")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow
+    leaf_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow
+    cur_fd = os.open("/", dir_flags)
+    try:
+        for comp in parts[:-1]:
+            next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+        return os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
+    finally:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+
+
+def _scan_md_text_for_secrets(text):
+    """Scan decoded UTF-8 text window against `_MD_SECRET_PATTERNS` and Bearer token rules."""
+    for rule_name, pat in _MD_SECRET_PATTERNS:
+        if pat.search(text):
+            return True, rule_name
+    for bm in _MD_AUTH_BEARER_RE.finditer(text):
+        if not _is_placeholder_bearer_token(bm.group(1)):
+            return True, "authorization_bearer"
+    return False, None
+
+
+def _scan_md_bytes_for_secrets(raw_bytes):
+    """Fail-closed scan of exact in-memory `.md` bytes:
+    rejects empty/oversize payloads, any NUL byte (`\\x00`), invalid UTF-8 / UTF-16 binary streams,
+    and high-confidence plaintext secret patterns (including across 64 KiB boundaries).
+    Returns `(blocked: bool, rule_name: str | None)`. Never returns or logs matched plaintext.
+    """
+    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        return True, "invalid_file_type_or_size"
+    n = len(raw_bytes)
+    if n <= 0 or n > _MD_MAX_FILE_BYTES:
+        return True, "invalid_file_type_or_size"
+    chunk_size = 65536
+    overlap = 512
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+    tail = ""
+    mv = memoryview(raw_bytes)
+    for offset in range(0, n, chunk_size):
+        chunk = bytes(mv[offset : offset + chunk_size])
+        if b"\x00" in chunk:
+            return True, "binary_or_nul_content"
+        try:
+            piece = decoder.decode(chunk, final=False)
+        except UnicodeDecodeError:
+            return True, "invalid_utf8_content"
+        if piece:
+            text = tail + piece
+            blocked, rule_name = _scan_md_text_for_secrets(text)
+            if blocked:
+                return True, rule_name
+            tail = text[-overlap:] if len(text) > overlap else text
+    try:
+        final_piece = decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return True, "invalid_utf8_content"
+    if final_piece:
+        blocked, rule_name = _scan_md_text_for_secrets(tail + final_piece)
+        if blocked:
+            return True, rule_name
+    return False, None
+
+
+def _open_and_read_verified_md_bytes(rp, *, expected_dev_ino=None):
+    """Single-FD atomic open + `fstat` verification + bounded `os.read` + full content/secret scan.
+    Eliminates TOCTOU between pre-send scanning and Telegram multipart upload.
+    Returns `(verified_bytes: bytes | None, block_reason: str | None)`.
+    """
+    fd = None
+    try:
+        tmp_root_rp = os.path.realpath("/tmp")
+        tmp_root_prefix = tmp_root_rp.rstrip(os.sep) + os.sep
+        fd = _open_regular_file_nofollow(rp)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, "invalid_file_type_or_size"
+        if fst.st_size <= 0 or fst.st_size > _MD_MAX_FILE_BYTES:
+            return None, "invalid_file_type_or_size"
+        if rp.startswith(tmp_root_prefix) and fst.st_uid != os.getuid():
+            return None, "tmp_uid_mismatch"
+        if expected_dev_ino is not None and (fst.st_dev, fst.st_ino) != expected_dev_ino:
+            return None, "inode_changed_toctou"
+
+        chunks = []
+        total = 0
+        limit = _MD_MAX_FILE_BYTES + 1
+        while total < limit:
+            buf = os.read(fd, min(65536, limit - total))
+            if not buf:
+                break
+            chunks.append(buf)
+            total += len(buf)
+        if total <= 0 or total > _MD_MAX_FILE_BYTES:
+            return None, "invalid_file_type_or_size"
+        data = b"".join(chunks)
+    except Exception:
+        return None, "scan_io_error"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    blocked, rule_name = _scan_md_bytes_for_secrets(data)
+    if blocked:
+        return None, rule_name or "unknown"
+    return data, None
+
+
+def _scan_md_file_for_secrets(rp):
+    """Fail-closed chunked scan of a `.md` file via `dir_fd` + `O_NOFOLLOW` + `O_NONBLOCK`,
+    rejecting symlinks, non-regular files, empty/oversize payloads, NUL bytes, invalid UTF-8,
+    and plaintext secrets. Returns `(blocked: bool, rule_name: str | None)`.
+    """
+    chunk_size = 65536
+    overlap = 512
+    limit = _MD_MAX_FILE_BYTES + 1
+    fd = None
+    try:
+        abs_p = os.path.abspath(str(rp or ""))
+        fd = _open_regular_file_nofollow(abs_p)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0 or fst.st_size > _MD_MAX_FILE_BYTES:
+            return True, "invalid_file_type_or_size"
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+        tail = ""
+        total = 0
+        while total < limit:
+            raw = os.read(fd, min(chunk_size, limit - total))
+            if not raw:
+                break
+            total += len(raw)
+            if total > _MD_MAX_FILE_BYTES:
+                return True, "invalid_file_type_or_size"
+            if b"\x00" in raw:
+                return True, "binary_or_nul_content"
+            try:
+                piece = decoder.decode(raw, final=False)
+            except UnicodeDecodeError:
+                return True, "invalid_utf8_content"
+            if piece:
+                text = tail + piece
+                blocked, rule_name = _scan_md_text_for_secrets(text)
+                if blocked:
+                    return True, rule_name
+                tail = text[-overlap:] if len(text) > overlap else text
+        if total <= 0:
+            return True, "invalid_file_type_or_size"
+        try:
+            final_piece = decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            return True, "invalid_utf8_content"
+        if final_piece:
+            blocked, rule_name = _scan_md_text_for_secrets(tail + final_piece)
+            if blocked:
+                return True, rule_name
+        return False, None
+    except Exception:
+        return True, "scan_io_error"
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _is_md_path_blacklisted_or_restricted(p, rp, *, upload_rp):
+    """Check case-insensitive system `.md` filename blacklist, excluded path segments,
+    and restricted runtime/config/profile directories.
+    """
+    b_p = os.path.basename(p).lower()
+    b_rp = os.path.basename(rp).lower()
+    if b_p in _MD_EXCLUDED_BASENAMES or b_rp in _MD_EXCLUDED_BASENAMES:
+        return True
+
+    rp_posix = rp.replace("\\", "/")
+    rp_parts = [seg.lower() for seg in rp_posix.split("/")[:-1] if seg]
+    if any(seg in _MD_EXCLUDED_DIR_NAMES for seg in rp_parts):
+        return True
+    rp_low_slash = rp_posix.lower() + "/"
+    if any(sub in rp_low_slash for sub in _MD_EXCLUDED_SUBPATHS):
+        return True
+
+    restricted_roots = [
+        upload_rp,
+        os.path.realpath(os.path.join(HOME, ".config")),
+        os.path.realpath(os.path.join(HOME, ".pi")),
+        os.path.realpath(os.path.join(HOME, "agy-tg-bridge")),
+        os.path.realpath(os.path.join(HOME, ".gemini", "config")),
+    ]
+    try:
+        prof_dir = bot_profiles.resolve_profiles_dir()
+        if prof_dir:
+            restricted_roots.append(os.path.realpath(str(prof_dir)))
+    except Exception:
+        pass
+
+    rp_with_sep = rp.rstrip(os.sep) + os.sep
+    for rr in restricted_roots:
+        if not rr:
+            continue
+        rr_prefix = rr.rstrip(os.sep) + os.sep
+        if rp_with_sep.startswith(rr_prefix):
+            return True
+    return False
 
 
 def _expand_bridge_path(raw_path):
@@ -4157,6 +3936,456 @@ def collect_step_images(
     return candidates[:4]
 
 
+def _extract_turn_md_paths(cid, turn_start_line, turn_tool_texts, *, allow_transcript_read=True):
+    """Inspect ONLY this conversation's own ACTIVE tool calls in the current turn for explicit `.md` paths
+    (never reads tool DONE stdout).
+    """
+    chunks = list(turn_tool_texts or [])
+    if cid and allow_transcript_read:
+        cid_s = str(cid).strip()
+        if cid_s and "/" not in cid_s and "\\" not in cid_s and "\x00" not in cid_s and cid_s not in (".", ".."):
+            tpath = os.path.join(BRAIN_ROOT, cid_s, ".system_generated/logs/transcript.jsonl")
+            if os.path.isfile(tpath):
+                try:
+                    with open(tpath, "r", encoding="utf-8", errors="ignore") as tf:
+                        lines = tf.readlines()
+                    for raw in lines[max(0, int(turn_start_line or 0)):]:
+                        try:
+                            obj = json.loads(raw)
+                        except Exception:
+                            continue
+                        tcs = obj.get("tool_calls")
+                        if isinstance(tcs, list) and tcs:
+                            chunks.append(json.dumps(tcs, ensure_ascii=False))
+                except Exception:
+                    pass
+
+    combined = "\n".join(chunks).replace('\\"', '"').replace("\\/", "/")
+    explicit_tool_paths = []
+    if combined:
+        for ref in _iter_md_refs_in_text(combined):
+            explicit_tool_paths.append(ref)
+    return explicit_tool_paths
+
+
+def _resolve_peer_outbox_dir(target_bot):
+    """Resolve the canonical `/tmp/agy-outbox-<instance_id>` directory for a known `target_bot`
+    handle via Bot Bus roster (fail-closed -> returns None if unknown or unsafe).
+    """
+    tb = str(target_bot or "").strip()
+    if not tb:
+        return None
+    try:
+        entry = bot_bus.resolve_target_bot(tb)
+    except Exception:
+        return None
+    inst_id = str((entry or {}).get("instance_id") or "").strip()
+    if not inst_id or not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", inst_id):
+        return None
+    tmp_root_rp = os.path.realpath("/tmp")
+    tmp_outbox_prefix = tmp_root_rp.rstrip(os.sep) + os.sep + "agy-outbox-"
+    cand = os.path.realpath(os.path.join(tmp_root_rp, f"agy-outbox-{inst_id}"))
+    if not cand.startswith(tmp_outbox_prefix) or len(cand) <= len(tmp_outbox_prefix):
+        return None
+    return cand
+
+
+def _create_md_candidate_validator(
+    *,
+    cid,
+    turn_started,
+    before_files,
+    sent_mtimes,
+    workdir=None,
+    allow_brain_access=True,
+    max_md=None,
+    claim=True,
+    claim_isolated=False,
+    allow_peer_outbox=False,
+    identities_out=None,
+):
+    """Build a shared fail-closed `.md` candidate validator (enforcing C2, C3, C4, C5)
+    reused by both `collect_step_markdown_files` and Bus Job `artifacts` filtering.
+    """
+    candidates = []
+    candidate_rps = set()
+    cap = _get_auto_send_md_max() if max_md is None else max(0, min(int(max_md), _AUTO_SEND_MD_MAX_CAP))
+
+    active_wdir = workdir or current_workdir()
+    active_wdir_abs = os.path.abspath(active_wdir)
+    active_wdir_rp = os.path.realpath(active_wdir)
+    workdir_rp = os.path.realpath(WORKDIR)
+    home_rp = os.path.realpath(HOME) if HOME else ""
+    brain_root_rp = os.path.realpath(BRAIN_ROOT) if BRAIN_ROOT else ""
+    outbox_abs = os.path.abspath(BOT_OUTBOX_DIR)
+    outbox_rp = os.path.realpath(BOT_OUTBOX_DIR)
+    upload_rp = os.path.realpath(UPLOADDIR)
+    tmp_root_rp = os.path.realpath("/tmp")
+
+    active_wdir_abs_prefix = active_wdir_abs.rstrip(os.sep) + os.sep
+    active_wdir_prefix = active_wdir_rp.rstrip(os.sep) + os.sep
+    workdir_prefix = workdir_rp.rstrip(os.sep) + os.sep
+    home_prefix = (home_rp.rstrip(os.sep) + os.sep) if home_rp else ""
+    brain_root_prefix = (brain_root_rp.rstrip(os.sep) + os.sep) if brain_root_rp else ""
+    outbox_abs_prefix = outbox_abs.rstrip(os.sep) + os.sep
+    outbox_prefix = outbox_rp.rstrip(os.sep) + os.sep
+    tmp_root_prefix = tmp_root_rp.rstrip(os.sep) + os.sep
+
+    peer_outbox_prefix = ""
+    if isinstance(allow_peer_outbox, str) and allow_peer_outbox.strip():
+        try:
+            po_rp = os.path.realpath(allow_peer_outbox.strip())
+        except OSError:
+            po_rp = ""
+        po_base = tmp_root_prefix + "agy-outbox-"
+        if po_rp.startswith(po_base) and len(po_rp) > len(po_base):
+            peer_outbox_prefix = po_rp.rstrip(os.sep) + os.sep
+
+    own_brain_abs_prefix = ""
+    own_brain_prefix = ""
+    own_brain_dir = ""
+    cid_s = str(cid or "").strip()
+    if (
+        allow_brain_access
+        and cid_s
+        and brain_root_prefix
+        and "/" not in cid_s
+        and "\\" not in cid_s
+        and "\x00" not in cid_s
+        and cid_s not in (".", "..")
+    ):
+        cdir_cand = os.path.join(BRAIN_ROOT, cid_s)
+        cdir_rp = os.path.realpath(cdir_cand)
+        if cdir_rp.startswith(brain_root_prefix) and cdir_rp != brain_root_rp:
+            own_brain_dir = cdir_cand
+            own_brain_abs_prefix = os.path.abspath(cdir_cand).rstrip(os.sep) + os.sep
+            own_brain_prefix = cdir_rp.rstrip(os.sep) + os.sep
+
+    before_map = before_files or {}
+    before_rp_map = {}
+    for bf_k, bf_v in before_map.items():
+        try:
+            before_rp_map[os.path.realpath(bf_k)] = bf_v
+        except Exception:
+            pass
+    sent_map = sent_mtimes or {}
+    turn_ts = _safe_ts(turn_started) or 0.0
+    my_uid = os.getuid()
+
+    def _is_unchanged_before_md(fp, rp, st_mtime, st_size):
+        prev = before_map.get(fp)
+        if prev is None:
+            prev = before_rp_map.get(rp)
+        if prev is None:
+            return False
+        if isinstance(prev, (tuple, list)) and len(prev) >= 2:
+            try:
+                return st_mtime <= (float(prev[0]) + 0.001) and int(st_size) == int(prev[1])
+            except (TypeError, ValueError):
+                return True
+        if isinstance(prev, dict):
+            try:
+                prev_m = float(prev.get("mtime", 0.0))
+                if "size" in prev and prev["size"] is not None:
+                    return st_mtime <= (prev_m + 0.001) and int(st_size) == int(prev["size"])
+                return st_mtime <= (prev_m + 0.001)
+            except (TypeError, ValueError):
+                return True
+        try:
+            return st_mtime <= (float(prev) + 0.001)
+        except (TypeError, ValueError):
+            return True
+
+    def try_add_md(raw_path, *, explicit=False):
+        if len(candidates) >= cap:
+            return False
+        expanded = _normalize_and_expand_md_path(raw_path)
+        if not expanded:
+            return False
+        p = expanded if os.path.isabs(expanded) else os.path.join(active_wdir, expanded)
+        p_abs = os.path.abspath(p)
+        try:
+            rp = os.path.realpath(p)
+        except OSError:
+            return False
+        if os.path.splitext(rp)[1].lower() not in _MD_EXTS:
+            return False
+
+        # C4 symlink containment & outbox/tmp anti-symlink guards
+        p_in_outbox = p_abs.startswith(outbox_abs_prefix) or p_abs.startswith(outbox_prefix)
+        p_in_active = p_abs.startswith(active_wdir_abs_prefix) or p_abs.startswith(active_wdir_prefix)
+        p_in_own_brain = bool(
+            own_brain_prefix and (p_abs.startswith(own_brain_abs_prefix) or p_abs.startswith(own_brain_prefix))
+        )
+        if p_in_outbox:
+            if os.path.islink(p) or not rp.startswith(outbox_prefix):
+                return False
+        elif p_in_active:
+            if not rp.startswith(active_wdir_prefix):
+                return False
+        elif p_in_own_brain:
+            if os.path.islink(p) or not rp.startswith(own_brain_prefix):
+                return False
+        else:
+            if os.path.islink(p):
+                return False
+
+        # C3/C4 allowed roots & cross-session / cross-project isolation
+        in_active = rp.startswith(active_wdir_prefix)
+        in_outbox = rp.startswith(outbox_prefix)
+        in_own_brain = bool(own_brain_prefix and rp.startswith(own_brain_prefix))
+        if brain_root_prefix and rp.startswith(brain_root_prefix) and not in_own_brain:
+            return False
+        if active_wdir_rp != workdir_rp and rp.startswith(workdir_prefix) and not in_active:
+            return False
+        if home_prefix and rp.startswith(home_prefix) and not (in_active or in_outbox or in_own_brain):
+            return False
+        if rp.startswith(tmp_root_prefix + "agy-outbox-") and not in_outbox:
+            if peer_outbox_prefix:
+                if not rp.startswith(peer_outbox_prefix):
+                    return False
+            elif allow_peer_outbox is not True:
+                return False
+        in_explicit_tmp = bool(explicit and rp.startswith(tmp_root_prefix))
+        if not (in_active or in_outbox or in_own_brain or in_explicit_tmp):
+            return False
+
+        # C2/C4 system doc filename blacklist, excluded path segments & restricted dirs
+        if _is_md_path_blacklisted_or_restricted(p, rp, upload_rp=upload_rp):
+            return False
+
+        # C4 regular file, size bounds (0 < size <= 15 MiB), and own-UID /tmp ownership
+        try:
+            st = os.stat(rp)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_size <= 0 or st.st_size > _MD_MAX_FILE_BYTES:
+            return False
+        if rp.startswith(tmp_root_prefix) and st.st_uid != my_uid:
+            return False
+
+        # C2 mandatory current-turn freshness (NO from_reply_text exemption!)
+        if turn_ts <= 0 or st.st_mtime < (turn_ts - 1.5):
+            return False
+        if _is_unchanged_before_md(p, rp, st.st_mtime, st.st_size):
+            return False
+
+        # C2 sent_mtimes dedup
+        prev_sent = sent_map.get(rp)
+        if prev_sent is not None and st.st_mtime <= (float(prev_sent) + 0.8):
+            return False
+        if rp in candidate_rps:
+            return False
+
+        # C5 pre-send plaintext credential / sensitive content fail-closed block
+        blocked, rule_name = _scan_md_file_for_secrets(rp)
+        if blocked:
+            log(
+                "Blocked auto-send of markdown doc %s due to sensitive content rule=%s"
+                % (os.path.basename(rp), rule_name or "unknown")
+            )
+            return False
+
+        # C3 atomic shared lock for non-isolated directories (and isolated dirs when `claim_isolated=True`,
+        # e.g. Bus Job artifacts shared between Worker mirror & Coordinator fallback).
+        is_isolated = in_outbox or in_own_brain
+        if claim and (claim_isolated or not is_isolated) and not _claim_shared_image(rp, st.st_mtime):
+            return False
+
+        if isinstance(identities_out, dict):
+            identities_out[rp] = (st.st_dev, st.st_ino)
+        candidates.append((rp, st.st_mtime))
+        candidate_rps.add(rp)
+        return True
+
+    return try_add_md, candidates, own_brain_dir
+
+
+def collect_step_markdown_files(
+    step_text,
+    cid,
+    turn_started,
+    before_files,
+    sent_mtimes,
+    live_watch=False,
+    turn_tool_texts=None,
+    turn_start_line=0,
+    workdir=None,
+    allow_brain_access=True,
+    *,
+    claim=True,
+    _identities_out=None,
+):
+    """Collect newly generated/updated `.md` documents from the 4 controlled sources ONLY
+    (never blind-scans shared `active_wdir`, default `WORKDIR`, or `/tmp`; skipped during `live_watch`).
+    """
+    if live_watch or not _is_auto_send_md_enabled():
+        return []
+    max_md = _get_auto_send_md_max()
+    if max_md <= 0:
+        return []
+
+    try_add_md, candidates, own_brain_dir = _create_md_candidate_validator(
+        cid=cid,
+        turn_started=turn_started,
+        before_files=before_files,
+        sent_mtimes=sent_mtimes,
+        workdir=workdir,
+        allow_brain_access=allow_brain_access,
+        max_md=max_md,
+        claim=claim,
+        claim_isolated=False,
+        allow_peer_outbox=False,
+        identities_out=_identities_out,
+    )
+
+    # 1. Explicit `.md` references in THIS bot's reply text
+    if step_text:
+        for ref in _iter_md_refs_in_text(step_text):
+            try_add_md(ref, explicit=True)
+
+    # 2. Explicit `.md` paths in THIS bot's own ACTIVE tool calls (never DONE stdout)
+    for tp in _extract_turn_md_paths(
+        cid, turn_start_line, turn_tool_texts, allow_transcript_read=allow_brain_access
+    ):
+        try_add_md(tp, explicit=True)
+
+    # 3. Current bot's dedicated outbox (`BOT_OUTBOX_DIR/*.md`, strictly follow_symlinks=False)
+    if os.path.isdir(BOT_OUTBOX_DIR):
+        try:
+            with os.scandir(BOT_OUTBOX_DIR) as it:
+                for entry in it:
+                    if (
+                        entry.is_file(follow_symlinks=False)
+                        and os.path.splitext(entry.name)[1].lower() in _MD_EXTS
+                    ):
+                        try_add_md(entry.path, explicit=False)
+        except Exception:
+            pass
+
+    # 4. Current conversation's own `brain/<cid>/*.md` (excluding scratch/ and .system_generated/)
+    if own_brain_dir and os.path.isdir(own_brain_dir) and not os.path.islink(own_brain_dir):
+        try:
+            for root, dirs, fnames in os.walk(own_brain_dir, followlinks=False):
+                dirs[:] = [
+                    d
+                    for d in dirs
+                    if d.lower() not in _MD_EXCLUDED_DIR_NAMES
+                    and not os.path.islink(os.path.join(root, d))
+                ]
+                for fn in fnames:
+                    if os.path.splitext(fn)[1].lower() in _MD_EXTS:
+                        fp = os.path.join(root, fn)
+                        if not os.path.islink(fp):
+                            try_add_md(fp, explicit=False)
+        except Exception:
+            pass
+
+    return candidates[:max_md]
+
+
+def _filter_bus_markdown_artifacts(
+    artifact_paths,
+    *,
+    workdir=None,
+    cid=None,
+    turn_started=0.0,
+    before_files=None,
+    sent_mtimes=None,
+    allow_brain_access=False,
+    claim=True,
+    claim_isolated=True,
+    allow_peer_outbox=False,
+    _identities_out=None,
+):
+    """Filter Bus Job `artifacts` `.md` candidates through the exact same C2–C5 validator."""
+    if not _is_auto_send_md_enabled():
+        return []
+    max_md = _get_auto_send_md_max()
+    if max_md <= 0:
+        return []
+    try_add_md, candidates, _ = _create_md_candidate_validator(
+        cid=cid,
+        turn_started=turn_started,
+        before_files=before_files,
+        sent_mtimes=sent_mtimes,
+        workdir=workdir,
+        allow_brain_access=allow_brain_access,
+        max_md=max_md,
+        claim=claim,
+        claim_isolated=claim_isolated,
+        allow_peer_outbox=allow_peer_outbox,
+        identities_out=_identities_out,
+    )
+    for ap in (artifact_paths or []):
+        if os.path.splitext(str(ap or ""))[1].lower() in _MD_EXTS:
+            try_add_md(ap, explicit=True)
+    return candidates[:max_md]
+
+
+def _push_bus_markdown_artifacts(
+    chat_id,
+    artifact_paths,
+    *,
+    thread_id=None,
+    workdir=None,
+    cid=None,
+    turn_started=0.0,
+    before_files=None,
+    sent_mtimes=None,
+    allow_brain_access=False,
+    allow_peer_outbox=False,
+):
+    """Filter and send eligible Bus Job `.md` artifacts via Telegram `sendDocument`
+    using single-FD TOCTOU-free verification + in-memory `file_bytes` upload.
+    """
+    if not _is_auto_send_md_enabled() or _tg_flood_remaining(chat_id) > 0:
+        return []
+    md_identities = {}
+    md_files = _filter_bus_markdown_artifacts(
+        artifact_paths,
+        workdir=workdir,
+        cid=cid,
+        turn_started=turn_started,
+        before_files=before_files,
+        sent_mtimes=sent_mtimes,
+        allow_brain_access=allow_brain_access,
+        claim=True,
+        claim_isolated=True,
+        allow_peer_outbox=allow_peer_outbox,
+        _identities_out=md_identities,
+    )
+    sent = []
+    for rp, mtime in md_files:
+        if _tg_flood_remaining(chat_id) > 0:
+            log("Skipping remaining bus .md artifact delivery in chat %s due to active 429 cooldown" % chat_id)
+            break
+        verified_bytes, block_reason = _open_and_read_verified_md_bytes(
+            rp,
+            expected_dev_ino=md_identities.get(rp),
+        )
+        if verified_bytes is None:
+            log(
+                "Blocked auto-send of markdown doc %s at send-time rule=%s"
+                % (os.path.basename(rp), block_reason or "verification_failed")
+            )
+            continue
+        if isinstance(sent_mtimes, dict):
+            sent_mtimes[rp] = mtime
+        log("Auto-pushing bus markdown artifact: %s" % rp)
+        send_file(
+            chat_id,
+            rp,
+            caption=f"📄 {os.path.basename(rp)}",
+            thread_id=thread_id,
+            file_bytes=verified_bytes,
+        )
+        sent.append((rp, mtime))
+    return sent
+
+
 def push_step_images(
     chat_id,
     step_text,
@@ -4170,6 +4399,7 @@ def push_step_images(
     thread_id=None,
     workdir=None,
     allow_brain_access=True,
+    allow_md_send=True,
 ):
     imgs = collect_step_images(
         step_text,
@@ -4183,43 +4413,91 @@ def push_step_images(
         workdir=workdir,
         allow_brain_access=allow_brain_access,
     )
-    if not imgs:
+    flooded = False
+    if imgs:
+        for rp, mtime in imgs:
+            sent_mtimes[rp] = mtime
+
+        # Batch 2+ static images into a single clean Telegram album when possible
+        album_ok_paths = []
+        other_paths = []
+        for rp, _mt in imgs:
+            ext = os.path.splitext(rp)[1].lower()
+            try:
+                sz = os.path.getsize(rp)
+            except OSError:
+                sz = 0
+            if ext != ".gif" and 0 < sz <= 9.5 * 1024 * 1024:
+                album_ok_paths.append(rp)
+            else:
+                other_paths.append(rp)
+
+        if len(album_ok_paths) >= 2:
+            names = ", ".join(os.path.basename(p) for p in album_ok_paths[:4])
+            cap = f"🖼 {names}"
+            log("Auto-pushing image album (%d images, live_watch=%s)" % (len(album_ok_paths), live_watch))
+            if send_media_group(chat_id, album_ok_paths, caption=cap, thread_id=thread_id):
+                album_ok_paths = []
+            elif _tg_flood_remaining(chat_id) > 0:
+                log("Skipping per-file image fallback in chat %s due to active 429 cooldown" % chat_id)
+                flooded = True
+            else:
+                other_paths = album_ok_paths + other_paths
+                album_ok_paths = []
+
+        if not flooded:
+            for rp in album_ok_paths + other_paths:
+                if _tg_flood_remaining(chat_id) > 0:
+                    flooded = True
+                    break
+                log("Auto-pushing generated/referenced image: %s (live_watch=%s)" % (rp, live_watch))
+                send_file(chat_id, rp, caption=f"🖼 {os.path.basename(rp)}", thread_id=thread_id)
+
+    # Auto-send newly generated/updated `.md` documents independently via `sendDocument`
+    # (never mixed into `sendMediaGroup`, always skipped during `live_watch=True`)
+    if live_watch or flooded or not allow_md_send or not _is_auto_send_md_enabled():
         return
-    for rp, mtime in imgs:
-        sent_mtimes[rp] = mtime
-
-    # Batch 2+ static images into a single clean Telegram album when possible
-    album_ok_paths = []
-    other_paths = []
-    for rp, _mt in imgs:
-        ext = os.path.splitext(rp)[1].lower()
-        try:
-            sz = os.path.getsize(rp)
-        except OSError:
-            sz = 0
-        if ext != ".gif" and 0 < sz <= 9.5 * 1024 * 1024:
-            album_ok_paths.append(rp)
-        else:
-            other_paths.append(rp)
-
-    if len(album_ok_paths) >= 2:
-        names = ", ".join(os.path.basename(p) for p in album_ok_paths[:4])
-        cap = f"🖼 {names}"
-        log("Auto-pushing image album (%d images, live_watch=%s)" % (len(album_ok_paths), live_watch))
-        if send_media_group(chat_id, album_ok_paths, caption=cap, thread_id=thread_id):
-            album_ok_paths = []
-        elif _tg_flood_remaining(chat_id) > 0:
-            log("Skipping per-file image fallback in chat %s due to active 429 cooldown" % chat_id)
-            return
-        else:
-            other_paths = album_ok_paths + other_paths
-            album_ok_paths = []
-
-    for rp in album_ok_paths + other_paths:
+    if _tg_flood_remaining(chat_id) > 0:
+        return
+    md_identities = {}
+    md_files = collect_step_markdown_files(
+        step_text,
+        cid,
+        turn_started,
+        before_files,
+        sent_mtimes,
+        live_watch=live_watch,
+        turn_tool_texts=turn_tool_texts,
+        turn_start_line=turn_start_line,
+        workdir=workdir,
+        allow_brain_access=allow_brain_access,
+        _identities_out=md_identities,
+    )
+    if not md_files:
+        return
+    for rp, mtime in md_files:
         if _tg_flood_remaining(chat_id) > 0:
+            log("Skipping remaining .md document delivery in chat %s due to active 429 cooldown" % chat_id)
             break
-        log("Auto-pushing generated/referenced image: %s (live_watch=%s)" % (rp, live_watch))
-        send_file(chat_id, rp, caption=f"🖼 {os.path.basename(rp)}", thread_id=thread_id)
+        verified_bytes, block_reason = _open_and_read_verified_md_bytes(
+            rp,
+            expected_dev_ino=md_identities.get(rp),
+        )
+        if verified_bytes is None:
+            log(
+                "Blocked auto-send of markdown doc %s at send-time rule=%s"
+                % (os.path.basename(rp), block_reason or "verification_failed")
+            )
+            continue
+        sent_mtimes[rp] = mtime
+        log("Auto-pushing generated/referenced markdown doc: %s" % rp)
+        send_file(
+            chat_id,
+            rp,
+            caption=f"📄 {os.path.basename(rp)}",
+            thread_id=thread_id,
+            file_bytes=verified_bytes,
+        )
 
 
 # ---------------------------------------------------------------- content-addressed workspace undo/redo
@@ -7758,6 +8036,22 @@ def run_self_check(bridge_dir=None):
         "agent_driver",
         "live_streamer",
         "studio_ipc_handlers",
+        "tg_transport",
+        "browser_panel",
+        "channel_adapter",
+        "channel_gateway",
+        "channel_runners",
+        "channel_manager",
+        "tg",
+        "tg_send_in_route",
+        "send",
+        "send_rich",
+        "send_file",
+        "send_media_group",
+        "register_bot_commands",
+        "build_browser_panel",
+        "cmd_browser",
+        "_handle_browser_callback",
     )
     missing = [sym for sym in required_symbols if sym not in globals()]
     if missing:
@@ -8608,6 +8902,7 @@ def execute_scheduled_task(task):
                     turn_start_line=0,
                     thread_id=target_thread,
                     workdir=exec_workdir,
+                    allow_md_send=not is_silent,
                 )
         else:
             raise ValueError(f"Unknown task type: {ttype}")
@@ -8876,6 +9171,8 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     err_code = "AGENT_EXEC_ERROR"
     new_cid = resume_cid
     artifacts = []
+    bus_before_files = {}
+    bus_allow_brain = False
     usage = {}
     job_tainted = bool(job.get("tainted", False)) or bool(job.get("untrusted", False)) or bool(job.get("readonly", False))
 
@@ -9224,17 +9521,46 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
         if new_cid and thread_key:
             bot_bus.thread_set(from_bot, my_handle, thread_key, new_cid)
 
-        # Gather generated workspace/outbox files without stealing coordinator deliverables
+        # Gather generated workspace/outbox files without stealing coordinator deliverables.
+        # Non-.md files keep existing workspace/outbox diff tracking (no symlinks in outbox);
+        # `.md` files go strictly through the unified C2-C5 safety/freshness/blacklist/secret filter
+        # (never blind-scooping repo README.md / docs/*.md or sibling bot `.md` files).
+        bus_before_files = dict(before_files)
+        bus_before_files.update(before_outbox)
+        bus_allow_brain = bool(
+            new_cid
+            and str((exec_plan or {}).get("driver") or "agy_cli").strip().lower() == "agy_cli"
+        )
         cur_files = snapshot_workspace_files(workdir=exec_workdir)
         for fp, mt in cur_files.items():
+            if os.path.splitext(fp)[1].lower() in _MD_EXTS:
+                continue
             if fp not in before_files or mt > before_files.get(fp, 0):
                 artifacts.append(fp)
         if os.path.isdir(BOT_OUTBOX_DIR):
             cur_out = snapshot_workspace_files(workdir=BOT_OUTBOX_DIR)
             for fp, mt in cur_out.items():
+                if os.path.islink(fp) or os.path.splitext(fp)[1].lower() in _MD_EXTS:
+                    continue
                 if fp not in before_outbox or mt > before_outbox.get(fp, 0):
                     if fp not in artifacts:
                         artifacts.append(fp)
+        md_artifacts = collect_step_markdown_files(
+            final_text,
+            new_cid,
+            started_ts,
+            bus_before_files,
+            {},
+            live_watch=False,
+            turn_tool_texts=run_res.get("turn_tool_texts"),
+            turn_start_line=pre_turn_tline if (resume_cid and new_cid == resume_cid) else 0,
+            workdir=exec_workdir,
+            allow_brain_access=bus_allow_brain,
+            claim=False,
+        )
+        for md_rp, _md_mt in md_artifacts:
+            if md_rp not in artifacts:
+                artifacts.append(md_rp)
         artifacts.sort()
         usage = _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
 
@@ -9347,6 +9673,16 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                         send_file(mirror_chat, claimed[0], thread_id=mirror_thread)
                     elif len(claimed) > 1:
                         send_media_group(mirror_chat, claimed[:10], thread_id=mirror_thread)
+                _push_bus_markdown_artifacts(
+                    mirror_chat,
+                    artifacts,
+                    thread_id=mirror_thread,
+                    workdir=exec_workdir,
+                    cid=new_cid,
+                    turn_started=started_ts,
+                    before_files=bus_before_files,
+                    allow_brain_access=bus_allow_brain,
+                )
             except Exception as de:
                 log("Bus job %s group delivery failed: %r" % (job_id, de))
 
@@ -9392,6 +9728,7 @@ def _publish_bot_heartbeat():
             "instance_id": BOT_INSTANCE_ID,
             "pid": os.getpid(),
             "role": cfg.get("role") or "peer",
+            "driver": _active_driver_name(),
             "specialty": cfg.get("specialty") or "",
             "active_model": dm_eff,
             "dm_model": dm_raw,
@@ -10089,6 +10426,10 @@ def _handle_bot_bus_packet(pkt):
                 f"- 协同评估：请结合群聊上下文与自身角色（必要时通过 `team_dispatch` 组织团队成员）评估新增/更新 Issue 或建议是否可改、评估 PR 安全性与可合并性，并在群内向用户汇报结论；\n"
                 f"- 严禁未经用户明确授权自动合并任何外部 PR。"
             )
+            eff_handoff_trust = agent_driver.min_trust_level(
+                pkt.get("trust_level") or "remote_untrusted",
+                "remote_untrusted",
+            )
             enqueue(
                 c_id,
                 handoff_prompt,
@@ -10100,7 +10441,7 @@ def _handle_bot_bus_packet(pkt):
                 raw_text="",
                 allow_preempt=False,
                 untrusted=True,
-                trust_level="remote_untrusted",
+                trust_level=eff_handoff_trust,
                 agent_origin="scheduled_handoff",
             )
     elif ptype == "sync_group_model":
@@ -10676,39 +11017,58 @@ def agy_native_models(use_cache=True):
             return list(_native_models_cache[1])
 
 
-def _model_cb_digest(model_id):
-    """Return deterministic 12-hex digest for `model_id` and register it in `_MODEL_CB_MAP`."""
+def _normalize_cb_driver(driver=None):
+    """Return canonical driver bucket (`pi` or `agy`) for callback token isolation."""
+    return "pi" if _is_pi_driver_active(driver) else "agy"
+
+
+def _model_cb_digest(model_id, driver=None):
+    """Return deterministic 12-hex digest for `model_id` and register it in `_MODEL_CB_MAP` scoped by driver."""
+    drv = _normalize_cb_driver(driver)
     digest = hashlib.sha1(model_id.encode("utf-8")).hexdigest()[:12]
     tok = f"ms:{digest}"
-    _MODEL_CB_MAP[tok] = model_id
+    map_key = (drv, tok)
+    _MODEL_CB_MAP[map_key] = model_id
     if len(_MODEL_CB_MAP) > 4000:
         for old_k in list(_MODEL_CB_MAP.keys())[:500]:
-            if old_k != tok:
+            if old_k != map_key:
                 _MODEL_CB_MAP.pop(old_k, None)
     return digest
 
 
-def _model_callback_data(model_id):
+def _model_callback_data(model_id, driver=None):
     """Return a Telegram-safe callback token (<= 64 bytes) for arbitrary long model IDs."""
-    return f"ms:{_model_cb_digest(model_id)}"
+    return f"ms:{_model_cb_digest(model_id, driver=driver)}"
 
 
-def _resolve_model_cb_token(tok):
-    """Resolve `ms:<12hex>` or raw `<12hex>` callback token back to concrete model slug."""
+def _resolve_model_cb_token(tok, driver=None):
+    """Resolve `ms:<12hex>` or raw `<12hex>` callback token back to concrete model slug for `driver`."""
+    drv = _normalize_cb_driver(driver)
     key = tok if str(tok).startswith("ms:") else f"ms:{tok}"
-    resolved = _MODEL_CB_MAP.get(key)
+    map_key = (drv, key)
+    resolved = _MODEL_CB_MAP.get(map_key)
     if resolved is None:
         try:
+            for p in (_get_model_providers_catalog(driver=drv) or ()):
+                for m in (p.get("models") or ()):
+                    slug = m.get("slug")
+                    if slug:
+                        _model_callback_data(slug, driver=drv)
+        except Exception as e:
+            log("_resolve_model_cb_token provider refresh failed: %r" % e)
+        resolved = _MODEL_CB_MAP.get(map_key)
+    if resolved is None and drv != "pi" and not _is_pi_driver_active():
+        try:
             for slug, _desc in (agy_models() or ()):
-                _model_callback_data(slug)
+                _model_callback_data(slug, driver=drv)
         except Exception as e:
             log("_resolve_model_cb_token refresh failed: %r" % e)
-        resolved = _MODEL_CB_MAP.get(key)
+        resolved = _MODEL_CB_MAP.get(map_key)
     return resolved
 
 
 def _pi_provider_cb_token(provider_id):
-    """Return deterministic 10-hex callback token for a Pi provider ID and register it in `_PI_PROVIDER_CB_MAP`."""
+    """Return deterministic 10-hex callback token for a provider ID and register it in `_PI_PROVIDER_CB_MAP`."""
     pid = str(provider_id or "")
     tok = hashlib.sha1(pid.encode("utf-8")).hexdigest()[:10]
     _PI_PROVIDER_CB_MAP[tok] = pid
@@ -10732,11 +11092,99 @@ def _get_pi_providers_catalog():
         pid = p.get("id")
         if pid:
             _pi_provider_cb_token(pid)
+        for m in p.get("models") or ():
+            slug = m.get("slug")
+            if slug:
+                _model_callback_data(slug, driver="pi")
     return provs
 
 
-def _resolve_pi_provider_cb_token(tok, providers=None):
-    """Resolve `<10hex>` provider token back to a live Pi provider ID, rebuilding from catalog if needed."""
+def _get_agy_providers_catalog(force_refresh=False):
+    """Return unified provider groups for `agy` mode: Native group (`native`) + enabled gateways."""
+    provs = []
+    try:
+        native = agy_native_models(use_cache=not force_refresh)
+    except Exception as e:
+        log("_get_agy_providers_catalog native fetch failed: %r" % e)
+        native = []
+
+    if native:
+        native_entries = []
+        seen_nat = set()
+        for slug, desc in native:
+            s_clean = str(slug or "").strip()
+            if not s_clean or s_clean in seen_nat:
+                continue
+            seen_nat.add(s_clean)
+            _model_callback_data(s_clean, driver="agy")
+            native_entries.append({
+                "id": s_clean,
+                "name": str(desc or s_clean).strip() or s_clean,
+                "slug": s_clean,
+            })
+        if native_entries:
+            _pi_provider_cb_token("native")
+            provs.append({
+                "id": "native",
+                "name": "Antigravity 原生",
+                "icon": "⚡",
+                "count": len(native_entries),
+                "models": native_entries,
+            })
+
+    try:
+        gws = _get_gateways_map()
+        enabled_gws = {gid: gw for gid, gw in (gws or {}).items() if gw.enabled}
+        if enabled_gws:
+            catalogs = _get_gateway_catalogs(enabled_gws, force_refresh=force_refresh)
+            for gid, gw in enabled_gws.items():
+                mids = catalogs.get(gid) or []
+                gw_entries = []
+                seen_m = set()
+                for mid in mids:
+                    m_clean = str(mid or "").strip()
+                    if not m_clean or m_clean in seen_m:
+                        continue
+                    seen_m.add(m_clean)
+                    slug = f"{gid}/{m_clean}"
+                    _model_callback_data(slug, driver="agy")
+                    gw_entries.append({
+                        "id": m_clean,
+                        "name": m_clean,
+                        "slug": slug,
+                    })
+                _pi_provider_cb_token(gid)
+                provs.append({
+                    "id": gid,
+                    "name": (gw.name or gid).strip() or gid,
+                    "icon": "📡",
+                    "count": len(gw_entries),
+                    "models": gw_entries,
+                })
+    except Exception as e:
+        log("_get_agy_providers_catalog gateway fetch failed: %r" % e)
+
+    return provs
+
+
+def _get_model_providers_catalog(driver=None, force_refresh=False):
+    """Return unified two-level provider catalog strictly isolated by driver (`pi` vs `agy`)."""
+    if _is_pi_driver_active(driver):
+        if force_refresh and pi_driver is not None:
+            cache = getattr(pi_driver, "_PI_CATALOG_CACHE", None)
+            lock = getattr(pi_driver, "_PI_CATALOG_CACHE_LOCK", None)
+            if isinstance(cache, dict):
+                if lock is not None:
+                    with lock:
+                        cache.clear()
+                else:
+                    cache.clear()
+        return _get_pi_providers_catalog()
+    return _get_agy_providers_catalog(force_refresh=force_refresh)
+
+
+def _resolve_model_provider_cb_token(tok, providers=None, driver=None):
+    """Resolve `<10hex>` provider token back to a live provider ID, rebuilding from catalog if needed."""
     key = str(tok or "").strip().lower()
     if len(key) != 10 or any(ch not in "0123456789abcdef" for ch in key):
         return None
@@ -10749,11 +11197,16 @@ def _resolve_pi_provider_cb_token(tok, providers=None):
     resolved = _PI_PROVIDER_CB_MAP.get(key)
     if resolved is not None:
         return resolved
-    for p in _get_pi_providers_catalog():
+    for p in _get_model_providers_catalog(driver=driver):
         pid = p.get("id")
         if pid and _pi_provider_cb_token(pid) == key:
             return pid
     return None
+
+
+def _resolve_pi_provider_cb_token(tok, providers=None):
+    """Backward-compatible alias resolving `<10hex>` provider token."""
+    return _resolve_model_provider_cb_token(tok, providers=providers)
 
 
 def _team_bot_token(handle):
@@ -10804,7 +11257,7 @@ def agy_models(include_gateways=True, force_refresh=False):
             log("agy_models pi catalog fetch failed: %r" % e)
             combined = []
         for slug, _desc in combined:
-            _model_callback_data(slug)
+            _model_callback_data(slug, driver="pi")
         return combined
     try:
         native = agy_native_models(use_cache=not force_refresh)
@@ -10833,7 +11286,7 @@ def agy_models(include_gateways=True, force_refresh=False):
         except Exception as e:
             log("agy_models gateway catalog fetch failed: %r" % e)
     for slug, _desc in combined:
-        _model_callback_data(slug)
+        _model_callback_data(slug, driver="agy")
     return combined
 
 
@@ -10845,19 +11298,45 @@ def _warmup_models_cache():
             models = agy_models(include_gateways=False, force_refresh=False)
             log("Pi model catalog pre-warmed (%d provider(s), %d model(s))" % (len(provs), len(models)))
             return
+        provs = _get_agy_providers_catalog(force_refresh=False)
         models = agy_models(include_gateways=True, force_refresh=False)
-        log("Model catalog pre-warmed (%d model(s))" % len(models))
+        log("Model catalog pre-warmed (%d provider(s), %d model(s))" % (len(provs), len(models)))
     except Exception as e:
         log("Model catalog pre-warm failed: %r" % e)
 
 
-def _resolve_model_slug_input(cand_raw, models=None):
+def _resolve_model_slug_input(cand_raw, models=None, driver=None):
     """Resolve user-typed model slug with exact, case-insensitive, and suffix matching."""
     raw = (cand_raw or "").strip()
     if not raw:
         return ""
-    if _is_pi_driver_active():
+    if _is_pi_driver_active(driver):
         return raw
+    if raw.lower().startswith("native/"):
+        gws = _get_gateways_map()
+        if "native" not in {gid for gid, gw in (gws or {}).items() if gw.enabled}:
+            raw = raw.split("/", 1)[1].strip()
+            if not raw:
+                return ""
+    if raw.startswith("gw:"):
+        return raw
+    if models is None:
+        try:
+            provs = _get_agy_providers_catalog(force_refresh=False)
+            prov_slugs = [
+                str(m.get("slug") or "")
+                for p in provs
+                for m in (p.get("models") or ())
+                if m.get("slug")
+            ]
+            if raw in prov_slugs:
+                return raw
+            low_p = raw.lower()
+            ci_p = [s for s in prov_slugs if s.lower() == low_p]
+            if len(ci_p) == 1:
+                return ci_p[0]
+        except Exception:
+            pass
     try:
         all_models = agy_models() if models is None else list(models)
     except Exception as e:
@@ -10933,15 +11412,7 @@ def list_sessions(limit=8, scope_key=None):
         return []
 
 
-def tg_download(file_id, dest):
-    r = tg("getFile", file_id=file_id)
-    path = r.json()["result"]["file_path"]
-    url = "https://api.telegram.org/file/bot%s/%s" % (BOT_TOKEN, path)
-    data = http_session.get(url, timeout=180).content
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with open(dest, "wb") as f:
-        f.write(data)
-    return dest
+tg_download = tg_transport.tg_download
 
 
 def transcribe(src):
@@ -11126,24 +11597,39 @@ def _handle_preempt_callback(cb_id, chat_id, thread_id, skey, msg_id, target_qid
 
 
 # ---------------------------------------------------------------- keyboard builders
-def _is_active_model_entry(slug, cur_model):
+def _is_active_model_entry(slug, cur_model, driver=None):
     if not cur_model or cur_model == MODEL_FOLLOW_DM:
         return False
     if slug == cur_model:
         return True
-    if _is_pi_driver_active():
+    if _is_pi_driver_active(driver):
         return False
-    parsed_slug = gateway_adapter.parse_gateway_model_ref(slug)
-    parsed_cur = gateway_adapter.parse_gateway_model_ref(cur_model)
-    if parsed_slug and parsed_cur:
-        return parsed_slug == parsed_cur
-    if parsed_slug and parsed_slug[1] == cur_model:
-        res = _describe_model_provider(cur_model)
-        return res.is_gateway and res.gateway_id == parsed_slug[0]
-    if parsed_cur and parsed_cur[1] == slug:
-        res = _describe_model_provider(slug)
-        return res.is_gateway and res.gateway_id == parsed_cur[0]
+    res_slug = _describe_model_provider(slug, driver=driver)
+    res_cur = _describe_model_provider(cur_model, driver=driver)
+    if res_slug.is_gateway and res_cur.is_gateway:
+        return (
+            res_slug.gateway_id == res_cur.gateway_id
+            and res_slug.upstream_model == res_cur.upstream_model
+        )
+    if (not res_slug.is_gateway) and (not res_cur.is_gateway):
+        s_nat = (res_slug.upstream_model or slug or "").strip()
+        c_nat = (res_cur.upstream_model or cur_model or "").strip()
+        return bool(s_nat) and s_nat == c_nat
     return False
+
+
+def _is_active_provider_entry(prov, active_slug, driver=None):
+    if not active_slug or active_slug == MODEL_FOLLOW_DM:
+        return False
+    pid = str((prov or {}).get("id") or "")
+    if not pid:
+        return False
+    if _is_pi_driver_active(driver):
+        return str(active_slug).startswith(pid + "/")
+    res = _describe_model_provider(active_slug, driver=driver)
+    if res.is_gateway:
+        return res.gateway_id == pid
+    return pid == "native"
 
 
 def make_model_keyboard(cur_model, page=0, page_size=10, models=None, include_follow=False):
@@ -11266,8 +11752,14 @@ def _make_model_mode_footer_rows(cur_model, include_follow=False):
     return [[{"text": def_label, "callback_data": "model:default"}]]
 
 
-def _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, *, is_group=False):
-    eff_label = html_mod.escape(eff_model or "(pi default)")
+def _append_model_footer_lines(lines, m_mode, eff_model, fb_desc, *, is_group=False, driver=None):
+    is_pi = _is_pi_driver_active(driver)
+    default_lbl = "(pi default)" if is_pi else "(agy default)"
+    eff_label = html_mod.escape(eff_model or default_lbl)
+    if not is_pi and eff_model:
+        eff_res = _describe_model_provider(eff_model, driver=driver)
+        if eff_res and eff_res.is_gateway:
+            eff_label += f" <code>[gw:{html_mod.escape(eff_res.gateway_id)}]</code>"
     if m_mode == bot_bus.MODEL_MODE_FOLLOW:
         lines.append(f"\nCurrent: <b>🔗 跟随私聊</b> → <b>{eff_label}</b>")
     elif m_mode == bot_bus.MODEL_MODE_DEFAULT:
@@ -11279,18 +11771,24 @@ def _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, *, is_group
         lines.append(
             "<i>Tip: <code>/model &lt;provider&gt;</code> · <code>/model search &lt;kw&gt;</code> · "
             "<code>/model &lt;provider&gt;/&lt;id&gt;</code> · <code>/model follow</code> · "
-            "<code>/model default</code></i>"
+            "<code>/model default</code> · <code>/model refresh</code></i>"
         )
     else:
         lines.append(
             "<i>Tip: <code>/model &lt;provider&gt;</code> · <code>/model search &lt;kw&gt;</code> · "
-            "<code>/model &lt;provider&gt;/&lt;id&gt;</code> · <code>/model default</code></i>"
+            "<code>/model &lt;provider&gt;/&lt;id&gt;</code> · <code>/model default</code> · "
+            "<code>/model refresh</code></i>"
         )
 
 
-def _render_pi_provider_home_panel(skey, page=0, page_size=16, providers=None):
-    """Render Pi provider-grouped home panel (`mp:home` / `mp:home:<page>`)."""
-    provs = _get_pi_providers_catalog() if providers is None else list(providers)
+def _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, *, is_group=False):
+    return _append_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
+
+
+def _render_provider_home_panel(skey, page=0, page_size=16, providers=None):
+    """Render unified two-level provider home panel (`mp:home` / `mp:home:<page>`) for both `pi` and `agy`."""
+    is_pi = _is_pi_driver_active()
+    provs = _get_model_providers_catalog() if providers is None else list(providers)
     sc = get_scope_state(skey)
     cur_raw = sc.get("model")
     is_group = _is_group_scope_key(skey)
@@ -11305,13 +11803,15 @@ def _render_pi_provider_home_panel(skey, page=0, page_size=16, providers=None):
     page_provs = provs[cur_page * psize : (cur_page + 1) * psize]
 
     page_note = f" · Page {cur_page + 1}/{total_pages}" if total_pages > 1 else ""
-    lines = [f"<b>🤖 Pi Models — 中转站分组</b> ({len(provs)} 站 / {total_models} 模型{page_note}):"]
+    title_prefix = "🤖 Pi Models — 中转站分组" if is_pi else "🤖 Models — 中转站分组"
+    lines = [f"<b>{title_prefix}</b> ({len(provs)} 站 / {total_models} 模型{page_note}):"]
     if page_provs:
-        lines.append("点击下方中转站浏览并切换模型：")
+        lines.append("点击下方分组浏览并切换模型：")
     else:
-        lines.append("· <i>(no Pi models available; you can type /model &lt;provider&gt;/&lt;id&gt;)</i>")
+        empty_hint = "no Pi models available" if is_pi else "no models available"
+        lines.append(f"· <i>({empty_hint}; you can type /model &lt;provider&gt;/&lt;id&gt;)</i>")
 
-    _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
+    _append_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
 
     buttons = []
     row = []
@@ -11320,13 +11820,14 @@ def _render_pi_provider_home_panel(skey, page=0, page_size=16, providers=None):
         if not pid:
             continue
         pname = str(p.get("name") or pid)
+        icon = str(p.get("icon") or ("⚡" if (not is_pi and pid == "native") else "📡"))
         cnt = int(p.get("count") or len(p.get("models") or ()))
         ptok = _pi_provider_cb_token(pid)
-        is_act_prov = bool(active_slug and active_slug.startswith(pid + "/"))
+        is_act_prov = _is_active_provider_entry(p, active_slug)
         mark = "✓ " if is_act_prov else ""
         pname_short = (pname[:20] + "…") if len(pname) > 21 else pname
         row.append({
-            "text": f"{mark}📡 {pname_short} ({cnt})"[:64],
+            "text": f"{mark}{icon} {pname_short} ({cnt})"[:64],
             "callback_data": f"mp:p:{ptok}:0",
         })
         if len(row) >= 2:
@@ -11348,19 +11849,21 @@ def _render_pi_provider_home_panel(skey, page=0, page_size=16, providers=None):
     return "\n".join(lines), {"inline_keyboard": buttons}
 
 
-def _render_pi_provider_models_panel(skey, provider_id, page=0, page_size=10, providers=None):
-    """Render paginated model selection panel for a single Pi provider (`mp:p:<10hex>:<page>`)."""
-    provs = _get_pi_providers_catalog() if providers is None else list(providers)
+def _render_provider_models_panel(skey, provider_id, page=0, page_size=10, providers=None):
+    """Render paginated Level 2 model selection panel for a single provider (`mp:p:<10hex>:<page>`)."""
+    is_pi = _is_pi_driver_active()
+    provs = _get_model_providers_catalog() if providers is None else list(providers)
     prov = None
     for p in provs:
         if p.get("id") == provider_id:
             prov = p
             break
     if prov is None:
-        return _render_pi_provider_home_panel(skey, page=0, providers=provs)
+        return _render_provider_home_panel(skey, page=0, providers=provs)
 
     pid = str(prov["id"])
     pname = str(prov.get("name") or pid)
+    icon = str(prov.get("icon") or ("⚡" if (not is_pi and pid == "native") else "📡"))
     ptok = _pi_provider_cb_token(pid)
     p_models = list(prov.get("models") or ())
 
@@ -11378,7 +11881,7 @@ def _render_pi_provider_models_panel(skey, provider_id, page=0, page_size=10, pr
 
     page_note = f" · Page {cur_page + 1}/{total_pages}" if total_pages > 1 else ""
     id_note = f" (<code>{html_mod.escape(pid)}</code>)" if pname != pid else ""
-    lines = [f"<b>📡 {html_mod.escape(pname)}</b>{id_note} · {len(p_models)} models{page_note}:"]
+    lines = [f"<b>{icon} {html_mod.escape(pname)}</b>{id_note} · {len(p_models)} models{page_note}:"]
 
     buttons = []
     for m in page_items:
@@ -11399,7 +11902,7 @@ def _render_pi_provider_models_panel(skey, provider_id, page=0, page_size=10, pr
     if not page_items:
         lines.append("· <i>(no models in this provider)</i>")
 
-    _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
+    _append_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
 
     if total_pages > 1:
         nav_row = []
@@ -11415,9 +11918,10 @@ def _render_pi_provider_models_panel(skey, provider_id, page=0, page_size=10, pr
     return "\n".join(lines), {"inline_keyboard": buttons}
 
 
-def _render_pi_model_search_panel(skey, keyword, providers=None, limit=10):
-    """Render case-insensitive search results across Pi `models.json` catalog."""
-    provs = _get_pi_providers_catalog() if providers is None else list(providers)
+def _render_model_search_panel(skey, keyword, providers=None, limit=10):
+    """Render case-insensitive search results across active driver's provider catalog."""
+    is_pi = _is_pi_driver_active()
+    provs = _get_model_providers_catalog() if providers is None else list(providers)
     kw_raw = str(keyword or "").strip()
     kw_low = kw_raw.lower()
 
@@ -11448,7 +11952,8 @@ def _render_pi_model_search_panel(skey, keyword, providers=None, limit=10):
 
     lim = max(1, int(limit or 10))
     shown = matches[:lim]
-    lines = [f"<b>🔎 Pi Model Search:</b> <code>{html_mod.escape(kw_raw)}</code> (匹配 {len(matches)} 条):"]
+    search_title = "🔎 Pi Model Search:" if is_pi else "🔎 Model Search:"
+    lines = [f"<b>{search_title}</b> <code>{html_mod.escape(kw_raw)}</code> (匹配 {len(matches)} 条):"]
 
     buttons = []
     for pid, pname, slug, mid, mname in shown:
@@ -11466,35 +11971,40 @@ def _render_pi_model_search_panel(skey, keyword, providers=None, limit=10):
     elif len(matches) > lim:
         lines.append(f"<i>仅显示前 {lim} / 共 {len(matches)} 条，可输入更精确关键词缩小范围</i>")
 
-    _append_pi_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
+    _append_model_footer_lines(lines, m_mode, eff_model, fb_desc, is_group=is_group)
 
     buttons.append([{"text": "🔙 返回中转站列表", "callback_data": "mp:home"}])
     buttons.extend(_make_model_mode_footer_rows(cur_raw, include_follow=is_group))
     return "\n".join(lines), {"inline_keyboard": buttons}
 
 
+def _render_pi_provider_home_panel(skey, page=0, page_size=16, providers=None):
+    return _render_provider_home_panel(skey, page=page, page_size=page_size, providers=providers)
+
+
+def _render_pi_provider_models_panel(skey, provider_id, page=0, page_size=10, providers=None):
+    return _render_provider_models_panel(skey, provider_id, page=page, page_size=page_size, providers=providers)
+
+
+def _render_pi_model_search_panel(skey, keyword, providers=None, limit=10):
+    return _render_model_search_panel(skey, keyword, providers=providers, limit=limit)
+
+
 # ---------------------------------------------------------------- commands
 def _render_model_panel(skey, page=0, page_size=10, models=None, provider_id=None):
-    if _is_pi_driver_active() and models is None:
-        provs = _get_pi_providers_catalog()
+    if models is None:
+        provs = _get_model_providers_catalog()
         if provider_id:
-            return _render_pi_provider_models_panel(
+            return _render_provider_models_panel(
                 skey,
                 provider_id,
                 page=page,
                 page_size=page_size,
                 providers=provs,
             )
-        return _render_pi_provider_home_panel(skey, page=page, providers=provs)
+        return _render_provider_home_panel(skey, page=page, providers=provs)
 
-    if models is None:
-        try:
-            all_models = agy_models()
-        except Exception as e:
-            log("_render_model_panel agy_models failed: %r" % e)
-            all_models = []
-    else:
-        all_models = list(models)
+    all_models = list(models)
     sc = get_scope_state(skey)
     cur_raw = sc.get("model")
     is_group = _is_group_scope_key(skey)
@@ -11605,6 +12115,26 @@ def cmd_model(chat_id, arg, thread_id=None, scope_key=None):
         )
         return
 
+    if head in ("refresh", "reload", "刷新"):
+        provs = _get_model_providers_catalog(force_refresh=True)
+        text, kb = _render_provider_home_panel(skey, page=0, providers=provs)
+        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
+        return
+
+    if head in ("search", "find", "?"):
+        kw = parts[1].strip() if len(parts) > 1 else ""
+        if not kw:
+            send(
+                chat_id,
+                "用法：<code>/model search &lt;关键词&gt;</code>（大小写不敏感匹配中转站与模型名）",
+                parse_mode="HTML",
+                thread_id=thread_id,
+            )
+            return
+        text, kb = _render_model_search_panel(skey, kw)
+        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
+        return
+
     if head in ("follow", "跟随", "追随", "跟随私聊", "follow_dm"):
         if not _is_group_scope_key(skey):
             send(
@@ -11617,26 +12147,35 @@ def cmd_model(chat_id, arg, thread_id=None, scope_key=None):
         new_val = MODEL_FOLLOW_DM
     elif head in ("default", "reset", "clear", "none", "默认"):
         new_val = None
-    elif _is_pi_driver_active() and head in ("search", "find", "?"):
-        kw = parts[1].strip() if len(parts) > 1 else ""
-        if not kw:
-            send(
-                chat_id,
-                "用法：<code>/model search &lt;关键词&gt;</code>（大小写不敏感匹配中转站与模型名）",
-                parse_mode="HTML",
-                thread_id=thread_id,
-            )
+    elif len(parts) == 1 and "/" not in parts[0] and not parts[0].startswith("gw:"):
+        provs = _get_model_providers_catalog()
+        matched_pid = None
+        for p in provs:
+            if p.get("id") == parts[0]:
+                matched_pid = p.get("id")
+                break
+        if matched_pid is not None:
+            text, kb = _render_provider_models_panel(skey, matched_pid, page=0, providers=provs)
+            send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
             return
-        text, kb = _render_pi_model_search_panel(skey, kw)
-        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
-        return
-    elif _is_pi_driver_active():
-        if len(parts) == 1:
-            provs = _get_pi_providers_catalog()
-            if any(p.get("id") == parts[0] for p in provs):
-                text, kb = _render_pi_provider_models_panel(skey, parts[0], page=0, providers=provs)
-                send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
+        if _is_pi_driver_active():
+            try:
+                if pi_driver is None:
+                    raise ValueError("pi_driver unavailable")
+                new_val = pi_driver.validate_pi_model_slug(raw_arg)
+            except ValueError:
+                send(
+                    chat_id,
+                    f"❌ 无效的 Pi 模型名：<code>{html_mod.escape(raw_arg)}</code>\n"
+                    "请使用 <code>/model &lt;provider&gt;/&lt;model_id&gt;</code>、<code>/model &lt;provider&gt;</code> "
+                    "或 <code>/model search &lt;关键词&gt;</code>。",
+                    parse_mode="HTML",
+                    thread_id=thread_id,
+                )
                 return
+        else:
+            new_val = _resolve_model_slug_input(parts[0])
+    elif _is_pi_driver_active():
         try:
             if pi_driver is None:
                 raise ValueError("pi_driver unavailable")
@@ -13245,8 +13784,25 @@ def _format_bot_model_button_label(bot_view):
     return f"🤖 模型:{short or '指定'}"
 
 
-def build_team_model_panel(target_handle, page=0, page_size=10, models=None):
-    """Build per-bot team model selector sub-panel with Default, Follow DM, and paginated full model catalog."""
+def _resolve_target_bot_driver(target_handle, bview=None):
+    """Resolve normalized driver (`pi`, `agy`, etc.) for a target team bot."""
+    norm_h = bot_bus.normalize_handle(target_handle)
+    if isinstance(bview, dict) and str(bview.get("driver") or "").strip():
+        return _active_driver_name(bview.get("driver"))
+    try:
+        roster_map = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True)}
+        entry = roster_map.get(norm_h) or {}
+        if str(entry.get("driver") or "").strip():
+            return _active_driver_name(entry.get("driver"))
+    except Exception:
+        pass
+    if norm_h == _current_bot_handle():
+        return _active_driver_name()
+    return "agy"
+
+
+def build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None):
+    """Build driver-aware two-level team model selector sub-panel (with flat compat when `models` passed)."""
     norm_h = bot_bus.normalize_handle(target_handle)
     btok = _team_bot_token(norm_h)
     roster_map = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True)}
@@ -13255,6 +13811,7 @@ def build_team_model_panel(target_handle, page=0, page_size=10, models=None):
         cfg = bot_bus.resolve_bot_config(norm_h, env_model=ENV_BOT_MODEL if norm_h == _current_bot_handle() else "")
         bview = {
             "handle": norm_h,
+            "driver": _active_driver_name() if norm_h == _current_bot_handle() else "agy",
             "model_mode": cfg.get("model_mode") or bot_bus.MODEL_MODE_DEFAULT,
             "configured_model": cfg.get("configured_model") or "",
             "effective_model": cfg.get("default_model") or "",
@@ -13262,20 +13819,156 @@ def build_team_model_panel(target_handle, page=0, page_size=10, models=None):
             "dm_model": _resolve_dm_raw_model() or "" if norm_h == _current_bot_handle() else "",
             "env_default_model": ENV_BOT_MODEL if norm_h == _current_bot_handle() else "",
         }
+    target_driver = _resolve_target_bot_driver(norm_h, bview=bview)
+    target_is_pi = _is_pi_driver_active(target_driver)
     m_mode = bview.get("model_mode") or bot_bus.MODEL_MODE_DEFAULT
     configured_model = bview.get("configured_model") or ""
     eff_model = bview.get("effective_model") or bview.get("default_model") or ""
-    eff_txt = eff_model or "(agy default)"
+    eff_txt = eff_model or ("(pi default)" if target_is_pi else "(agy default)")
+    active_custom = configured_model if m_mode == bot_bus.MODEL_MODE_CUSTOM else None
 
     if models is None:
-        try:
-            all_models = agy_models()
-        except Exception as e:
-            log("build_team_model_panel agy_models failed: %r" % e)
-            all_models = []
-    else:
-        all_models = list(models)
+        provs = _get_model_providers_catalog(driver=target_driver) if providers is None else list(providers)
+        driver_badge = "Pi" if target_is_pi else "AGY"
 
+        def _append_mode_header(target_lines):
+            if m_mode == bot_bus.MODEL_MODE_FOLLOW:
+                target_lines.append(f"• <b>当前模式：</b>🔗 跟随私聊 → <code>{html_mod.escape(eff_txt)}</code>")
+            elif m_mode == bot_bus.MODEL_MODE_DEFAULT:
+                target_lines.append(f"• <b>当前模式：</b>⚙️ 默认 → <code>{html_mod.escape(eff_txt)}</code>")
+            else:
+                target_lines.append(f"• <b>当前模式：</b>指定模型 → <code>{html_mod.escape(eff_txt)}</code>")
+            target_lines.append("")
+
+        def _append_team_footer_buttons(btns):
+            btns.append([
+                {
+                    "text": ("✓ " if m_mode == bot_bus.MODEL_MODE_DEFAULT else "") + "⚙️ 默认",
+                    "callback_data": f"team:tmd:{btok}",
+                },
+                {
+                    "text": ("✓ " if m_mode == bot_bus.MODEL_MODE_FOLLOW else "") + "🔗 跟随私聊",
+                    "callback_data": f"team:tmf:{btok}",
+                },
+            ])
+            btns.append([{"text": "« 返回团队面板", "callback_data": "team:refresh"}])
+
+        # Level 2: Single provider models page (`team:tmp:<btok>:<ptok>:<page>`)
+        if provider_id:
+            prov = None
+            for p in provs:
+                if p.get("id") == provider_id:
+                    prov = p
+                    break
+            if prov is not None:
+                pid = str(prov["id"])
+                pname = str(prov.get("name") or pid)
+                icon = str(prov.get("icon") or ("⚡" if (not target_is_pi and pid == "native") else "📡"))
+                ptok = _pi_provider_cb_token(pid)
+                p_models = list(prov.get("models") or ())
+
+                psize = max(1, int(page_size or 10))
+                total_pages = max(1, math.ceil(len(p_models) / psize)) if p_models else 1
+                cur_page = max(0, min(int(page or 0), total_pages - 1))
+                page_items = p_models[cur_page * psize : (cur_page + 1) * psize]
+
+                page_note = f" · Page {cur_page + 1}/{total_pages}" if total_pages > 1 else ""
+                id_note = f" (<code>{html_mod.escape(pid)}</code>)" if pname != pid else ""
+                lines = [
+                    f"<b>🤖 团队模型设置 — <code>@{html_mod.escape(norm_h)}</code> [{driver_badge}]</b>",
+                    f"<b>{icon} {html_mod.escape(pname)}</b>{id_note} · {len(p_models)} models{page_note}",
+                    "━━━━━━━━━━━━━━━━━━━━",
+                ]
+                _append_mode_header(lines)
+
+                buttons = []
+                for m in page_items:
+                    slug = str(m.get("slug") or "")
+                    mid = str(m.get("id") or "")
+                    mname = str(m.get("name") or mid)
+                    if not slug or not mid:
+                        continue
+                    is_act = _is_active_model_entry(slug, active_custom, driver=target_driver)
+                    mark = "✓" if is_act else "·"
+                    if mname != mid:
+                        lines.append(f"{mark} <code>{html_mod.escape(mid)}</code> — {html_mod.escape(mname)}")
+                    else:
+                        lines.append(f"{mark} <code>{html_mod.escape(mid)}</code>")
+                    mtok = _model_cb_digest(slug, driver=target_driver)
+                    btn_mark = "✓ " if is_act else ""
+                    buttons.append([{"text": f"{btn_mark}{mid}"[:64], "callback_data": f"team:tms:{btok}:{mtok}"}])
+
+                if not page_items:
+                    lines.append("· <i>(no models in this provider)</i>")
+
+                if total_pages > 1:
+                    nav_row = []
+                    if cur_page > 0:
+                        nav_row.append({"text": "⬅️ 上一页", "callback_data": f"team:tmp:{btok}:{ptok}:{cur_page - 1}"})
+                    nav_row.append({"text": f"📄 {cur_page + 1}/{total_pages}", "callback_data": f"team:tmp:{btok}:{ptok}:{cur_page}"})
+                    if cur_page + 1 < total_pages:
+                        nav_row.append({"text": "下一页 ➡️", "callback_data": f"team:tmp:{btok}:{ptok}:{cur_page + 1}"})
+                    buttons.append(nav_row)
+
+                buttons.append([{"text": "🔙 返回中转站列表", "callback_data": f"team:tmh:{btok}:0"}])
+                _append_team_footer_buttons(buttons)
+                return "\n".join(lines), {"inline_keyboard": buttons}
+
+        # Level 1: Provider home grid (`team:tmh:<btok>:<page>`)
+        total_models = sum(int(p.get("count") or len(p.get("models") or ())) for p in provs)
+        psize = 16
+        total_pages = max(1, math.ceil(len(provs) / psize)) if provs else 1
+        cur_page = max(0, min(int(page or 0), total_pages - 1))
+        page_provs = provs[cur_page * psize : (cur_page + 1) * psize]
+
+        page_note = f" · Page {cur_page + 1}/{total_pages}" if total_pages > 1 else ""
+        lines = [
+            f"<b>🤖 团队模型设置 — <code>@{html_mod.escape(norm_h)}</code> [{driver_badge}]</b> ({len(provs)} 站 / {total_models} 模型{page_note})",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+        _append_mode_header(lines)
+        if page_provs:
+            lines.append("点击下方分组浏览并切换模型：")
+        else:
+            lines.append("· <i>(当前无可选模型目录，可用 /team model @bot &lt;slug&gt; 手动设置)</i>")
+
+        buttons = []
+        row = []
+        for p in page_provs:
+            pid = str(p.get("id") or "")
+            if not pid:
+                continue
+            pname = str(p.get("name") or pid)
+            icon = str(p.get("icon") or ("⚡" if (not target_is_pi and pid == "native") else "📡"))
+            cnt = int(p.get("count") or len(p.get("models") or ()))
+            ptok = _pi_provider_cb_token(pid)
+            is_act_prov = _is_active_provider_entry(p, active_custom, driver=target_driver)
+            mark = "✓ " if is_act_prov else ""
+            pname_short = (pname[:20] + "…") if len(pname) > 21 else pname
+            row.append({
+                "text": f"{mark}{icon} {pname_short} ({cnt})"[:64],
+                "callback_data": f"team:tmp:{btok}:{ptok}:0",
+            })
+            if len(row) >= 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+
+        if total_pages > 1:
+            nav_row = []
+            if cur_page > 0:
+                nav_row.append({"text": "⬅️ 上一页", "callback_data": f"team:tmh:{btok}:{cur_page - 1}"})
+            nav_row.append({"text": f"📄 {cur_page + 1}/{total_pages}", "callback_data": f"team:tmh:{btok}:{cur_page}"})
+            if cur_page + 1 < total_pages:
+                nav_row.append({"text": "下一页 ➡️", "callback_data": f"team:tmh:{btok}:{cur_page + 1}"})
+            buttons.append(nav_row)
+
+        _append_team_footer_buttons(buttons)
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    # Explicit flat `models` list passed (legacy backward compatibility)
+    all_models = list(models)
     psize = max(1, int(page_size or 10))
     total_pages = max(1, math.ceil(len(all_models) / psize)) if all_models else 1
     cur_page = max(0, min(int(page or 0), total_pages - 1))
@@ -13294,13 +13987,12 @@ def build_team_model_panel(target_handle, page=0, page_size=10, models=None):
         lines.append(f"• <b>当前模式：</b>指定模型 → <code>{html_mod.escape(eff_txt)}</code>")
     lines.append("")
 
-    active_custom = configured_model if m_mode == bot_bus.MODEL_MODE_CUSTOM else None
     buttons = []
     for slug, desc in page_items:
-        is_act = _is_active_model_entry(slug, active_custom)
+        is_act = _is_active_model_entry(slug, active_custom, driver=target_driver)
         mark = "✓" if is_act else "·"
         lines.append(f"{mark} <code>{html_mod.escape(slug)}</code> — {html_mod.escape(desc)}")
-        mtok = _model_cb_digest(slug)
+        mtok = _model_cb_digest(slug, driver=target_driver)
         btn_mark = "✓ " if is_act else ""
         buttons.append([{"text": f"{btn_mark}{desc}"[:64], "callback_data": f"team:tms:{btok}:{mtok}"}])
     if not page_items:
@@ -14101,7 +14793,22 @@ def cmd_team(chat_id, raw_rest="", thread_id=None, scope_key=None, edit_msg_id=N
                     thread_id=norm_tid,
                 )
             else:
-                resolved_slug = _resolve_model_slug_input(m_raw)
+                target_driver = _resolve_target_bot_driver(target["handle"], bview=target)
+                if _is_pi_driver_active(target_driver):
+                    try:
+                        if pi_driver is None:
+                            raise ValueError("pi_driver unavailable")
+                        resolved_slug = pi_driver.validate_pi_model_slug(m_raw)
+                    except ValueError:
+                        send(
+                            chat_id,
+                            f"❌ 无效的 Pi 模型名：<code>{html_mod.escape(m_raw)}</code>（需要 <code>&lt;provider&gt;/&lt;model_id&gt;</code>）",
+                            parse_mode="HTML",
+                            thread_id=norm_tid,
+                        )
+                        return
+                else:
+                    resolved_slug = _resolve_model_slug_input(m_raw, driver=target_driver)
                 _set_team_bot_model(target["handle"], bot_bus.MODEL_MODE_CUSTOM, resolved_slug, chat_id=chat_id, thread_id=norm_tid)
                 send(
                     chat_id,
@@ -14558,9 +15265,23 @@ def cmd_delegate(chat_id, raw_rest="", thread_id=None, scope_key=None, origin_ms
             header = f"{icon} <b>[{' · '.join(html_mod.escape(p) for p in meta_parts)}]</b>\n\n"
             body = j.get("result_text") or j.get("error") or ("仍在后台运行，请用 /team 查看" if not all_done else "(no output)")
             send_rich(chat_id, body, header_html=header, thread_id=norm_tid)
-            for ap in (j.get("artifacts") or []):
+            j_artifacts = j.get("artifacts") or []
+            for ap in j_artifacts:
                 if os.path.splitext(ap)[1].lower() in IMAGE_EXTS and os.path.isfile(ap) and try_claim_image(ap):
                     send_file(chat_id, ap, thread_id=norm_tid)
+            target_bot_name = j.get("target_bot")
+            peer_outbox_scope = _resolve_peer_outbox_dir(target_bot_name) if target_bot_name else False
+            _push_bus_markdown_artifacts(
+                chat_id,
+                j_artifacts,
+                thread_id=norm_tid,
+                workdir=j.get("workdir") or current_workdir(),
+                cid=j.get("worker_cid") or None,
+                turn_started=float(j.get("started_at") or j.get("created_at") or 0.0),
+                before_files=None,
+                allow_brain_access=False,
+                allow_peer_outbox=peer_outbox_scope or False,
+            )
 
     threading.Thread(target=_wait_and_deliver, daemon=True).start()
 
@@ -15253,2426 +15974,75 @@ _lb_ext_watch_meta = {}
 _lb_ext_watch_stderr_buf = deque(maxlen=40)
 _lb_ext_watch_stderr_thread = None
 
-_LB_EXT_ATTACH_TIMEOUT_SEC = 30.0
-_LB_EXT_WATCH_STOP_GRACE_SEC = 6.0
-_LB_BOT_FLAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$")
-_LB_EXT_HOST_PATH_RE = re.compile(r"/(?:home|Users|root)/[^\s:'\"()<>]+")
-
-_LB_EGRESS_ALLOWED_SCHEMES = frozenset({"socks5", "socks5h", "http", "https"})
-_LB_EGRESS_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
-_LB_EGRESS_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
-_LB_EGRESS_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
-_LB_EGRESS_HEX_LABEL_RE = re.compile(r"^0[xX][0-9A-Fa-f]+$")
-_LB_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_LB_VAULT_REF_SEG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
-_LB_VAULT_REF_FIELD_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_LB_WINDOW_RE = re.compile(r"^[1-9][0-9]{2,3}[xX,][1-9][0-9]{2,3}$")
-_LB_TZ_RE = re.compile(r"^[A-Za-z0-9_/+.-]{1,64}$")
-_LB_LANG_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$")
-_LB_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_LB_SENSITIVE_LOOPBACK_PORTS = frozenset(
-    {22, 23, 25, 53, 80, 443, 3306, 5432, 6379, 8200, 8201, 18795, 18796, 37701}
-)
-_LB_FORBIDDEN_METADATA_HOSTS = frozenset(
-    {"metadata.google.internal", "metadata.goog", "metadata", "instance-data"}
-)
-_LB_DEFAULT_PROBE_URL = "https://cloudflare.com/cdn-cgi/trace"
-_LB_DEDICATED_GOOGLE_BOUNDARY_KEYS = frozenset(
-    {"user_data_dir", "persistent", "persistent_context", "ephemeral", "pinned", "allow_google", "account", "headless"}
-)
-
-
-def _live_browser_endpoint():
-    base_url = (os.environ.get("AGY_LIVE_BROWSER_URL") or "http://127.0.0.1:18795").strip().rstrip("/")
-    cfg_dir = (
-        os.environ.get("AGY_LIVE_BROWSER_CONFIG_DIR")
-        or os.path.join(os.path.expanduser("~"), ".config", "agy-live-browser")
-    )
-    tok_path = os.path.join(cfg_dir, "local.token")
-    return base_url, tok_path
-
-
-def _live_browser_request(method, path, json_body=None, timeout=(1.5, 4.0), params=None):
-    base_url, tok_path = _live_browser_endpoint()
-    try:
-        with open(tok_path, "r", encoding="utf-8") as fh:
-            token = fh.read().strip()
-    except OSError:
-        return False, "Live-Browser 未初始化或 local.token 不可读（服务可能未运行）"
-    if not token:
-        return False, "Live-Browser local.token 为空"
-
-    url = f"{base_url}{path}"
-    headers = {"X-Live-Token": token}
-    m = method.upper()
-    try:
-        if m == "GET":
-            req_kw = {"headers": headers, "timeout": timeout}
-            if params:
-                req_kw["params"] = params
-            resp = requests.get(url, **req_kw)
-        elif m == "DELETE":
-            req_kw = {"headers": headers, "timeout": timeout}
-            if params:
-                req_kw["params"] = params
-            resp = requests.delete(url, **req_kw)
-        elif m == "PUT":
-            resp = requests.put(url, headers=headers, json=json_body or {}, timeout=timeout)
-        else:
-            resp = requests.post(url, headers=headers, json=json_body or {}, timeout=timeout)
-        try:
-            payload = resp.json()
-        except Exception:
-            payload = {}
-        if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("ok") is False):
-            err_msg = (payload.get("error") if isinstance(payload, dict) else "") or f"HTTP {resp.status_code}"
-            return False, str(err_msg)
-        return True, payload if isinstance(payload, dict) else {}
-    except requests.exceptions.Timeout:
-        return False, "请求 Live-Browser 超时（浏览器可能正在启动或响应缓慢）"
-    except requests.exceptions.RequestException:
-        return False, "Live-Browser 服务未运行或本机端口不可达"
-    except Exception as exc:
-        return False, f"请求 Live-Browser 失败: {type(exc).__name__}"
-
-
-def _lb_is_forbidden_agy_binary(path_str):
-    try:
-        name = os.path.basename(path_str).strip().lower()
-        if name == "agy":
-            return True
-        resolved = os.path.realpath(path_str)
-        if os.path.basename(resolved).strip().lower() == "agy":
-            return True
-    except OSError:
-        return True
-    return False
-
-
-def _lb_external_cli():
-    raw = (os.environ.get("AGY_BROWSER_EXTERNAL_CLI") or "").strip()
-    if not raw:
-        return None
-    cand = os.path.expanduser(raw)
-    if _lb_is_forbidden_agy_binary(cand):
-        return None
-    if os.path.isfile(cand) and os.access(cand, os.X_OK):
-        return cand
-    return None
-
-
-def _lb_external_label():
-    raw = (os.environ.get("AGY_BROWSER_EXTERNAL_LABEL") or "").strip()
-    return _sanitize_live_browser_field(raw, max_len=64) if raw else "External Chromium"
-
-
-def _lb_kill_proc_group(proc):
-    if proc is None:
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    except Exception:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=2.0)
-    except Exception:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:
-            pass
-    for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
-        if stream is not None:
-            try:
-                stream.close()
-            except Exception:
-                pass
-
-
-def _lb_run_external_cli(args, timeout_sec=25.0):
-    cli = _lb_external_cli()
-    if not cli:
-        return -1, "", "外部 Chromium 适配器未配置（AGY_BROWSER_EXTERNAL_CLI）"
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            [cli, *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        out_s, err_s = proc.communicate(timeout=timeout_sec)
-        rc = int(proc.returncode) if proc.returncode is not None else -1
-        return rc, out_s or "", _lb_scrub_external_text(err_s or "", max_len=300)
-    except subprocess.TimeoutExpired:
-        _lb_kill_proc_group(proc)
-        return -1, "", f"外部浏览器 CLI 超时（>{timeout_sec:.0f}s）"
-    except Exception as exc:
-        if proc is not None and proc.poll() is None:
-            _lb_kill_proc_group(proc)
-        return -1, "", f"外部浏览器 CLI 执行失败: {type(exc).__name__}"
-
-
-def _lb_parse_external_status_output(status_text):
-    live_active = False
-    live_inactive = False
-    container_running = False
-    cdp_disabled = False
-    for raw_line in (status_text or "").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        low = line.lower()
-        if low.startswith("live view:"):
-            val = low.split(":", 1)[1].strip()
-            if val == "inactive" or val.startswith(("inactive ", "inactive(")):
-                live_inactive = True
-            elif val == "active" or val.startswith(("active ", "active(")):
-                live_active = True
-        elif low.startswith("container:"):
-            val = low.split(":", 1)[1].strip()
-            if "(running" in val or " running," in val or " running)" in val:
-                container_running = True
-            if "cdp=disabled" in val:
-                cdp_disabled = True
-    return {
-        "live_active": live_active,
-        "live_inactive": live_inactive,
-        "container_running": container_running,
-        "cdp_disabled": cdp_disabled,
-    }
-
-
-def _lb_drain_watch_stderr(stream, buf):
-    if stream is None:
-        return
-    read_fn = getattr(stream, "read", None)
-    if not callable(read_fn):
-        return
-    pending = ""
-    try:
-        while True:
-            chunk = read_fn(4096)
-            if not chunk:
-                break
-            if isinstance(chunk, (bytes, bytearray)):
-                text = chunk.decode("utf-8", errors="ignore")
-            else:
-                text = str(chunk)
-            combined = pending + text
-            if "\n" in combined or "\r" in combined:
-                parts = re.split(r"[\r\n]+", combined)
-                pending = parts.pop()
-                for part in parts:
-                    line = part.strip()
-                    if line:
-                        buf.append(line[:512])
-            else:
-                pending = combined[-1024:]
-        tail = pending.strip()
-        if tail:
-            buf.append(tail[:512])
-    except Exception:
-        pass
-    finally:
-        try:
-            stream.close()
-        except Exception:
-            pass
-
-
-def _lb_scrub_external_text(raw, max_len=240):
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    text = _LB_USERINFO_RE.sub(r"\1***@", text)
-    try:
-        if "google_accounts" in globals() and hasattr(google_accounts, "redact_secrets"):
-            text = google_accounts.redact_secrets(text)
-    except Exception:
-        pass
-    text = _LB_EXT_HOST_PATH_RE.sub("[REDACTED]", text)
-    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
-    return " ".join(text.split())[:max_len]
-
-
-def _lb_extract_json_error(lines):
-    for line in reversed(lines):
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                parsed = json.loads(line)
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                err_val = parsed.get("error")
-                if isinstance(err_val, str) and err_val.strip():
-                    return err_val.strip()
-    joined = "\n".join(lines)
-    end = joined.rfind("}")
-    end_attempts = 0
-    while end != -1 and end_attempts < 4:
-        end_attempts += 1
-        pos = joined.rfind("{", 0, end)
-        start_attempts = 0
-        while pos != -1 and start_attempts < 16:
-            start_attempts += 1
-            try:
-                parsed = json.loads(joined[pos : end + 1])
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                err_val = parsed.get("error")
-                if isinstance(err_val, str) and err_val.strip():
-                    return err_val.strip()
-            pos = joined.rfind("{", 0, pos)
-        end = joined.rfind("}", 0, end)
-    return None
-
-
-def _lb_scrub_external_stderr(buf, max_lines=3, max_len=240):
-    lines = [line for line in list(buf) if line]
-    if not lines:
-        return ""
-    json_err = _lb_extract_json_error(lines)
-    if json_err:
-        scrubbed = _lb_scrub_external_text(json_err, max_len=max_len)
-        if scrubbed:
-            return scrubbed
-    tail = lines[-max_lines:]
-    return _lb_scrub_external_text(" | ".join(tail), max_len=max_len)
-
-
-def _lb_is_external_watch_active(profile=None):
-    with _lb_ext_lock:
-        proc = _lb_ext_watch_proc
-        meta = dict(_lb_ext_watch_meta)
-    if proc is None or proc.poll() is not None:
-        return False
-    if profile is None:
-        return True
-    return str(meta.get("profile") or "") == str(profile)
-
-
-def _lb_stop_external_watch(stop_external_profile=False):
-    global _lb_ext_watch_proc, _lb_ext_watch_meta, _lb_ext_watch_stderr_thread
-    with _lb_ext_lock:
-        proc = _lb_ext_watch_proc
-        meta = dict(_lb_ext_watch_meta)
-        stderr_thread = _lb_ext_watch_stderr_thread
-        _lb_ext_watch_proc = None
-        _lb_ext_watch_meta = {}
-        _lb_ext_watch_stderr_thread = None
-        _lb_ext_watch_stderr_buf.clear()
-    if proc is None:
-        return False
-    if proc.poll() is None:
-        # Send single-PID SIGTERM first (NEVER os.killpg(..., SIGTERM)) so child drivers
-        # such as Playwright's internal Node driver remain alive to flush /internal/sync/stop.
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=_LB_EXT_WATCH_STOP_GRACE_SEC)
-        except Exception:
-            pid = getattr(proc, "pid", None)
-            if isinstance(pid, int) and pid > 0:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-            else:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            try:
-                proc.wait(timeout=1.0)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-    if stderr_thread is not None and stderr_thread.is_alive():
-        try:
-            stderr_thread.join(timeout=0.3)
-        except Exception:
-            pass
-    for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
-        if stream is not None:
-            try:
-                stream.close()
-            except Exception:
-                pass
-    if stop_external_profile:
-        prof = str(meta.get("profile") or "").strip()
-        if prof and _lb_external_cli():
-            _lb_run_external_cli(["--profile", prof, "stop"], timeout_sec=10.0)
-    return True
-
-
-def _lb_list_external_profiles():
-    if not _lb_external_cli():
-        return []
-    rc, out_txt, _err = _lb_run_external_cli(["profile", "list", "--json"], timeout_sec=12.0)
-    if rc != 0:
-        return []
-    try:
-        parsed = json.loads(out_txt)
-    except Exception:
-        return []
-    raw_list = parsed.get("profiles") if isinstance(parsed, dict) else parsed
-    if not isinstance(raw_list, list):
-        return []
-    out = []
-    for p in raw_list:
-        if not isinstance(p, dict):
-            continue
-        name = _sanitize_live_browser_field(p.get("name") or "", max_len=64)
-        if not name:
-            continue
-        out.append({
-            "engine": "external_chromium",
-            "name": name,
-            "pinned": bool(p.get("pinned")) or name == "default",
-            "persistent": p.get("persistent") is not False,
-            "allow_google": bool(p.get("allow_google") or p.get("pinned") or name == "default"),
-            "egress": _scrub_live_browser_egress(p.get("egress") or p.get("egress_display") or "direct"),
-            "proxy_bao_ref": p.get("proxy_bao_ref") or p.get("bao_ref") or None,
-            "os": _sanitize_live_browser_field(p.get("os") or "linux", max_len=32),
-            "tz": _sanitize_live_browser_field(p.get("tz") or "", max_len=64),
-            "lang": _sanitize_live_browser_field(p.get("lang") or p.get("locale") or "", max_len=32),
-            "window": _sanitize_live_browser_field(p.get("window") or "", max_len=32),
-            "account": _sanitize_live_browser_field(p.get("account") or "", max_len=64),
-        })
-    return out
-
-
-def _lb_show_external_profile(name):
-    if not _lb_external_cli():
-        return None
-    rc, out_txt, _err = _lb_run_external_cli(["profile", "show", name, "--json"], timeout_sec=10.0)
-    if rc != 0:
-        return None
-    try:
-        parsed = json.loads(out_txt)
-    except Exception:
-        return None
-    if isinstance(parsed, dict):
-        return parsed.get("profile") if isinstance(parsed.get("profile"), dict) else parsed
-    return None
-
-
-def _lb_list_all_bots():
-    """Return ALL configured local bots from roster.json & team_config.json (zero exclusions)."""
-    bus_dir = _effective_bus_dir()
-    roster_raw = {}
-    cfg_raw = {}
-    try:
-        r_path = os.path.join(bus_dir, "roster.json")
-        if os.path.isfile(r_path):
-            with open(r_path, "r", encoding="utf-8") as fh:
-                roster_raw = json.load(fh)
-    except Exception:
-        roster_raw = {}
-    try:
-        c_path = os.path.join(bus_dir, "team_config.json")
-        if os.path.isfile(c_path):
-            with open(c_path, "r", encoding="utf-8") as fh:
-                cfg_raw = json.load(fh)
-    except Exception:
-        cfg_raw = {}
-
-    r_bots = roster_raw.get("bots") if isinstance(roster_raw, dict) and isinstance(roster_raw.get("bots"), dict) else {}
-    c_bots = cfg_raw.get("bots") if isinstance(cfg_raw, dict) and isinstance(cfg_raw.get("bots"), dict) else {}
-    now = time.time()
-    handles = sorted(set(r_bots.keys()) | set(c_bots.keys()))
-    items = []
-    for h in handles:
-        raw_r = r_bots.get(h) if isinstance(r_bots.get(h), dict) else {}
-        raw_c = c_bots.get(h) if isinstance(c_bots.get(h), dict) else {}
-        try:
-            merged = bot_bus._merge_bot_view(h, raw_r, raw_c, now)
-        except Exception:
-            merged = {"handle": bot_bus.normalize_handle(h), "display_name": h, "role": "worker", "online": False, "busy": False}
-        clean_h = bot_bus.normalize_handle(merged.get("handle") or h)
-        if not clean_h:
-            continue
-        raw_bid = raw_r.get("bot_id") if raw_r.get("bot_id") is not None else raw_c.get("bot_id")
-        bid = _parse_strict_int_no_bool(raw_bid)
-        if bid is not None and bid <= 0:
-            bid = None
-        items.append({
-            "handle": clean_h,
-            "display_name": _sanitize_live_browser_field(merged.get("display_name") or clean_h, max_len=64),
-            "role": str(merged.get("role") or "worker").lower(),
-            "bot_id": bid,
-            "online": bool(merged.get("online")),
-            "busy": bool(merged.get("busy")),
-        })
-
-    # Ensure current bot is always discoverable even in isolated test fixtures
-    my_h = bot_bus.normalize_handle(_current_bot_handle())
-    if my_h and not any(b["handle"] == my_h for b in items):
-        my_bid = _current_bot_numeric_id()
-        items.append({
-            "handle": my_h,
-            "display_name": _sanitize_live_browser_field(BOT_META.get("display_name") or my_h, max_len=64),
-            "role": str(BOT_META.get("role") or "worker").lower(),
-            "bot_id": my_bid if my_bid > 0 else None,
-            "online": True,
-            "busy": False,
-        })
-
-    role_order = {"coordinator": 0, "peer": 1, "worker": 2}
-    items.sort(key=lambda b: (0 if b["online"] else 1, role_order.get(b["role"], 9), b["handle"]))
-    return items
-
-
-def _lb_lookup_bot(raw_handle):
-    target = bot_bus.normalize_handle(str(raw_handle or ""))
-    if not target:
-        return None
-    for b in _lb_list_all_bots():
-        if b["handle"] == target:
-            return b
-    return None
-
-
-def _lb_get_default_owner_bot():
-    with _lb_default_owner_lock:
-        return _lb_default_owner_bot, _lb_default_owner_bot_id
-
-
-def _lb_set_default_owner_bot(handle, bot_id=None):
-    global _lb_default_owner_bot, _lb_default_owner_bot_id
-    with _lb_default_owner_lock:
-        _lb_default_owner_bot = handle
-        _lb_default_owner_bot_id = bot_id if isinstance(bot_id, int) and bot_id > 0 else None
-
-
-# ---------------------------------------------------------------- TG /browser Egress Pool (OpenBao KV v2, zero-plaintext)
-def _lb_validate_vault_ref(raw):
-    if not isinstance(raw, str):
-        raise ValueError("proxy_bao_ref 必须为字符串")
-    s = raw.strip()
-    if (
-        not s
-        or len(s) > 160
-        or _LB_CTRL_RE.search(s)
-        or any(ch.isspace() for ch in s)
-        or ".." in s
-        or s.startswith(("-", "/"))
-        or s.endswith("/")
-        or "//" in s
-        or "\\" in s
-    ):
-        raise ValueError("proxy_bao_ref 格式非法")
-    if "://" in s or "@" in s:
-        raise ValueError("proxy_bao_ref 不允许包含 URL 协议或账密")
-    path_part, sep, field_part = s.partition("#")
-    if sep and not _LB_VAULT_REF_FIELD_RE.fullmatch(field_part):
-        raise ValueError("proxy_bao_ref 字段片段非法")
-    segs = path_part.split("/")
-    if not segs or any(not seg or seg.startswith("-") or not _LB_VAULT_REF_SEG_RE.fullmatch(seg) for seg in segs):
-        raise ValueError("proxy_bao_ref 包含非法路径段")
-    return s
-
-
-def _lb_validate_account(raw):
-    if not isinstance(raw, str):
-        raise ValueError("account 标签必须为字符串")
-    acct_val = raw.strip()
-    if (
-        not acct_val
-        or len(acct_val) > 128
-        or _LB_CTRL_RE.search(acct_val)
-        or any(ch.isspace() for ch in acct_val)
-        or acct_val.startswith("-")
-    ):
-        raise ValueError("account 标签非法（最长 128 字符，禁止空白、控制字符或连字符前缀）")
-    return acct_val
-
-
-def _lb_egress_validate_slug(raw, *, require_custom_prefix=False):
-    if not isinstance(raw, str):
-        raise ValueError("节点名称必须为字符串")
-    s = raw.strip().lower()
-    if not s or ".." in s or "/" in s or "\\" in s or s.startswith("-") or _LB_CTRL_RE.search(s):
-        raise ValueError("节点名称格式非法，禁止路径穿越、连字符前缀或控制字符")
-    if require_custom_prefix and not s.startswith("custom-"):
-        s = f"custom-{s}"
-    if not _LB_EGRESS_SLUG_RE.fullmatch(s):
-        raise ValueError("节点名称仅允许小写字母、数字、下划线与连字符（1-48 字符）")
-    return s
-
-
-def _lb_egress_validate_port(raw):
-    if isinstance(raw, bool) or raw is None:
-        raise ValueError("端口必须为 1..65535 整数")
-    if isinstance(raw, str):
-        s = raw.strip()
-        if not s or not s.isascii() or not s.isdigit():
-            raise ValueError("端口必须为 1..65535 整数")
-        val = int(s)
-    elif isinstance(raw, int):
-        val = raw
-    else:
-        raise ValueError("端口必须为 1..65535 整数")
-    if not (1 <= val <= 65535):
-        raise ValueError("端口超出有效范围（1..65535）")
-    return val
-
-
-def _lb_egress_is_forbidden_target(host, port):
-    clean_host = str(host or "").strip().lower().rstrip(".").strip("[]")
-    if not clean_host:
-        return True, "代理主机名不能为空"
-    if "%" in clean_host:
-        return True, "代理主机名禁止包含区域标识符"
-    if clean_host in _LB_FORBIDDEN_METADATA_HOSTS or clean_host.endswith(".internal"):
-        return True, "禁止指向内网元数据或受限主机"
-    if clean_host == "localhost":
-        if port in _LB_SENSITIVE_LOOPBACK_PORTS:
-            return True, "禁止指向本机敏感服务端口"
-        return False, ""
-    try:
-        ip_obj = ipaddress.ip_address(clean_host)
-    except ValueError:
-        return False, ""
-    candidates = [ip_obj]
-    if isinstance(ip_obj, ipaddress.IPv6Address):
-        if ip_obj.ipv4_mapped is not None:
-            candidates.append(ip_obj.ipv4_mapped)
-        if ip_obj.sixtofour is not None:
-            candidates.append(ip_obj.sixtofour)
-    for cand in candidates:
-        if cand.is_link_local or cand.is_unspecified or cand.is_multicast:
-            return True, "禁止指向链路本地（含云元数据）、未指定或多播地址"
-        if cand.is_loopback and port in _LB_SENSITIVE_LOOPBACK_PORTS:
-            return True, "禁止指向本机敏感回环服务端口"
-        if isinstance(cand, ipaddress.IPv6Address) and cand.packed[:4] == bytes.fromhex("fd000ec2"):
-            return True, "禁止指向云元数据地址"
-    return False, ""
-
-
-def _lb_egress_validate_host(raw):
-    if not isinstance(raw, str):
-        raise ValueError("代理主机名必须为字符串")
-    s = raw.strip().strip("[]")
-    if not s or len(s) > 253 or any(ch.isspace() for ch in s) or _LB_CTRL_RE.search(s):
-        raise ValueError("代理主机名包含非法字符或超长")
-    if "/" in s or "@" in s or "?" in s or "#" in s or "%" in s:
-        raise ValueError("代理主机名格式非法")
-    try:
-        ipaddress.ip_address(s)
-        return s
-    except ValueError:
-        pass
-    s_no_dot = s.rstrip(".")
-    if not s_no_dot:
-        raise ValueError("代理主机名格式非法")
-    try:
-        socket.inet_aton(s_no_dot)
-    except OSError:
-        pass
-    else:
-        raise ValueError("禁止使用非标准数值、缩写或进制混淆 IP 地址")
-    for lbl in s_no_dot.split("."):
-        if not lbl or lbl.isdigit() or _LB_EGRESS_HEX_LABEL_RE.fullmatch(lbl):
-            raise ValueError("代理主机名禁止包含纯数字、八进制或十六进制混淆标签")
-    if not _LB_EGRESS_HOSTNAME_RE.fullmatch(s):
-        raise ValueError("代理主机名格式非法")
-    return s.lower()
-
-
-def _lb_egress_parse_manual_url(raw_url, slug_arg=None):
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        raise ValueError("代理 URL 不能为空")
-    url_str = raw_url.strip()
-    if len(url_str) > 1024 or _LB_CTRL_RE.search(url_str) or any(ch.isspace() for ch in url_str):
-        raise ValueError("代理 URL 包含非法空白或控制字符")
-    if "://" not in url_str:
-        raise ValueError("代理 URL 必须包含协议头（如 socks5h://host:1080）")
-    sp = urllib.parse.urlsplit(url_str)
-    scheme = (sp.scheme or "").lower()
-    if scheme not in _LB_EGRESS_ALLOWED_SCHEMES:
-        raise ValueError(f"不支持的代理协议 {scheme!r}，仅允许 socks5/socks5h/http/https")
-    if sp.path not in ("", "/") or sp.query or sp.fragment:
-        raise ValueError("代理 URL 不允许包含路径、查询参数或锚点")
-    host = _lb_egress_validate_host(sp.hostname or "")
-    try:
-        parsed_port = sp.port
-    except ValueError as exc:
-        raise ValueError("代理端口无效") from exc
-    if parsed_port is None:
-        raise ValueError("代理 URL 必须显式指定端口")
-    port = _lb_egress_validate_port(parsed_port)
-    forb, forb_reason = _lb_egress_is_forbidden_target(host, port)
-    if forb:
-        raise ValueError(forb_reason)
-    username = urllib.parse.unquote(sp.username) if sp.username is not None else ""
-    password = urllib.parse.unquote(sp.password) if sp.password is not None else ""
-    if len(username) > 256 or len(password) > 512 or _LB_CTRL_RE.search(username) or _LB_CTRL_RE.search(password):
-        raise ValueError("代理账密长度超限或包含控制字符")
-    if slug_arg and str(slug_arg).strip():
-        slug = _lb_egress_validate_slug(str(slug_arg), require_custom_prefix=True)
-    else:
-        host_tok = re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-")[:20] or "node"
-        slug = _lb_egress_validate_slug(f"custom-{host_tok}-{port}-{secrets.token_hex(2)}", require_custom_prefix=True)
-    host_fmt = f"[{host}]" if ":" in host else host
-    server = f"{scheme}://{host_fmt}:{port}"
-    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    vault_data = {
-        "server": server,
-        "host": host,
-        "port": str(port),
-        "username": username,
-        "password": password,
-        "scheme": scheme,
-        "provider": "custom",
-        "tag": slug,
-        "exit_ip": "",
-        "country": "",
-        "region": "",
-        "city": "",
-        "isp": "",
-        "asn": "",
-        "ptr": "",
-        "mbps": "",
-        "latency_ms": "",
-        "status": "unverified",
-        "drawn_at": now_iso,
-        "verified_at": "",
-        "note": "",
-    }
-    return slug, vault_data
-
-
-def _lb_egress_sanitize_node(slug, raw, ref):
-    if not isinstance(raw, dict):
-        return None
-    status = str(raw.get("status") or "unverified").strip()
-    if status.lower() == "removed":
-        return None
-    scheme = str(raw.get("scheme") or "socks5h").strip().lower()
-    if scheme not in _LB_EGRESS_ALLOWED_SCHEMES:
-        scheme = "socks5h"
-    host = str(raw.get("host") or "").strip()
-    port_str = str(raw.get("port") or "").strip()
-    raw_server = str(raw.get("server") or "").strip()
-    has_url_auth = False
-    if raw_server and "://" in raw_server:
-        try:
-            sp = urllib.parse.urlsplit(raw_server)
-            if not host and sp.hostname:
-                host = sp.hostname
-            if not port_str and sp.port:
-                port_str = str(sp.port)
-            if sp.username or sp.password:
-                has_url_auth = True
-        except Exception:
-            pass
-    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    clean_server = f"{scheme}://{host_fmt}:{port_str}" if (host and port_str.isdigit()) else (f"{scheme}://{host_fmt}" if host else "")
-    has_auth = bool(has_url_auth or str(raw.get("username") or "") or str(raw.get("password") or ""))
-    return {
-        "name": slug,
-        "ref": ref,
-        "server": clean_server,
-        "has_auth": has_auth,
-        "provider": _sanitize_live_browser_field(raw.get("provider") or ("custom" if slug.startswith("custom-") else "pool"), max_len=32),
-        "exit_ip": _sanitize_live_browser_field(raw.get("exit_ip") or "", max_len=64),
-        "country": _sanitize_live_browser_field(raw.get("country") or "", max_len=16),
-        "city": _sanitize_live_browser_field(raw.get("city") or "", max_len=64),
-        "isp": _sanitize_live_browser_field(raw.get("isp") or "", max_len=96),
-        "mbps": _sanitize_live_browser_field(raw.get("mbps") or "", max_len=32),
-        "latency_ms": _sanitize_live_browser_field(raw.get("latency_ms") or "", max_len=32),
-        "status": _sanitize_live_browser_field(status, max_len=64) or "unverified",
-        "verified_at": _sanitize_live_browser_field(raw.get("verified_at") or "", max_len=48),
-        "deletable": bool(slug.startswith("custom-") or str(raw.get("provider") or "").lower() == "custom"),
-    }
-
-
-def _lb_egress_vault_coords():
-    studio_cfg_dir = os.environ.get("AGY_STUDIO_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".config", "agy-studio")
-    cfg = {}
-    try:
-        cfg_file = os.path.join(studio_cfg_dir, "openbao_config.json")
-        if os.path.isfile(cfg_file) and not os.path.islink(cfg_file):
-            with open(cfg_file, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                cfg = loaded
-    except Exception:
-        cfg = {}
-    addr = (os.environ.get("VAULT_ADDR") or os.environ.get("BAO_ADDR") or str(cfg.get("addr") or "")).strip().rstrip("/")
-    mount = (os.environ.get("AGY_EGRESS_VAULT_MOUNT") or str(cfg.get("kv_mount") or "secret")).strip().strip("/")
-    prefix = (os.environ.get("AGY_EGRESS_VAULT_PREFIX") or "egress").strip().strip("/")
-    ref_prefix = (os.environ.get("AGY_EGRESS_VAULT_REF_PREFIX") or prefix).strip().strip("/")
-    token = (os.environ.get("VAULT_TOKEN") or os.environ.get("BAO_TOKEN") or "").strip()
-    role_id = ""
-    secret_id = ""
-    if not token:
-        # Check studio local credentials or ~/.bao_credentials.json (read-only, never logged)
-        cred_candidates = [
-            os.path.join(studio_cfg_dir, "openbao_credentials.json"),
-            os.path.join(os.path.expanduser("~"), ".bao_credentials.json"),
-        ]
-        for cp in cred_candidates:
-            try:
-                if os.path.isfile(cp) and not os.path.islink(cp):
-                    with open(cp, "r", encoding="utf-8") as fh:
-                        cdata = json.load(fh)
-                    if isinstance(cdata, dict):
-                        if not addr and cdata.get("addr"):
-                            addr = str(cdata["addr"]).strip().rstrip("/")
-                        if cdata.get("token"):
-                            token = str(cdata["token"]).strip()
-                            break
-                        if cdata.get("role_id") and cdata.get("secret_id"):
-                            role_id = str(cdata["role_id"]).strip()
-                            secret_id = str(cdata["secret_id"]).strip()
-                            break
-            except Exception:
-                continue
-    return {
-        "addr": addr,
-        "mount": mount or "secret",
-        "prefix": prefix or "egress",
-        "ref_prefix": ref_prefix or prefix or "egress",
-        "token": token,
-        "role_id": role_id,
-        "secret_id": secret_id,
-        "ready": bool(addr and (token or (role_id and secret_id))),
-    }
-
-
-def _lb_egress_vault_token(coords):
-    if coords.get("token"):
-        return coords["token"]
-    if coords.get("addr") and coords.get("role_id") and coords.get("secret_id"):
-        resp = requests.post(
-            f"{coords['addr']}/v1/auth/approle/login",
-            json={"role_id": coords["role_id"], "secret_id": coords["secret_id"]},
-            timeout=(3.0, 6.0),
-            allow_redirects=False,
-        )
-        if resp.status_code == 200:
-            tok = ((resp.json() or {}).get("auth") or {}).get("client_token")
-            if tok:
-                return str(tok)
-    raise RuntimeError("OpenBao 认证未就绪")
-
-
-def _lb_egress_vault_list():
-    coords = _lb_egress_vault_coords()
-    if not coords["ready"]:
-        return False, "OpenBao 未就绪，无法读取出口 IP 池", []
-    try:
-        tok = _lb_egress_vault_token(coords)
-        url = f"{coords['addr']}/v1/{coords['mount']}/metadata/{coords['prefix']}?list=true"
-        r = requests.get(url, headers={"X-Vault-Token": tok, "Accept": "application/json"}, timeout=(3.0, 8.0), allow_redirects=False)
-        if r.status_code == 404:
-            return True, "", []
-        if r.status_code != 200:
-            return False, f"OpenBao LIST 失败 (HTTP {r.status_code})", []
-        keys = ((r.json() or {}).get("data") or {}).get("keys") or []
-        nodes = []
-        for k in keys:
-            slug = str(k).strip().rstrip("/")
-            if not slug or "/" in slug:
-                continue
-            ok_g, raw = _lb_egress_vault_get(slug, coords=coords, tok=tok)
-            if ok_g and isinstance(raw, dict):
-                san = _lb_egress_sanitize_node(slug, raw, ref=f"{coords['ref_prefix']}/{slug}")
-                if san:
-                    nodes.append(san)
-        nodes.sort(key=lambda n: (0 if n.get("status") == "clean" else 1, n.get("name") or ""))
-        return True, "", nodes
-    except Exception as exc:
-        return False, _scrub_live_browser_egress(f"OpenBao 访问失败: {type(exc).__name__}", max_len=160), []
-
-
-def _lb_egress_vault_get(slug, *, coords=None, tok=None):
-    coords = coords or _lb_egress_vault_coords()
-    if not coords["ready"]:
-        return False, None
-    tok = tok or _lb_egress_vault_token(coords)
-    url = f"{coords['addr']}/v1/{coords['mount']}/data/{coords['prefix']}/{slug}"
-    r = requests.get(url, headers={"X-Vault-Token": tok, "Accept": "application/json"}, timeout=(3.0, 8.0), allow_redirects=False)
-    if r.status_code == 404:
-        return False, None
-    if r.status_code != 200:
-        raise RuntimeError(f"OpenBao GET 失败 (HTTP {r.status_code})")
-    data = ((r.json() or {}).get("data") or {}).get("data")
-    return (True, data) if isinstance(data, dict) else (False, None)
-
-
-def _lb_egress_vault_put(slug, data, *, merge=False):
-    coords = _lb_egress_vault_coords()
-    if not coords["ready"]:
-        raise RuntimeError("OpenBao 未就绪，无法安全写入出口节点")
-    tok = _lb_egress_vault_token(coords)
-    payload = dict(data)
-    if merge:
-        ok_g, existing = _lb_egress_vault_get(slug, coords=coords, tok=tok)
-        if ok_g and isinstance(existing, dict):
-            merged = dict(existing)
-            merged.update(payload)
-            payload = merged
-    url = f"{coords['addr']}/v1/{coords['mount']}/data/{coords['prefix']}/{slug}"
-    r = requests.post(
-        url,
-        headers={"X-Vault-Token": tok, "Content-Type": "application/json"},
-        json={"data": payload},
-        timeout=(3.0, 8.0),
-        allow_redirects=False,
-    )
-    if r.status_code not in (200, 204):
-        raise RuntimeError(f"OpenBao PUT 失败 (HTTP {r.status_code})")
-    return payload, f"{coords['ref_prefix']}/{slug}"
-
-
-def _lb_egress_probe_sync(scheme, host, port, username="", password="", timeout_sec=12.0):
-    """Pure-stdlib SOCKS5 / HTTP CONNECT proxy probe with DNS pinning anti-SSRF guard."""
-    probe_url = (os.environ.get("AGY_EGRESS_PROBE_URL") or _LB_DEFAULT_PROBE_URL).strip()
-    sp = urllib.parse.urlsplit(probe_url)
-    if (sp.scheme or "").lower() != "https" or not sp.hostname:
-        sp = urllib.parse.urlsplit(_LB_DEFAULT_PROBE_URL)
-    target_host = sp.hostname or "cloudflare.com"
-    target_port = sp.port or 443
-    target_path = (sp.path or "/") + (f"?{sp.query}" if sp.query else "")
-
-    clean_host = _lb_egress_validate_host(host)
-    clean_port = _lb_egress_validate_port(port)
-    forb, forb_reason = _lb_egress_is_forbidden_target(clean_host, clean_port)
-    if forb:
-        raise ValueError(forb_reason)
-
-    infos = socket.getaddrinfo(clean_host, clean_port, type=socket.SOCK_STREAM)
-    if not infos:
-        raise RuntimeError("代理主机 DNS 解析无结果")
-    pinned_ip = None
-    for info in infos:
-        sa = info[4]
-        if not sa:
-            continue
-        ip_s = str(sa[0]).split("%", 1)[0]
-        ip_forb, ip_reason = _lb_egress_is_forbidden_target(ip_s, clean_port)
-        if ip_forb:
-            raise ValueError(f"代理目标解析到受限地址（{ip_reason}）")
-        if pinned_ip is None:
-            pinned_ip = ip_s
-    if not pinned_ip:
-        raise RuntimeError("代理主机未解析到有效 IP")
-
-    t0 = time.monotonic()
-    sock = socket.create_connection((pinned_ip, clean_port), timeout=timeout_sec)
-    sock.settimeout(timeout_sec)
-    try:
-        def _recv_exact(s_obj, n):
-            buf = b""
-            while len(buf) < n:
-                chunk = s_obj.recv(n - len(buf))
-                if not chunk:
-                    raise RuntimeError("代理连接意外断开")
-                buf += chunk
-            return buf
-
-        if scheme in ("socks5", "socks5h"):
-            has_auth = bool(username or password)
-            sock.sendall(b"\x05\x02\x00\x02" if has_auth else b"\x05\x01\x00")
-            vm = _recv_exact(sock, 2)
-            if vm[0] != 5 or vm[1] == 0xFF:
-                raise RuntimeError("SOCKS5 握手被拒绝")
-            if vm[1] == 0x02:
-                ub = username.encode("utf-8")
-                pb = password.encode("utf-8")
-                if len(ub) > 255 or len(pb) > 255:
-                    raise RuntimeError("SOCKS5 认证凭据超出 255 字节限制")
-                sock.sendall(bytes([1, len(ub)]) + ub + bytes([len(pb)]) + pb)
-                ar = _recv_exact(sock, 2)
-                if ar[1] != 0:
-                    raise RuntimeError("SOCKS5 认证失败")
-            elif vm[1] != 0x00:
-                raise RuntimeError(f"不支持的 SOCKS5 认证方式 ({vm[1]})")
-            hb = target_host.encode("ascii")
-            sock.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", target_port))
-            hdr = _recv_exact(sock, 4)
-            if hdr[0] != 5 or hdr[1] != 0:
-                raise RuntimeError(f"SOCKS5 CONNECT 失败 (rep={hdr[1]})")
-            if hdr[3] == 1:
-                _recv_exact(sock, 6)
-            elif hdr[3] == 3:
-                alen = _recv_exact(sock, 1)[0]
-                _recv_exact(sock, alen + 2)
-            elif hdr[3] == 4:
-                _recv_exact(sock, 18)
-        else:
-            import base64
-            hdrs = [f"CONNECT {target_host}:{target_port} HTTP/1.1", f"Host: {target_host}:{target_port}"]
-            if username or password:
-                b64 = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
-                hdrs.append(f"Proxy-Authorization: Basic {b64}")
-            hdrs.append("\r\n")
-            sock.sendall("\r\n".join(hdrs).encode("ascii"))
-            rbuf = b""
-            while b"\r\n\r\n" not in rbuf and len(rbuf) < 8192:
-                ch = sock.recv(1024)
-                if not ch:
-                    break
-                rbuf += ch
-            first = rbuf.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
-            if " 200" not in first:
-                raise RuntimeError(f"HTTP 代理 CONNECT 被拒 ({first[:48]})")
-
-        ssl_ctx = ssl.create_default_context()
-        tls_sock = ssl_ctx.wrap_socket(sock, server_hostname=target_host)
-        try:
-            req = (
-                f"GET {target_path} HTTP/1.1\r\nHost: {target_host}\r\n"
-                "User-Agent: agy-bridge-egress-probe/1.0\r\nConnection: close\r\n\r\n"
-            ).encode("ascii")
-            tls_sock.sendall(req)
-            chunks = []
-            tot = 0
-            while tot < 32768:
-                ch = tls_sock.recv(4096)
-                if not ch:
-                    break
-                chunks.append(ch)
-                tot += len(ch)
-            raw_resp = b"".join(chunks)
-        finally:
-            try:
-                tls_sock.close()
-            except Exception:
-                pass
-        latency_ms = int(round((time.monotonic() - t0) * 1000))
-        if b"\r\n\r\n" not in raw_resp:
-            raise RuntimeError("探针 HTTP 响应格式异常")
-        head_b, body_b = raw_resp.split(b"\r\n\r\n", 1)
-        status_parts = head_b.split(b"\r\n", 1)[0].decode("ascii", errors="ignore").split()
-        code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
-        if not (200 <= code < 300):
-            raise RuntimeError(f"探针返回 HTTP {code}")
-        body_txt = body_b.decode("utf-8", errors="ignore").strip()
-        meta = {"exit_ip": "", "country": "", "region": "", "city": "", "isp": "", "latency_ms": str(latency_ms)}
-        if body_txt.startswith("{"):
-            try:
-                obj = json.loads(body_txt)
-                if isinstance(obj, dict):
-                    meta["exit_ip"] = str(obj.get("ip") or obj.get("query") or "")
-                    meta["country"] = str(obj.get("country") or obj.get("countryCode") or "")
-                    meta["city"] = str(obj.get("city") or "")
-                    meta["isp"] = str(obj.get("isp") or obj.get("org") or "")
-            except Exception:
-                pass
-        else:
-            for ln in body_txt.splitlines():
-                if "=" in ln:
-                    k, v = ln.split("=", 1)
-                    kl = k.strip().lower()
-                    if kl == "ip":
-                        meta["exit_ip"] = v.strip()
-                    elif kl == "loc":
-                        meta["country"] = v.strip()
-                    elif kl == "colo":
-                        meta["region"] = v.strip()
-        return meta
-    finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
-
-
-def _lb_egress_pool_cli():
-    raw = (os.environ.get("AGY_EGRESS_POOL_CLI") or "").strip()
-    if not raw:
-        return None
-    cand = os.path.expanduser(raw)
-    if _lb_is_forbidden_agy_binary(cand):
-        return None
-    if os.path.isfile(cand) and os.access(cand, os.X_OK):
-        return cand
-    return None
-
-
-def _lb_egress_run_pool_cli(args, timeout_sec=120.0):
-    cli = _lb_egress_pool_cli()
-    if not cli:
-        return -1, "", "未配置住宅 IP 池适配器（AGY_EGRESS_POOL_CLI）"
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            [cli, *args],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        out_s, err_s = proc.communicate(timeout=timeout_sec)
-        rc = int(proc.returncode) if proc.returncode is not None else -1
-        return (
-            rc,
-            _scrub_live_browser_egress(out_s or "", max_len=400),
-            _scrub_live_browser_egress(err_s or "", max_len=300),
-        )
-    except subprocess.TimeoutExpired:
-        _lb_kill_proc_group(proc)
-        return -1, "", f"出口池 CLI 超时（>{timeout_sec:.0f}s）"
-    except Exception as exc:
-        if proc is not None and proc.poll() is None:
-            _lb_kill_proc_group(proc)
-        return -1, "", f"出口池 CLI 执行失败: {type(exc).__name__}"
-
-
-def _resolve_live_browser_direct_app_url(st_data=None):
-    env_url = (os.environ.get("AGY_LIVE_BROWSER_DIRECT_APP_URL") or "").strip()
-    if env_url.startswith("https://"):
-        return env_url
-    if isinstance(st_data, dict):
-        st_url = str(st_data.get("direct_app_url") or "").strip()
-        if st_url.startswith("https://"):
-            return st_url
-    cfg_dir = (
-        os.environ.get("AGY_LIVE_BROWSER_CONFIG_DIR")
-        or os.path.join(os.path.expanduser("~"), ".config", "agy-live-browser")
-    )
-    cfg_path = os.path.join(cfg_dir, "config.json")
-    try:
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            cfg = json.load(fh)
-        if isinstance(cfg, dict):
-            cfg_url = str(cfg.get("direct_app_url") or "").strip()
-            if cfg_url.startswith("https://"):
-                return cfg_url
-    except Exception:
-        pass
-    return ""
-
-
-def _resolve_bot_username():
-    handle = str(BOT_META.get("handle") or "").strip().lstrip("@")
-    if handle:
-        return handle
-    env_uname = (os.environ.get("AGY_TG_BOT_USERNAME") or "").strip().lstrip("@")
-    return env_uname
-
-
-def _lb_validate_launch_url(raw):
-    if raw is None or not str(raw).strip():
-        return None
-    s = str(raw).strip()
-    if len(s) > 2048 or _LB_CTRL_RE.search(s) or any(ch.isspace() for ch in s) or s.startswith("-"):
-        raise ValueError("url 包含非法空白、控制字符或连字符前缀")
-    if s.lower() == "about:blank":
-        return s
-    sp = urllib.parse.urlsplit(s)
-    if (sp.scheme or "").lower() not in ("http", "https") or not sp.hostname:
-        raise ValueError("仅允许 http://、https:// 或 about:blank 地址")
-    return s
-
-
-def _lb_validate_credential_free_proxy(raw):
-    if raw is None or not str(raw).strip():
-        return None
-    s = str(raw).strip()
-    if len(s) > 512 or _LB_CTRL_RE.search(s) or any(ch.isspace() for ch in s):
-        raise ValueError("proxy URL 包含非法字符")
-    if "://" not in s:
-        raise ValueError("proxy URL 必须包含协议头（如 socks5h://host:1080）")
-    sp = urllib.parse.urlsplit(s)
-    if (sp.scheme or "").lower() not in _LB_EGRESS_ALLOWED_SCHEMES:
-        raise ValueError("不支持的 proxy 协议")
-    if sp.username is not None or sp.password is not None or "@" in (sp.netloc or ""):
-        raise ValueError("禁止直接传入含 user:pass@ 的裸代理 URL，请先通过 /browser egress add 安全存入 OpenBao 再引用")
-    if sp.path not in ("", "/") or sp.query or sp.fragment:
-        raise ValueError("proxy URL 不允许包含路径、查询参数或锚点")
-    host = _lb_egress_validate_host(sp.hostname or "")
-    try:
-        parsed_port = sp.port
-    except ValueError as exc:
-        raise ValueError("proxy 端口无效") from exc
-    if parsed_port is None:
-        raise ValueError("proxy URL 必须包含有效端口")
-    port = _lb_egress_validate_port(parsed_port)
-    forb, forb_reason = _lb_egress_is_forbidden_target(host, port)
-    if forb:
-        raise ValueError(forb_reason)
-    host_fmt = f"[{host}]" if ":" in host else host
-    return f"{sp.scheme.lower()}://{host_fmt}:{port}"
-
-
-def _lb_resolve_owner_bot_for_launch(status_data=None):
-    def_h, def_id = _lb_get_default_owner_bot()
-    if def_h:
-        return def_h, def_id
-    if isinstance(status_data, dict) and status_data.get("owner_bot"):
-        st_h = bot_bus.normalize_handle(str(status_data.get("owner_bot") or ""))
-        st_id = _parse_strict_int_no_bool(status_data.get("owner_bot_id"))
-        if st_h:
-            return st_h, (st_id if st_id and st_id > 0 else None)
-    my_h = bot_bus.normalize_handle(_current_bot_handle())
-    my_id = _current_bot_numeric_id()
-    return (my_h or None), (my_id if my_id > 0 else None)
-
-
-def _lb_launch_external_chromium(*, bot_hint, owner_uid, profile="default", launch_url=None, owner_bot=None, owner_bot_id=None, manual_launch=True):
-    global _lb_ext_watch_proc, _lb_ext_watch_meta, _lb_ext_watch_stderr_buf, _lb_ext_watch_stderr_thread
-    cli = _lb_external_cli()
-    if not cli:
-        return False, "外部 Chromium 适配器未配置（AGY_BROWSER_EXTERNAL_CLI）"
-    if not _LB_PROFILE_NAME_RE.fullmatch(profile) or ".." in profile:
-        return False, "Profile 名称非法"
-    try:
-        launch_url = _lb_validate_launch_url(launch_url)
-    except ValueError as exc:
-        return False, str(exc)
-    status_params = {"source": "tg_cmd", "chat_scope": "private", "bot": bot_hint}
-    if owner_uid is not None:
-        status_params["user_id"] = str(owner_uid)
-    ok_st, st_data = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0), params=status_params)
-    if (ok_st and isinstance(st_data, dict) and st_data.get("running")) or _lb_is_external_watch_active():
-        return False, "已有活跃浏览器会话，请先执行 /browser stop 再拉起外部 Chromium"
-    prof_info = {"name": "default", "pinned": True, "egress": "direct"} if profile == "default" else _lb_show_external_profile(profile)
-    if prof_info is None:
-        return False, f"外部 Chromium Profile '{profile}' 不存在"
-
-    # 1. Inspect external profile status: reject active live bridge, self-heal idle no-CDP container
-    rc_st, out_st, _err_st = _lb_run_external_cli(["--profile", profile, "status"], timeout_sec=15.0)
-    if rc_st == 0:
-        st_flags = _lb_parse_external_status_output(out_st)
-        if st_flags["live_active"]:
-            return False, f"外部 Chromium Profile '{profile}' 已有活跃的 Live 直播桥在运行，请先停止后再试"
-        if st_flags["container_running"] and st_flags["cdp_disabled"] and st_flags["live_inactive"]:
-            rc_stop, out_stop, err_stop = _lb_run_external_cli(["--profile", profile, "stop"], timeout_sec=20.0)
-            if rc_stop != 0:
-                detail = err_stop or _lb_scrub_external_text(out_stop, max_len=200) or f"stop exited {rc_stop}"
-                return False, f"回收无 CDP 闲置容器失败: {detail}"
-
-    # 2. Spawn `live --watch` directly (NEVER `start`/`open`, NEVER `--wait-human`!)
-    _lb_stop_external_watch()
-    watch_cmd = [cli, "--profile", profile, "live", "--watch"]
-    if launch_url and launch_url.lower() != "about:blank":
-        watch_cmd.extend(["--url", launch_url])
-    has_ambient_tg_bot = bool(
-        (os.environ.get("AGY_TG_BOT_TOKEN") or "").strip()
-        or (os.environ.get("AGY_TG_ENV_FILE") or "").strip()
-    )
-    if not has_ambient_tg_bot:
-        bh = str(bot_hint or "").strip()
-        if _LB_BOT_FLAG_RE.fullmatch(bh):
-            watch_cmd.extend(["--bot", bh])
-    if isinstance(owner_uid, int) and not isinstance(owner_uid, bool) and owner_uid > 0:
-        watch_cmd.extend(["--user-id", str(owner_uid)])
-
-    try:
-        watch_proc = subprocess.Popen(
-            watch_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except Exception as exc:
-        return False, f"启动外部 Chromium 直播桥失败: {type(exc).__name__}"
-
-    stderr_buf = deque(maxlen=40)
-    stderr_thread = None
-    proc_stream = getattr(watch_proc, "stdout", None) or getattr(watch_proc, "stderr", None)
-    if proc_stream is not None and callable(getattr(proc_stream, "read", None)):
-        stderr_thread = threading.Thread(
-            target=_lb_drain_watch_stderr,
-            args=(proc_stream, stderr_buf),
-            name="lb-ext-stderr-drain",
-            daemon=True,
-        )
-        stderr_thread.start()
-
-    egress_display = _scrub_live_browser_egress(prof_info.get("egress") or prof_info.get("egress_display") or "direct")
-    with _lb_ext_lock:
-        _lb_ext_watch_proc = watch_proc
-        _lb_ext_watch_stderr_buf = stderr_buf
-        _lb_ext_watch_stderr_thread = stderr_thread
-        _lb_ext_watch_meta = {
-            "profile": profile,
-            "owner_bot": owner_bot,
-            "owner_bot_id": owner_bot_id,
-            "egress": egress_display,
-        }
-
-    deadline = time.monotonic() + _LB_EXT_ATTACH_TIMEOUT_SEC
-    attached = False
-    while time.monotonic() < deadline:
-        if watch_proc.poll() is not None:
-            if stderr_thread is not None and stderr_thread.is_alive():
-                try:
-                    stderr_thread.join(timeout=0.3)
-                except Exception:
-                    pass
-            diag = _lb_scrub_external_stderr(stderr_buf)
-            exit_rc = watch_proc.returncode
-            _lb_stop_external_watch()
-            if diag:
-                return False, f"外部 Chromium live --watch 提前退出（code={exit_rc}）: {diag}"
-            return False, f"外部 Chromium live --watch 提前退出（code={exit_rc}）"
-        ok_poll, poll_st = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0), params=status_params)
-        if ok_poll and isinstance(poll_st, dict) and poll_st.get("running") and poll_st.get("engine_mode") == "sync_external":
-            attached = True
-            break
-        time.sleep(0.2)
-
-    if not attached:
-        diag = _lb_scrub_external_stderr(stderr_buf)
-        _lb_stop_external_watch()
-        if diag:
-            return False, f"等待外部 Chromium 附着 Live-Browser Hub 超时: {diag}"
-        return False, "等待外部 Chromium 附着 Live-Browser Hub 超时"
-
-    ob_body = {
-        "engine": "external_chromium",
-        "egress": egress_display or "direct",
-        "source": "tg_cmd",
-        "chat_scope": "private",
-        "bot": bot_hint,
-    }
-    if owner_uid is not None:
-        ob_body["user_id"] = owner_uid
-    if owner_bot:
-        ob_body["owner_bot"] = owner_bot
-        if owner_bot_id:
-            ob_body["owner_bot_id"] = owner_bot_id
-    _live_browser_request("POST", "/internal/owner-bot", json_body=ob_body, timeout=(2.0, 5.0))
-
-    if manual_launch:
-        tk_body = {
-            "active": True,
-            "reason": "manual_launch",
-            "manual_launch": True,
-            "source": "tg_cmd",
-            "chat_scope": "private",
-            "bot": bot_hint,
-        }
-        if owner_uid is not None:
-            tk_body["user_id"] = owner_uid
-        _live_browser_request("POST", "/internal/takeover", json_body=tk_body, timeout=(2.0, 6.0))
-    return True, {"engine": "external_chromium", "profile": profile, "owner_bot": owner_bot}
-
-
-def _lb_egress_verify_node_sync(slug):
-    """Verify a single OpenBao egress node (SSRF-guarded) and persist updated metadata."""
-    clean_slug = _lb_egress_validate_slug(slug, require_custom_prefix=False)
-    ok_g, node_raw = _lb_egress_vault_get(clean_slug)
-    if not ok_g or not isinstance(node_raw, dict) or str(node_raw.get("status") or "").lower() == "removed":
-        return False, f"出口节点 {clean_slug} 不存在"
-
-    host = str(node_raw.get("host") or "").strip()
-    port_s = str(node_raw.get("port") or "").strip()
-    if (not host or not port_s) and node_raw.get("server"):
-        sp = urllib.parse.urlsplit(str(node_raw["server"]))
-        host = host or (sp.hostname or "")
-        port_s = port_s or (str(sp.port) if sp.port else "")
-    clean_host = _lb_egress_validate_host(host)
-    clean_port = _lb_egress_validate_port(port_s)
-    forb, forb_msg = _lb_egress_is_forbidden_target(clean_host, clean_port)
-    if forb:
-        return False, forb_msg
-
-    scheme = str(node_raw.get("scheme") or "socks5h").strip().lower()
-    if scheme not in _LB_EGRESS_ALLOWED_SCHEMES:
-        scheme = "socks5h"
-    username = str(node_raw.get("username") or "")
-    password = str(node_raw.get("password") or "")
-    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        meta = _lb_egress_probe_sync(scheme, clean_host, clean_port, username, password)
-        merged, ref = _lb_egress_vault_put(
-            clean_slug,
-            {
-                "exit_ip": meta.get("exit_ip", ""),
-                "country": meta.get("country", ""),
-                "region": meta.get("region", ""),
-                "city": meta.get("city", ""),
-                "isp": meta.get("isp", ""),
-                "latency_ms": meta.get("latency_ms", ""),
-                "status": "clean",
-                "verified_at": now_iso,
-            },
-            merge=True,
-        )
-        return True, _lb_egress_sanitize_node(clean_slug, merged, ref)
-    except Exception as exc:
-        reason = _scrub_live_browser_egress(f"{type(exc).__name__}: {exc}", max_len=48)
-        try:
-            merged, ref = _lb_egress_vault_put(
-                clean_slug,
-                {"status": f"dead:{reason}", "verified_at": now_iso},
-                merge=True,
-            )
-            _lb_egress_sanitize_node(clean_slug, merged, ref)
-        except Exception:
-            pass
-        return False, _scrub_live_browser_egress(str(exc) or type(exc).__name__, max_len=160)
-
-
-def _lb_build_ai_picker_panel(chat_id, from_user=None):
-    bots = _lb_list_all_bots()
-    bot_hint = _live_browser_bot_hint()
-    owner_uid = _live_browser_owner_uid(chat_id, from_user=from_user)
-    params = {"source": "tg_cmd", "chat_scope": "private"}
-    if bot_hint:
-        params["bot"] = str(bot_hint)
-    if owner_uid is not None:
-        params["user_id"] = str(owner_uid)
-    ok_st, st_data = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0), params=params)
-    cur_owner = None
-    if ok_st and isinstance(st_data, dict) and not st_data.get("session_restricted"):
-        cur_owner = st_data.get("owner_bot")
-    if not cur_owner:
-        cur_owner, _ = _lb_get_default_owner_bot()
-    cur_norm = bot_bus.normalize_handle(str(cur_owner or ""))
-
-    lines = [
-        "<b>🤖 选择浏览器操作 AI（全量 Roster · 支持运行中热改绑）</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"• <b>当前绑定 AI：</b><code>@{html_mod.escape(cur_norm or _current_bot_handle() or '未指定')}</code>",
-        "",
-    ]
-    buttons = []
-    row = []
-    for b in bots:
-        h = b["handle"]
-        online_dot = "🟢" if b.get("online") else "⚪"
-        role_tag = b.get("role") or "worker"
-        sel = " ✅" if (cur_norm and h == cur_norm) else ""
-        lines.append(f"{online_dot} <code>@{html_mod.escape(h)}</code> ({html_mod.escape(b['display_name'])} · {html_mod.escape(role_tag)}){sel}")
-        row.append({"text": f"{'✅ ' if sel else ''}@{h[:22]}", "callback_data": f"browser:set_ai:{h[:45]}"})
-        if len(row) == 2:
-            buttons.append(row)
-            row = []
-    if row:
-        buttons.append(row)
-    buttons.append([{"text": "⬅️ 返回控制面板", "callback_data": "browser:refresh"}])
-    return "\n".join(lines), {"inline_keyboard": buttons}
-
-
-def _lb_build_egress_panel():
-    ok_l, err_l, nodes = _lb_egress_vault_list()
-    draw_ok = bool(_lb_egress_pool_cli())
-    lines = [
-        "<b>🌐 出口 IP 池（OpenBao 脱敏视图）</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-    ]
-    if not ok_l:
-        lines.append(f"⚠️ <i>{html_mod.escape(err_l)}</i>")
-    elif not nodes:
-        lines.append("· <i>暂无已录入出口节点</i>")
-    else:
-        for n in nodes[:15]:
-            st = str(n.get("status") or "unverified")
-            badge = "🟢" if st == "clean" else ("🔴" if st.startswith("dead") else "🟡")
-            loc = " ".join(x for x in (n.get("country"), n.get("city")) if x)
-            extra = " · ".join(x for x in (loc, n.get("exit_ip"), f"{n['latency_ms']}ms" if n.get("latency_ms") else "", n.get("isp")) if x)
-            auth_mark = "🔑" if n.get("has_auth") else "🔓"
-            lines.append(
-                f"{badge} <code>{html_mod.escape(n['name'])}</code> [{html_mod.escape(n['provider'])}] {auth_mark} "
-                f"<code>{html_mod.escape(n['server'] or n['ref'])}</code>"
-                + (f"\n   <i>{html_mod.escape(extra)}</i>" if extra else "")
-            )
-    lines.append("")
-    lines.append("💡 <b>私聊命令：</b>")
-    lines.append("• <code>/browser egress add [slug] socks5h://user:pass@host:port</code>（自动删原消息防留痕）")
-    lines.append("• <code>/browser egress verify &lt;name&gt;</code> · <code>/browser egress del &lt;custom-name&gt;</code>")
-    if draw_ok:
-        lines.append("• <code>/browser egress draw [US]</code> · <code>/browser egress prune</code>")
-    kb = {
-        "inline_keyboard": [
-            [
-                {"text": "🔄 刷新出口池", "callback_data": "browser:egress_list"},
-                {"text": "⬅️ 返回控制面板", "callback_data": "browser:refresh"},
-            ]
-        ]
-    }
-    return "\n".join(lines), kb
-
-
-def build_browser_panel(chat_id, from_user=None):
-    is_private = False
-    try:
-        is_private = int(chat_id) > 0
-    except Exception:
-        is_private = False
-
-    bot_hint = _live_browser_bot_hint()
-    owner_uid = _live_browser_owner_uid(chat_id, from_user=from_user)
-    status_params = {
-        "source": "tg_cmd",
-        "chat_scope": "private" if is_private else "group",
-    }
-    try:
-        status_params["chat_id"] = str(int(chat_id))
-    except Exception:
-        pass
-    if bot_hint:
-        status_params["bot"] = str(bot_hint)
-    if owner_uid is not None:
-        status_params["user_id"] = str(owner_uid)
-
-    ok_st, st_data = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0), params=status_params)
-    if not ok_st:
-        if not is_private:
-            text = (
-                "<b>🎭 Live-Browser 控制面板</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n"
-                "⚪ <b>状态：</b>暂不可用（群聊已脱敏隔离，请前往私聊查看详情）"
-            )
-            kb = {"inline_keyboard": [[{"text": "🔄 刷新状态", "callback_data": "browser:refresh"}]]}
-            return text, kb
-        text = (
-            "<b>🎭 Live-Browser 控制面板</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            f"⚪ <b>状态：</b>离线 / 不可达\n"
-            f"<i>{html_mod.escape(str(st_data))}</i>\n\n"
-            "💡 可先启动 <code>agy-live-browser</code> 服务后再点击下方刷新。"
-        )
-        kb = {"inline_keyboard": [[{"text": "🔄 刷新状态", "callback_data": "browser:refresh"}]]}
-        return text, kb
-
-    pub_url = str(st_data.get("public_url") or "").strip().rstrip("/")
-    direct_app_url = _resolve_live_browser_direct_app_url(st_data)
-
-    # Delivery-scope redaction: group chats NEVER display private session details
-    # (title, URL, profile, OS, egress, or profile list), even when invoked by the session owner.
-    if not is_private:
-        engine_mode_grp = str(st_data.get("engine_mode") or "idle")
-        is_busy_grp = (
-            bool(st_data.get("running"))
-            or bool(st_data.get("session_restricted"))
-            or engine_mode_grp != "idle"
-        )
-        state_badge_grp = (
-            "🔒 已占用 / 运行中（群聊已脱敏隔离，详情请前往私聊查看）"
-            if is_busy_grp
-            else "⚪ 待机中 (idle)"
-        )
-        lines = [
-            "<b>🎭 Live-Browser 控制面板</b>",
-            "━━━━━━━━━━━━━━━━━━━━",
-            f"• <b>运行状态：</b>{state_badge_grp}",
-            "• <b>隐私保护：</b><i>群聊仅展示安全占用/空闲状态，不展示会话标题、网址、指纹或出口信息，请前往私聊查看与控制。</i>",
-        ]
-        buttons = []
-        if direct_app_url.startswith("https://"):
-            buttons.append([{"text": "🖥 打开实时画面 (Direct App)", "url": direct_app_url}])
-            lines.append("\n💡 <i>群聊支持点击上方 Direct Link 入口打开实时画面。</i>")
-        elif pub_url.startswith("https://"):
-            bot_uname = _resolve_bot_username()
-            if bot_uname:
-                buttons.append([{
-                    "text": "🖥 去私聊一键打开实时画面",
-                    "url": f"https://t.me/{bot_uname}?start=browser",
-                }])
-            lines.append("\n💡 <i>群聊受 Telegram 限制不显示 web_app 按钮，点击上方按钮可一键跳转私聊查看详情并打开实时画面。</i>")
-        buttons.append([{"text": "🔄 刷新状态", "callback_data": "browser:refresh"}])
-        return "\n".join(lines), {"inline_keyboard": buttons}
-
-    ok_prof, prof_data = _live_browser_request("GET", "/internal/profiles", timeout=(1.5, 3.0), params=status_params)
-    profiles = (
-        prof_data.get("profiles")
-        if ok_prof and isinstance(prof_data, dict) and isinstance(prof_data.get("profiles"), list)
-        else st_data.get("profiles") or []
-    )
-
-    caller_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-    can_write = caller_role == "admin"
-
-    restricted = bool(st_data.get("session_restricted"))
-    running = bool(st_data.get("running")) and not restricted
-    engine_mode = str(st_data.get("engine_mode") or "idle")
-    active_engine = "" if restricted else str(st_data.get("engine") or ("external_chromium" if engine_mode == "sync_external" else ("camoufox" if running else "")))
-    active_prof = "" if restricted else str(st_data.get("profile") or "")
-    pinned = False if restricted else bool(st_data.get("pinned"))
-    os_name = "" if restricted else str(st_data.get("os") or "windows")
-    egress = "" if restricted else _scrub_live_browser_egress(st_data.get("egress") or "direct")
-    takeover = False if restricted else bool(st_data.get("takeover"))
-    manual_launch_flag = False if restricted else bool(st_data.get("manual_launch"))
-    ai_busy = False if restricted else bool(st_data.get("ai_busy"))
-    cur_url = "" if restricted else str(st_data.get("url") or "")
-    cur_title = "" if restricted else str(st_data.get("title") or "")
-    bound_ai = "" if restricted else str(st_data.get("owner_bot") or _lb_get_default_owner_bot()[0] or _current_bot_handle() or "")
-
-    if restricted:
-        state_badge = "🔒 已占用（其他授权会话或本机 CLI 持有，详情已隔离）"
-    elif engine_mode == "async_hosted":
-        state_badge = "🟢 运行中 (async_hosted)"
-    elif engine_mode == "sync_external":
-        state_badge = "🔵 外部脚本联动 (sync_external)"
-    else:
-        state_badge = "⚪ 待机中 (idle)"
-
-    lines = [
-        "<b>🎭 Live-Browser 多指纹控制面板</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"• <b>运行状态：</b>{state_badge}",
-    ]
-    if not restricted and bound_ai:
-        lines.append(f"• <b>绑定操作 AI：</b><code>@{html_mod.escape(bound_ai.lstrip('@'))}</code>")
-    if restricted:
-        lines.append("• <b>当前会话：</b><i>由其他授权用户或本机 CLI 持有，当前页面与指纹信息已脱敏隔离</i>")
-    elif running and active_prof:
-        lock_icon = "🔒 " if pinned else ""
-        eng_label = _lb_external_label() if active_engine == "external_chromium" else "Camoufox"
-        lines.append(
-            f"• <b>当前指纹：</b>{lock_icon}<code>{html_mod.escape(active_prof)}</code>"
-            f" · <code>{html_mod.escape(eng_label)}</code> · <code>{html_mod.escape(os_name)}</code> · <code>{html_mod.escape(egress)}</code>"
-        )
-        if takeover and manual_launch_flag:
-            ctrl_label = "🖐 手动拉起接管中（AI 已唤醒待命）"
-        elif takeover:
-            ctrl_label = "🖐 人工接管中"
-        elif ai_busy:
-            ctrl_label = "🤖 AI 操作中"
-        else:
-            ctrl_label = "👀 AI / 观看模式"
-        lines.append(f"• <b>控制权：</b>{ctrl_label}")
-        if cur_title:
-            lines.append(f"• <b>页面标题：</b>{html_mod.escape(cur_title[:70])}")
-        if cur_url:
-            lines.append(f"• <b>当前网址：</b><code>{html_mod.escape(cur_url[:110])}</code>")
-    else:
-        lines.append("• <b>当前指纹：</b><i>未启动（可点击下方按钮手动拉起或切换 AI）</i>")
-
-    lines.append("")
-    lines.append(f"<b>可用指纹列表 ({len(profiles)})：</b>")
-    if profiles:
-        for p in profiles[:12]:
-            pname = str(p.get("name") or "")
-            p_pinned = bool(p.get("pinned"))
-            p_os = str(p.get("os") or "windows")
-            p_egress = _scrub_live_browser_egress(p.get("egress_display") or p.get("egress") or "direct")
-            p_persist = "Pinned" if p_pinned else ("Persistent" if p.get("persistent", True) else "Ephemeral")
-            is_cur = running and not restricted and (bool(p.get("active")) or (active_prof and pname == active_prof))
-            mark = "🟢 " if is_cur else ("🔒 " if p_pinned else "· ")
-            lines.append(
-                f"{mark}<code>{html_mod.escape(pname)}</code> ({p_persist} · {html_mod.escape(p_os)} · <code>{html_mod.escape(p_egress)}</code>)"
-            )
-    else:
-        lines.append("· <i>暂无已配置指纹</i>")
-
-    buttons = []
-    if pub_url.startswith("https://"):
-        buttons.append([{"text": "🖥 打开 Live-Browser Mini App", "web_app": {"url": pub_url}}])
-
-    action_btns = []
-    if restricted or not can_write:
-        buttons.append([{"text": "🔄 刷新状态", "callback_data": "browser:refresh"}])
-    elif running and engine_mode == "async_hosted":
-        for p in profiles[:8]:
-            pname = str(p.get("name") or "")
-            if not pname or (active_prof and pname == active_prof) or p.get("active"):
-                continue
-            action_btns.append({"text": f"🔄 切到 {pname[:18]}", "callback_data": f"browser:switch:{pname[:45]}"})
-        for i in range(0, len(action_btns), 2):
-            buttons.append(action_btns[i:i + 2])
-        ctrl_btn = (
-            {"text": "▶️ 交还给 AI", "callback_data": "browser:handback"}
-            if takeover
-            else {"text": "🖐 人工接管", "callback_data": "browser:takeover"}
-        )
-        buttons.append([
-            ctrl_btn,
-            {"text": "🤖 切换操作 AI", "callback_data": "browser:ai_menu"},
-        ])
-        buttons.append([
-            {"text": "⏹ 停止浏览器", "callback_data": "browser:stop"},
-            {"text": "🔄 刷新状态", "callback_data": "browser:refresh"},
-        ])
-    elif running and engine_mode == "sync_external":
-        ctrl_btn = (
-            {"text": "▶️ 交还给 AI", "callback_data": "browser:handback"}
-            if takeover
-            else {"text": "🖐 人工接管", "callback_data": "browser:takeover"}
-        )
-        buttons.append([
-            ctrl_btn,
-            {"text": "🤖 切换操作 AI", "callback_data": "browser:ai_menu"},
-        ])
-        buttons.append([
-            {"text": "⏹ 停止浏览器", "callback_data": "browser:stop"},
-            {"text": "🔄 刷新状态", "callback_data": "browser:refresh"},
-        ])
-    elif not running:
-        for p in profiles[:8]:
-            pname = str(p.get("name") or "")
-            if not pname:
-                continue
-            action_btns.append({"text": f"🚀 启动 {pname[:18]}", "callback_data": f"browser:start:{pname[:45]}"})
-        for i in range(0, len(action_btns), 2):
-            buttons.append(action_btns[i:i + 2])
-        launch_row = [{"text": "🖐 手动拉起 Camoufox", "callback_data": "browser:launch:camoufox:default"}]
-        if _lb_external_cli():
-            launch_row.append({"text": f"🖐 手动拉起 {_lb_external_label()[:12]}", "callback_data": "browser:launch:external_chromium:default"})
-        buttons.append(launch_row)
-        buttons.append([
-            {"text": "🤖 切换操作 AI", "callback_data": "browser:ai_menu"},
-            {"text": "🌐 出口 IP 池", "callback_data": "browser:egress_list"},
-        ])
-        buttons.append([{"text": "🔄 刷新状态", "callback_data": "browser:refresh"}])
-    else:
-        buttons.append([{"text": "🔄 刷新状态", "callback_data": "browser:refresh"}])
-
-    if pub_url.startswith("https://") and can_write:
-        buttons.append([
-            {"text": "📌 设为左下角菜单", "callback_data": "browser:menu_set"},
-            {"text": "↩️ 恢复默认菜单", "callback_data": "browser:menu_reset"},
-        ])
-
-    return "\n".join(lines), {"inline_keyboard": buttons}
-
-
-def _live_browser_owner_uid(chat_id, from_user=None):
-    """Extract strictly positive owner Telegram user_id (DM chat_id in private chats, sender user_id in groups)."""
-    try:
-        cid = int(chat_id)
-    except Exception:
-        cid = 0
-    if cid > 0:
-        return cid
-    uid = access_control.extract_user_id(from_user)
-    if uid is not None and int(uid) > 0:
-        return int(uid)
-    return None
-
-
-def cmd_browser(chat_id, arg, thread_id=None, scope_key=None, from_user=None, msg_id=0):
-    norm_tid = _normalize_thread_id(thread_id)
-    raw = (arg or "").strip()
-    parts = raw.split()
-    sub = parts[0].lower() if parts else ""
-
-    if not raw or sub in ("status", "list", "panel"):
-        text, kb = build_browser_panel(chat_id, from_user=from_user)
-        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-        return
-
-    try:
-        is_private = int(chat_id) > 0
-    except Exception:
-        is_private = False
-    chat_scope = "private" if is_private else "group"
-
-    # BM3 Hard Security Guard: `/browser egress add ...` NEVER touches Vault or echoes input in group chats,
-    # and in private chats ALWAYS attempts `deleteMessage` on the credential-bearing message regardless of outcome!
-    if sub == "egress":
-        eg_sub = parts[1].lower() if len(parts) > 1 else "list"
-        if eg_sub == "add":
-            if not is_private:
-                send(
-                    chat_id,
-                    "🔒 <b>已拦截：</b>禁止在群聊中录入代理凭据，请立即撤回消息并前往管理员私聊执行 <code>/browser egress add</code>。",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-                return
-            try:
-                strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-                if strict_role != "admin":
-                    send(chat_id, "🔒 仅管理员私聊可执行出口 IP 录入。", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                if len(parts) < 3:
-                    send(
-                        chat_id,
-                        "用法：<code>/browser egress add [slug] socks5h://[user:pass@]host:port</code>",
-                        parse_mode="HTML",
-                        thread_id=norm_tid,
-                    )
-                    return
-                if len(parts) == 3:
-                    slug_arg, url_arg = None, parts[2]
-                else:
-                    slug_arg, url_arg = parts[2], parts[3]
-                try:
-                    slug, vault_data = _lb_egress_parse_manual_url(url_arg, slug_arg=slug_arg)
-                    saved, ref = _lb_egress_vault_put(slug, vault_data, merge=False)
-                    san = _lb_egress_sanitize_node(slug, saved, ref)
-                except Exception as exc:
-                    err_clean = _scrub_live_browser_egress(str(exc) or type(exc).__name__, max_len=200)
-                    send(chat_id, f"❌ 录入出口节点失败：{html_mod.escape(err_clean)}", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                send(
-                    chat_id,
-                    "✅ <b>出口节点已安全写入 OpenBao（原消息已自动清理）：</b>\n"
-                    f"• <b>节点名：</b><code>{html_mod.escape(san['name'])}</code>\n"
-                    f"• <b>Vault 引用：</b><code>{html_mod.escape(san['ref'])}</code>\n"
-                    f"• <b>代理地址：</b><code>{html_mod.escape(san['server'])}</code>\n"
-                    f"• <b>认证：</b>{'已加密托管 (has_auth=true)' if san['has_auth'] else '无账密'}\n"
-                    f"• <b>状态：</b><code>{html_mod.escape(san['status'])}</code>（可执行 <code>/browser egress verify {html_mod.escape(san['name'])}</code> 测活）",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-            finally:
-                if msg_id and int(msg_id) > 0:
-                    try:
-                        tg("deleteMessage", chat_id=chat_id, message_id=int(msg_id))
-                    except Exception:
-                        pass
-            return
-
-        if not is_private:
-            send(
-                chat_id,
-                "🔒 出口 IP 池管理仅限管理员私聊使用（群聊已脱敏隔离）。",
-                parse_mode="HTML",
-                thread_id=norm_tid,
-            )
-            return
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if strict_role != "admin":
-            send(chat_id, "🔒 仅管理员私聊可操作出口 IP 池。", parse_mode="HTML", thread_id=norm_tid)
-            return
-
-        if eg_sub in ("list", "ls"):
-            text, kb = _lb_build_egress_panel()
-            send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-            return
-
-        if eg_sub == "verify":
-            if len(parts) < 3:
-                send(chat_id, "用法：<code>/browser egress verify &lt;name&gt;</code>", parse_mode="HTML", thread_id=norm_tid)
-                return
-            target_slug = parts[2].strip()
-            ok_v, res_v = _lb_egress_verify_node_sync(target_slug)
-            if not ok_v:
-                send(chat_id, f"❌ 测活失败：{html_mod.escape(str(res_v))}", parse_mode="HTML", thread_id=norm_tid)
-                return
-            send(
-                chat_id,
-                "✅ <b>出口节点测活完成：</b>\n"
-                f"• <b>节点：</b><code>{html_mod.escape(res_v['name'])}</code>\n"
-                f"• <b>状态：</b><code>{html_mod.escape(res_v['status'])}</code>\n"
-                f"• <b>出口 IP：</b><code>{html_mod.escape(res_v.get('exit_ip') or '未知')}</code>\n"
-                f"• <b>地区 / 延迟：</b><code>{html_mod.escape(res_v.get('country') or '-')}</code> · <code>{html_mod.escape(res_v.get('latency_ms') or '-')}ms</code>",
-                parse_mode="HTML",
-                thread_id=norm_tid,
-            )
-            return
-
-        if eg_sub == "draw":
-            country = (parts[2].strip().upper() if len(parts) > 2 else "US")
-            if not _LB_EGRESS_COUNTRY_RE.fullmatch(country):
-                send(chat_id, "❌ country 必须为两位 ISO 国家代码（如 US、JP、GB）", parse_mode="HTML", thread_id=norm_tid)
-                return
-            if not _lb_egress_pool_cli():
-                send(
-                    chat_id,
-                    "ℹ️ 当前未配置住宅 IP 池适配器（<code>AGY_EGRESS_POOL_CLI</code>），仅支持手工录入 SOCKS5 与内置测活。",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-                return
-            rc_d, out_d, err_d = _lb_egress_run_pool_cli(["draw", "--country", country, "--want", "1"])
-            if rc_d != 0:
-                send(chat_id, f"❌ 抽取住宅 IP 失败：{html_mod.escape(err_d or out_d or f'rc={rc_d}')}", parse_mode="HTML", thread_id=norm_tid)
-                return
-            send(
-                chat_id,
-                f"✅ <b>已触发抽取 {html_mod.escape(country)} 住宅 IP：</b>\n<code>{html_mod.escape((out_d or 'done')[:320])}</code>",
-                parse_mode="HTML",
-                thread_id=norm_tid,
-            )
-            return
-
-        if eg_sub == "prune":
-            if not _lb_egress_pool_cli():
-                send(
-                    chat_id,
-                    "ℹ️ 当前未配置住宅 IP 池适配器（<code>AGY_EGRESS_POOL_CLI</code>）。",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-                return
-            rc_p, out_p, err_p = _lb_egress_run_pool_cli(["prune"])
-            if rc_p != 0:
-                send(chat_id, f"❌ 清理闲置节点失败：{html_mod.escape(err_p or out_p or f'rc={rc_p}')}", parse_mode="HTML", thread_id=norm_tid)
-                return
-            send(
-                chat_id,
-                f"✅ <b>出口池清理完成：</b>\n<code>{html_mod.escape((out_p or 'done')[:320])}</code>",
-                parse_mode="HTML",
-                thread_id=norm_tid,
-            )
-            return
-
-        if eg_sub in ("del", "delete", "rm"):
-            if len(parts) < 3:
-                send(chat_id, "用法：<code>/browser egress del &lt;custom-name&gt;</code>", parse_mode="HTML", thread_id=norm_tid)
-                return
-            try:
-                slug = _lb_egress_validate_slug(parts[2], require_custom_prefix=False)
-                ok_g, existing = _lb_egress_vault_get(slug)
-                if not ok_g or not isinstance(existing, dict) or str(existing.get("status") or "").lower() == "removed":
-                    send(chat_id, f"❌ 出口节点 <code>{html_mod.escape(slug)}</code> 不存在", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                if not (slug.startswith("custom-") or str(existing.get("provider") or "").lower() == "custom"):
-                    send(chat_id, "❌ 仅允许作废手工录入的 <code>custom-*</code> 出口节点", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                _lb_egress_vault_put(
-                    slug,
-                    {
-                        "status": "removed",
-                        "username": "",
-                        "password": "",
-                        "removed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    },
-                    merge=True,
-                )
-            except Exception as exc:
-                send(chat_id, f"❌ 作废节点失败：{html_mod.escape(_scrub_live_browser_egress(str(exc)))}", parse_mode="HTML", thread_id=norm_tid)
-                return
-            send(chat_id, f"✅ 已安全作废出口节点 <code>{html_mod.escape(slug)}</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-
-        send(
-            chat_id,
-            "<b>🌐 /browser egress 用法：</b>\n"
-            "• <code>/browser egress list</code>\n"
-            "• <code>/browser egress add [slug] socks5h://[user:pass@]host:port</code>\n"
-            "• <code>/browser egress verify &lt;name&gt;</code>\n"
-            "• <code>/browser egress draw [US]</code> · <code>/browser egress prune</code>\n"
-            "• <code>/browser egress del &lt;custom-name&gt;</code>",
-            parse_mode="HTML",
-            thread_id=norm_tid,
-        )
-        return
-
-    bot_hint = _live_browser_bot_hint()
-    if not bot_hint:
-        send(chat_id, "❌ 无法识别当前 Bot 身份，已拒绝操作（fail-closed）", parse_mode="HTML", thread_id=norm_tid)
-        return
-    owner_uid = _live_browser_owner_uid(chat_id, from_user=from_user)
-
-    # BM5: Full Bot Roster AI selection & atomic hot-rebind
-    if sub == "ai":
-        if not is_private:
-            send(chat_id, "🔒 请前往管理员私聊选择或改绑浏览器操作 AI。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if strict_role != "admin":
-            send(chat_id, "🔒 仅管理员私聊可切换操作 AI。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        if len(parts) < 2:
-            text, kb = _lb_build_ai_picker_panel(chat_id, from_user=from_user)
-            send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-            return
-        target_bot = _lb_lookup_bot(parts[1])
-        if target_bot is None:
-            send(chat_id, f"❌ 未在团队 Roster 中找到 AI：<code>{html_mod.escape(parts[1])}</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-        ob_body = {
-            "owner_bot": target_bot["handle"],
-            "source": "tg_cmd",
-            "chat_scope": "private",
-            "bot": bot_hint,
-        }
-        if owner_uid is not None:
-            ob_body["user_id"] = owner_uid
-        if target_bot.get("bot_id"):
-            ob_body["owner_bot_id"] = target_bot["bot_id"]
-        ok_ob, res_ob = _live_browser_request("POST", "/internal/owner-bot", json_body=ob_body, timeout=(2.0, 6.0))
-        if not ok_ob:
-            send(chat_id, f"❌ 改绑操作 AI 失败：{html_mod.escape(str(res_ob))}", parse_mode="HTML", thread_id=norm_tid)
-            return
-        _lb_set_default_owner_bot(target_bot["handle"], target_bot.get("bot_id"))
-        running_now = bool(isinstance(res_ob, dict) and res_ob.get("running"))
-        mode_hint = "（运行中原子热改绑，未重启浏览器）" if running_now else "（已设为默认操作 AI）"
-        send(
-            chat_id,
-            f"✅ <b>浏览器操作 AI 已绑定为：</b><code>@{html_mod.escape(target_bot['handle'])}</code> {mode_hint}",
-            parse_mode="HTML",
-            thread_id=norm_tid,
-        )
-        return
-
-    # BM6: Manual launch without AI -> takeover=true + immediate standby wakeup to bound AI
-    if sub == "launch":
-        if not is_private:
-            send(chat_id, "🔒 请前往管理员私聊执行手动拉起浏览器。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if strict_role != "admin":
-            send(chat_id, "🔒 仅管理员私聊可手动拉起浏览器。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        rest_args = parts[1:]
-        engine = "camoufox"
-        profile = "default"
-        launch_url = None
-        if rest_args:
-            first_low = rest_args[0].lower()
-            if first_low in ("camoufox", "external_chromium", "chromium", "chrome"):
-                engine = "camoufox" if first_low == "camoufox" else "external_chromium"
-                if len(rest_args) > 1:
-                    profile = rest_args[1].strip()
-                if len(rest_args) > 2:
-                    launch_url = rest_args[2].strip()
-            else:
-                profile = rest_args[0].strip()
-                if len(rest_args) > 1:
-                    launch_url = rest_args[1].strip()
-        try:
-            if not _LB_PROFILE_NAME_RE.fullmatch(profile) or ".." in profile:
-                raise ValueError("Profile 名称非法")
-            launch_url = _lb_validate_launch_url(launch_url)
-        except ValueError as exc:
-            send(chat_id, f"❌ 参数非法：{html_mod.escape(str(exc))}", parse_mode="HTML", thread_id=norm_tid)
-            return
-        status_params = {"source": "tg_cmd", "chat_scope": "private", "bot": bot_hint}
-        if owner_uid is not None:
-            status_params["user_id"] = str(owner_uid)
-        ok_st0, st0 = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0), params=status_params)
-        bound_h, bound_id = _lb_resolve_owner_bot_for_launch(st0 if ok_st0 else None)
-        if engine == "external_chromium":
-            ok_ext, res_ext = _lb_launch_external_chromium(
-                bot_hint=bot_hint,
-                owner_uid=owner_uid,
-                profile=profile,
-                launch_url=launch_url,
-                owner_bot=bound_h,
-                owner_bot_id=bound_id,
-                manual_launch=True,
-            )
-            if not ok_ext:
-                send(chat_id, f"❌ 手动拉起外部 Chromium 失败：{html_mod.escape(str(res_ext))}", parse_mode="HTML", thread_id=norm_tid)
-                return
-        else:
-            body = {
-                "profile": profile,
-                "engine": "camoufox",
-                "manual_launch": True,
-                "bot": bot_hint,
-                "source": "tg_cmd",
-                "chat_scope": "private",
-            }
-            if owner_uid is not None:
-                body["user_id"] = owner_uid
-            if launch_url:
-                body["url"] = launch_url
-            if bound_h:
-                body["owner_bot"] = bound_h
-            if bound_id:
-                body["owner_bot_id"] = bound_id
-            ok_l, res_l = _live_browser_request("POST", "/internal/start", json_body=body, timeout=(2.5, 25.0))
-            if not ok_l:
-                send(chat_id, f"❌ 手动拉起浏览器失败：{html_mod.escape(str(res_l))}", parse_mode="HTML", thread_id=norm_tid)
-                return
-        text, kb = build_browser_panel(chat_id, from_user=from_user)
-        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-        return
-
-    # BM7: Handback to bound AI with optional instruction/handback_note
-    if sub == "handback":
-        if not is_private:
-            send(chat_id, "🔒 请前往管理员私聊交还浏览器给 AI。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if strict_role != "admin":
-            send(chat_id, "🔒 仅管理员私聊可执行交还给 AI。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        raw_note = raw[len(parts[0]):].strip()
-        clean_note = _sanitize_live_browser_handback_note(raw_note) if raw_note else ""
-        hb_body = {
-            "active": False,
-            "reason": "tg_handback",
-            "source": "tg_cmd",
-            "chat_scope": "private",
-            "bot": bot_hint,
-        }
-        if owner_uid is not None:
-            hb_body["user_id"] = owner_uid
-        if clean_note:
-            hb_body["instruction"] = clean_note
-            hb_body["handback_note"] = clean_note
-        ok_hb, res_hb = _live_browser_request("POST", "/internal/takeover", json_body=hb_body, timeout=(2.0, 8.0))
-        if not ok_hb:
-            send(chat_id, f"❌ 交还给 AI 失败：{html_mod.escape(str(res_hb))}", parse_mode="HTML", thread_id=norm_tid)
-            return
-        bound_h = (res_hb.get("owner_bot") if isinstance(res_hb, dict) else None) or _lb_get_default_owner_bot()[0] or _current_bot_handle()
-        note_hint = f"\n📝 <b>附言指令：</b>{html_mod.escape(clean_note[:160])}" if clean_note else ""
-        send(
-            chat_id,
-            f"▶️ <b>已交还给 AI：</b><code>@{html_mod.escape(str(bound_h or '').lstrip('@'))}</code>{note_hint}",
-            parse_mode="HTML",
-            thread_id=norm_tid,
-        )
-        return
-
-    # Dual-engine profiles view & CRUD
-    if sub == "profiles":
-        if not is_private:
-            send(chat_id, "🔒 群聊已脱敏隔离，请前往管理员私聊查看双引擎 Profile 列表。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if strict_role != "admin":
-            send(chat_id, "🔒 仅管理员私聊可查看详细 Profile 目录。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        eng_filter = parts[1].lower() if len(parts) > 1 else "all"
-        if eng_filter not in ("all", "camoufox", "external_chromium"):
-            send(chat_id, "用法：<code>/browser profiles [camoufox|external_chromium]</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-        status_params = {"source": "tg_cmd", "chat_scope": "private", "bot": bot_hint}
-        if owner_uid is not None:
-            status_params["user_id"] = str(owner_uid)
-        lines = ["<b>🎭 双引擎 Profile 列表</b>", "━━━━━━━━━━━━━━━━━━━━"]
-        if eng_filter in ("all", "camoufox"):
-            ok_p, pdata = _live_browser_request("GET", "/internal/profiles", timeout=(1.5, 3.0), params=status_params)
-            cf_list = (pdata.get("profiles") or []) if ok_p and isinstance(pdata, dict) else []
-            lines.append(f"<b>Camoufox ({len(cf_list)})：</b>")
-            for p in cf_list[:12]:
-                mark = "🔒 " if p.get("pinned") else ("⭐ " if p.get("allow_google") else "· ")
-                eg = _scrub_live_browser_egress(p.get("egress_display") or p.get("egress") or "direct")
-                lines.append(f"{mark}<code>{html_mod.escape(str(p.get('name') or ''))}</code> ({html_mod.escape(str(p.get('os') or 'windows'))} · <code>{html_mod.escape(eg)}</code>)")
-        if eng_filter in ("all", "external_chromium"):
-            ext_list = _lb_list_external_profiles()
-            lines.append(f"\n<b>{html_mod.escape(_lb_external_label())} ({len(ext_list)})：</b>")
-            if not _lb_external_cli():
-                lines.append("· <i>未配置外部 Chromium 适配器</i>")
-            else:
-                for p in ext_list[:12]:
-                    mark = "🔒 " if p.get("pinned") else ("⭐ " if p.get("allow_google") else "· ")
-                    lines.append(f"{mark}<code>{html_mod.escape(p['name'])}</code> (<code>{html_mod.escape(p['egress'])}</code>)")
-        send(chat_id, "\n".join(lines), parse_mode="HTML", thread_id=norm_tid)
-        return
-
-    if sub == "profile":
-        if not is_private:
-            send(chat_id, "🔒 Profile 配置仅限管理员私聊执行。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if strict_role != "admin":
-            send(chat_id, "🔒 仅管理员私聊可修改 Profile 配置。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        p_act = parts[1].lower() if len(parts) > 1 else ""
-        if p_act not in ("set", "egress", "del", "delete") or len(parts) < 4:
-            send(
-                chat_id,
-                "<b>🎭 /browser profile 用法：</b>\n"
-                "• <code>/browser profile set &lt;camoufox|external_chromium&gt; &lt;name&gt; [os=.. locale=.. window=.. egress=.. --confirm-google]</code>\n"
-                "• <code>/browser profile egress &lt;camoufox|external_chromium&gt; &lt;name&gt; &lt;direct|node|proxy&gt; [--confirm-google]</code>\n"
-                "• <code>/browser profile del &lt;camoufox|external_chromium&gt; &lt;name&gt;</code>",
-                parse_mode="HTML",
-                thread_id=norm_tid,
-            )
-            return
-        eng = parts[2].strip().lower()
-        pname = parts[3].strip()
-        if eng not in ("camoufox", "external_chromium"):
-            send(chat_id, "❌ 引擎仅允许 <code>camoufox</code> 或 <code>external_chromium</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-        if not _LB_PROFILE_NAME_RE.fullmatch(pname) or ".." in pname:
-            send(chat_id, "❌ Profile 名称非法", parse_mode="HTML", thread_id=norm_tid)
-            return
-        if pname == "default":
-            send(chat_id, "🔒 拒绝操作：主默认/Pinned Profile 不可修改、不可绑定代理或删除。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        status_params = {"source": "tg_cmd", "chat_scope": "private", "bot": bot_hint}
-        if owner_uid is not None:
-            status_params["user_id"] = str(owner_uid)
-        ok_st0, st0 = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0), params=status_params)
-        active_p = str(st0.get("profile") or "") if ok_st0 and isinstance(st0, dict) and st0.get("running") else ""
-        active_e = str(st0.get("engine") or "") if ok_st0 and isinstance(st0, dict) and st0.get("running") else ""
-        if (active_p == pname and (not active_e or active_e == eng)) or (eng == "external_chromium" and _lb_is_external_watch_active(pname)):
-            send(chat_id, f"❌ Profile <code>{html_mod.escape(pname)}</code> 正在运行中（409），请先执行 <code>/browser stop</code>。", parse_mode="HTML", thread_id=norm_tid)
-            return
-
-        if p_act in ("del", "delete"):
-            if eng == "camoufox":
-                ok_d, res_d = _live_browser_request("DELETE", f"/internal/profiles/{pname}", params=status_params, timeout=(2.0, 8.0))
-                if not ok_d:
-                    send(chat_id, f"❌ 删除 Profile 失败：{html_mod.escape(str(res_d))}", parse_mode="HTML", thread_id=norm_tid)
-                    return
-            else:
-                ext_p = _lb_show_external_profile(pname)
-                if ext_p is None:
-                    send(chat_id, f"❌ 外部 Profile <code>{html_mod.escape(pname)}</code> 不存在", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                if ext_p.get("pinned"):
-                    send(chat_id, "🔒 主 Pinned Profile 禁止删除", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                rc_d, out_d, err_d = _lb_run_external_cli(["profile", "delete", pname])
-                if rc_d != 0:
-                    send(
-                        chat_id,
-                        f"❌ 删除外部 Profile 失败：{html_mod.escape(err_d or _lb_scrub_external_text(out_d, max_len=240) or f'exit {rc_d}')}",
-                        parse_mode="HTML",
-                        thread_id=norm_tid,
-                    )
-                    return
-            send(chat_id, f"✅ 已删除 {html_mod.escape(eng)} Profile <code>{html_mod.escape(pname)}</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-
-        # `set` or `egress`
-        extra_tokens = parts[4:]
-        confirm_google = "--confirm-google" in extra_tokens
-        kv = {}
-        if p_act == "egress":
-            if not extra_tokens:
-                send(chat_id, "用法：<code>/browser profile egress &lt;engine&gt; &lt;name&gt; &lt;direct|node|proxy&gt; [--confirm-google]</code>", parse_mode="HTML", thread_id=norm_tid)
-                return
-            kv["egress"] = extra_tokens[0]
-        else:
-            for tok in extra_tokens:
-                if tok == "--confirm-google":
-                    continue
-                if "=" in tok:
-                    k, v = tok.split("=", 1)
-                    kv[k.strip().lower()] = v.strip()
-
-        bare_proxy = None
-        vault_ref = None
-        clear_egress = False
-        try:
-            eg_val = kv.get("egress") or kv.get("proxy") or kv.get("proxy_bao_ref") or kv.get("egress_node")
-            if eg_val is not None:
-                if eg_val.lower() in ("direct", "none", "-"):
-                    clear_egress = True
-                elif "://" in eg_val or "@" in eg_val:
-                    bare_proxy = _lb_validate_credential_free_proxy(eg_val)
-                else:
-                    clean_ref = _lb_validate_vault_ref(eg_val)
-                    slug = _lb_egress_validate_slug(
-                        clean_ref.rsplit("/", 1)[-1].split("#", 1)[0],
-                        require_custom_prefix=False,
-                    )
-                    coords = _lb_egress_vault_coords()
-                    if coords["ready"]:
-                        ok_g, node_raw = _lb_egress_vault_get(slug, coords=coords)
-                        if not ok_g or not isinstance(node_raw, dict) or str(node_raw.get("status") or "").lower() == "removed":
-                            raise ValueError(f"出口节点 {eg_val!r} 不存在或已作废")
-                        vault_ref = _lb_validate_vault_ref(f"{coords['ref_prefix']}/{slug}")
-                    else:
-                        vault_ref = clean_ref
-        except ValueError as exc:
-            send(chat_id, f"❌ 出口参数非法：{html_mod.escape(_scrub_live_browser_egress(str(exc)))}", parse_mode="HTML", thread_id=norm_tid)
-            return
-
-        if eng == "camoufox":
-            ok_pl, pl_data = _live_browser_request("GET", "/internal/profiles", timeout=(1.5, 3.0), params=status_params)
-            existing = None
-            if ok_pl and isinstance(pl_data, dict):
-                for item in pl_data.get("profiles") or []:
-                    if isinstance(item, dict) and item.get("name") == pname:
-                        existing = item
-                        break
-            if existing is not None:
-                if existing.get("pinned"):
-                    send(chat_id, "🔒 主 Pinned Profile 不可修改", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                if existing.get("allow_google") is True:
-                    if not confirm_google:
-                        send(chat_id, "⚠️ 修改专用 Google Profile 必须显式附加 <code>--confirm-google</code> 参数确认。", parse_mode="HTML", thread_id=norm_tid)
-                        return
-                    for bkey in _LB_DEDICATED_GOOGLE_BOUNDARY_KEYS:
-                        if bkey in kv:
-                            send(chat_id, f"❌ 专用 Google Profile 禁止修改安全边界字段 <code>{html_mod.escape(bkey)}</code>", parse_mode="HTML", thread_id=norm_tid)
-                            return
-            payload = {
-                "name": pname,
-                "overwrite": existing is not None or p_act == "egress",
-                "source": "tg_cmd",
-                "chat_scope": "private",
-                "bot": bot_hint,
-            }
-            if owner_uid is not None:
-                payload["user_id"] = owner_uid
-            if existing is not None:
-                for keep in ("os", "locale", "window", "mobile", "persistent", "allow_google", "account", "proxy", "proxy_bao_ref"):
-                    if keep in existing and existing[keep] is not None:
-                        payload[keep] = existing[keep]
-                if "proxy_bao_ref" not in payload and existing.get("bao_ref"):
-                    payload["proxy_bao_ref"] = existing["bao_ref"]
-                if "proxy" not in payload and "proxy_bao_ref" not in payload:
-                    raw_eg = str(existing.get("egress") or existing.get("egress_display") or "").strip()
-                    if raw_eg and "://" in raw_eg and "@" not in raw_eg and raw_eg.lower() != "direct":
-                        payload["proxy"] = raw_eg
-            for f in ("os", "locale", "window", "account"):
-                if f in kv and kv[f]:
-                    payload[f] = kv[f]
-            if "lang" in kv and kv["lang"] and "locale" not in kv:
-                payload["locale"] = kv["lang"]
-            if "allow_google" in kv and existing is None:
-                payload["allow_google"] = kv["allow_google"].lower() in ("1", "true", "yes")
-            if bare_proxy:
-                payload["proxy"] = bare_proxy
-                payload.pop("proxy_bao_ref", None)
-            elif vault_ref:
-                payload["proxy_bao_ref"] = vault_ref
-                payload.pop("proxy", None)
-            elif clear_egress:
-                payload.pop("proxy", None)
-                payload.pop("proxy_bao_ref", None)
-            ok_up, res_up = _live_browser_request("POST", "/internal/profiles", json_body=payload, timeout=(2.0, 10.0))
-            if not ok_up:
-                send(chat_id, f"❌ 保存 Camoufox Profile 失败：{html_mod.escape(_scrub_live_browser_egress(str(res_up)))}", parse_mode="HTML", thread_id=norm_tid)
-                return
-            send(chat_id, f"✅ 已更新 Camoufox Profile <code>{html_mod.escape(pname)}</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-
-        # external_chromium profile set/egress
-        existing_ext = _lb_show_external_profile(pname)
-        if existing_ext is not None:
-            if existing_ext.get("pinned"):
-                send(chat_id, "🔒 主 Pinned Profile 不可修改", parse_mode="HTML", thread_id=norm_tid)
-                return
-            if existing_ext.get("allow_google") is True or existing_ext.get("account"):
-                if not confirm_google:
-                    send(chat_id, "⚠️ 修改专用 Google Profile 必须显式附加 <code>--confirm-google</code> 参数确认。", parse_mode="HTML", thread_id=norm_tid)
-                    return
-                for bkey in _LB_DEDICATED_GOOGLE_BOUNDARY_KEYS:
-                    if bkey in kv:
-                        send(chat_id, f"❌ 专用 Google Profile 禁止修改安全边界字段 <code>{html_mod.escape(bkey)}</code>", parse_mode="HTML", thread_id=norm_tid)
-                        return
-        cli_args = ["profile", "create", pname]
-        if existing_ext is not None or p_act == "egress":
-            cli_args.append("--overwrite")
-        if bare_proxy:
-            cli_args.extend(["--proxy", bare_proxy])
-        elif vault_ref:
-            cli_args.extend(["--proxy-bao", vault_ref])
-        if "tz" in kv and _LB_TZ_RE.fullmatch(kv["tz"]) and not kv["tz"].startswith("-"):
-            cli_args.extend(["--tz", kv["tz"]])
-        lang_v = kv.get("lang") or kv.get("locale")
-        if lang_v and _LB_LANG_RE.fullmatch(lang_v):
-            cli_args.extend(["--lang", lang_v])
-        if "window" in kv and _LB_WINDOW_RE.fullmatch(kv["window"]):
-            cli_args.extend(["--window", kv["window"]])
-        if "account" in kv and kv["account"] and existing_ext is None:
-            try:
-                acct_val = _lb_validate_account(kv["account"])
-            except ValueError as exc:
-                send(chat_id, f"❌ {html_mod.escape(str(exc))}", parse_mode="HTML", thread_id=norm_tid)
-                return
-            cli_args.extend(["--account", acct_val])
-        rc_e, out_e, err_e = _lb_run_external_cli(cli_args)
-        if rc_e != 0:
-            send(
-                chat_id,
-                f"❌ 保存外部 Profile 失败：{html_mod.escape(err_e or _lb_scrub_external_text(out_e, max_len=240) or f'exit {rc_e}')}",
-                parse_mode="HTML",
-                thread_id=norm_tid,
-            )
-            return
-        send(chat_id, f"✅ 已更新外部 Chromium Profile <code>{html_mod.escape(pname)}</code>", parse_mode="HTML", thread_id=norm_tid)
-        return
-
-    if sub == "switch":
-        if len(parts) < 2:
-            send(chat_id, "用法：<code>/browser switch &lt;profile&gt; [url]</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-        target = parts[1].strip()
-        body = {"profile": target, "restart": True, "bot": bot_hint, "source": "tg_cmd", "chat_scope": chat_scope}
-        if owner_uid is not None:
-            body["user_id"] = owner_uid
-        if len(parts) > 2:
-            body["url"] = parts[2].strip()
-        ok, res = _live_browser_request("POST", "/internal/profiles/switch", json_body=body, timeout=(2.5, 25.0))
-        if not ok:
-            if not is_private:
-                send(
-                    chat_id,
-                    "❌ 切换指纹未完成（群聊已脱敏隔离，不显示后端详情，请前往私聊执行与查看）",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-            else:
-                send(chat_id, f"❌ 切换指纹失败：{html_mod.escape(str(res))}", parse_mode="HTML", thread_id=norm_tid)
-            return
-        text, kb = build_browser_panel(chat_id, from_user=from_user)
-        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-        return
-
-    if sub == "start":
-        body = {"bot": bot_hint, "source": "tg_cmd", "chat_scope": chat_scope}
-        if owner_uid is not None:
-            body["user_id"] = owner_uid
-        if len(parts) > 1:
-            body["profile"] = parts[1].strip()
-        if len(parts) > 2:
-            body["url"] = parts[2].strip()
-        ok, res = _live_browser_request("POST", "/internal/start", json_body=body, timeout=(2.5, 25.0))
-        if not ok:
-            if not is_private:
-                send(
-                    chat_id,
-                    "❌ 启动浏览器未完成（群聊已脱敏隔离，不显示后端详情，请前往私聊执行与查看）",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-            else:
-                send(chat_id, f"❌ 启动浏览器失败：{html_mod.escape(str(res))}", parse_mode="HTML", thread_id=norm_tid)
-            return
-        text, kb = build_browser_panel(chat_id, from_user=from_user)
-        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-        return
-
-    if sub == "stop":
-        if is_private and _lb_stop_external_watch(stop_external_profile=True):
-            text, kb = build_browser_panel(chat_id, from_user=from_user)
-            send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-            return
-        body = {"bot": bot_hint, "source": "tg_cmd", "chat_scope": chat_scope}
-        if owner_uid is not None:
-            body["user_id"] = owner_uid
-        ok, res = _live_browser_request("POST", "/internal/stop", json_body=body, timeout=(2.0, 10.0))
-        if not ok:
-            if not is_private:
-                send(
-                    chat_id,
-                    "❌ 停止浏览器未完成（群聊已脱敏隔离，不显示后端详情，请前往私聊执行与查看）",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-            else:
-                send(chat_id, f"❌ 停止浏览器失败：{html_mod.escape(str(res))}", parse_mode="HTML", thread_id=norm_tid)
-            return
-        text, kb = build_browser_panel(chat_id, from_user=from_user)
-        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-        return
-
-    send(
-        chat_id,
-        "<b>🎭 /browser 用法：</b>\n"
-        "• <code>/browser</code> — 查看状态、指纹列表与控制面板\n"
-        "• <code>/browser ai [@handle]</code> — 选择/热改绑全量 Roster 操作 AI\n"
-        "• <code>/browser launch [camoufox|external_chromium] [profile] [url]</code> — 无 AI 手动拉起并首帧唤醒\n"
-        "• <code>/browser handback [下一步指令]</code> — 交还给当前绑定 AI（支持附言）\n"
-        "• <code>/browser profiles [engine]</code> / <code>/browser profile set|egress|del ...</code>\n"
-        "• <code>/browser egress list|add|verify|draw|prune|del ...</code>\n"
-        "• <code>/browser switch &lt;name&gt; [url]</code> · <code>/browser start [name] [url]</code> · <code>/browser stop</code>",
-        parse_mode="HTML",
-        thread_id=norm_tid,
-    )
+_LB_EXT_ATTACH_TIMEOUT_SEC = browser_panel._LB_EXT_ATTACH_TIMEOUT_SEC
+_LB_EXT_WATCH_STOP_GRACE_SEC = browser_panel._LB_EXT_WATCH_STOP_GRACE_SEC
+_LB_BOT_FLAG_RE = browser_panel._LB_BOT_FLAG_RE
+_LB_EXT_HOST_PATH_RE = browser_panel._LB_EXT_HOST_PATH_RE
+_LB_EGRESS_ALLOWED_SCHEMES = browser_panel._LB_EGRESS_ALLOWED_SCHEMES
+_LB_EGRESS_SLUG_RE = browser_panel._LB_EGRESS_SLUG_RE
+_LB_EGRESS_COUNTRY_RE = browser_panel._LB_EGRESS_COUNTRY_RE
+_LB_EGRESS_HOSTNAME_RE = browser_panel._LB_EGRESS_HOSTNAME_RE
+_LB_EGRESS_HEX_LABEL_RE = browser_panel._LB_EGRESS_HEX_LABEL_RE
+_LB_PROFILE_NAME_RE = browser_panel._LB_PROFILE_NAME_RE
+_LB_VAULT_REF_SEG_RE = browser_panel._LB_VAULT_REF_SEG_RE
+_LB_VAULT_REF_FIELD_RE = browser_panel._LB_VAULT_REF_FIELD_RE
+_LB_WINDOW_RE = browser_panel._LB_WINDOW_RE
+_LB_TZ_RE = browser_panel._LB_TZ_RE
+_LB_LANG_RE = browser_panel._LB_LANG_RE
+_LB_CTRL_RE = browser_panel._LB_CTRL_RE
+_LB_SENSITIVE_LOOPBACK_PORTS = browser_panel._LB_SENSITIVE_LOOPBACK_PORTS
+_LB_FORBIDDEN_METADATA_HOSTS = browser_panel._LB_FORBIDDEN_METADATA_HOSTS
+_LB_DEFAULT_PROBE_URL = browser_panel._LB_DEFAULT_PROBE_URL
+_LB_DEDICATED_GOOGLE_BOUNDARY_KEYS = browser_panel._LB_DEDICATED_GOOGLE_BOUNDARY_KEYS
+
+_live_browser_endpoint = browser_panel._live_browser_endpoint
+_live_browser_request = browser_panel._live_browser_request
+_lb_is_forbidden_agy_binary = browser_panel._lb_is_forbidden_agy_binary
+_lb_external_cli = browser_panel._lb_external_cli
+_lb_external_label = browser_panel._lb_external_label
+_lb_kill_proc_group = browser_panel._lb_kill_proc_group
+_lb_run_external_cli = browser_panel._lb_run_external_cli
+_lb_parse_external_status_output = browser_panel._lb_parse_external_status_output
+_lb_drain_watch_stderr = browser_panel._lb_drain_watch_stderr
+_lb_scrub_external_text = browser_panel._lb_scrub_external_text
+_lb_extract_json_error = browser_panel._lb_extract_json_error
+_lb_scrub_external_stderr = browser_panel._lb_scrub_external_stderr
+_lb_is_external_watch_active = browser_panel._lb_is_external_watch_active
+_lb_stop_external_watch = browser_panel._lb_stop_external_watch
+_lb_list_external_profiles = browser_panel._lb_list_external_profiles
+_lb_show_external_profile = browser_panel._lb_show_external_profile
+_lb_list_all_bots = browser_panel._lb_list_all_bots
+_lb_lookup_bot = browser_panel._lb_lookup_bot
+_lb_get_default_owner_bot = browser_panel._lb_get_default_owner_bot
+_lb_set_default_owner_bot = browser_panel._lb_set_default_owner_bot
+_lb_validate_vault_ref = browser_panel._lb_validate_vault_ref
+_lb_validate_account = browser_panel._lb_validate_account
+_lb_egress_validate_slug = browser_panel._lb_egress_validate_slug
+_lb_egress_validate_port = browser_panel._lb_egress_validate_port
+_lb_egress_is_forbidden_target = browser_panel._lb_egress_is_forbidden_target
+_lb_egress_validate_host = browser_panel._lb_egress_validate_host
+_lb_egress_parse_manual_url = browser_panel._lb_egress_parse_manual_url
+_lb_egress_sanitize_node = browser_panel._lb_egress_sanitize_node
+_lb_egress_vault_coords = browser_panel._lb_egress_vault_coords
+_lb_egress_vault_token = browser_panel._lb_egress_vault_token
+_lb_egress_vault_list = browser_panel._lb_egress_vault_list
+_lb_egress_vault_get = browser_panel._lb_egress_vault_get
+_lb_egress_vault_put = browser_panel._lb_egress_vault_put
+_lb_egress_probe_sync = browser_panel._lb_egress_probe_sync
+_lb_egress_pool_cli = browser_panel._lb_egress_pool_cli
+_lb_egress_run_pool_cli = browser_panel._lb_egress_run_pool_cli
+_resolve_live_browser_direct_app_url = browser_panel._resolve_live_browser_direct_app_url
+_resolve_bot_username = browser_panel._resolve_bot_username
+_lb_validate_launch_url = browser_panel._lb_validate_launch_url
+_lb_validate_credential_free_proxy = browser_panel._lb_validate_credential_free_proxy
+_lb_resolve_owner_bot_for_launch = browser_panel._lb_resolve_owner_bot_for_launch
+_lb_launch_external_chromium = browser_panel._lb_launch_external_chromium
+_lb_egress_verify_node_sync = browser_panel._lb_egress_verify_node_sync
+_lb_build_ai_picker_panel = browser_panel._lb_build_ai_picker_panel
+_lb_build_egress_panel = browser_panel._lb_build_egress_panel
+build_browser_panel = browser_panel.build_browser_panel
+_live_browser_owner_uid = browser_panel._live_browser_owner_uid
+cmd_browser = browser_panel.cmd_browser
 
 
 # ---------------------------------------------------------------- AGY Studio WebUI (/webui)
@@ -17806,17 +16176,20 @@ def handle_callback(cb):
         tg("answerCallbackQuery", callback_query_id=cb_id, text=toast_txt)
         if msg_id:
             rendered = None
-            if _is_pi_driver_active() and isinstance(new_model, str) and "/" in new_model and new_model != MODEL_FOLLOW_DM:
-                sel_pid = new_model.split("/", 1)[0]
-                provs = _get_pi_providers_catalog()
+            if isinstance(new_model, str) and new_model and new_model != MODEL_FOLLOW_DM:
+                provs = _get_model_providers_catalog()
                 for p in provs:
-                    if p.get("id") == sel_pid:
-                        sel_page = 0
-                        for idx, m in enumerate(p.get("models") or ()):
-                            if m.get("slug") == new_model:
-                                sel_page = idx // 10
-                                break
-                        rendered = _render_pi_provider_models_panel(skey, sel_pid, page=sel_page, providers=provs)
+                    p_models = p.get("models") or ()
+                    for idx, m in enumerate(p_models):
+                        if _is_active_model_entry(m.get("slug"), new_model):
+                            rendered = _render_provider_models_panel(
+                                skey,
+                                p.get("id"),
+                                page=idx // 10,
+                                providers=provs,
+                            )
+                            break
+                    if rendered is not None:
                         break
             if rendered is None:
                 text, kb = _render_model_panel(skey, page=0)
@@ -17832,34 +16205,27 @@ def handle_callback(cb):
         sub_mp = data[3:]
         tg("answerCallbackQuery", callback_query_id=cb_id)
         if msg_id:
-            if _is_pi_driver_active():
-                if sub_mp == "home":
-                    text, kb = _render_model_panel(skey, page=0)
-                elif sub_mp.startswith("home:"):
-                    try:
-                        page_num = max(0, int(sub_mp[5:]))
-                    except ValueError:
-                        page_num = 0
-                    text, kb = _render_model_panel(skey, page=page_num)
-                elif sub_mp.startswith("p:"):
-                    rest_p = sub_mp[2:]
-                    ptok, sep_p, page_raw = rest_p.partition(":")
-                    try:
-                        page_num = max(0, int(page_raw)) if sep_p else 0
-                    except ValueError:
-                        page_num = 0
-                    provs = _get_pi_providers_catalog()
-                    pid = _resolve_pi_provider_cb_token(ptok, providers=provs)
-                    if pid:
-                        text, kb = _render_pi_provider_models_panel(skey, pid, page=page_num, providers=provs)
-                    else:
-                        text, kb = _render_pi_provider_home_panel(skey, page=0, providers=provs)
+            if sub_mp == "home":
+                text, kb = _render_model_panel(skey, page=0)
+            elif sub_mp.startswith("home:"):
+                try:
+                    page_num = max(0, int(sub_mp[5:]))
+                except ValueError:
+                    page_num = 0
+                text, kb = _render_model_panel(skey, page=page_num)
+            elif sub_mp.startswith("p:"):
+                rest_p = sub_mp[2:]
+                ptok, sep_p, page_raw = rest_p.partition(":")
+                try:
+                    page_num = max(0, int(page_raw)) if sep_p else 0
+                except ValueError:
+                    page_num = 0
+                provs = _get_model_providers_catalog()
+                pid = _resolve_model_provider_cb_token(ptok, providers=provs)
+                if pid:
+                    text, kb = _render_provider_models_panel(skey, pid, page=page_num, providers=provs)
                 else:
-                    try:
-                        page_num = max(0, int(sub_mp))
-                    except ValueError:
-                        page_num = 0
-                    text, kb = _render_model_panel(skey, page=page_num)
+                    text, kb = _render_provider_home_panel(skey, page=0, providers=provs)
             else:
                 try:
                     page_num = max(0, int(sub_mp))
@@ -18293,7 +16659,7 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
         else:
             send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
         return
-    elif sub.startswith("tmp:"):
+    elif sub.startswith("tmh:"):
         parts = sub.split(":")
         btok = parts[1] if len(parts) > 1 else ""
         try:
@@ -18306,7 +16672,43 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
             return
         tg("answerCallbackQuery", callback_query_id=cb_id)
         if msg_id:
-            text, kb = build_team_model_panel(target_h, page=page_num)
+            text, kb = build_team_model_panel(target_h, page=page_num, provider_id=None)
+            tg("editMessageText", chat_id=chat_id, message_id=msg_id,
+               text=text, parse_mode="HTML", reply_markup=kb)
+        return
+    elif sub.startswith("tmp:"):
+        parts = sub.split(":")
+        btok = parts[1] if len(parts) > 1 else ""
+        target_h = _resolve_team_bot_token(btok)
+        if not target_h:
+            tg("answerCallbackQuery", callback_query_id=cb_id, text="按钮已过期，请重新打开 /team", show_alert=True)
+            return
+        tg("answerCallbackQuery", callback_query_id=cb_id)
+        if msg_id:
+            if len(parts) >= 4:
+                ptok = parts[2]
+                try:
+                    page_num = max(0, int(parts[3]))
+                except ValueError:
+                    page_num = 0
+                target_driver = _resolve_target_bot_driver(target_h)
+                provs = _get_model_providers_catalog(driver=target_driver)
+                pid = _resolve_model_provider_cb_token(ptok, providers=provs, driver=target_driver)
+                if pid:
+                    text, kb = build_team_model_panel(
+                        target_h,
+                        page=page_num,
+                        provider_id=pid,
+                        providers=provs,
+                    )
+                else:
+                    text, kb = build_team_model_panel(target_h, page=0, provider_id=None, providers=provs)
+            else:
+                try:
+                    page_num = max(0, int(parts[2])) if len(parts) > 2 else 0
+                except ValueError:
+                    page_num = 0
+                text, kb = build_team_model_panel(target_h, page=page_num)
             tg("editMessageText", chat_id=chat_id, message_id=msg_id,
                text=text, parse_mode="HTML", reply_markup=kb)
         return
@@ -18318,7 +16720,10 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
         if not target_h:
             tg("answerCallbackQuery", callback_query_id=cb_id, text="Bot 按钮已过期，请重新打开 /team", show_alert=True)
             return
+        target_driver = _resolve_target_bot_driver(target_h)
+        sel_pid = None
         sel_page = 0
+        provs_cache = None
         if action == "tmd":
             _set_team_bot_model(target_h, bot_bus.MODEL_MODE_DEFAULT, chat_id=chat_id, thread_id=thread_id)
             toast_txt = f"@{target_h} 模型 → ⚙️ 默认"
@@ -18327,23 +16732,61 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
             toast_txt = f"@{target_h} 模型 → 🔗 跟随私聊"
         else:
             mtok = parts[2] if len(parts) > 2 else ""
-            resolved_model = _resolve_model_cb_token(mtok)
+            resolved_model = _resolve_model_cb_token(mtok, driver=target_driver)
             if not resolved_model:
                 tg("answerCallbackQuery", callback_query_id=cb_id, text="模型按钮已过期，请重新打开 /team", show_alert=True)
                 return
+            try:
+                provs_cache = _get_model_providers_catalog(driver=target_driver)
+            except Exception:
+                provs_cache = []
+            matched_catalog = False
+            for p in (provs_cache or ()):
+                for idx, m in enumerate(p.get("models") or ()):
+                    if _is_active_model_entry(m.get("slug"), resolved_model, driver=target_driver):
+                        sel_pid = p.get("id")
+                        sel_page = idx // 10
+                        matched_catalog = True
+                        break
+                if matched_catalog:
+                    break
+            if _is_pi_driver_active(target_driver):
+                if gateway_adapter.parse_gateway_model_ref(resolved_model) is not None or str(resolved_model).startswith("gw:"):
+                    tg("answerCallbackQuery", callback_query_id=cb_id, text="模型与目标 Bot 驱动不匹配", show_alert=True)
+                    return
+                try:
+                    if pi_driver is None:
+                        raise ValueError("pi_driver unavailable")
+                    resolved_model = pi_driver.validate_pi_model_slug(resolved_model)
+                except ValueError:
+                    tg("answerCallbackQuery", callback_query_id=cb_id, text="无效的 Pi 模型名", show_alert=True)
+                    return
+                if not matched_catalog:
+                    tg("answerCallbackQuery", callback_query_id=cb_id, text="模型不在目标 Pi 目录中", show_alert=True)
+                    return
+            else:
+                if not matched_catalog:
+                    if not _is_pi_driver_active():
+                        try:
+                            for slug, _desc in (agy_models() or ()):
+                                if slug == resolved_model:
+                                    matched_catalog = True
+                                    break
+                        except Exception:
+                            matched_catalog = False
+                if not matched_catalog:
+                    tg("answerCallbackQuery", callback_query_id=cb_id, text="模型不在目标 AGY 目录中", show_alert=True)
+                    return
             _set_team_bot_model(target_h, bot_bus.MODEL_MODE_CUSTOM, resolved_model, chat_id=chat_id, thread_id=thread_id)
             toast_txt = f"@{target_h} 模型 → {resolved_model}"
-            try:
-                all_m = agy_models()
-                for idx, (slug, _desc) in enumerate(all_m):
-                    if _is_active_model_entry(slug, resolved_model):
-                        sel_page = idx // 10
-                        break
-            except Exception:
-                sel_page = 0
         tg("answerCallbackQuery", callback_query_id=cb_id, text=toast_txt[:180])
         if msg_id:
-            text, kb = build_team_model_panel(target_h, page=sel_page)
+            text, kb = build_team_model_panel(
+                target_h,
+                page=sel_page,
+                provider_id=sel_pid,
+                providers=provs_cache,
+            )
             r_ed = tg("editMessageText", chat_id=chat_id, message_id=msg_id,
                       text=text, parse_mode="HTML", reply_markup=kb)
             if not _tg_ok(r_ed):
@@ -18358,354 +16801,8 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
         cmd_team(chat_id, "", thread_id=thread_id, scope_key=skey, edit_msg_id=msg_id)
 
 
-def _live_browser_bot_hint():
-    env_name = os.path.basename(_env_file or "")
-    if env_name == ".env":
-        return "main"
-    if env_name.startswith(".env.") and len(env_name) > 5:
-        return env_name[5:]
-    bid = BOT_META.get("bot_id")
-    if bid:
-        return str(bid)
-    tok = os.environ.get("AGY_TG_BOT_TOKEN", "")
-    if ":" in tok:
-        return tok.split(":", 1)[0]
-    return None
-
-
-def _handle_browser_callback(cb_id, chat_id, thread_id, msg_id, data, from_user=None):
-    sub = data[8:]
-    if sub in ("takeover_on", "takeover_off", "card_refresh", "card_stop"):
-        uid = access_control.extract_user_id(from_user)
-        try:
-            priv_cid = int(chat_id)
-        except Exception:
-            priv_cid = 0
-        try:
-            card_mid = int(msg_id) if msg_id is not None and not isinstance(msg_id, bool) else 0
-        except Exception:
-            card_mid = 0
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False)
-        if strict_role != "admin" or priv_cid <= 0 or (uid is not None and priv_cid != uid):
-            tg(
-                "answerCallbackQuery",
-                callback_query_id=cb_id,
-                text="🔒 仅授权私聊实况卡片本人管理员可执行此操作",
-                show_alert=True,
-            )
-            return
-        if card_mid <= 0:
-            tg(
-                "answerCallbackQuery",
-                callback_query_id=cb_id,
-                text="🔒 缺少有效的实况卡片消息 ID，已拒绝操作",
-                show_alert=True,
-            )
-            return
-        bot_hint = _live_browser_bot_hint()
-        if not bot_hint:
-            tg(
-                "answerCallbackQuery",
-                callback_query_id=cb_id,
-                text="❌ 无法识别当前 Bot 身份，已拒绝操作",
-                show_alert=True,
-            )
-            return
-        if sub == "takeover_on":
-            ok, res = _live_browser_request(
-                "POST",
-                "/internal/takeover",
-                json_body={
-                    "active": True,
-                    "reason": "从 Telegram 实况卡片点击接管",
-                    "bot": bot_hint,
-                    "user_id": priv_cid,
-                    "chat_id": priv_cid,
-                    "message_id": card_mid,
-                    "from_card": True,
-                    "source": "tg_card",
-                },
-                timeout=(1.5, 5.0),
-            )
-            if not ok:
-                tg("answerCallbackQuery", callback_query_id=cb_id, text=f"接管失败: {res}"[:180], show_alert=True)
-                return
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="🟠 已切换为人工接管模式")
-            return
-        elif sub == "takeover_off":
-            ok, res = _live_browser_request(
-                "POST",
-                "/internal/takeover",
-                json_body={
-                    "active": False,
-                    "bot": bot_hint,
-                    "user_id": priv_cid,
-                    "chat_id": priv_cid,
-                    "message_id": card_mid,
-                    "from_card": True,
-                    "source": "tg_card",
-                },
-                timeout=(1.5, 5.0),
-            )
-            if not ok:
-                tg("answerCallbackQuery", callback_query_id=cb_id, text=f"交还失败: {res}"[:180], show_alert=True)
-                return
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="▶️ 已交还给 AI 继续执行")
-            return
-        elif sub == "card_refresh":
-            ok, res = _live_browser_request(
-                "POST",
-                "/internal/config",
-                json_body={
-                    "refresh_card": True,
-                    "bot": bot_hint,
-                    "chat_id": priv_cid,
-                    "message_id": card_mid,
-                    "from_card": True,
-                    "source": "tg_card",
-                },
-                timeout=(1.5, 8.0),
-            )
-            if not ok:
-                tg("answerCallbackQuery", callback_query_id=cb_id, text=f"刷新失败: {res}"[:180], show_alert=True)
-                return
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="📸 实况卡片已刷新")
-            return
-        elif sub == "card_stop":
-            ok, res = _live_browser_request(
-                "POST",
-                "/internal/stop",
-                json_body={
-                    "bot": bot_hint,
-                    "user_id": priv_cid,
-                    "chat_id": priv_cid,
-                    "message_id": card_mid,
-                    "from_card": True,
-                    "source": "tg_card",
-                },
-                timeout=(2.0, 10.0),
-            )
-            if not ok:
-                tg("answerCallbackQuery", callback_query_id=cb_id, text=f"关闭失败: {res}"[:180], show_alert=True)
-                return
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="⏹ 浏览器已安全关闭")
-            return
-    elif sub == "menu_set":
-        try:
-            is_priv = int(chat_id) > 0
-        except Exception:
-            is_priv = False
-        if not is_priv:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="仅私聊支持设置左下角菜单按钮", show_alert=True)
-            return
-        ok_st, st_data = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0))
-        pub_url = str(st_data.get("public_url") or "").strip().rstrip("/") if ok_st and isinstance(st_data, dict) else ""
-        if not pub_url.startswith("https://"):
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="尚未配置有效的 HTTPS Mini App 地址", show_alert=True)
-            return
-        r_menu = tg(
-            "setChatMenuButton",
-            chat_id=chat_id,
-            menu_button={"type": "web_app", "text": "🖥 实时画面", "web_app": {"url": pub_url}},
-        )
-        if r_menu is not None and not _tg_ok(r_menu):
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="设置左下角菜单失败", show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="📌 已将左下角菜单设为【🖥 实时画面】")
-        return
-    elif sub == "menu_reset":
-        try:
-            is_priv = int(chat_id) > 0
-        except Exception:
-            is_priv = False
-        if not is_priv:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="仅私聊支持恢复默认菜单按钮", show_alert=True)
-            return
-        r_menu = tg("setChatMenuButton", chat_id=chat_id, menu_button={"type": "default"})
-        if r_menu is not None and not _tg_ok(r_menu):
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="恢复默认菜单失败", show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="↩️ 已恢复默认命令菜单")
-        return
-
-    bot_hint = _live_browser_bot_hint()
-    if not bot_hint:
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="❌ 无法识别当前 Bot 身份，已拒绝操作", show_alert=True)
-        return
-    owner_uid = _live_browser_owner_uid(chat_id, from_user=from_user)
-    try:
-        cb_is_private = int(chat_id) > 0
-    except Exception:
-        cb_is_private = False
-    cb_chat_scope = "private" if cb_is_private else "group"
-    if sub == "refresh":
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="浏览器状态已刷新")
-    elif sub.startswith("switch:"):
-        target = sub[7:].strip()
-        body = {"profile": target, "restart": True, "bot": bot_hint, "source": "tg_cmd", "chat_scope": cb_chat_scope}
-        if owner_uid is not None:
-            body["user_id"] = owner_uid
-        ok, res = _live_browser_request(
-            "POST",
-            "/internal/profiles/switch",
-            json_body=body,
-            timeout=(2.5, 25.0),
-        )
-        if not ok:
-            err_alert = "切换未完成，请前往私聊查看详情" if not cb_is_private else f"切换失败: {res}"[:180]
-            tg("answerCallbackQuery", callback_query_id=cb_id, text=err_alert, show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="已切换指纹" if not cb_is_private else f"已切换至指纹 {target}")
-    elif sub.startswith("start:"):
-        target = sub[6:].strip()
-        body = {"bot": bot_hint, "source": "tg_cmd", "chat_scope": cb_chat_scope}
-        if owner_uid is not None:
-            body["user_id"] = owner_uid
-        if target:
-            body["profile"] = target
-        ok, res = _live_browser_request("POST", "/internal/start", json_body=body, timeout=(2.5, 25.0))
-        if not ok:
-            err_alert = "启动未完成，请前往私聊查看详情" if not cb_is_private else f"启动失败: {res}"[:180]
-            tg("answerCallbackQuery", callback_query_id=cb_id, text=err_alert, show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="浏览器已启动" if not cb_is_private else f"已启动指纹 {target or 'default'}")
-    elif sub == "stop":
-        if cb_is_private and _lb_stop_external_watch(stop_external_profile=True):
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="外部 Chromium 已安全停止")
-        else:
-            body = {"bot": bot_hint, "source": "tg_cmd", "chat_scope": cb_chat_scope}
-            if owner_uid is not None:
-                body["user_id"] = owner_uid
-            ok, res = _live_browser_request("POST", "/internal/stop", json_body=body, timeout=(2.0, 10.0))
-            if not ok:
-                err_alert = "停止未完成，请前往私聊查看详情" if not cb_is_private else f"停止失败: {res}"[:180]
-                tg("answerCallbackQuery", callback_query_id=cb_id, text=err_alert, show_alert=True)
-                return
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="浏览器已安全停止")
-    elif sub == "ai_menu":
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if not cb_is_private or strict_role != "admin":
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="🔒 仅管理员私聊可切换操作 AI", show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="选择操作 AI")
-        if msg_id:
-            panel_text, panel_kb = _lb_build_ai_picker_panel(chat_id, from_user=from_user)
-            tg("editMessageText", chat_id=chat_id, message_id=msg_id, text=panel_text, parse_mode="HTML", reply_markup=panel_kb)
-        return
-    elif sub.startswith("set_ai:"):
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if not cb_is_private or strict_role != "admin":
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="🔒 仅管理员私聊可切换操作 AI", show_alert=True)
-            return
-        target_bot = _lb_lookup_bot(sub[7:].strip())
-        if target_bot is None:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="目标 AI 不在团队 Roster 中", show_alert=True)
-            return
-        ob_body = {
-            "owner_bot": target_bot["handle"],
-            "source": "tg_cmd",
-            "chat_scope": "private",
-            "bot": bot_hint,
-        }
-        if owner_uid is not None:
-            ob_body["user_id"] = owner_uid
-        if target_bot.get("bot_id"):
-            ob_body["owner_bot_id"] = target_bot["bot_id"]
-        ok_ob, res_ob = _live_browser_request("POST", "/internal/owner-bot", json_body=ob_body, timeout=(2.0, 6.0))
-        if not ok_ob:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text=f"改绑失败: {res_ob}"[:180], show_alert=True)
-            return
-        _lb_set_default_owner_bot(target_bot["handle"], target_bot.get("bot_id"))
-        tg("answerCallbackQuery", callback_query_id=cb_id, text=f"🤖 已绑定操作 AI: @{target_bot['handle']}"[:180])
-    elif sub.startswith("launch:"):
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if not cb_is_private or strict_role != "admin":
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="🔒 仅管理员私聊可手动拉起浏览器", show_alert=True)
-            return
-        launch_parts = sub[7:].split(":", 1)
-        eng = (launch_parts[0] or "camoufox").strip().lower()
-        prof = (launch_parts[1] if len(launch_parts) > 1 else "default").strip() or "default"
-        if eng not in ("camoufox", "external_chromium") or not _LB_PROFILE_NAME_RE.fullmatch(prof):
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="拉起参数非法", show_alert=True)
-            return
-        st_params = {"source": "tg_cmd", "chat_scope": "private", "bot": bot_hint}
-        if owner_uid is not None:
-            st_params["user_id"] = str(owner_uid)
-        ok_st0, st0 = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0), params=st_params)
-        bound_h, bound_id = _lb_resolve_owner_bot_for_launch(st0 if ok_st0 else None)
-        if eng == "external_chromium":
-            ok_l, res_l = _lb_launch_external_chromium(
-                bot_hint=bot_hint,
-                owner_uid=owner_uid,
-                profile=prof,
-                owner_bot=bound_h,
-                owner_bot_id=bound_id,
-                manual_launch=True,
-            )
-        else:
-            lbody = {
-                "profile": prof,
-                "engine": "camoufox",
-                "manual_launch": True,
-                "bot": bot_hint,
-                "source": "tg_cmd",
-                "chat_scope": "private",
-            }
-            if owner_uid is not None:
-                lbody["user_id"] = owner_uid
-            if bound_h:
-                lbody["owner_bot"] = bound_h
-            if bound_id:
-                lbody["owner_bot_id"] = bound_id
-            ok_l, res_l = _live_browser_request("POST", "/internal/start", json_body=lbody, timeout=(2.5, 25.0))
-        if not ok_l:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text=f"手动拉起失败: {res_l}"[:180], show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text=f"🖐 已手动拉起 {eng}/{prof} 并唤醒 AI 待命"[:180])
-    elif sub in ("handback", "takeover"):
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if not cb_is_private or strict_role != "admin":
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="🔒 仅管理员私聊可切换接管权", show_alert=True)
-            return
-        want_active = sub == "takeover"
-        tk_body = {
-            "active": want_active,
-            "reason": "tg_panel_takeover" if want_active else "tg_panel_handback",
-            "source": "tg_cmd",
-            "chat_scope": "private",
-            "bot": bot_hint,
-        }
-        if owner_uid is not None:
-            tk_body["user_id"] = owner_uid
-        ok_t, res_t = _live_browser_request("POST", "/internal/takeover", json_body=tk_body, timeout=(2.0, 8.0))
-        if not ok_t:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text=f"操作失败: {res_t}"[:180], show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="🖐 已开启人工接管" if want_active else "▶️ 已交还给 AI")
-    elif sub == "egress_list":
-        strict_role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) if from_user is not None else "admin"
-        if not cb_is_private or strict_role != "admin":
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="🔒 仅管理员私聊可查看出口 IP 池", show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="出口 IP 池已刷新")
-        if msg_id:
-            panel_text, panel_kb = _lb_build_egress_panel()
-            tg("editMessageText", chat_id=chat_id, message_id=msg_id, text=panel_text, parse_mode="HTML", reply_markup=panel_kb)
-        return
-    else:
-        tg("answerCallbackQuery", callback_query_id=cb_id)
-        return
-
-    if msg_id:
-        panel_text, panel_kb = build_browser_panel(chat_id, from_user=from_user)
-        tg(
-            "editMessageText",
-            chat_id=chat_id,
-            message_id=msg_id,
-            text=panel_text,
-            parse_mode="HTML",
-            reply_markup=panel_kb,
-        )
+_live_browser_bot_hint = browser_panel._live_browser_bot_hint
+_handle_browser_callback = browser_panel._handle_browser_callback
 
 
 # ---------------------------------------------------------------- reply quote & album helpers

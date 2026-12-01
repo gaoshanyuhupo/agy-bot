@@ -647,6 +647,7 @@ def _merge_bot_view(handle: str, raw_roster: Dict[str, Any], raw_cfg: Dict[str, 
         "bot_id": int(r.get("bot_id") or 0),
         "instance_id": r.get("instance_id") or "",
         "role": role,
+        "driver": str(cfg.get("driver") or r.get("driver") or "agy").strip().lower() or "agy",
         "online": online,
         "busy": bool(r.get("busy")) if online else False,
         "current_job": r.get("current_job") if online else None,
@@ -3345,12 +3346,18 @@ def enqueue_scheduled_handoff(
     task_id: str = "",
     task_name: str = "",
     text_excerpt: str = "",
+    tainted: bool = True,
+    untrusted: bool = True,
+    trust_level: str = "remote_untrusted",
+    channel_id: str = "",
+    scope_key: str = "",
 ) -> Dict[str, Any]:
     """Enqueue an overnight-safe `scheduled_handoff` wake packet onto `to_bot`'s inbox.
 
     Unlike `relay_group_mentions`, scheduled handoffs do NOT require a recent human
-    anchor, while still enforcing self-handoff rejection and sliding-window rate limits
-    outside `bus.lock` to prevent lock re-entrancy deadlocks.
+    anchor, while still enforcing self-handoff rejection, sliding-window rate limits
+    outside `bus.lock`, and mandatory fail-closed untrusted taint persistence
+    (`tainted=True`, `untrusted=True`, `trust_level <= remote_untrusted`).
     """
     sender = normalize_handle(from_bot)
     raw_target = (to_bot or "").strip()
@@ -3386,7 +3393,9 @@ def enqueue_scheduled_handoff(
     raw_excerpt = (text_excerpt or "").strip()
     full_len = len(raw_excerpt)
     truncated = full_len > SCHEDULED_HANDOFF_EXCERPT_LIMIT
-    pkt = {
+    # External/scheduled handoffs are ALWAYS persisted tainted & untrusted and NEVER elevated above remote_untrusted.
+    eff_trust = _min_trust_level(trust_level, "remote_untrusted", default="remote_untrusted")
+    pkt: Dict[str, Any] = {
         "type": "scheduled_handoff",
         "from_bot": sender,
         "to_bot": to_handle,
@@ -3398,11 +3407,25 @@ def enqueue_scheduled_handoff(
         "text_excerpt": raw_excerpt[:SCHEDULED_HANDOFF_EXCERPT_LIMIT],
         "full_len": full_len,
         "truncated": truncated,
+        "tainted": True if (tainted or True) else True,
+        "untrusted": True if (untrusted or True) else True,
+        "trust_level": eff_trust,
         "created_at": now,
     }
+    if channel_id:
+        pkt["channel_id"] = str(channel_id)[:80]
+    if scope_key:
+        pkt["scope_key"] = str(scope_key)[:160]
     with _bus_lock():
         pkt_path = _drop_inbox_packet_unlocked(to_handle, pkt)
-    return {"enqueued": True, "to_bot": to_handle, "packet_path": pkt_path}
+    return {
+        "enqueued": True,
+        "to_bot": to_handle,
+        "packet_path": pkt_path,
+        "tainted": True,
+        "untrusted": True,
+        "trust_level": eff_trust,
+    }
 
 
 # ---------------------------------------------------------------- git worktree isolation

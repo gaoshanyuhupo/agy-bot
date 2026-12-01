@@ -28,6 +28,12 @@ NEW_FLAT_MODULES = (
     "agent_driver.py",
     "live_streamer.py",
     "studio_ipc_handlers.py",
+    "tg_transport.py",
+    "browser_panel.py",
+    "channel_adapter.py",
+    "channel_gateway.py",
+    "channel_runners.py",
+    "channel_manager.py",
 )
 
 EXPECTED_23_IPC_HANDLERS = (
@@ -123,7 +129,8 @@ class TestFlatLayoutAndCircularImportGuard(unittest.TestCase):
         code = (
             "import sys, tempfile, os; "
             f"sys.path.insert(0, {str(BRIDGE_DIR)!r}); "
-            "import job_queue, agent_driver, live_streamer, studio_ipc_handlers; "
+            "import job_queue, agent_driver, live_streamer, studio_ipc_handlers, "
+            "tg_transport, browser_panel, channel_adapter, channel_gateway, channel_runners, channel_manager; "
             "assert 'bridge' not in sys.modules; "
             "td = tempfile.mkdtemp(); "
             "q = job_queue._JobQueue(persist_path=os.path.join(td, 'q.json')); "
@@ -135,6 +142,13 @@ class TestFlatLayoutAndCircularImportGuard(unittest.TestCase):
             "assert s.use_draft_api is True; "
             "noop = live_streamer._NoOpStreamer(cid='c1'); "
             "assert noop.finalize_step('x') == (None, None); "
+            "assert tg_transport._is_tg_control_read_method('getUpdates') is True; "
+            "assert browser_panel._LB_PROFILE_NAME_RE.fullmatch('work-1') is not None; "
+            "creg = channel_adapter.ChannelRegistry(); "
+            "creg.register('tg', channel_adapter.TelegramChannelAdapter()); "
+            "assert creg.list_channels() == ['tg']; "
+            "assert channel_gateway.DEFAULT_HOST == '127.0.0.1'; "
+            "assert channel_gateway.DEFAULT_PORT == 18801; "
             "print('STANDALONE_OK')"
         )
         proc = subprocess.run(
@@ -162,9 +176,15 @@ class TestFlatLayoutAndCircularImportGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = _load_isolated_bridge(tmp)
             import agent_driver  # noqa: E402
+            import browser_panel  # noqa: E402
+            import channel_adapter  # noqa: E402
+            import channel_gateway  # noqa: E402
+            import channel_manager  # noqa: E402
+            import channel_runners  # noqa: E402
             import job_queue  # noqa: E402
             import live_streamer  # noqa: E402
             import studio_ipc_handlers  # noqa: E402
+            import tg_transport  # noqa: E402
 
             # Identity re-exports
             self.assertIs(bridge._JobQueue, job_queue._JobQueue)
@@ -183,6 +203,43 @@ class TestFlatLayoutAndCircularImportGuard(unittest.TestCase):
             self.assertIs(bridge._undo_apply_lock, studio_ipc_handlers._undo_apply_lock)
             self.assertIs(bridge._studio_attention_receipts, studio_ipc_handlers._studio_attention_receipts)
 
+            # tg_transport & browser_panel identity re-exports
+            for sym in (
+                "_build_http_session",
+                "_reset_http_session",
+                "_tg_flood_remaining",
+                "_tg_record_flood_wait",
+                "_tg_clear_flood_wait",
+                "tg",
+                "tg_send_in_route",
+                "send",
+                "send_rich",
+                "send_file",
+                "send_media_group",
+                "_is_unjoined_group_cleanup_error",
+                "register_bot_commands",
+                "register_bot_commands_async",
+                "tg_download",
+            ):
+                self.assertIs(getattr(bridge, sym), getattr(tg_transport, sym), f"tg_transport mismatch: {sym}")
+
+            for sym in (
+                "_live_browser_endpoint",
+                "_live_browser_request",
+                "_live_browser_bot_hint",
+                "build_browser_panel",
+                "cmd_browser",
+                "_handle_browser_callback",
+                "_lb_launch_external_chromium",
+                "_lb_stop_external_watch",
+            ):
+                self.assertIs(getattr(bridge, sym), getattr(browser_panel, sym), f"browser_panel mismatch: {sym}")
+
+            self.assertIs(bridge.channel_adapter, channel_adapter)
+            self.assertIs(bridge.channel_gateway, channel_gateway)
+            self.assertIs(bridge.channel_runners, channel_runners)
+            self.assertIs(bridge.channel_manager, channel_manager)
+
             # All 23 Studio IPC handlers re-exported identically
             for hname in EXPECTED_23_IPC_HANDLERS:
                 self.assertTrue(hasattr(bridge, hname), f"bridge missing {hname}")
@@ -192,11 +249,18 @@ class TestFlatLayoutAndCircularImportGuard(unittest.TestCase):
                     f"Re-export mismatch for {hname}",
                 )
 
-            # Single source of truth for global mutable state (no duplicate pool/lock/queue)
+            # Single source of truth for global mutable state (no duplicate pool/lock/queue/flood/watch state)
             self.assertFalse(hasattr(agent_driver, "_session_pool"))
             self.assertFalse(hasattr(agent_driver, "session_lock"))
             self.assertFalse(hasattr(job_queue, "job_q"))
             self.assertFalse(hasattr(studio_ipc_handlers, "_studio_ipc_server"))
+            self.assertFalse(hasattr(tg_transport, "_TG_FLOOD_UNTIL"))
+            self.assertFalse(hasattr(tg_transport, "_TG_FLOOD_LOCK"))
+            self.assertFalse(hasattr(tg_transport, "http_session"))
+            self.assertFalse(hasattr(tg_transport, "_cmd_reg_lock"))
+            self.assertFalse(hasattr(browser_panel, "_lb_default_owner_bot"))
+            self.assertFalse(hasattr(browser_panel, "_lb_ext_watch_proc"))
+            self.assertFalse(hasattr(browser_panel, "_lb_ext_lock"))
 
 
 class TestStandaloneQueuePreemptAndCancelWindow(unittest.TestCase):
@@ -465,6 +529,10 @@ class TestLockHierarchyAndRegistrationCompleteness(unittest.TestCase):
 
         self.assertIn("tests/test_agent_driver.py", verify_gate.BRIDGE_TEST_FILES)
         self.assertIn("tests/test_bridge_modularization.py", verify_gate.BRIDGE_TEST_FILES)
+        self.assertIn("tests/test_channel_adapter_and_gateway.py", verify_gate.BRIDGE_TEST_FILES)
+        self.assertIn("tests/test_channel_adapter_and_gateway.py", verify_gate.SECURITY_TEST_FILES)
+        self.assertIn("tests/test_channel_runners.py", verify_gate.BRIDGE_TEST_FILES)
+        self.assertIn("tests/test_channel_runners.py", verify_gate.SECURITY_TEST_FILES)
 
         if (SCRIPTS_DIR / "sync_live.py").is_file():
             import sync_live  # noqa: E402
@@ -480,6 +548,8 @@ class TestLockHierarchyAndRegistrationCompleteness(unittest.TestCase):
                 self.assertTrue(export_public.is_public_core(f"bridge/{fname}"))
             self.assertIn("tests/test_agent_driver.py", export_public.CORE_SYNC_EXACT)
             self.assertIn("tests/test_bridge_modularization.py", export_public.CORE_SYNC_EXACT)
+            self.assertIn("tests/test_channel_adapter_and_gateway.py", export_public.CORE_SYNC_EXACT)
+            self.assertIn("tests/test_channel_runners.py", export_public.CORE_SYNC_EXACT)
 
 
 if __name__ == "__main__":

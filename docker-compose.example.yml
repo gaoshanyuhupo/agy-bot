@@ -1,5 +1,12 @@
-# Example Docker Compose template for single-bot or dual-bot (Coordinator + Worker) deployment.
-# NEVER commit real `.env` files — copy `bridge/.env.example` to `.env.coordinator` / `.env.worker` (chmod 0600).
+# Example Docker Compose stack for agy-bot (non-root, read-only, loopback-locked).
+# Default stack: agy-coordinator + agy-studio (http://127.0.0.1:18796).
+# Optional profiles:
+#   --profile team        : adds agy-worker sharing agy-bot-bus
+#   --profile pi          : adds agy-pi-worker (AGY_AGENT_DRIVER=pi)
+#   --profile federation  : adds agy-federation-hub (http://127.0.0.1:18799)
+#   --profile channels    : adds agy-channels (unified multi-IM ChannelManager)
+#
+# NEVER commit real `.env*` files — copy `bridge/.env.example` and `chmod 0600`.
 
 services:
   agy-coordinator:
@@ -9,41 +16,221 @@ services:
     image: agy-bot:latest
     container_name: agy-coordinator
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     env_file:
-      - ./.env.coordinator
+      - path: ./.env.coordinator
+        required: false
     environment:
-      AGY_TG_ENV_FILE: /app/config/.env
       AGY_TG_BOT_ROLE: coordinator
       AGY_TG_WORKDIR: /app/workspace
       AGY_TG_STATE_FILE: /app/.gemini/antigravity-cli/bridge-coordinator-state.json
+      AGY_TG_RELOAD_FILE: /tmp/agy_bridge_coordinator_reload
       AGY_BOT_BUS_DIR: /var/lib/agy/bot-bus
+      BROWSER_HUB_GOOGLE_POLICY: dedicated_only
     volumes:
-      - ./.env.coordinator:/app/config/.env:ro
       - ./workspace:/app/workspace
       - agy-state:/app/.gemini/antigravity-cli
       - agy-bot-bus:/var/lib/agy/bot-bus
+    healthcheck:
+      test: ["CMD", "python", "-m", "bridge.cli", "--help"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  agy-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agy-bot:latest
+    container_name: agy-studio
+    restart: unless-stopped
+    command: ["python", "-m", "studio.server"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: ./.env.studio
+        required: false
+    environment:
+      AGY_STUDIO_HOST: "0.0.0.0"
+      AGY_STUDIO_PORT: "18796"
+      AGY_STUDIO_AUTH_MODE: password
+      AGY_STUDIO_DIST_DIR: /app/webui/dist
+      AGY_STUDIO_CONFIG_DIR: /app/.config/agy-studio
+      AGY_BOT_BUS_DIR: /var/lib/agy/bot-bus
+      BROWSER_HUB_GOOGLE_POLICY: dedicated_only
+    ports:
+      - "127.0.0.1:18796:18796"
+    volumes:
+      - ./workspace:/app/workspace:ro
+      - agy-studio-state:/app/.config/agy-studio
+      - agy-state:/app/.gemini/antigravity-cli
+      - agy-bot-bus:/var/lib/agy/bot-bus
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18796/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 
   agy-worker:
+    profiles: ["team"]
     build:
       context: .
       dockerfile: Dockerfile
     image: agy-bot:latest
     container_name: agy-worker
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     env_file:
-      - ./.env.worker
+      - path: ./.env.worker
+        required: false
     environment:
-      AGY_TG_ENV_FILE: /app/config/.env
       AGY_TG_BOT_ROLE: worker
       AGY_TG_WORKDIR: /app/workspace
       AGY_TG_STATE_FILE: /app/.gemini/antigravity-cli/bridge-worker-state.json
+      AGY_TG_RELOAD_FILE: /tmp/agy_bridge_worker_reload
       AGY_BOT_BUS_DIR: /var/lib/agy/bot-bus
+      BROWSER_HUB_GOOGLE_POLICY: dedicated_only
     volumes:
-      - ./.env.worker:/app/config/.env:ro
       - ./workspace:/app/workspace
       - agy-state:/app/.gemini/antigravity-cli
       - agy-bot-bus:/var/lib/agy/bot-bus
+    healthcheck:
+      test: ["CMD", "python", "-m", "bridge.cli", "--help"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  agy-pi-worker:
+    profiles: ["pi"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agy-bot:latest
+    container_name: agy-pi-worker
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: ./.env.pi
+        required: false
+    environment:
+      AGY_AGENT_DRIVER: pi
+      PI_CODING_AGENT_DIR: /app/.pi/agent
+      AGY_TG_BOT_ROLE: worker
+      AGY_TG_WORKDIR: /app/workspace
+      AGY_TG_STATE_FILE: /app/.gemini/antigravity-cli/bridge-pi-state.json
+      AGY_TG_RELOAD_FILE: /tmp/agy_bridge_pi_reload
+      AGY_BOT_BUS_DIR: /var/lib/agy/bot-bus
+      BROWSER_HUB_GOOGLE_POLICY: dedicated_only
+    volumes:
+      - ./workspace:/app/workspace
+      - agy-pi-state:/app/.pi/agent
+      - agy-state:/app/.gemini/antigravity-cli
+      - agy-bot-bus:/var/lib/agy/bot-bus
+    healthcheck:
+      test: ["CMD", "python", "-m", "bridge.cli", "--help"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  agy-federation-hub:
+    profiles: ["federation"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agy-bot:latest
+    container_name: agy-federation-hub
+    restart: unless-stopped
+    command: ["python", "/app/bridge/federation_hub.py"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: ./.env.federation
+        required: false
+    environment:
+      AGY_FEDERATION_HUB_HOST: "0.0.0.0"
+      AGY_FEDERATION_HUB_PORT: "18799"
+      AGY_FEDERATION_HUB_ALLOW_NON_LOOPBACK: "1"
+      AGY_BOT_BUS_DIR: /var/lib/agy/bot-bus
+    ports:
+      - "127.0.0.1:18799:18799"
+    volumes:
+      - agy-bot-bus:/var/lib/agy/bot-bus
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18799/hub/v1/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  agy-channels:
+    profiles: ["channels"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_CHANNELS_EXTRA: "1"
+    image: agy-bot:channels
+    container_name: agy-channels
+    restart: unless-stopped
+    command: ["python", "/app/bridge/channel_manager.py"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    env_file:
+      - path: ./.env.channels
+        required: false
+    environment:
+      AGY_CHANNEL_MANAGER_CONFIG: /app/channels/channels.json
+      AGY_BOT_BUS_DIR: /var/lib/agy/bot-bus
+    volumes:
+      - agy-channels-state:/app/channels
+      - agy-bot-bus:/var/lib/agy/bot-bus
+    healthcheck:
+      test: ["CMD", "python", "/app/bridge/channel_manager.py", "--help"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 
 volumes:
   agy-state:
   agy-bot-bus:
+  agy-studio-state:
+  agy-pi-state:
+  agy-channels-state:

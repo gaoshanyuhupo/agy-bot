@@ -556,7 +556,7 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
 
             # Seed fake repo with minimal valid files matching subset of MAPPINGS
             (fake_repo / "bridge").mkdir(parents=True)
-            for fname in ("bridge.py", "job_queue.py", "agent_driver.py", "live_streamer.py", "studio_ipc_handlers.py", "memory_guard.py", "formatting.py", "access_control.py", "model_failover.py", "cost_usage.py", "scheduler.py", "bot_bus.py", "bot_bus_mcp.py", "github_webhook.py", "gateway_adapter.py", "studio_ipc.py", "google_accounts.py", "bot_profiles.py", "claude_mem_mcp_proxy.py"):
+            for fname in ("bridge.py", "job_queue.py", "agent_driver.py", "live_streamer.py", "studio_ipc_handlers.py", "tg_transport.py", "browser_panel.py", "channel_adapter.py", "channel_gateway.py", "channel_runners.py", "channel_manager.py", "memory_guard.py", "formatting.py", "access_control.py", "model_failover.py", "cost_usage.py", "scheduler.py", "bot_bus.py", "bot_bus_mcp.py", "github_webhook.py", "gateway_adapter.py", "studio_ipc.py", "google_accounts.py", "bot_profiles.py", "claude_mem_mcp_proxy.py"):
                 shutil.copy2(BRIDGE_DIR / fname, fake_repo / "bridge" / fname)
 
             # Seed pre-existing live files (version v1)
@@ -584,6 +584,12 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
                         ("bridge/agent_driver.py", live_bridge / "agent_driver.py", "file", True),
                         ("bridge/live_streamer.py", live_bridge / "live_streamer.py", "file", True),
                         ("bridge/studio_ipc_handlers.py", live_bridge / "studio_ipc_handlers.py", "file", True),
+                        ("bridge/tg_transport.py", live_bridge / "tg_transport.py", "file", True),
+                        ("bridge/browser_panel.py", live_bridge / "browser_panel.py", "file", True),
+                        ("bridge/channel_adapter.py", live_bridge / "channel_adapter.py", "file", True),
+                        ("bridge/channel_gateway.py", live_bridge / "channel_gateway.py", "file", True),
+                        ("bridge/channel_runners.py", live_bridge / "channel_runners.py", "file", True),
+                        ("bridge/channel_manager.py", live_bridge / "channel_manager.py", "file", True),
                         ("bridge/memory_guard.py", live_bridge / "memory_guard.py", "file", True),
                         ("bridge/formatting.py", live_bridge / "formatting.py", "file", True),
                         ("bridge/access_control.py", live_bridge / "access_control.py", "file", True),

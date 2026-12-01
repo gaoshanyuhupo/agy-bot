@@ -17,6 +17,15 @@ dependencies = [
 dev = [
     "ruff>=0.8.0",
 ]
+studio = [
+    "aiohttp>=3.9,<4.0",
+]
+channels = [
+    "aiohttp>=3.9.0",
+]
+feishu = [
+    "lark-oapi>=1.4.0",
+]
 
 [project.scripts]
 agy-bot = "bridge.cli:main"

@@ -40,7 +40,7 @@ VALID_TIERS: Tuple[str, ...] = ("mvp", "prod")
 DUAL_PYTHON_SCOPES = frozenset({"studio", "browser", "all"})
 WEBUI_SCOPES = frozenset({"studio", "all"})
 HOOKS_CANARY_SCOPES = frozenset({"security", "all"})
-HOOKS_CANARY_MODEL = "gemini-3.8-flash-low"
+HOOKS_CANARY_MODEL = "gemini-4-carbon-low"
 HOOKS_CANARY_MAX_ATTEMPTS = 2
 
 _EMPTY_PRETOOL_DENY_RE = re.compile(
@@ -66,6 +66,10 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_bot_bus.py",
     "tests/test_bot_isolation.py",
     "tests/test_bot_isolation_hooks.py",
+    "tests/test_channel_adapter_and_gateway.py",
+    "tests/test_channel_runners.py",
+    "tests/test_cli_doctor.py",
+    "tests/test_docker_stack.py",
     "tests/test_external_drivers.py",
     "tests/test_federation_hub.py",
     "tests/test_federation_registry.py",
@@ -86,6 +90,10 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
 SECURITY_TEST_FILES: Tuple[str, ...] = (
     "tests/test_bot_isolation.py",
     "tests/test_bot_isolation_hooks.py",
+    "tests/test_channel_adapter_and_gateway.py",
+    "tests/test_channel_runners.py",
+    "tests/test_cli_doctor.py",
+    "tests/test_docker_stack.py",
     "tests/test_external_drivers.py",
     "tests/test_federation_hub.py",
     "tests/test_federation_registry.py",
@@ -1243,7 +1251,7 @@ def run_hooks_agy_canary(
     bridge_dir: Optional[Path] = None,
     live_mode: bool = False,
     require_enabled: bool = True,
-    timeout_per_case: float = 40.0,
+    timeout_per_case: float = 65.0,
     allow_skip_nested: bool = False,
 ) -> Dict[str, Any]:
     """Run real `agy -p` PreToolUse canary probes (candidate TempDir or read-only live mode).

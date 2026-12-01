@@ -1293,11 +1293,12 @@ class TestC5BinaryWhitelistAntiSymlinkAndScalarInjection(unittest.TestCase):
                             )
                 m_popen.assert_not_called()
 
-            # Empty / "default" / "__follow_dm__" omits --model (when PI_MODEL unset)
-            with mock.patch.dict(os.environ, {"PI_MODEL": ""}):
+            # Empty / "default" / "__follow_dm__" omits --model (when PI_MODEL & AGY_TG_BOT_MODEL unset)
+            with mock.patch.dict(os.environ, {"PI_MODEL": "", "AGY_TG_BOT_MODEL": ""}):
+                isolated_host = types.SimpleNamespace()
                 for m_val in (None, "", "default", "__follow_dm__"):
                     sess = pi_driver.PiSession(
-                        None, "auto", m_val, "xhigh", workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi]
+                        None, "auto", m_val, "xhigh", workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi], host=isolated_host
                     )
                     try:
                         self.assertNotIn("--model", sess._last_cmd)
@@ -2517,10 +2518,12 @@ class TestPiModelCatalogAndPanelContract(unittest.TestCase):
                     self.assertIn(("alpha-1", "[GW Alpha] alpha-1"), all_m)
 
                     txt0, kb0 = bridge._render_model_panel("111", page=0)
-                    self.assertIn("<b>🤖 Models</b>", txt0)
+                    self.assertIn("<b>🤖 Models — 中转站分组</b>", txt0)
                     cbs0 = self._collect_callbacks(kb0)
-                    self.assertIn("mp:1", cbs0)
-                    self.assertNotIn("mp:home", cbs0)
+                    nat_tok = bridge._pi_provider_cb_token("native")
+                    gw_tok = bridge._pi_provider_cb_token("gw_alpha")
+                    self.assertIn(f"mp:p:{nat_tok}:0", cbs0)
+                    self.assertIn(f"mp:p:{gw_tok}:0", cbs0)
 
                     # Gateway detection and cmd_model [Gateway: ...] tag stay intact in agy mode
                     res = bridge._describe_model_provider("gw_alpha/alpha-1")
@@ -2532,7 +2535,7 @@ class TestPiModelCatalogAndPanelContract(unittest.TestCase):
                         bridge.cmd_model(111, "gw_alpha/alpha-1")
                         self.assertIn("[Gateway: gw_alpha]", sent[-1])
 
-                    # mp:1 pagination and ms:<12hex> selection work cleanly in agy mode
+                    # Provider drill-down pagination (`mp:p:<tok>:1`) and `ms:<12hex>` selection work cleanly in agy mode
                     tg_calls = []
                     with mock.patch.object(
                         bridge, "tg", side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1]
@@ -2542,7 +2545,7 @@ class TestPiModelCatalogAndPanelContract(unittest.TestCase):
                                 "id": "cb-agy-p1",
                                 "from": {"id": 111},
                                 "message": {"chat": {"id": 111}, "message_id": 22},
-                                "data": "mp:1",
+                                "data": f"mp:p:{nat_tok}:1",
                             }
                         )
                         edits = [kw for m, kw in tg_calls if m == "editMessageText"]
@@ -2600,6 +2603,755 @@ class TestPiModelCatalogAndPanelContract(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 if node.module == "bridge":
                     self.assertNotIn("bridge", [a.name for a in node.names])
+
+
+class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
+    """Wave 1.8 Prod-Release contract tests for unified `/model` & `/team` two-level UI (C1, C2, C6, C7)."""
+
+    @staticmethod
+    def _collect_callbacks(kb):
+        out = []
+        for row in (kb or {}).get("inline_keyboard", []):
+            for btn in row:
+                if "callback_data" in btn:
+                    out.append(btn["callback_data"])
+        return out
+
+    @staticmethod
+    def _write_pi_models_json(agent_dir: str, payload: dict) -> str:
+        os.makedirs(agent_dir, exist_ok=True)
+        path = os.path.join(agent_dir, "models.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        return path
+
+    def test_w18_c1_rbac_readonly_blocks_all_mutations_in_agy_and_pi(self):
+        """C1: readonly guest can browse `mp:*` (0 mutations even on forged payloads) & is blocked on `ms:*`/`model:*`/`team:tm*`/`/model <arg>`."""
+        for drv in ("agy", "pi"):
+            with self.subTest(driver=drv):
+                with tempfile.TemporaryDirectory() as tmp:
+                    agent_dir = os.path.join(tmp, "pi-agent")
+                    self._write_pi_models_json(
+                        agent_dir,
+                        {
+                            "providers": {
+                                "relay_a": {
+                                    "name": "Relay A",
+                                    "models": [{"id": "m1"}, {"id": "m2"}],
+                                }
+                            }
+                        },
+                    )
+                    gw_file = os.path.join(tmp, "gateways.json")
+                    with open(gw_file, "w", encoding="utf-8") as f:
+                        json.dump(
+                            {
+                                "gateways": [
+                                    {
+                                        "id": "gw_a",
+                                        "name": "GW A",
+                                        "base_url": "https://gwa.example.invalid/v1",
+                                        "static_models_only": True,
+                                        "models": ["m1", "m2"],
+                                    }
+                                ]
+                            },
+                            f,
+                        )
+                    extra = {
+                        "AGY_AGENT_DRIVER": drv,
+                        "PI_CODING_AGENT_DIR": agent_dir,
+                        "AGY_TG_GATEWAYS_FILE": gw_file,
+                        "AGY_TG_ALLOWED_CHATS": "-100999",
+                        "AGY_TG_ADMIN_USERS": "111",
+                        "AGY_TG_READONLY_USERS": "222",
+                    }
+                    bridge = _load_isolated_bridge(tmp, extra_env=extra)
+                    initial_model = "relay_a/m1" if drv == "pi" else "gw_a/m1"
+                    with mock.patch.dict(os.environ, extra):
+                        bridge.BOT_META.update({"bot_id": 1001, "handle": "coord_bot", "resolved": True})
+                        bridge.bot_bus.heartbeat_bot(
+                            {
+                                "handle": "worker_bot",
+                                "pid": os.getpid(),
+                                "role": "worker",
+                                "driver": drv,
+                                "dm_model": initial_model,
+                            }
+                        )
+                        bridge.update_scope_state("-100999", model=initial_model)
+                        fake_native = [("gemini-4-neon-high", "Gemini 4 Neon")]
+                        pid = "relay_a" if drv == "pi" else "gw_a"
+                        ptok = bridge._pi_provider_cb_token(pid)
+                        mtok = bridge._model_callback_data(f"{pid}/m2")
+                        mdig = bridge._model_cb_digest(f"{pid}/m2")
+                        btok = bridge._team_bot_token("worker_bot")
+
+                        tg_calls = []
+                        sent = []
+                        with (
+                            mock.patch.object(bridge, "agy_native_models", return_value=fake_native),
+                            mock.patch.object(
+                                bridge,
+                                "tg",
+                                side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1],
+                            ),
+                            mock.patch.object(
+                                bridge,
+                                "send",
+                                side_effect=lambda cid, txt, **kw: (sent.append((txt, kw)), 1)[1],
+                            ),
+                        ):
+                            # 1. Read-only `mp:*` including forged payloads MUST NOT mutate state
+                            for mp_cb in (
+                                "mp:home",
+                                "mp:home:0",
+                                f"mp:p:{ptok}:0",
+                                f"mp:set:{pid}/m2",
+                                f"mp:{mtok}",
+                                "mp:default",
+                            ):
+                                tg_calls.clear()
+                                bridge.handle_callback(
+                                    {
+                                        "id": "cb-ro-mp",
+                                        "from": {"id": 222},
+                                        "message": {"chat": {"id": -100999}, "message_id": 50},
+                                        "data": mp_cb,
+                                    }
+                                )
+                                self.assertEqual(initial_model, bridge.get_scope_state("-100999").get("model"))
+
+                            # 2. Mutating callbacks `ms:*`, `model:*`, `team:tm*` MUST be denied with show_alert=True
+                            for deny_cb in (
+                                mtok,
+                                "model:default",
+                                "model:follow",
+                                f"team:tmh:{btok}:0",
+                                f"team:tmp:{btok}:{ptok}:0",
+                                f"team:tms:{btok}:{mdig}",
+                                f"team:tmd:{btok}",
+                                f"team:tmf:{btok}",
+                            ):
+                                tg_calls.clear()
+                                bridge.handle_callback(
+                                    {
+                                        "id": "cb-ro-deny",
+                                        "from": {"id": 222},
+                                        "message": {"chat": {"id": -100999}, "message_id": 50},
+                                        "data": deny_cb,
+                                    }
+                                )
+                                self.assertTrue(
+                                    any(m == "answerCallbackQuery" and kw.get("show_alert") for m, kw in tg_calls),
+                                    f"Expected RBAC alert for {deny_cb!r} in driver={drv}",
+                                )
+                                self.assertEqual(initial_model, bridge.get_scope_state("-100999").get("model"))
+                                cfg_w = bridge.bot_bus.resolve_bot_config("worker_bot")
+                                self.assertEqual(bridge.bot_bus.MODEL_MODE_DEFAULT, cfg_w["model_mode"])
+
+                            # 3. `/model <arg>` blocked for readonly while bare `/model` is allowed
+                            for blocked_cmd in (
+                                f"/model {pid}/m2",
+                                "/model default",
+                                "/model search m2",
+                                "/model refresh",
+                            ):
+                                sent.clear()
+                                bridge.handle_message(
+                                    {
+                                        "chat": {"id": -100999, "type": "supergroup"},
+                                        "from": {"id": 222},
+                                        "message_id": 60,
+                                        "text": blocked_cmd,
+                                    }
+                                )
+                                self.assertEqual(initial_model, bridge.get_scope_state("-100999").get("model"))
+                                self.assertTrue(any("权限不足" in txt for txt, _ in sent))
+
+                            sent.clear()
+                            bridge.handle_message(
+                                {
+                                    "chat": {"id": -100999, "type": "supergroup"},
+                                    "from": {"id": 222},
+                                    "message_id": 61,
+                                    "text": "/model",
+                                }
+                            )
+                            self.assertTrue(any("Models" in txt for txt, _ in sent))
+
+    def test_w18_c2_pi_mode_zero_agy_crosstalk_under_unified_ui(self):
+        """C2: Pi mode makes 0 calls to `agy_native_models`, `_get_gateways_map`, `load_gateways_config` across all unified paths."""
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "pi_relay": {
+                            "name": "Pi Relay",
+                            "models": [{"id": "team/gpt-6.1-sol"}, {"id": "claude-5"}],
+                        }
+                    }
+                },
+            )
+            extra = {
+                "AGY_AGENT_DRIVER": "pi",
+                "PI_CODING_AGENT_DIR": agent_dir,
+                "AGY_TG_ALLOWED_CHATS": "111",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            with mock.patch.dict(os.environ, extra):
+                with (
+                    mock.patch.object(
+                        bridge, "agy_native_models", side_effect=AssertionError("agy_native_models forbidden in Pi mode")
+                    ),
+                    mock.patch.object(
+                        bridge, "_get_gateways_map", side_effect=AssertionError("_get_gateways_map forbidden in Pi mode")
+                    ),
+                    mock.patch.object(
+                        bridge.gateway_adapter,
+                        "load_gateways_config",
+                        side_effect=AssertionError("load_gateways_config forbidden in Pi mode"),
+                    ),
+                ):
+                    txt_h, kb_h = bridge._render_model_panel("111", page=0)
+                    self.assertIn("Pi Models", txt_h)
+                    ptok = bridge._pi_provider_cb_token("pi_relay")
+                    mtok = bridge._model_callback_data("pi_relay/team/gpt-6.1-sol")
+                    bridge._PI_PROVIDER_CB_MAP.clear()
+                    bridge._MODEL_CB_MAP.clear()
+                    with (
+                        mock.patch.object(bridge, "send", return_value=1),
+                        mock.patch.object(bridge, "tg", return_value={"ok": True}),
+                    ):
+                        bridge.cmd_model(111, "refresh")
+                        bridge.cmd_model(111, "search gpt")
+                        bridge.handle_callback(
+                            {
+                                "id": "c2-p",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 1},
+                                "data": f"mp:p:{ptok}:0",
+                            }
+                        )
+                        bridge.handle_callback(
+                            {
+                                "id": "c2-m",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 1},
+                                "data": mtok,
+                            }
+                        )
+                    self.assertEqual("pi_relay/team/gpt-6.1-sol", bridge.get_scope_state("111").get("model"))
+
+    def test_w18_c6_agy_two_level_ui_64b_html_escape_legacy_compat_and_restart_recovery(self):
+        """C6: `agy` two-level UI with >16 gateways, >10 models, HTML-special names, >130-char slashed IDs, 3-format active highlight, stay-on-page, restart recovery."""
+        with tempfile.TemporaryDirectory() as tmp:
+            long_mid = "org/sub/team/" + ("x" * 125) + "-v1"
+            self.assertGreater(len(long_mid), 130)
+            special_name = "<script>alert(1)</script>&<b>Relay</b>"
+
+            gateways_list = [
+                {
+                    "id": "gw_special",
+                    "name": special_name,
+                    "base_url": "https://special.example.invalid/v1",
+                    "static_models_only": True,
+                    "models": [f"m-{i:02d}" for i in range(11)] + [long_mid],
+                }
+            ]
+            for idx in range(1, 18):
+                gateways_list.append(
+                    {
+                        "id": f"gw_{idx:02d}",
+                        "name": f"Relay {idx:02d}",
+                        "base_url": f"https://r{idx:02d}.example.invalid/v1",
+                        "static_models_only": True,
+                        "models": [f"r{idx:02d}-m1"],
+                    }
+                )
+            gw_file = os.path.join(tmp, "gateways.json")
+            with open(gw_file, "w", encoding="utf-8") as f:
+                json.dump({"gateways": gateways_list}, f)
+
+            extra = {
+                "AGY_AGENT_DRIVER": "agy",
+                "AGY_TG_GATEWAYS_FILE": gw_file,
+                "AGY_TG_ALLOWED_CHATS": "111",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            fake_native = [("gemini-4-neon-high", "Gemini 4 Neon <High>"), ("claude-opus-5-5-high", "Claude Opus 5.5")]
+
+            with mock.patch.dict(os.environ, extra):
+                with mock.patch.object(bridge, "agy_native_models", return_value=fake_native):
+                    # 1. Home panel page 0 & page 1 (>16 groups: native + 18 gateways = 19 groups)
+                    h0_txt, h0_kb = bridge._render_model_panel("111", page=0)
+                    h1_txt, h1_kb = bridge._render_model_panel("111", page=1)
+                    self.assertIn("Page 1/2", h0_txt)
+                    self.assertIn("Page 2/2", h1_txt)
+                    self.assertIn("mp:home:1", self._collect_callbacks(h0_kb))
+                    self.assertIn("mp:home:0", self._collect_callbacks(h1_kb))
+                    # Group 1 is `⚡ Antigravity 原生 (2)`
+                    first_btn_text = h0_kb["inline_keyboard"][0][0]["text"]
+                    self.assertIn("⚡ Antigravity 原生 (2)", first_btn_text)
+
+                    # 2. Provider detail page 0 & page 1 (12 models -> 2 pages) & search panel
+                    p0_txt, p0_kb = bridge._render_model_panel("111", provider_id="gw_special", page=0)
+                    p1_txt, p1_kb = bridge._render_model_panel("111", provider_id="gw_special", page=1)
+                    s_txt, s_kb = bridge._render_model_search_panel("111", "<script>&Relay")
+
+                    # Verify ALL callback_data <= 64 UTF-8 bytes
+                    for kb in (h0_kb, h1_kb, p0_kb, p1_kb, s_kb):
+                        cbs = self._collect_callbacks(kb)
+                        self.assertTrue(cbs)
+                        for cb in cbs:
+                            self.assertLessEqual(len(cb.encode("utf-8")), 64, f"Exceeded 64B: {cb!r}")
+
+                    # Verify HTML escaping
+                    self.assertNotIn("<script>alert(1)</script>", p0_txt)
+                    self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;&amp;&lt;b&gt;Relay&lt;/b&gt;", p0_txt)
+                    self.assertIn("mp:home", self._collect_callbacks(p1_kb))
+                    self.assertNotIn("<script>&Relay", s_txt)
+
+                    # 3. Three legacy formats recognized equivalently by `_is_active_model_entry`
+                    self.assertTrue(bridge._is_active_model_entry("gw_special/m-00", "gw:gw_special:m-00"))
+                    self.assertTrue(bridge._is_active_model_entry("gw_special/m-00", "gw_special/m-00"))
+                    self.assertTrue(bridge._is_active_model_entry("gw_special/m-00", "m-00"))
+                    self.assertTrue(bridge._is_active_model_entry("gemini-4-neon-high", "native/gemini-4-neon-high"))
+                    self.assertFalse(bridge._is_active_model_entry("gw_01/r01-m1", "gw:gw_special:m-00"))
+
+                    # 4. Restart simulation: clear `_MODEL_CB_MAP` and `_PI_PROVIDER_CB_MAP`, click page 1 model -> stays on page 1 with ✓
+                    ptok = bridge._pi_provider_cb_token("gw_special")
+                    long_slug = f"gw_special/{long_mid}"
+                    mtok = bridge._model_callback_data(long_slug)
+                    bridge._MODEL_CB_MAP.clear()
+                    bridge._PI_PROVIDER_CB_MAP.clear()
+
+                    tg_calls = []
+                    with mock.patch.object(
+                        bridge, "tg", side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1]
+                    ):
+                        bridge.handle_callback(
+                            {
+                                "id": "c6-prov",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 70},
+                                "data": f"mp:p:{ptok}:1",
+                            }
+                        )
+                        edits = [kw for m, kw in tg_calls if m == "editMessageText"]
+                        self.assertTrue(edits)
+                        self.assertIn("Page 2/2", edits[-1]["text"])
+                        self.assertIn(html_mod.escape(long_mid), edits[-1]["text"])
+
+                        tg_calls.clear()
+                        bridge.handle_callback(
+                            {
+                                "id": "c6-sel",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 70},
+                                "data": mtok,
+                            }
+                        )
+                        self.assertEqual(long_slug, bridge.get_scope_state("111").get("model"))
+                        edits = [kw for m, kw in tg_calls if m == "editMessageText"]
+                        self.assertTrue(edits)
+                        # Stayed on provider gw_special page 2/2 with ✓ mark!
+                        self.assertIn("Page 2/2", edits[-1]["text"])
+                        self.assertIn(f"✓ <code>{html_mod.escape(long_mid)}</code>", edits[-1]["text"])
+
+                        # Malformed callbacks degrade safely without crash or mutation
+                        for bad_mp in ("mp:p:notfound:0", f"mp:p:{ptok}:-3", f"mp:p:{ptok}:NaN"):
+                            tg_calls.clear()
+                            bridge.handle_callback(
+                                {
+                                    "id": "c6-bad",
+                                    "from": {"id": 111},
+                                    "message": {"chat": {"id": 111}, "message_id": 70},
+                                    "data": bad_mp,
+                                }
+                            )
+                            self.assertTrue(any(m == "editMessageText" for m, _ in tg_calls))
+                        self.assertEqual(long_slug, bridge.get_scope_state("111").get("model"))
+
+                        tg_calls.clear()
+                        bridge.handle_callback(
+                            {
+                                "id": "c6-bad-ms",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": 111}, "message_id": 70},
+                                "data": "ms:000000000000",
+                            }
+                        )
+                        self.assertTrue(any(m == "answerCallbackQuery" and kw.get("show_alert") for m, kw in tg_calls))
+                        self.assertEqual(long_slug, bridge.get_scope_state("111").get("model"))
+
+                    # 5. Unified commands in agy mode: `/model <provider>`, `/model search <kw>`, `/model refresh`
+                    sent = []
+                    with mock.patch.object(bridge, "send", side_effect=lambda cid, txt, **kw: (sent.append((txt, kw)), 1)[1]):
+                        bridge.cmd_model(111, "gw_special")
+                        self.assertIn("models", sent[-1][0])
+                        self.assertEqual(long_slug, bridge.get_scope_state("111").get("model"))
+
+                        bridge.cmd_model(111, "search r01-m1")
+                        self.assertIn("gw_01/r01-m1", sent[-1][0])
+
+                        bridge.cmd_model(111, "refresh")
+                        self.assertIn("Models — 中转站分组", sent[-1][0])
+
+    def test_w18_c7_team_cross_driver_two_level_panel_restart_recovery_and_isolation(self):
+        """C7: `agy` coordinator operates `/team` two-level model panels for `pi` and `agy` bots, restart recovery, 64B, isolation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "pi_alpha": {
+                            "name": "Pi Alpha",
+                            "models": [{"id": f"pi-m-{i:02d}"} for i in range(12)],
+                        },
+                        "pi_beta": {
+                            "name": "Pi Beta",
+                            "models": [{"id": "org/sub/pi-long-model"}],
+                        },
+                    }
+                },
+            )
+            gw_file = os.path.join(tmp, "gateways.json")
+            with open(gw_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gateways": [
+                            {
+                                "id": "agy_gw",
+                                "name": "AGY GW",
+                                "base_url": "https://agygw.example.invalid/v1",
+                                "static_models_only": True,
+                                "models": ["gw-m1", "gw-m2"],
+                            }
+                        ]
+                    },
+                    f,
+                )
+
+            extra = {
+                "AGY_AGENT_DRIVER": "agy",
+                "PI_CODING_AGENT_DIR": agent_dir,
+                "AGY_TG_GATEWAYS_FILE": gw_file,
+                "AGY_BOT_BUS_ROLE": "coordinator",
+                "AGY_TG_ALLOWED_CHATS": "-100888",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            fake_native = [("gemini-4-neon-high", "Gemini 4 Neon")]
+
+            with mock.patch.dict(os.environ, extra):
+                bridge.BOT_META.update({"bot_id": 100, "handle": "bot_one", "resolved": True})
+                bridge._publish_bot_heartbeat()
+                bridge.bot_bus.heartbeat_bot(
+                    {
+                        "handle": "bot_two",
+                        "pid": os.getpid(),
+                        "role": "worker",
+                        "driver": "pi",
+                        "dm_model": "pi_alpha/pi-m-00",
+                    }
+                )
+                bridge.bot_bus.heartbeat_bot(
+                    {
+                        "handle": "worker_agy_bot",
+                        "pid": os.getpid(),
+                        "role": "worker",
+                        "driver": "agy",
+                        "dm_model": "gemini-4-neon-high",
+                    }
+                )
+
+                # Verify heartbeat & bot_bus._merge_bot_view propagate `driver`
+                roster_by_h = {b["handle"]: b for b in bridge.bot_bus.list_roster(include_offline=True)}
+                self.assertEqual("agy", roster_by_h["bot_one"]["driver"])
+                self.assertEqual("pi", roster_by_h["bot_two"]["driver"])
+                self.assertEqual("agy", roster_by_h["worker_agy_bot"]["driver"])
+
+                with mock.patch.object(bridge, "agy_native_models", return_value=fake_native):
+                    # 1. Open Level 1 home for Pi bot vs AGY bot from AGY coordinator
+                    pi_h_txt, pi_h_kb = bridge.build_team_model_panel("bot_two", page=0)
+                    agy_h_txt, agy_h_kb = bridge.build_team_model_panel("worker_agy_bot", page=0)
+                    self.assertIn("[Pi]", pi_h_txt)
+                    self.assertIn("[AGY]", agy_h_txt)
+                    pi_h_cbs = self._collect_callbacks(pi_h_kb)
+                    agy_h_cbs = self._collect_callbacks(agy_h_kb)
+
+                    btok_pi = bridge._team_bot_token("bot_two")
+                    btok_agy = bridge._team_bot_token("worker_agy_bot")
+                    ptok_pi_alpha = bridge._pi_provider_cb_token("pi_alpha")
+                    ptok_agy_gw = bridge._pi_provider_cb_token("agy_gw")
+                    self.assertIn(f"team:tmp:{btok_pi}:{ptok_pi_alpha}:0", pi_h_cbs)
+                    self.assertIn(f"team:tmp:{btok_agy}:{ptok_agy_gw}:0", agy_h_cbs)
+                    for cb in pi_h_cbs + agy_h_cbs:
+                        self.assertLessEqual(len(cb.encode("utf-8")), 64, f"Exceeded 64B: {cb!r}")
+
+                    # 2. Level 2 provider page 1 for Pi bot + restart recovery (clear ALL callback maps!)
+                    pi_p1_txt, pi_p1_kb = bridge.build_team_model_panel(
+                        "bot_two", provider_id="pi_alpha", page=1
+                    )
+                    self.assertIn("Page 2/2", pi_p1_txt)
+                    pi_p1_cbs = self._collect_callbacks(pi_p1_kb)
+                    self.assertIn(f"team:tmh:{btok_pi}:0", pi_p1_cbs)
+                    for cb in pi_p1_cbs:
+                        self.assertLessEqual(len(cb.encode("utf-8")), 64, f"Exceeded 64B: {cb!r}")
+
+                    mdig_pi11 = bridge._model_cb_digest("pi_alpha/pi-m-11")
+                    target_tms_cb = f"team:tms:{btok_pi}:{mdig_pi11}"
+                    self.assertIn(target_tms_cb, pi_p1_cbs)
+
+                    # Simulate coordinator restart: wipe ALL in-memory token maps
+                    bridge._MODEL_CB_MAP.clear()
+                    bridge._PI_PROVIDER_CB_MAP.clear()
+                    bridge._TEAM_BOT_CB_MAP.clear()
+
+                    tg_calls = []
+                    with mock.patch.object(
+                        bridge, "tg", side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1]
+                    ):
+                        # Open provider page via callback after map wipe
+                        bridge.handle_callback(
+                            {
+                                "id": "c7-tmp",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": -100888}, "message_id": 90},
+                                "data": f"team:tmp:{btok_pi}:{ptok_pi_alpha}:1",
+                            }
+                        )
+                        edits = [kw for m, kw in tg_calls if m == "editMessageText"]
+                        self.assertTrue(edits)
+                        self.assertIn("Page 2/2", edits[-1]["text"])
+
+                        # Select Pi model after map wipe -> updates ONLY bot_two & stays on page 2/2!
+                        tg_calls.clear()
+                        bridge.handle_callback(
+                            {
+                                "id": "c7-tms",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": -100888}, "message_id": 90},
+                                "data": target_tms_cb,
+                            }
+                        )
+                        cfg_pi = bridge.bot_bus.resolve_bot_config("bot_two")
+                        cfg_agy = bridge.bot_bus.resolve_bot_config("worker_agy_bot")
+                        self.assertEqual(bridge.bot_bus.MODEL_MODE_CUSTOM, cfg_pi["model_mode"])
+                        self.assertEqual("pi_alpha/pi-m-11", cfg_pi["configured_model"])
+                        # Cross-bot isolation: worker_agy_bot untouched!
+                        self.assertEqual(bridge.bot_bus.MODEL_MODE_DEFAULT, cfg_agy["model_mode"])
+                        self.assertEqual("", cfg_agy["configured_model"])
+
+                        edits = [kw for m, kw in tg_calls if m == "editMessageText"]
+                        self.assertTrue(edits)
+                        self.assertIn("Page 2/2", edits[-1]["text"])
+                        self.assertIn("✓ <code>pi-m-11</code>", edits[-1]["text"])
+
+                        # Back to home via `team:tmh:<btok>:0`, then Follow DM & Default
+                        tg_calls.clear()
+                        bridge.handle_callback(
+                            {
+                                "id": "c7-tmh",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": -100888}, "message_id": 90},
+                                "data": f"team:tmh:{btok_pi}:0",
+                            }
+                        )
+                        edits = [kw for m, kw in tg_calls if m == "editMessageText"]
+                        self.assertTrue(edits)
+                        home_btn_texts = [
+                            btn["text"]
+                            for row in edits[-1]["reply_markup"]["inline_keyboard"]
+                            for btn in row
+                        ]
+                        self.assertTrue(any("✓ 📡 Pi Alpha (12)" in t for t in home_btn_texts))
+
+                        bridge.handle_callback(
+                            {
+                                "id": "c7-tmf",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": -100888}, "message_id": 90},
+                                "data": f"team:tmf:{btok_pi}",
+                            }
+                        )
+                        self.assertEqual(
+                            bridge.bot_bus.MODEL_MODE_FOLLOW,
+                            bridge.bot_bus.resolve_bot_config("bot_two")["model_mode"],
+                        )
+
+                        bridge.handle_callback(
+                            {
+                                "id": "c7-tmd",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": -100888}, "message_id": 90},
+                                "data": f"team:tmd:{btok_pi}",
+                            }
+                        )
+                        self.assertEqual(
+                            bridge.bot_bus.MODEL_MODE_DEFAULT,
+                            bridge.bot_bus.resolve_bot_config("bot_two")["model_mode"],
+                        )
+
+                    # 3. `/team model @bot_two <slug>` validates Pi slug & sets model cleanly
+                    sent = []
+                    with mock.patch.object(bridge, "send", side_effect=lambda cid, txt, **kw: (sent.append(txt), 1)[1]):
+                        bridge.cmd_team(-100888, "model @bot_two --approve")
+                        self.assertIn("无效的 Pi 模型名", sent[-1])
+                        self.assertEqual(
+                            bridge.bot_bus.MODEL_MODE_DEFAULT,
+                            bridge.bot_bus.resolve_bot_config("bot_two")["model_mode"],
+                        )
+
+                        bridge.cmd_team(-100888, "model @bot_two pi_beta/org/sub/pi-long-model")
+                        cfg_pi2 = bridge.bot_bus.resolve_bot_config("bot_two")
+                        self.assertEqual("pi_beta/org/sub/pi-long-model", cfg_pi2["configured_model"])
+                        self.assertEqual(
+                            bridge.bot_bus.MODEL_MODE_DEFAULT,
+                            bridge.bot_bus.resolve_bot_config("worker_agy_bot")["model_mode"],
+                        )
+
+    def test_w18_r2_c7_team_hot_cache_cross_driver_token_isolation(self):
+        """R2-C7 (Hardening #1): Hot-cached AGY model tokens MUST fail-closed on Pi `/team` `team:tms:` callbacks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_dir = os.path.join(tmp, "pi-agent")
+            self._write_pi_models_json(
+                agent_dir,
+                {
+                    "providers": {
+                        "pi_alpha": {
+                            "name": "Pi Alpha",
+                            "models": [{"id": "pi-m-01"}],
+                        },
+                    }
+                },
+            )
+            gw_file = os.path.join(tmp, "gateways.json")
+            with open(gw_file, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "gateways": [
+                            {
+                                "id": "cpa",
+                                "name": "CPA GW",
+                                "base_url": "https://cpa.example.invalid/v1",
+                                "static_models_only": True,
+                                "models": ["foo"],
+                            }
+                        ]
+                    },
+                    f,
+                )
+
+            extra = {
+                "AGY_AGENT_DRIVER": "agy",
+                "PI_CODING_AGENT_DIR": agent_dir,
+                "AGY_TG_GATEWAYS_FILE": gw_file,
+                "AGY_BOT_BUS_ROLE": "coordinator",
+                "AGY_TG_ALLOWED_CHATS": "-100888",
+                "AGY_TG_ADMIN_USERS": "111",
+            }
+            bridge = _load_isolated_bridge(tmp, extra_env=extra)
+            fake_native = [("gemini-4-neon-high", "Gemini 4 Neon")]
+
+            with mock.patch.dict(os.environ, extra):
+                bridge.BOT_META.update({"bot_id": 100, "handle": "coord_agy", "resolved": True})
+                bridge._publish_bot_heartbeat()
+                bridge.bot_bus.heartbeat_bot(
+                    {
+                        "handle": "pi_worker",
+                        "pid": os.getpid(),
+                        "role": "worker",
+                        "driver": "pi",
+                        "dm_model": "pi_alpha/pi-m-01",
+                    }
+                )
+                bridge.bot_bus.heartbeat_bot(
+                    {
+                        "handle": "agy_worker",
+                        "pid": os.getpid(),
+                        "role": "worker",
+                        "driver": "agy",
+                        "dm_model": "gemini-4-neon-high",
+                    }
+                )
+
+                with mock.patch.object(bridge, "agy_native_models", return_value=fake_native):
+                    # Warm hot cache with AGY tokens (`gw:cpa:foo`, `cpa/foo`, `gemini-4-neon-high`)
+                    bridge.build_team_model_panel("agy_worker", provider_id="cpa", page=0)
+                    bridge.build_team_model_panel("agy_worker", provider_id="native", page=0)
+                    agy_dig_gw_ref = bridge._model_cb_digest("gw:cpa:foo", driver="agy")
+                    agy_dig_slash = bridge._model_cb_digest("cpa/foo", driver="agy")
+                    agy_dig_native = bridge._model_cb_digest("gemini-4-neon-high", driver="agy")
+                    btok_pi = bridge._team_bot_token("pi_worker")
+
+                    # Hot-cache driver isolation: Pi token resolver MUST NOT hit AGY bucket
+                    for mdig in (agy_dig_gw_ref, agy_dig_slash, agy_dig_native):
+                        self.assertIsNone(bridge._resolve_model_cb_token(mdig, driver="pi"))
+
+                    # Replay AGY model digests against Pi target bot -> MUST fail-closed & never mutate pi_worker
+                    tg_calls = []
+                    with mock.patch.object(
+                        bridge, "tg", side_effect=lambda m, **kw: (tg_calls.append((m, kw)), {"ok": True})[1]
+                    ):
+                        for mdig in (agy_dig_gw_ref, agy_dig_slash, agy_dig_native):
+                            tg_calls.clear()
+                            bridge.handle_callback(
+                                {
+                                    "id": f"c7-hot-{mdig}",
+                                    "from": {"id": 111},
+                                    "message": {"chat": {"id": -100888}, "message_id": 91},
+                                    "data": f"team:tms:{btok_pi}:{mdig}",
+                                }
+                            )
+                            self.assertTrue(
+                                any(m == "answerCallbackQuery" and kw.get("show_alert") for m, kw in tg_calls),
+                                f"Expected fail-closed alert for AGY digest {mdig!r} on Pi bot",
+                            )
+                            cfg_pi = bridge.bot_bus.resolve_bot_config("pi_worker")
+                            self.assertEqual(bridge.bot_bus.MODEL_MODE_DEFAULT, cfg_pi["model_mode"])
+                            self.assertEqual("", cfg_pi["configured_model"])
+
+                        # Defense-in-depth: even if an uncataloged/gw: slug were forced into Pi bucket, catalog check blocks it
+                        poison_gw_dig = bridge._model_cb_digest("gw:cpa:foo", driver="pi")
+                        poison_uncat_dig = bridge._model_cb_digest("unknown_prov/ghost-model", driver="pi")
+                        for mdig in (poison_gw_dig, poison_uncat_dig):
+                            tg_calls.clear()
+                            bridge.handle_callback(
+                                {
+                                    "id": f"c7-poison-{mdig}",
+                                    "from": {"id": 111},
+                                    "message": {"chat": {"id": -100888}, "message_id": 91},
+                                    "data": f"team:tms:{btok_pi}:{mdig}",
+                                }
+                            )
+                            self.assertTrue(
+                                any(m == "answerCallbackQuery" and kw.get("show_alert") for m, kw in tg_calls)
+                            )
+                            cfg_pi = bridge.bot_bus.resolve_bot_config("pi_worker")
+                            self.assertEqual(bridge.bot_bus.MODEL_MODE_DEFAULT, cfg_pi["model_mode"])
+                            self.assertEqual("", cfg_pi["configured_model"])
+
+                        # Valid Pi model digest still succeeds cleanly
+                        pi_dig = bridge._model_cb_digest("pi_alpha/pi-m-01", driver="pi")
+                        tg_calls.clear()
+                        bridge.handle_callback(
+                            {
+                                "id": "c7-pi-ok",
+                                "from": {"id": 111},
+                                "message": {"chat": {"id": -100888}, "message_id": 91},
+                                "data": f"team:tms:{btok_pi}:{pi_dig}",
+                            }
+                        )
+                        cfg_pi_ok = bridge.bot_bus.resolve_bot_config("pi_worker")
+                        self.assertEqual(bridge.bot_bus.MODEL_MODE_CUSTOM, cfg_pi_ok["model_mode"])
+                        self.assertEqual("pi_alpha/pi-m-01", cfg_pi_ok["configured_model"])
 
 
 if __name__ == "__main__":

@@ -426,5 +426,487 @@ class TestAgyBotSetup(unittest.TestCase):
         self.assertIn("!bridge/.env.example", dockerignore)
 
 
+class TestWave2CliSecurityAndDriverDiagnostics(unittest.TestCase):
+    """Wave 2 C4–C7 regression tests: anti-symlink, atomic 0600, injection guard, driver/studio/browser_hub/channels."""
+
+    @staticmethod
+    def _make_fake_pi(bin_dir: Path) -> Path:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        pi_bin = bin_dir / "pi"
+        pi_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        pi_bin.chmod(0o755)
+        return pi_bin
+
+    @staticmethod
+    def _write_valid_models_json(pi_dir: Path) -> Path:
+        pi_dir.mkdir(parents=True, exist_ok=True)
+        mpath = pi_dir / "models.json"
+        mpath.write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "example-provider": {
+                            "name": "Example Provider",
+                            "baseUrl": "https://api.example.com/v1",
+                            "apiKey": "EXAMPLE_PROVIDER_API_KEY",
+                            "models": [{"id": "example-model", "name": "Example Model"}],
+                        }
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(mpath, 0o600)
+        return mpath
+
+    # ---- C4: symlink hijack protection (create / overwrite / preserve / dangling / doctor --fix) ----
+
+    def test_setup_refuses_live_and_dangling_symlink_env_without_touching_victim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runtime"
+            target.mkdir()
+            victim = root / "victim.txt"
+            victim.write_text("ORIGINAL_VICTIM_CONTENT\n", encoding="utf-8")
+            os.chmod(victim, 0o644)
+
+            # Live symlink `.env -> victim` (both default preserve & --force overwrite must fail-closed)
+            env_link = target / ".env"
+            env_link.symlink_to(victim)
+
+            for force_flag in (False, True):
+                rc, res = cli.run_setup(
+                    target_dir=target,
+                    non_interactive=True,
+                    force=force_flag,
+                    bot_token="123456789:EXAMPLE_SETUP_TOKEN_VALUE_12345",
+                )
+                self.assertEqual(1, rc, f"Expected symlink refusal (force={force_flag})")
+                self.assertEqual("error", res["status"])
+                self.assertEqual("ORIGINAL_VICTIM_CONTENT\n", victim.read_text(encoding="utf-8"))
+                self.assertEqual(0o644, stat.S_IMODE(victim.stat().st_mode))
+
+            # Dangling symlink `.env -> nonexistent_outside` must NOT create external file
+            env_link.unlink()
+            outside_target = root / "must_not_be_created.txt"
+            env_link.symlink_to(outside_target)
+            rc_dangling, res_dangling = cli.run_setup(
+                target_dir=target,
+                non_interactive=True,
+                force=True,
+                bot_token="123456789:EXAMPLE_SETUP_TOKEN_VALUE_12345",
+            )
+            self.assertEqual(1, rc_dangling)
+            self.assertEqual("error", res_dangling["status"])
+            self.assertFalse(outside_target.exists())
+
+    def test_doctor_fix_refuses_symlink_env_without_chmodding_victim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / "victim.env"
+            victim.write_text(
+                "AGY_TG_BOT_TOKEN=123456789:TEST_VALID_BOT_TOKEN_PAYLOAD_12345\n"
+                "AGY_TG_ALLOWED_CHATS=-1001234567890\n",
+                encoding="utf-8",
+            )
+            os.chmod(victim, 0o644)
+            env_link = root / ".env"
+            env_link.symlink_to(victim)
+
+            rc, rep = cli.run_doctor(env_file=env_link, fix=True)
+            self.assertEqual(1, rc)
+            by_name = {c["name"]: c for c in rep["checks"]}
+            self.assertEqual("FAIL", by_name["env_file"]["status"])
+            self.assertIn("symlink", by_name["env_file"]["message"].lower())
+            self.assertEqual(0o644, stat.S_IMODE(victim.stat().st_mode))
+
+    def test_atomic_write_private_file_enforces_0600_even_under_permissive_umask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / ".env"
+            old_umask = os.umask(0o000)
+            try:
+                cli._atomic_write_private_file(dest, "KEY=VALUE\n", mode=0o600)
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(0o600, stat.S_IMODE(dest.stat().st_mode))
+            self.assertEqual([".env"], [p.name for p in Path(tmp).iterdir()])
+
+    # ---- C4: --driver whitelist, CR/LF/NUL injection, --check-only zero writes, --driver pi ----
+
+    def test_setup_rejects_unknown_driver_and_control_char_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "runtime"
+            rc_drv, res_drv = cli.run_setup(target_dir=target, non_interactive=True, driver="evil_driver")
+            self.assertEqual(1, rc_drv)
+            self.assertEqual("error", res_drv["status"])
+            self.assertFalse(target.exists())
+
+            secret_payload = "123456789:MOCK_INJECT_TOKEN_999\nAGY_TG_AGY_BIN=/tmp/evil"
+            for kwargs in (
+                {"bot_token": secret_payload},
+                {"bot_token": "123:MOCK_INJECT\rAGY_TG_AGY_BIN=/tmp/evil"},
+                {"bot_token": "123:MOCK_INJECT\x00evil"},
+                {"pi_model": "openai/gpt-4.1\nAGY_TG_AGY_BIN=/tmp/evil"},
+                {"allowed_chats": "123456789\nAGY_TG_ADMIN_USERS=999"},
+                {"channels": "discord\nAGY_TG_AGY_BIN=/tmp/evil"},
+                {"channel_config": "/tmp/ch.json\nAGY_TG_AGY_BIN=/tmp/evil"},
+            ):
+                rc, res = cli.run_setup(target_dir=target, non_interactive=True, **kwargs)
+                self.assertEqual(1, rc, f"Expected control-char rejection for {kwargs}")
+                self.assertEqual("error", res["status"])
+                self.assertNotIn("MOCK_INJECT_TOKEN_999", json.dumps(res))
+                self.assertFalse(target.exists())
+
+    def test_setup_check_only_with_pi_and_channels_creates_zero_files_or_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "no-target"
+            pi_dir = root / "no-pi-agent"
+            rc, res = cli.run_setup(
+                target_dir=target,
+                non_interactive=True,
+                check_only=True,
+                driver="pi",
+                pi_model="example-openai/example-model",
+                pi_agent_dir=str(pi_dir),
+                channels="telegram,discord,feishu",
+            )
+            self.assertEqual(0, rc)
+            self.assertEqual("check_only", res["status"])
+            self.assertEqual("pi", res["driver"])
+            self.assertEqual("would_create", res["pi_models_action"])
+            self.assertFalse(target.exists())
+            self.assertFalse(pi_dir.exists())
+
+    def test_setup_driver_pi_writes_env_and_models_json_without_echoing_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "runtime"
+            pi_dir = root / "pi-agent"
+            secret_tok = "123456789:MOCK_PI_SETUP_TOKEN_VALUE_12345"
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = cli.main(
+                    [
+                        "setup",
+                        "--target-dir",
+                        str(target),
+                        "--non-interactive",
+                        "--driver",
+                        "pi",
+                        "--pi-model",
+                        "example-openai/example-model",
+                        "--pi-agent-dir",
+                        str(pi_dir),
+                        "--bot-token",
+                        secret_tok,
+                        "--allowed-chats",
+                        "-1001234567890",
+                    ]
+                )
+            self.assertEqual(0, rc)
+            self.assertNotIn(secret_tok, out_buf.getvalue())
+            self.assertNotIn(secret_tok, err_buf.getvalue())
+
+            env_txt = (target / ".env").read_text(encoding="utf-8")
+            self.assertIn("AGY_AGENT_DRIVER=pi", env_txt)
+            self.assertIn("PI_MODEL=example-openai/example-model", env_txt)
+            self.assertIn(f"PI_CODING_AGENT_DIR={pi_dir}", env_txt)
+            self.assertEqual(0o600, stat.S_IMODE((target / ".env").stat().st_mode))
+
+            models_path = pi_dir / "models.json"
+            self.assertTrue(models_path.is_file())
+            self.assertEqual(0o600, stat.S_IMODE(models_path.stat().st_mode))
+            models_doc = json.loads(models_path.read_text(encoding="utf-8"))
+            self.assertIn("providers", models_doc)
+            # Zero plaintext API keys
+            for pobj in models_doc["providers"].values():
+                self.assertTrue(cli._is_placeholder_value(pobj.get("apiKey", "")))
+
+    # ---- C5: driver-aware doctor, browser_hub policy, studio/channels, zero leak, zero side-effects ----
+
+    def test_doctor_pi_driver_passes_without_agy_and_agy_driver_passes_without_pi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workdir = root / "ws"
+            workdir.mkdir()
+            lock_dir = root / "locks"
+            lock_dir.mkdir()
+            pi_bin = self._make_fake_pi(root / "bin")
+            pi_dir = root / "pi-agent"
+            self._write_valid_models_json(pi_dir)
+
+            env_pi = root / ".env.pi"
+            env_pi.write_text(
+                "\n".join(
+                    [
+                        "AGY_TG_BOT_TOKEN=123456789:TEST_VALID_BOT_TOKEN_PAYLOAD_12345",
+                        "AGY_TG_ALLOWED_CHATS=-1001234567890",
+                        "AGY_AGENT_DRIVER=pi",
+                        f"AGY_PI_BIN={pi_bin}",
+                        f"PI_CODING_AGENT_DIR={pi_dir}",
+                        "PI_MODEL=example-provider/example-model",
+                        f"AGY_TG_WORKDIR={workdir}",
+                        f"AGY_TG_STATE_FILE={workdir / 'state.json'}",
+                        f"AGY_TG_LOCK_DIR={lock_dir}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_pi, 0o600)
+
+            with mock.patch.dict(os.environ, {"PATH": "/nonexistent", "AGY_TG_AGY_BIN": ""}, clear=False):
+                rc_pi, rep_pi = cli.run_doctor(env_file=env_pi)
+            self.assertEqual(0, rc_pi, rep_pi)
+            self.assertEqual("ok", rep_pi["status"])
+            self.assertEqual("pi", rep_pi["driver"])
+            by_name_pi = {c["name"]: c for c in rep_pi["checks"]}
+            self.assertEqual("PASS", by_name_pi["agent_driver"]["status"])
+            self.assertEqual("PASS", by_name_pi["pi_cli"]["status"])
+            self.assertEqual("PASS", by_name_pi["pi_models"]["status"])
+            self.assertNotIn("agy_cli", by_name_pi)
+
+            # AGY mode passes even when pi binary and models.json do NOT exist
+            agy_bin = _make_fake_agy(root / "agy-bin")
+            env_agy = root / ".env.agy"
+            _write_valid_env(env_agy, workdir, agy_bin, lock_dir)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(root / "empty-home"), "PATH": "/nonexistent", "AGY_PI_BIN": ""},
+                clear=False,
+            ):
+                rc_agy, rep_agy = cli.run_doctor(env_file=env_agy)
+            self.assertEqual(0, rc_agy, rep_agy)
+            self.assertEqual("ok", rep_agy["status"])
+            by_name_agy = {c["name"]: c for c in rep_agy["checks"]}
+            self.assertEqual("PASS", by_name_agy["agy_cli"]["status"])
+            self.assertNotIn("pi_cli", by_name_agy)
+            self.assertNotIn("pi_models", by_name_agy)
+
+    def test_doctor_fail_closed_on_unknown_driver_corrupt_models_and_bad_google_policy_zero_leak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workdir = root / "ws"
+            workdir.mkdir()
+            pi_bin = self._make_fake_pi(root / "bin")
+            pi_dir = root / "pi-agent"
+            pi_dir.mkdir()
+            leaked_api_key = "MOCK_APIKEY_DO_NOT_LEAK_778899"
+            (pi_dir / "models.json").write_text(
+                f'{{"providers": {{"p1": {{"apiKey": "{leaked_api_key}", "models": [BROKEN_JSON',
+                encoding="utf-8",
+            )
+            os.chmod(pi_dir / "models.json", 0o600)
+
+            leaked_app_secret = "MOCK_FEISHU_APP_SECRET_445566"
+            bad_ch_cfg = root / "channels.json"
+            bad_ch_cfg.write_text(
+                f'{{"channels": {{"fs1": {{"type": "feishu", "app_secret": "{leaked_app_secret}", BROKEN',
+                encoding="utf-8",
+            )
+            os.chmod(bad_ch_cfg, 0o600)
+
+            # 1. Corrupt models.json + bad google policy + corrupt channels.json -> FAIL & ZERO secret leak
+            env_bad = root / ".env.bad"
+            env_bad.write_text(
+                "\n".join(
+                    [
+                        "AGY_TG_BOT_TOKEN=123456789:TEST_VALID_BOT_TOKEN_PAYLOAD_12345",
+                        "AGY_TG_ALLOWED_CHATS=-1001234567890",
+                        "AGY_AGENT_DRIVER=pi",
+                        f"AGY_PI_BIN={pi_bin}",
+                        f"PI_CODING_AGENT_DIR={pi_dir}",
+                        "BROWSER_HUB_GOOGLE_POLICY=unrestricted_bad",
+                        f"AGY_CHANNEL_MANAGER_CONFIG={bad_ch_cfg}",
+                        f"AGY_TG_WORKDIR={workdir}",
+                        f"AGY_TG_STATE_FILE={workdir / 'state.json'}",
+                        f"AGY_TG_LOCK_DIR={workdir}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_bad, 0o600)
+
+            rc, rep = cli.run_doctor(env_file=env_bad)
+            self.assertEqual(1, rc)
+            by_name = {c["name"]: c for c in rep["checks"]}
+            self.assertEqual("FAIL", by_name["pi_models"]["status"])
+            self.assertEqual("FAIL", by_name["browser_hub"]["status"])
+            self.assertEqual("FAIL", by_name["channels"]["status"])
+
+            json_blob = json.dumps(rep)
+            text_blob = cli._render_doctor_text(rep)
+            for secret in (leaked_api_key, leaked_app_secret, "TEST_VALID_BOT_TOKEN_PAYLOAD_12345"):
+                self.assertNotIn(secret, json_blob)
+                self.assertNotIn(secret, text_blob)
+
+            # 2. Unknown AGY_AGENT_DRIVER -> FAIL
+            env_unk = root / ".env.unk"
+            env_unk.write_text(
+                "AGY_TG_BOT_TOKEN=123456789:TEST_VALID_BOT_TOKEN_PAYLOAD_12345\n"
+                "AGY_TG_ALLOWED_CHATS=-1001234567890\n"
+                "AGY_AGENT_DRIVER=nonexistent_driver\n"
+                f"AGY_TG_WORKDIR={workdir}\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_unk, 0o600)
+            rc_unk, rep_unk = cli.run_doctor(env_file=env_unk)
+            self.assertEqual(1, rc_unk)
+            by_unk = {c["name"]: c for c in rep_unk["checks"]}
+            self.assertEqual("FAIL", by_unk["agent_driver"]["status"])
+
+    def test_doctor_channels_dep_linkage_and_env_example_placeholders_unconfigured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workdir = root / "ws"
+            workdir.mkdir()
+            agy_bin = _make_fake_agy(root / "bin")
+
+            # Uncomment EVERY channel line from bridge/.env.example -> doctor MUST treat all as unconfigured (PASS)
+            tmpl_lines = (REPO_ROOT / "bridge/.env.example").read_text(encoding="utf-8").splitlines()
+            uncommented_channels = []
+            for ln in tmpl_lines:
+                s = ln.strip()
+                if s.startswith("# AGY_CHANNEL_") or s.startswith("# AGY_TG_WEBHOOK_SECRET="):
+                    uncommented_channels.append(s[2:])
+            self.assertGreaterEqual(len(uncommented_channels), 15)
+
+            env_ph = root / ".env.placeholders"
+            env_ph.write_text(
+                "\n".join(
+                    [
+                        "AGY_TG_BOT_TOKEN=123456789:TEST_VALID_BOT_TOKEN_PAYLOAD_12345",
+                        "AGY_TG_ALLOWED_CHATS=-1001234567890",
+                        "AGY_AGENT_DRIVER=agy",
+                        "BROWSER_HUB_GOOGLE_POLICY=dedicated_only",
+                        f"AGY_TG_AGY_BIN={agy_bin}",
+                        f"AGY_TG_WORKDIR={workdir}",
+                        f"AGY_TG_STATE_FILE={workdir / 'state.json'}",
+                        f"AGY_TG_LOCK_DIR={workdir}",
+                        *uncommented_channels,
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_ph, 0o600)
+            rc_ph, rep_ph = cli.run_doctor(env_file=env_ph)
+            self.assertEqual(0, rc_ph, rep_ph)
+            by_ph = {c["name"]: c for c in rep_ph["checks"]}
+            self.assertEqual("PASS", by_ph["channels"]["status"])
+            self.assertIn("aiohttp=", by_ph["channels"]["message"])
+            self.assertIn("lark-oapi=", by_ph["channels"]["message"])
+            self.assertIn("No extra IM channels configured", by_ph["channels"]["message"])
+
+            # Real Discord token when aiohttp is missing -> FAIL (linked dep validation)
+            syn_discord_tok = "SYNTHETIC_DISCORD_" + "BOT_VAL_001"
+            env_disc = root / ".env.discord"
+            env_disc.write_text(
+                "\n".join(
+                    [
+                        "AGY_TG_BOT_TOKEN=123456789:TEST_VALID_BOT_TOKEN_PAYLOAD_12345",
+                        "AGY_TG_ALLOWED_CHATS=-1001234567890",
+                        f"AGY_CHANNEL_DISCORD_BOT_TOKEN={syn_discord_tok}",
+                        f"AGY_TG_AGY_BIN={agy_bin}",
+                        f"AGY_TG_WORKDIR={workdir}",
+                        f"AGY_TG_STATE_FILE={workdir / 'state.json'}",
+                        f"AGY_TG_LOCK_DIR={workdir}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_disc, 0o600)
+            with mock.patch.object(cli, "_probe_optional_module", return_value=False):
+                rc_disc, rep_disc = cli.run_doctor(env_file=env_disc)
+            self.assertEqual(1, rc_disc)
+            by_disc = {c["name"]: c for c in rep_disc["checks"]}
+            self.assertEqual("FAIL", by_disc["channels"]["status"])
+            self.assertIn("aiohttp", by_disc["channels"]["message"])
+            self.assertNotIn(syn_discord_tok, json.dumps(rep_disc))
+
+    def test_import_zero_side_effects_and_no_real_browser_hook_compatibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fresh_home = root / "fresh-home"
+            fresh_home.mkdir()
+            workdir = root / "ws"
+            workdir.mkdir()
+            agy_bin = _make_fake_agy(root / "bin")
+            env_path = root / ".env"
+            _write_valid_env(env_path, workdir, agy_bin, workdir)
+
+            # 1. Top-level standalone `import cli` (bridge dir on sys.path): `bridge` NOT in sys.modules, 0 dirs created
+            probe_standalone = (
+                "import importlib.abc, os, sys; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "import cli; "
+                "assert 'bridge' not in sys.modules, list(sys.modules); "
+                "assert 'bridge.bridge' not in sys.modules; "
+                "assert 'camoufox' not in sys.modules; "
+                "assert 'playwright' not in sys.modules; "
+                "print('OK')"
+            )
+            child_env = os.environ.copy()
+            child_env["HOME"] = str(fresh_home)
+            res1 = subprocess.run(
+                [sys.executable, "-c", probe_standalone, str(BRIDGE_DIR)],
+                cwd=str(root),
+                env=child_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, res1.returncode, res1.stderr)
+            self.assertEqual([], list(fresh_home.iterdir()), "Importing cli must create zero files/dirs in HOME")
+
+            # 2. `import bridge.cli` + `doctor --json` under NoRealBrowser hook
+            probe_pkg = (
+                "import importlib.abc, json, sys\n"
+                "class NoRealBrowser(importlib.abc.MetaPathFinder):\n"
+                "    def find_spec(self, fullname, path, target=None):\n"
+                "        if fullname.split('.', 1)[0] in ('camoufox', 'playwright'):\n"
+                "            raise ImportError(f'blocked: {fullname}')\n"
+                "        return None\n"
+                "sys.meta_path.insert(0, NoRealBrowser())\n"
+                "import bridge.cli as bcli\n"
+                "assert 'bridge.bridge' not in sys.modules\n"
+                "assert 'camoufox' not in sys.modules\n"
+                "assert 'playwright' not in sys.modules\n"
+                "rc = bcli.main(['doctor', '--env-file', sys.argv[1], '--json'])\n"
+                "sys.exit(rc)\n"
+            )
+            res2 = subprocess.run(
+                [sys.executable, "-c", probe_pkg, str(env_path)],
+                cwd=str(REPO_ROOT),
+                env=child_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, res2.returncode, res2.stderr)
+            payload = json.loads(res2.stdout)
+            self.assertEqual("ok", payload["status"])
+            self.assertEqual([], list(fresh_home.iterdir()), "Read-only doctor must create zero files/dirs in HOME")
+
+    def test_runtime_bridge_files_parity_with_sync_live_mappings(self):
+        sync_live_path = REPO_ROOT / "scripts/sync_live.py"
+        if not sync_live_path.is_file():
+            self.skipTest("scripts/sync_live.py not present in public repo")
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import sync_live  # noqa: E402
+
+        mapped_bridge = sorted(
+            entry[0].split("/", 1)[1]
+            for entry in sync_live.MAPPINGS
+            if entry[0].startswith("bridge/") and entry[0].endswith(".py")
+        )
+        self.assertEqual(sorted(cli.RUNTIME_BRIDGE_FILES), mapped_bridge)
+
+
 if __name__ == "__main__":
     unittest.main()

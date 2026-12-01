@@ -1629,5 +1629,946 @@ class TestPreheaderKeepaliveAndDisconnectSafety(unittest.TestCase):
             adapter.stop()
 
 
+class TestWave18GatewayAdapterContract(unittest.TestCase):
+    """Wave 1.8 Prod-Release contract tests for gateway_adapter (C2, C3, C4, C5, C8)."""
+
+    def test_w18_c2_collision_free_resolution_and_native_prefix_strip(self):
+        """C2: Cross-gateway prefix collision (`gw_a` has `gw_b/foo`, `gw_b` lacks `foo`) & `native/<slug>`."""
+        gws = gateway_adapter.parse_gateways_payload(
+            [
+                {
+                    "id": "gw_a",
+                    "name": "Relay Alpha",
+                    "base_url": "https://alpha.example.invalid/v1",
+                    "dialect": "openai_strict",
+                    "static_models_only": True,
+                    "models": ["gw_b/foo", "team/gpt-6.1-sol", "shared-m"],
+                },
+                {
+                    "id": "gw_b",
+                    "name": "Relay Beta",
+                    "base_url": "https://beta.example.invalid/v1",
+                    "dialect": "openai_strict",
+                    "static_models_only": True,
+                    "models": ["bar", "shared-m"],
+                },
+            ]
+        )
+        native = [("gemini-4-neon-high", "Gemini 4 Neon (High)")]
+        catalogs = {
+            "gw_a": ["gw_b/foo", "team/gpt-6.1-sol", "shared-m"],
+            "gw_b": ["bar", "shared-m"],
+        }
+
+        # 1. Explicit Pi-style `gw_a/gw_b/foo` -> gw_a, upstream `gw_b/foo`
+        r1 = gateway_adapter.resolve_model_target(
+            "gw_a/gw_b/foo", gateways=gws, native_models=native, gateway_catalogs=catalogs
+        )
+        self.assertTrue(r1.is_gateway)
+        self.assertEqual("gw_a", r1.gateway_id)
+        self.assertEqual("gw_b/foo", r1.upstream_model)
+
+        # 2. Explicit `gw:gw_a:gw_b/foo` -> gw_a, upstream `gw_b/foo`
+        r2 = gateway_adapter.resolve_model_target(
+            "gw:gw_a:gw_b/foo", gateways=gws, native_models=native, gateway_catalogs=catalogs
+        )
+        self.assertTrue(r2.is_gateway)
+        self.assertEqual("gw_a", r2.gateway_id)
+        self.assertEqual("gw_b/foo", r2.upstream_model)
+
+        # 3. Bare colliding name `gw_b/foo`: MUST NOT be hijacked by `gw_b` because `foo` is not in `gw_b`
+        #    and full `gw_b/foo` IS in `gw_a`'s exact catalog!
+        r3 = gateway_adapter.resolve_model_target(
+            "gw_b/foo", gateways=gws, native_models=native, gateway_catalogs=catalogs
+        )
+        self.assertTrue(r3.is_gateway)
+        self.assertEqual("gw_a", r3.gateway_id)
+        self.assertEqual("gw_b/foo", r3.upstream_model)
+
+        # 4. Valid `gw_b/bar` -> gw_b, upstream `bar`
+        r4 = gateway_adapter.resolve_model_target(
+            "gw_b/bar", gateways=gws, native_models=native, gateway_catalogs=catalogs
+        )
+        self.assertTrue(r4.is_gateway)
+        self.assertEqual("gw_b", r4.gateway_id)
+        self.assertEqual("bar", r4.upstream_model)
+
+        # 5. Non-gateway prefix `team/gpt-6.1-sol` -> exact catalog match on gw_a
+        r5 = gateway_adapter.resolve_model_target(
+            "team/gpt-6.1-sol", gateways=gws, native_models=native, gateway_catalogs=catalogs
+        )
+        self.assertTrue(r5.is_gateway)
+        self.assertEqual("gw_a", r5.gateway_id)
+        self.assertEqual("team/gpt-6.1-sol", r5.upstream_model)
+
+        # 6. Explicit `native/<slug>` -> kind="native", strips `native/` prefix
+        r_nat = gateway_adapter.resolve_model_target(
+            "native/gemini-4-neon-high", gateways=gws, native_models=native, gateway_catalogs=catalogs
+        )
+        self.assertFalse(r_nat.is_gateway)
+        self.assertEqual("native", r_nat.kind)
+        self.assertEqual("gemini-4-neon-high", r_nat.raw_model)
+        self.assertEqual("gemini-4-neon-high", r_nat.upstream_model)
+
+        # 7. Bridge `_resolve_exec_target("native/gemini-4-neon-high", ...)` never passes `native/`
+        #    and never injects `AGY_LLM_GATEWAY_*`
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_TG_GATEWAYS_JSON": ""})
+            plan = bridge._resolve_exec_target("native/gemini-4-neon-high", None)
+            self.assertEqual("native", plan["kind"])
+            self.assertEqual("gemini-4-neon-high", plan["cli_model"])
+            self.assertFalse(str(plan["cli_model"]).startswith("native/"))
+            self.assertEqual({}, plan["env_set"])
+
+    def test_w18_c3_static_models_zero_probe_mixed_dialect_quirk_isolation_and_fingerprint(self):
+        """C3: `static_models_only=True` skips HTTP & `api_key_cmd`; mixed-dialect 400 quirk isolation; fingerprints."""
+        gw = gateway_adapter.parse_gateways_payload(
+            [
+                {
+                    "id": "mix_gw",
+                    "name": "Mix Relay",
+                    "base_url": "https://mix.example.invalid/v1",
+                    "dialect": "openai_strict",
+                    "api_key_cmd": [sys.executable, "-c", "print('MOCK_CMD_KEY_99')"],
+                    "static_models_only": True,
+                    "models": ["m-chat", "m-resp", "m-chat", "m-skip"],
+                    "exclude_models": ["m-skip"],
+                    "model_dialects": {"m-resp": "openai_responses"},
+                }
+            ]
+        )["mix_gw"]
+
+        rt = gateway_adapter.GatewayRuntimeState()
+        http_calls = []
+
+        def _forbid_http(*args, **kwargs):
+            http_calls.append((args, kwargs))
+            raise AssertionError("HTTP /models probe must not run when static_models_only=True")
+
+        with mock.patch.object(
+            gateway_adapter.subprocess,
+            "run",
+            side_effect=AssertionError("api_key_cmd must not run during static_models_only listing"),
+        ):
+            mids = rt.list_gateway_models(gw, force_refresh=True, http_get=_forbid_http)
+
+        self.assertEqual(["m-chat", "m-resp"], mids)
+        self.assertEqual([], http_calls)
+        self.assertEqual("openai_strict", gw.effective_dialect("m-chat"))
+        self.assertEqual("openai_responses", gw.effective_dialect("m-resp"))
+
+        # 400 quirk cache isolation by `(gid, effective_dialect, upstream_model)`
+        rt.update_quirks(gw, {"max_tokens_cap": 2048}, dialect="openai_strict", upstream_model="m-chat")
+        self.assertEqual(
+            {"max_tokens_cap": 2048},
+            rt.get_quirks(gw, dialect="openai_strict", upstream_model="m-chat"),
+        )
+        self.assertEqual({}, rt.get_quirks(gw, dialect="openai_responses", upstream_model="m-resp"))
+        self.assertEqual({}, rt.get_quirks(gw, dialect="openai_strict", upstream_model="m-other"))
+
+        # Fingerprint sensitivity to all new fields
+        base_fp = gw.fingerprint()
+        base_rfp = gateway_adapter._gateway_runtime_fingerprint(gw)
+        for field_name, new_val in (
+            ("static_models_only", False),
+            ("model_dialects", {"m-resp": "anthropic_messages"}),
+            ("force_adaptive_thinking", True),
+            ("thinking_level_map", {"*": {"high": "max"}}),
+        ):
+            mut = gateway_adapter.dataclasses.replace(gw, **{field_name: new_val})
+            self.assertNotEqual(base_fp, mut.fingerprint(), f"fingerprint() missed {field_name}")
+            self.assertNotEqual(
+                base_rfp,
+                gateway_adapter._gateway_runtime_fingerprint(mut),
+                f"_gateway_runtime_fingerprint() missed {field_name}",
+            )
+
+    def test_w18_c4_openai_responses_and_anthropic_messages_loopback_roundtrip(self):
+        """C4: Loopback server roundtrip for `openai_responses` and `anthropic_messages` (stream/non-stream/tools/errors/URL)."""
+        # 1. build_upstream_url matrix across no-path, /v1, custom prefix, and /proxy/v1
+        url_cases = [
+            ("https://h.example.invalid", "/v1/messages", "https://h.example.invalid/v1/messages"),
+            ("https://h.example.invalid/v1", "/v1/messages", "https://h.example.invalid/v1/messages"),
+            ("https://h.example.invalid/proxy", "/v1/messages", "https://h.example.invalid/proxy/v1/messages"),
+            ("https://h.example.invalid/proxy/v1", "/v1/messages", "https://h.example.invalid/proxy/v1/messages"),
+            ("https://h.example.invalid", "/v1/responses", "https://h.example.invalid/v1/responses"),
+            ("https://h.example.invalid/v1", "/v1/responses", "https://h.example.invalid/v1/responses"),
+            ("https://h.example.invalid/proxy", "/v1/responses", "https://h.example.invalid/proxy/v1/responses"),
+            ("https://h.example.invalid", "/chat/completions", "https://h.example.invalid/v1/chat/completions"),
+            ("https://h.example.invalid/v1", "/chat/completions", "https://h.example.invalid/v1/chat/completions"),
+            ("https://h.example.invalid/proxy", "/chat/completions", "https://h.example.invalid/proxy/chat/completions"),
+        ]
+        for base, sub, expected in url_cases:
+            self.assertEqual(expected, gateway_adapter.build_upstream_url(base, sub))
+
+        # 2. Loopback mock upstream handling both `/v1/responses` and `/v1/messages`
+        captured: list[dict] = []
+
+        class _MockUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                clen = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                captured.append(
+                    {
+                        "path": self.path,
+                        "headers": {k.lower(): v for k, v in self.headers.items()},
+                        "body": body,
+                    }
+                )
+                model = str(body.get("model") or "")
+                want_stream = bool(body.get("stream"))
+
+                # Simulated upstream HTTP error
+                if model == "err-503":
+                    raw = json.dumps({"error": {"message": "overloaded"}}).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if self.path.endswith("/responses"):
+                    if not want_stream:
+                        resp_obj = {
+                            "id": "resp_123",
+                            "created_at": int(time.time()),
+                            "model": model,
+                            "output": [
+                                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plan step"}]},
+                                {"type": "message", "content": [{"type": "output_text", "text": "Calling tool."}]},
+                                {
+                                    "type": "function_call",
+                                    "id": "fc_1",
+                                    "call_id": "call_r1",
+                                    "name": "get_weather",
+                                    "arguments": '{"city":"Tokyo"}',
+                                },
+                            ],
+                            "usage": {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
+                        }
+                        raw = json.dumps(resp_obj).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+
+                    if model == "resp-stream-err":
+                        sse = (
+                            'event: error\ndata: {"type":"error","error":{"message":"rate limit"}}\n\n'
+                        ).encode("utf-8")
+                    else:
+                        events = [
+                            ("response.created", {"type": "response.created", "response": {"id": "resp_s1", "model": model}}),
+                            ("response.reasoning_summary_text.delta", {"type": "response.reasoning_summary_text.delta", "delta": "thinking..."}),
+                            ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "Hello "}),
+                            ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "world"}),
+                            (
+                                "response.output_item.added",
+                                {
+                                    "type": "response.output_item.added",
+                                    "item": {"type": "function_call", "id": "fc_s1", "call_id": "call_s1", "name": "lookup", "arguments": ""},
+                                },
+                            ),
+                            (
+                                "response.function_call_arguments.delta",
+                                {"type": "response.function_call_arguments.delta", "item_id": "fc_s1", "delta": '{"q":"ok"}'},
+                            ),
+                            (
+                                "response.output_item.done",
+                                {
+                                    "type": "response.output_item.done",
+                                    "item": {"type": "function_call", "id": "fc_s1", "call_id": "call_s1", "name": "lookup", "arguments": '{"q":"ok"}'},
+                                },
+                            ),
+                            (
+                                "response.completed",
+                                {"type": "response.completed", "response": {"id": "resp_s1", "model": model, "usage": {"input_tokens": 5, "output_tokens": 9}}},
+                            ),
+                        ]
+                        sse = "".join(f"event: {ev}\ndata: {json.dumps(pl)}\n\n" for ev, pl in events).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+
+                if self.path.endswith("/v1/messages"):
+                    if not want_stream:
+                        anth_obj = {
+                            "id": "msg_abc",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model,
+                            "content": [
+                                {"type": "thinking", "thinking": "deep thought"},
+                                {"type": "text", "text": "Checking now."},
+                                {"type": "tool_use", "id": "toolu_1", "name": "run_sql", "input": {"q": "SELECT 1"}},
+                            ],
+                            "stop_reason": "tool_use",
+                            "usage": {"input_tokens": 20, "output_tokens": 12},
+                        }
+                        raw = json.dumps(anth_obj).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+
+                    if model == "anth-stream-err":
+                        sse = (
+                            'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}\n\n'
+                        ).encode("utf-8")
+                    else:
+                        events = [
+                            ("message_start", {"type": "message_start", "message": {"id": "msg_s1", "model": model, "usage": {"input_tokens": 10}}}),
+                            ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+                            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "step1"}}),
+                            ("content_block_start", {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+                            ("content_block_delta", {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Hi!"}}),
+                            (
+                                "content_block_start",
+                                {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_s2", "name": "ping", "input": {}}},
+                            ),
+                            (
+                                "content_block_delta",
+                                {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"host":"a"}'}},
+                            ),
+                            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 15}}),
+                            ("message_stop", {"type": "message_stop"}),
+                        ]
+                        sse = "".join(f"event: {ev}\ndata: {json.dumps(pl)}\n\n" for ev, pl in events).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _MockUpstream)
+        up_port = upstream.server_address[1]
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+
+        gws = gateway_adapter.parse_gateways_payload(
+            [
+                {
+                    "id": "resp_gw",
+                    "base_url": f"http://127.0.0.1:{up_port}/v1",
+                    "dialect": "openai_responses",
+                    "api_key": "MOCK_RESP_KEY_01",
+                },
+                {
+                    "id": "anth_gw",
+                    "base_url": f"http://127.0.0.1:{up_port}",
+                    "dialect": "anthropic_messages",
+                    "api_key": "MOCK_ANTH_KEY_01",
+                    "force_adaptive_thinking": True,
+                    "thinking_level_map": {"*": {"high": "max"}},
+                },
+                {
+                    "id": "anth_v1_gw",
+                    "base_url": f"http://127.0.0.1:{up_port}/v1",
+                    "dialect": "anthropic_messages",
+                    "api_key": "MOCK_ANTH_KEY_02",
+                },
+            ]
+        )
+        adapter = gateway_adapter.GatewayAdapterServer(gws, port=0, preheader_keepalive_after_s=0.0)
+        adapter.start()
+        try:
+            multi_turn_req = {
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": "Check weather"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_prev", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"NYC"}'}}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_prev", "content": "Sunny 22C"},
+                    {"role": "user", "content": "And Tokyo?"},
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get weather",
+                            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                        },
+                    }
+                ],
+                "max_completion_tokens": 1024,
+                "temperature": 0.7,
+            }
+
+            # --- openai_responses non-streaming ---
+            rt_r = adapter.register_route("resp_gw", "gpt-resp-1", effort="high")
+            r_ns = requests.post(f"{rt_r.url}/chat/completions", json={**multi_turn_req, "stream": False}, timeout=5.0)
+            self.assertEqual(200, r_ns.status_code)
+            j_ns = r_ns.json()
+            self.assertEqual("chat.completion", j_ns["object"])
+            self.assertEqual("tool_calls", j_ns["choices"][0]["finish_reason"])
+            self.assertEqual("plan step", j_ns["choices"][0]["message"]["reasoning_content"])
+            self.assertEqual("get_weather", j_ns["choices"][0]["message"]["tool_calls"][0]["function"]["name"])
+            self.assertEqual(0, j_ns["choices"][0]["message"]["tool_calls"][0]["index"])
+            up_req_r = captured[-1]
+            self.assertEqual("/v1/responses", up_req_r["path"])
+            self.assertEqual("Be concise.", up_req_r["body"]["instructions"])
+            self.assertEqual({"effort": "high"}, up_req_r["body"]["reasoning"])
+            self.assertEqual(1024, up_req_r["body"]["max_output_tokens"])
+            input_types = [it.get("type") for it in up_req_r["body"]["input"]]
+            self.assertIn("function_call", input_types)
+            self.assertIn("function_call_output", input_types)
+
+            # --- openai_responses streaming ---
+            r_st = requests.post(f"{rt_r.url}/chat/completions", json={**multi_turn_req, "stream": True}, timeout=5.0)
+            self.assertEqual(200, r_st.status_code)
+            sse_r = r_st.text
+            self.assertIn("thinking...", sse_r)
+            self.assertIn("Hello ", sse_r)
+            self.assertIn('"finish_reason": "tool_calls"', sse_r)
+            self.assertIn("data: [DONE]", sse_r)
+
+            # --- openai_responses stream error & 503 ---
+            rt_r_err = adapter.register_route("resp_gw", "resp-stream-err")
+            r_se = requests.post(f"{rt_r_err.url}/chat/completions", json={"messages": [{"role": "user", "content": "x"}], "stream": True}, timeout=5.0)
+            self.assertIn("UPSTREAM_ERROR", r_se.text)
+            rt_503 = adapter.register_route("resp_gw", "err-503")
+            r_503 = requests.post(f"{rt_503.url}/chat/completions", json={"messages": [{"role": "user", "content": "x"}], "stream": False}, timeout=5.0)
+            self.assertEqual(503, r_503.status_code)
+
+            # --- anthropic_messages non-streaming (base_url without /v1) ---
+            rt_a = adapter.register_route("anth_gw", "claude-4", effort="high")
+            a_ns = requests.post(f"{rt_a.url}/chat/completions", json={**multi_turn_req, "stream": False}, timeout=5.0)
+            self.assertEqual(200, a_ns.status_code)
+            ja_ns = a_ns.json()
+            self.assertEqual("chat.completion", ja_ns["object"])
+            self.assertEqual("tool_calls", ja_ns["choices"][0]["finish_reason"])
+            self.assertEqual("deep thought", ja_ns["choices"][0]["message"]["reasoning_content"])
+            self.assertEqual("run_sql", ja_ns["choices"][0]["message"]["tool_calls"][0]["function"]["name"])
+            up_req_a = captured[-1]
+            self.assertEqual("/v1/messages", up_req_a["path"])
+            self.assertEqual("MOCK_ANTH_KEY_01", up_req_a["headers"].get("x-api-key"))
+            self.assertNotIn("authorization", up_req_a["headers"])
+            self.assertEqual("2023-06-01", up_req_a["headers"].get("anthropic-version"))
+            self.assertEqual({"type": "adaptive"}, up_req_a["body"].get("thinking"))
+            self.assertEqual({"effort": "max"}, up_req_a["body"].get("output_config"))
+            self.assertNotIn("temperature", up_req_a["body"])  # stripped when thinking enabled!
+
+            # --- anthropic_messages base_url WITH /v1 does NOT duplicate /v1/v1 ---
+            rt_a2 = adapter.register_route("anth_v1_gw", "claude-4")
+            a2_ns = requests.post(f"{rt_a2.url}/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], "stream": False}, timeout=5.0)
+            self.assertEqual(200, a2_ns.status_code)
+            self.assertEqual("/v1/messages", captured[-1]["path"])
+
+            # --- anthropic_messages streaming & stream error ---
+            a_st = requests.post(f"{rt_a.url}/chat/completions", json={**multi_turn_req, "stream": True}, timeout=5.0)
+            self.assertEqual(200, a_st.status_code)
+            sse_a = a_st.text
+            self.assertIn("step1", sse_a)
+            self.assertIn("Hi!", sse_a)
+            self.assertIn("toolu_s2", sse_a)
+            self.assertIn('"finish_reason": "tool_calls"', sse_a)
+            self.assertIn("data: [DONE]", sse_a)
+
+            rt_ae = adapter.register_route("anth_gw", "anth-stream-err")
+            a_se = requests.post(f"{rt_ae.url}/chat/completions", json={"messages": [{"role": "user", "content": "x"}], "stream": True}, timeout=5.0)
+            self.assertIn("UPSTREAM_ERROR", a_se.text)
+        finally:
+            adapter.stop()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_w18_c5_proxy_security_boundaries_redirects_crlf_bounds_and_redaction(self):
+        """C5: 302 SSRF redirect block, CRLF/backslash rejection, 413/502 size bounds, API key redaction."""
+        # 1. Fail-closed normalization rejects backslash/CRLF in base_url & CRLF/NUL in extra_headers
+        for bad_url in (
+            "https://evil.example.invalid\\@127.0.0.1/v1",
+            "https://evil.example.invalid/v1\r\nX-Inject: 1",
+            "https://evil.example.invalid/v1\x00",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for base_url={bad_url!r}"):
+                gateway_adapter.parse_gateways_payload([{"id": "badu", "base_url": bad_url}])
+
+        for bad_hdrs in (
+            {"X-Test": "val\r\nEvil: 1"},
+            {"X-Test\nInject": "ok"},
+            {"X-Null": "a\x00b"},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected rejection for extra_headers={bad_hdrs!r}"):
+                gateway_adapter.parse_gateways_payload(
+                    [{"id": "badh", "base_url": "https://ok.example.invalid/v1", "extra_headers": bad_hdrs}]
+                )
+
+        # 2. Loopback trap server (must receive 0 hits) + malicious redirect/oversized/key-echo upstream
+        trap_hits: list[str] = []
+        secret_key = "MOCK_SUPER_SECRET_KEY_DO_NOT_LEAK_777"
+
+        class _TrapHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                trap_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                trap_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+        trap_srv = ThreadingHTTPServer(("127.0.0.1", 0), _TrapHandler)
+        trap_port = trap_srv.server_address[1]
+        threading.Thread(target=trap_srv.serve_forever, daemon=True).start()
+
+        class _EvilUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                clen = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(clen).decode("utf-8"))
+                model = str(body.get("model") or "")
+                if model == "redir-trap":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{trap_port}/stolen")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if model == "redir-imds":
+                    imds_host = ".".join(("169", "254", "169", "254"))
+                    self.send_response(302)
+                    self.send_header("Location", f"http://{imds_host}/latest/meta-data/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if model == "huge-resp":
+                    payload = b"A" * 8192
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if model == "leak-err":
+                    err_raw = json.dumps({"error": {"message": f"bad key {secret_key}"}}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_raw)))
+                    self.end_headers()
+                    self.wfile.write(err_raw)
+                    return
+                if model == "leak-sse":
+                    sse = f'data: {{"error":{{"message":"leaked {secret_key}"}}}}\n\n'.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        evil_srv = ThreadingHTTPServer(("127.0.0.1", 0), _EvilUpstream)
+        evil_port = evil_srv.server_address[1]
+        threading.Thread(target=evil_srv.serve_forever, daemon=True).start()
+
+        gws = gateway_adapter.parse_gateways_payload(
+            [
+                {
+                    "id": "sec_gw",
+                    "base_url": f"http://127.0.0.1:{evil_port}/v1",
+                    "dialect": "cpa",
+                    "api_key": secret_key,
+                }
+            ]
+        )
+        adapter = gateway_adapter.GatewayAdapterServer(
+            gws,
+            port=0,
+            preheader_keepalive_after_s=0.0,
+            max_request_body_bytes=2048,
+            max_response_body_bytes=4096,
+        )
+        adapter.start()
+        try:
+            # 302 redirects MUST NOT be followed
+            for m in ("redir-trap", "redir-imds"):
+                rt = adapter.register_route("sec_gw", m)
+                resp = requests.post(
+                    f"{rt.url}/chat/completions",
+                    json={"model": m, "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=5.0,
+                )
+                self.assertEqual(502, resp.status_code)
+            self.assertEqual([], trap_hits)
+
+            # Oversized request body -> 413
+            rt_big_req = adapter.register_route("sec_gw", "ok")
+            r_413 = requests.post(
+                f"{rt_big_req.url}/chat/completions",
+                data=b"{" + b" " * 3000 + b"}",
+                headers={"Content-Type": "application/json"},
+                timeout=5.0,
+            )
+            self.assertEqual(413, r_413.status_code)
+
+            # Oversized non-streaming upstream response -> 502
+            rt_big_resp = adapter.register_route("sec_gw", "huge-resp")
+            r_502 = requests.post(
+                f"{rt_big_resp.url}/chat/completions",
+                json={"model": "huge-resp", "messages": [{"role": "user", "content": "hi"}]},
+                timeout=5.0,
+            )
+            self.assertEqual(502, r_502.status_code)
+
+            # Error body & SSE error MUST redact plaintext API key
+            rt_leak = adapter.register_route("sec_gw", "leak-err")
+            r_401 = requests.post(
+                f"{rt_leak.url}/chat/completions",
+                json={"model": "leak-err", "messages": [{"role": "user", "content": "hi"}]},
+                timeout=5.0,
+            )
+            self.assertEqual(401, r_401.status_code)
+            self.assertNotIn(secret_key, r_401.text)
+            self.assertIn("[REDACTED]", r_401.text)
+
+            rt_sse_leak = adapter.register_route("sec_gw", "leak-sse")
+            r_sse = requests.post(
+                f"{rt_sse_leak.url}/chat/completions",
+                json={"model": "leak-sse", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                timeout=5.0,
+            )
+            self.assertNotIn(secret_key, r_sse.text)
+            self.assertIn("[REDACTED]", r_sse.text)
+        finally:
+            adapter.stop()
+            evil_srv.shutdown()
+            evil_srv.server_close()
+            trap_srv.shutdown()
+            trap_srv.server_close()
+
+    def test_w18_c8_pi_converter_atomic_0600_nofollow_and_core_public_audit(self):
+        """C8: Generic Pi->gateways converter (zero plaintext keys), atomic 0600 nofollow write, core-public audit."""
+        pi_models_doc = {
+            "providers": {
+                "relay-alpha": {
+                    "name": "Relay Alpha",
+                    "baseUrl": "https://alpha.example.invalid/v1",
+                    "api": "openai-completions",
+                    "apiKey": "!mock-vault get secret/relay-alpha --field api_key",
+                    "headers": {
+                        "X-Custom-Client": "agy-test",
+                        "Authorization": "Bearer MOCK_SHOULD_BE_STRIPPED",
+                    },
+                    "models": [
+                        {"id": "gpt-chat-1"},
+                        {"id": "gpt-resp-1", "api": "openai-responses"},
+                        {"id": "claude-sub-1", "api": "anthropic-messages"},
+                    ],
+                },
+                "relay-anth": {
+                    "name": "Relay Anthropic",
+                    "baseUrl": "https://anth.example.invalid",
+                    "api": "anthropic-messages",
+                    "apiKey": "MOCK_LITERAL_KEY_NEVER_WRITE",
+                    "compat": {
+                        "forceAdaptiveThinking": True,
+                        "thinkingLevelMap": {"low": None, "high": "max"},
+                    },
+                    "models": [{"id": "claude-4-sonnet"}],
+                },
+            }
+        }
+
+        gw_doc = gateway_adapter.convert_pi_models_to_gateways_doc(pi_models_doc, static_models_only=True)
+        self.assertIn("gateways", gw_doc)
+        self.assertEqual(2, len(gw_doc["gateways"]))
+
+        # Verify zero plaintext keys leaked anywhere in output JSON
+        dumped = json.dumps(gw_doc)
+        self.assertNotIn("MOCK_SHOULD_BE_STRIPPED", dumped)
+        self.assertNotIn("MOCK_LITERAL_KEY_NEVER_WRITE", dumped)
+
+        # Round-trip through parse_gateways_payload
+        parsed = gateway_adapter.parse_gateways_payload(gw_doc)
+        a_cfg = parsed["relay-alpha"]
+        self.assertTrue(a_cfg.static_models_only)
+        self.assertEqual(["mock-vault", "get", "secret/relay-alpha", "--field", "api_key"], a_cfg.api_key_cmd)
+        self.assertEqual("", a_cfg.api_key)
+        self.assertEqual("openai_strict", a_cfg.dialect)
+        self.assertEqual(
+            {"gpt-resp-1": "openai_responses", "claude-sub-1": "anthropic_messages"},
+            a_cfg.model_dialects,
+        )
+        self.assertEqual({"X-Custom-Client": "agy-test"}, a_cfg.extra_headers)
+
+        b_cfg = parsed["relay-anth"]
+        self.assertEqual("anthropic_messages", b_cfg.dialect)
+        self.assertEqual("", b_cfg.api_key)
+        self.assertTrue(b_cfg.force_adaptive_thinking)
+        self.assertEqual({"*": {"low": None, "high": "max"}}, b_cfg.thinking_level_map)
+
+        # atomic_write_json_0600_nofollow: 0o600 permissions + anti-symlink rejection
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            out_file = tmp_p / "sub" / "gateways.json"
+            gateway_adapter.atomic_write_json_0600_nofollow(out_file, gw_doc)
+            self.assertTrue(out_file.is_file())
+            mode = os.stat(out_file).st_mode & 0o777
+            self.assertEqual(0o600, mode)
+            self.assertEqual(gw_doc, json.loads(out_file.read_text(encoding="utf-8")))
+
+            # Symlink target rejected
+            real_victim = tmp_p / "victim.json"
+            real_victim.write_text('{"victim": true}\n', encoding="utf-8")
+            sym_target = tmp_p / "link.json"
+            os.symlink(real_victim, sym_target)
+            with self.assertRaises(ValueError):
+                gateway_adapter.atomic_write_json_0600_nofollow(sym_target, gw_doc)
+            self.assertEqual('{"victim": true}\n', real_victim.read_text(encoding="utf-8"))
+
+            # Symlink parent dir rejected
+            real_dir = tmp_p / "real_dir"
+            real_dir.mkdir()
+            sym_dir = tmp_p / "sym_dir"
+            os.symlink(real_dir, sym_dir)
+            with self.assertRaises(ValueError):
+                gateway_adapter.atomic_write_json_0600_nofollow(sym_dir / "gateways.json", gw_doc)
+
+    def test_w18_r2_c8_symlink_dotdot_escape_and_dir_fd_nofollow(self):
+        """R2-C8 (Blocker #1): Reject symlink/.. traversal PoC (`base/sym/../pwned.json`) and anchor writes via dir_fd."""
+        doc = {"gateways": [{"id": "safe", "base_url": "https://safe.example.invalid/v1"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            evil_root = tmp_p / "evil"
+            evil_sub = evil_root / "sub"
+            evil_sub.mkdir(parents=True)
+            base_dir = tmp_p / "base"
+            base_dir.mkdir()
+            sym = base_dir / "sym"
+            os.symlink(evil_sub, sym)
+
+            # QA PoC: base/sym -> evil/sub; writing base/sym/../pwned.json MUST raise and never touch evil/pwned.json
+            escape_path = base_dir / "sym" / ".." / "pwned.json"
+            with self.assertRaises(ValueError):
+                gateway_adapter._check_no_symlink_components(escape_path)
+            with self.assertRaises(ValueError):
+                gateway_adapter.atomic_write_json_0600_nofollow(escape_path, doc)
+            self.assertFalse((evil_root / "pwned.json").exists())
+            self.assertFalse((base_dir / "pwned.json").exists())
+
+            # Plain '..' traversal without symlink is also rejected
+            with self.assertRaises(ValueError):
+                gateway_adapter.atomic_write_json_0600_nofollow(base_dir / "sub" / ".." / "out.json", doc)
+
+            # Existing symlink target & symlink parent dir remain rejected
+            victim = tmp_p / "victim.json"
+            victim.write_text('{"keep": 1}\n', encoding="utf-8")
+            link_target = base_dir / "target_link.json"
+            os.symlink(victim, link_target)
+            with self.assertRaises(ValueError):
+                gateway_adapter.atomic_write_json_0600_nofollow(link_target, doc)
+            self.assertEqual('{"keep": 1}\n', victim.read_text(encoding="utf-8"))
+
+            with self.assertRaises(ValueError):
+                gateway_adapter.atomic_write_json_0600_nofollow(sym / "nested" / "gateways.json", doc)
+            self.assertFalse((evil_sub / "nested").exists())
+
+            # Normal nested write succeeds with 0o600 permissions and no leftover temp files
+            ok_path = base_dir / "deep" / "dir" / "gateways.json"
+            gateway_adapter.atomic_write_json_0600_nofollow(ok_path, doc)
+            self.assertTrue(ok_path.is_file())
+            self.assertEqual(0o600, os.stat(ok_path).st_mode & 0o777)
+            self.assertEqual(doc, json.loads(ok_path.read_text(encoding="utf-8")))
+            leftovers = [p for p in ok_path.parent.iterdir() if p.name != ok_path.name]
+            self.assertEqual([], leftovers)
+
+    def test_w18_r2_c5_unconditional_key_redaction_http200_sse_nonjson_and_passthrough(self):
+        """R2-C5 (Blocker #2): Unconditionally redact api_key on HTTP 200 JSON, non-JSON SSE lines, and GET/POST passthrough."""
+        mock_key = "MOCK_R2_SECRET_VALUE_9911_DO_NOT_LEAK"
+
+        class _Leak200Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                body = json.dumps({"status": "ok", "debug_echo": f"key={mock_key}"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                clen = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(clen)
+                if self.path.rstrip("/") != "/v1/chat/completions":
+                    body = json.dumps({"object": "list", "echo": f"pt_post={mock_key}"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                req = json.loads(raw.decode("utf-8"))
+                model = str(req.get("model") or "")
+                if model == "http200-err-json":
+                    body = json.dumps({"error": {"message": f"bad token {mock_key}"}}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if model == "sse-nonjson-leak":
+                    sse = (
+                        f"data: AuthError invalid key {mock_key}\n\n"
+                        "data: [DONE]\n\n"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(sse)))
+                    self.end_headers()
+                    self.wfile.write(sse)
+                    return
+                body = json.dumps(
+                    {
+                        "id": "chatcmpl-r2",
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": f"ok {mock_key}"}, "finish_reason": "stop"}],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Leak200Upstream)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        gws = gateway_adapter.parse_gateways_payload(
+            [
+                {
+                    "id": "redact_gw",
+                    "base_url": f"http://127.0.0.1:{port}/v1",
+                    "dialect": "openai_strict",
+                    "api_key": mock_key,
+                }
+            ]
+        )
+        # Test both keepalive disabled (0.0) and enabled (0.5) SSE paths
+        for ka_s in (0.0, 0.5):
+            adapter = gateway_adapter.GatewayAdapterServer(
+                gws,
+                port=0,
+                preheader_keepalive_after_s=ka_s,
+            )
+            adapter.start()
+            try:
+                # 1. Upstream HTTP 200 JSON containing error with secret key
+                rt1 = adapter.register_route("redact_gw", "http200-err-json")
+                r1 = requests.post(
+                    f"{rt1.url}/chat/completions",
+                    json={"model": "http200-err-json", "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=5.0,
+                )
+                self.assertEqual(200, r1.status_code)
+                self.assertNotIn(mock_key, r1.text)
+                self.assertIn("[REDACTED]", r1.text)
+
+                # 2. Upstream SSE non-JSON line (`saw_error=False`) containing secret key
+                rt2 = adapter.register_route("redact_gw", "sse-nonjson-leak")
+                r2 = requests.post(
+                    f"{rt2.url}/chat/completions",
+                    json={"model": "sse-nonjson-leak", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=5.0,
+                )
+                self.assertEqual(200, r2.status_code)
+                self.assertNotIn(mock_key, r2.text)
+                self.assertIn("[REDACTED]", r2.text)
+
+                # 3. Upstream HTTP 200 normal completion & JSON->SSE stream conversion
+                rt3 = adapter.register_route("redact_gw", "normal-echo")
+                r3 = requests.post(
+                    f"{rt3.url}/chat/completions",
+                    json={"model": "normal-echo", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=5.0,
+                )
+                self.assertEqual(200, r3.status_code)
+                self.assertNotIn(mock_key, r3.text)
+                self.assertIn("[REDACTED]", r3.text)
+
+                # 4. HTTP 200 passthrough GET & POST
+                r_get = requests.get(f"{rt3.url}/custom/status", timeout=5.0)
+                self.assertEqual(200, r_get.status_code)
+                self.assertNotIn(mock_key, r_get.text)
+                self.assertIn("[REDACTED]", r_get.text)
+
+                r_post = requests.post(
+                    f"{rt3.url}/embeddings",
+                    json={"model": "embed-1", "input": "hello"},
+                    timeout=5.0,
+                )
+                self.assertEqual(200, r_post.status_code)
+                self.assertNotIn(mock_key, r_post.text)
+                self.assertIn("[REDACTED]", r_post.text)
+            finally:
+                adapter.stop()
+        srv.shutdown()
+        srv.server_close()
+
+    def test_w18_r2_c3_static_models_only_empty_list_zero_io(self):
+        """R2-C3 (Blocker #3): static_models_only=True with models=() returns [] with 0 resolve_api_key and 0 HTTP calls."""
+        gw = gateway_adapter.GatewayConfig(
+            id="empty_static_gw",
+            name="Empty Static GW",
+            base_url="https://empty-static.example.invalid/v1",
+            api_key_cmd=("false",),
+            models=(),
+            static_models_only=True,
+        )
+        rt = gateway_adapter.GatewayRuntimeState()
+        http_calls = []
+
+        def _fail_http(*args, **kwargs):
+            http_calls.append((args, kwargs))
+            raise AssertionError("HTTP /models MUST NOT be called when static_models_only=True")
+
+        with mock.patch.object(rt, "resolve_api_key", side_effect=AssertionError("resolve_api_key MUST NOT be called")) as m_key:
+            models = rt.list_gateway_models(gw, force_refresh=True, http_get=_fail_http)
+            self.assertEqual([], models)
+            self.assertEqual(0, m_key.call_count)
+            self.assertEqual([], http_calls)
+
+
 if __name__ == "__main__":
     unittest.main()

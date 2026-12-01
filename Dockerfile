@@ -1,10 +1,26 @@
 # syntax=docker/dockerfile:1
-FROM python:3.12-slim
+
+# Stage 1: Build Studio WebUI static bundle (outputs webui/dist only)
+FROM node:22-slim AS webui-builder
+
+WORKDIR /src/webui
+
+COPY webui/package.json webui/package-lock.json ./
+RUN npm ci
+
+COPY webui/ ./
+RUN npm run build
+
+# Stage 2: Minimal non-root Python runtime (strict whitelist COPY, zero secrets)
+FROM python:3.12-slim AS runtime
+
+ARG INSTALL_CHANNELS_EXTRA=0
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     HOME=/app \
+    PYTHONPATH=/app \
     AGY_TG_WORKDIR=/app/workspace
 
 RUN apt-get update \
@@ -15,13 +31,22 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# Install package dependencies from pyproject.toml without baking runtime secrets
+# Strict whitelist COPY — never COPY . . and never bake host-private/systemd/secrets
 COPY pyproject.toml README.md ./
-COPY bridge ./bridge
+COPY bridge/ ./bridge/
+COPY browser_hub/ ./browser_hub/
+COPY studio/ ./studio/
 COPY scripts/security_audit.py ./scripts/security_audit.py
+COPY config/ ./config/
+COPY hooks/ ./hooks/
+COPY --from=webui-builder /src/webui/dist ./webui/dist
 
-RUN pip install --no-cache-dir . \
-    && mkdir -p /app/workspace /app/.gemini/antigravity-cli /var/lib/agy/bot-bus \
+RUN if [ "${INSTALL_CHANNELS_EXTRA}" = "1" ]; then \
+        pip install --no-cache-dir ".[studio,channels,feishu]"; \
+    else \
+        pip install --no-cache-dir ".[studio]"; \
+    fi \
+    && mkdir -p /app/workspace /app/.gemini/antigravity-cli /app/.config/agy-studio /app/.pi/agent /app/channels /var/lib/agy/bot-bus \
     && chown -R agy:agy /app /var/lib/agy
 
 USER agy
