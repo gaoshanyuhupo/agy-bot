@@ -67,7 +67,7 @@ from .event_hub import StudioEventHub
 
 log = logging.getLogger("agy-studio.rooms")
 
-ROOM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+ROOM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,71}$")
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)([^\n]*?)(?<!`)\1(?!`)")
 _AT_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{1,63})")
@@ -122,6 +122,14 @@ _FORBIDDEN_ROOM_KEYS = frozenset({
     "origin_msg_id",
     "origin_chat_id",
     "origin_thread_id",
+    "room_mode",
+    "team_id",
+    "team_bound",
+    "is_default",
+    "builtin",
+    "owner_auth",
+    "is_owner",
+    "token_records",
     "role",
     "scope_key",
     "workdir",
@@ -201,8 +209,27 @@ def extract_room_mentions(text: str) -> list[str]:
     return out
 
 
+def _assert_not_symlink_or_special(path: Path, *, expect_dir: bool = False) -> None:
+    """Fail closed if `path` exists as a symlink or unexpected special file (FIFO/socket/device)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise PermissionError("SECURITY_SYMLINK_REJECTED: 检测到非法符号链接路径")
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError("SECURITY_SYMLINK_REJECTED: 目录路径类型非法")
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("SECURITY_SYMLINK_REJECTED: 文件路径类型非法（禁止 FIFO 或特殊文件）")
+
+
 def _atomic_write_json_0600(target_path: Path, payload: dict[str, Any]) -> None:
+    _assert_not_symlink_or_special(target_path.parent, expect_dir=True)
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    _assert_not_symlink_or_special(target_path.parent, expect_dir=True)
+    _assert_not_symlink_or_special(target_path, expect_dir=False)
     try:
         os.chmod(target_path.parent, 0o700)
     except OSError:
@@ -211,7 +238,8 @@ def _atomic_write_json_0600(target_path: Path, payload: dict[str, Any]) -> None:
         json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
     ).encode("utf-8")
     tmp_path = target_path.parent / f".{target_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(raw)
@@ -227,14 +255,45 @@ def _atomic_write_json_0600(target_path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _read_json_safe(path: Path, default: Any) -> Any:
-    if not path.is_file():
-        return default
+def _read_json_safe(path: Path, default: Any, *, raise_on_symlink: bool = False) -> Any:
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return default
+    except OSError:
+        return default
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if raise_on_symlink:
+            raise PermissionError("SECURITY_SYMLINK_REJECTED: 检测到非法符号链接或特殊文件")
+        return default
+    if st.st_size > 4 * 1024 * 1024:
+        return default
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(str(path), flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            if raise_on_symlink:
+                raise PermissionError("SECURITY_SYMLINK_REJECTED: 文件类型非法")
+            return default
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(4 * 1024 * 1024)
+        data = json.loads(raw.decode("utf-8", errors="replace"))
         return data if isinstance(data, type(default)) else default
+    except PermissionError:
+        if raise_on_symlink:
+            raise
+        return default
     except Exception:
         return default
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class StudioRoomService:
@@ -272,10 +331,17 @@ class StudioRoomService:
         self._recent_dispatches: dict[str, dict[str, Any]] = {}
         self._active_web_room_turns: dict[tuple[str, str], dict[str, Any]] = {}
         self._closed = False
+        self.federation_service: Any | None = None
+
+    def set_federation_service(self, federation_service: Any | None) -> None:
+        self.federation_service = federation_service
 
     def _rooms_dir(self) -> Path:
-        d = (self.data_sources.bus_dir / "studio_rooms").resolve()
-        d.mkdir(parents=True, exist_ok=True)
+        raw_d = self.data_sources.bus_dir / "studio_rooms"
+        _assert_not_symlink_or_special(raw_d, expect_dir=True)
+        raw_d.mkdir(parents=True, exist_ok=True)
+        _assert_not_symlink_or_special(raw_d, expect_dir=True)
+        d = raw_d.resolve()
         try:
             os.chmod(d, 0o700)
         except OSError:
@@ -287,7 +353,9 @@ class StudioRoomService:
 
     def _room_path(self, room_id: str) -> Path:
         root = self._rooms_dir()
-        cand = (root / f"{room_id}.json").resolve()
+        raw_cand = root / f"{room_id}.json"
+        _assert_not_symlink_or_special(raw_cand, expect_dir=False)
+        cand = raw_cand.resolve()
         cand.relative_to(root)
         return cand
 
@@ -295,8 +363,13 @@ class StudioRoomService:
     def _rooms_lock(self) -> Iterator[None]:
         rdir = self._rooms_dir()
         lock_p = rdir / "rooms.lock"
-        fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+        _assert_not_symlink_or_special(lock_p, expect_dir=False)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_p), flags, 0o600)
         try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise PermissionError("SECURITY_SYMLINK_REJECTED: rooms.lock 类型非法")
             try:
                 os.chmod(lock_p, 0o600)
             except OSError:
@@ -392,6 +465,8 @@ class StudioRoomService:
         status: str = "done",
         blocked_reason: str = "",
         record_bot_turn: bool = False,
+        source: str = "",
+        job_id: str = "",
     ) -> dict[str, Any]:
         idx_doc = self._ensure_index_locked()
         room_doc = self._load_room_locked(room_id)
@@ -418,6 +493,10 @@ class StudioRoomService:
             "status": _sanitize_slug(status, max_len=32) or "done",
             "blocked_reason": _sanitize_slug(blocked_reason, max_len=64),
         }
+        if source:
+            msg["source"] = _sanitize_slug(source, max_len=32)
+        if job_id:
+            msg["job_id"] = _sanitize_slug(job_id, max_len=64)
         if attachments:
             msg["attachments"] = [dict(a) for a in attachments[:6]]
         if context_files:
@@ -633,7 +712,7 @@ class StudioRoomService:
     ) -> tuple[bool, dict[str, Any] | None, web.Response | None]:
         client_ip = self.auth_mgr.extract_client_ip(request)
 
-        # Gate 1: Strict Same-Origin
+        # Gate 1: Strict Same-Origin + Sec-Fetch-Site
         ok_orig, err_orig = self.auth_mgr.check_same_origin(request, require_origin=True)
         if not ok_orig:
             self.audit.record(
@@ -644,6 +723,17 @@ class StudioRoomService:
                 target_id=target_id,
             )
             return False, None, studio_auth_error(err_orig, status=403)
+
+        sfs = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            self.audit.record(
+                action=action,
+                status_code=403,
+                outcome="denied_sec_fetch_site",
+                client_ip=client_ip,
+                target_id=target_id,
+            )
+            return False, None, studio_auth_error("Sec-Fetch-Site 跨站写请求已拦截", status=403)
 
         # Gate 2: Non-simple Content-Type
         media_type = _extract_media_type(request)
@@ -797,6 +887,317 @@ class StudioRoomService:
                 fallback = h
         return "" if require_online_ipc else fallback
 
+    # ------------------------------------------------------------------ Team-Bound Room Helpers (Wave 6)
+    @staticmethod
+    def _extract_team_id_from_room_id(room_id: str) -> str:
+        rid = str(room_id or "").strip().lower()
+        if rid.startswith("team_") and len(rid) > 5:
+            return rid[5:]
+        return ""
+
+    def _read_default_team_id_if_active(self) -> str:
+        """Return default team ID when `team_config.json["bots"]` is non-empty, else `""`."""
+        if self.federation_service is not None:
+            ok_d, synth, tid, _err = self.federation_service._get_default_team_spec_sync()
+            if ok_d and synth is not None and tid:
+                return tid
+            return ""
+        members = self._read_team_group_member_handles()
+        return "default" if members else ""
+
+    def _resolve_team_for_room(self, room_id: str) -> tuple[bool, dict[str, Any] | None, str]:
+        """Resolve live custom Team record for `team_<team_id>` (anti-symlink, zero cache, zero disk writes)."""
+        tid = self._extract_team_id_from_room_id(room_id)
+        if not tid:
+            return True, None, ""
+        if self.federation_service is not None:
+            return self.federation_service.get_team_by_id_sync(tid)
+        # Fallback if federation_service is not wired (e.g., standalone unit test)
+        fed_dir = self.data_sources.bus_dir / "federation"
+        teams_p = fed_dir / "teams.json"
+        try:
+            _assert_not_symlink_or_special(fed_dir, expect_dir=True)
+            data = _read_json_safe(teams_p, {}, raise_on_symlink=True)
+        except PermissionError as exc:
+            return False, None, str(exc)
+        teams_map = data.get("teams") if isinstance(data, dict) else {}
+        rec = teams_map.get(tid) if isinstance(teams_map, dict) else None
+        return True, (dict(rec) if isinstance(rec, dict) else None), ""
+
+    def _list_live_custom_teams(self) -> tuple[bool, list[dict[str, Any]], str]:
+        if self.federation_service is not None:
+            return self.federation_service.list_stored_teams_sync()
+        fed_dir = self.data_sources.bus_dir / "federation"
+        teams_p = fed_dir / "teams.json"
+        try:
+            _assert_not_symlink_or_special(fed_dir, expect_dir=True)
+            data = _read_json_safe(teams_p, {}, raise_on_symlink=True)
+        except PermissionError as exc:
+            return False, [], str(exc)
+        teams_map = data.get("teams") if isinstance(data, dict) else {}
+        if not isinstance(teams_map, dict):
+            return True, [], ""
+        return True, [dict(teams_map[k]) for k in sorted(teams_map.keys()) if isinstance(teams_map[k], dict)], ""
+
+    def _build_team_member_details(
+        self, team: dict[str, Any]
+    ) -> tuple[bool, list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]], str]:
+        if self.federation_service is not None:
+            return self.federation_service.build_team_member_details_sync(team)
+        bots_info = self.data_sources.get_bots()
+        local_bots: dict[str, dict[str, Any]] = {}
+        for b in bots_info.get("bots") or []:
+            h = _sanitize_slug(str(b.get("handle") or "").lstrip("@").lower(), max_len=64)
+            if not h:
+                continue
+            drv = str(b.get("driver") or "agy").strip().lower()
+            src = "pi" if drv == "pi" else "local"
+            is_on = bool(b.get("online"))
+            local_bots[h] = {
+                "id": h,
+                "display_name": str(b.get("display_name") or h)[:64],
+                "source": src,
+                "kind": "pi_local" if src == "pi" else "agy_local",
+                "role": str(b.get("role") or "worker").strip().lower(),
+                "online": is_on,
+                "ipc_online": is_on and self._resolve_online_bot_ipc(h) is not None,
+                "can_receive": True,
+                "can_mention": is_on,
+                "disabled_reason": "" if is_on else "节点当前离线",
+            }
+        details: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw_m in ([team.get("leader_agent_id")] if team.get("leader_agent_id") else []) + list(team.get("co_leaders") or []) + list(team.get("members") or []):
+            mid = _sanitize_slug(str(raw_m or "").lstrip("@").lower(), max_len=64)
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            if mid in local_bots:
+                lb = local_bots[mid]
+                details.append({k: lb[k] for k in ("id", "display_name", "source", "kind", "role", "online", "can_receive", "can_mention", "disabled_reason")})
+            else:
+                details.append({
+                    "id": mid,
+                    "display_name": mid,
+                    "source": "federation",
+                    "kind": "unknown",
+                    "role": "external",
+                    "online": False,
+                    "can_receive": False,
+                    "can_mention": False,
+                    "disabled_reason": "节点未注册或已离线",
+                })
+        return True, details, local_bots, {}, ""
+
+    def _build_lobby_participant_details(self, participant_handles: list[str]) -> list[dict[str, Any]]:
+        bots_info = self.data_sources.get_bots()
+        by_h: dict[str, dict[str, Any]] = {}
+        for b in bots_info.get("bots") or []:
+            h = _sanitize_slug(str(b.get("handle") or "").lstrip("@").lower(), max_len=64)
+            if h:
+                by_h[h] = b
+        out: list[dict[str, Any]] = []
+        for h in participant_handles:
+            b = by_h.get(h)
+            if b is not None:
+                drv = str(b.get("driver") or "agy").strip().lower()
+                src = "pi" if drv == "pi" else "local"
+                is_on = bool(b.get("online"))
+                out.append({
+                    "id": h,
+                    "display_name": str(b.get("display_name") or h)[:64],
+                    "source": src,
+                    "kind": "pi_local" if src == "pi" else "agy_local",
+                    "role": str(b.get("role") or "worker").strip().lower(),
+                    "online": is_on,
+                    "can_receive": True,
+                    "can_mention": is_on,
+                    "disabled_reason": "" if is_on else "节点当前离线",
+                })
+            else:
+                out.append({
+                    "id": h,
+                    "display_name": h,
+                    "source": "local",
+                    "kind": "agy_local",
+                    "role": "worker",
+                    "online": False,
+                    "can_receive": True,
+                    "can_mention": False,
+                    "disabled_reason": "节点当前离线",
+                })
+        return out
+
+    def ensure_team_room(self, team: dict[str, Any]) -> dict[str, Any]:
+        """Ensure isolated `studio_rooms/team_<team_id>.json` (`0700`/`0600` + `flock`) exists for a custom Team."""
+        tid = _sanitize_slug(str(team.get("team_id") or "").strip().lower(), max_len=64)
+        room_id = f"team_{tid}"
+        if not tid or not is_valid_room_id(room_id):
+            raise ValueError(f"Invalid team room_id: {room_id!r}")
+        title_clean, _ = sanitize_room_text(team.get("display_name") or tid, max_bytes=120)
+        title_clean = " ".join(title_clean.split()) or tid
+        desc_raw = str(team.get("description") or "").strip()
+        topic_clean, _ = sanitize_room_text(
+            desc_raw or f"团队 {title_clean} 专属 Web 协作室",
+            max_bytes=240,
+        )
+        topic_clean = " ".join(topic_clean.split())
+        with self._rooms_lock():
+            idx = self._ensure_index_locked()
+            now = round(float(self.clock_fn()), 3)
+            existing = idx["rooms"].get(room_id)
+            if isinstance(existing, dict):
+                meta = dict(existing)
+                meta["title"] = title_clean
+                meta["topic"] = topic_clean
+                meta["team_id"] = tid
+                meta["team_bound"] = True
+            else:
+                meta = {
+                    "room_id": room_id,
+                    "team_id": tid,
+                    "team_bound": True,
+                    "title": title_clean,
+                    "topic": topic_clean,
+                    "created_at": now,
+                    "updated_at": now,
+                    "last_seq": 0,
+                    "message_count": 0,
+                }
+            idx["rooms"][room_id] = meta
+            _atomic_write_json_0600(self._index_path(), idx)
+            rp = self._room_path(room_id)
+            if not rp.exists():
+                _atomic_write_json_0600(
+                    rp,
+                    {
+                        "version": 1,
+                        "room_id": room_id,
+                        "team_id": tid,
+                        "team_bound": True,
+                        "next_seq": 1,
+                        "messages": [],
+                        "bot_turn_ts": [],
+                        "chains": {},
+                    },
+                )
+        return meta
+
+    def sync_team_room_meta(self, team: dict[str, Any]) -> None:
+        tid = _sanitize_slug(str(team.get("team_id") or "").strip().lower(), max_len=64)
+        room_id = f"team_{tid}"
+        if not tid or not is_valid_room_id(room_id):
+            return
+        title_clean, _ = sanitize_room_text(team.get("display_name") or tid, max_bytes=120)
+        title_clean = " ".join(title_clean.split()) or tid
+        desc_raw = str(team.get("description") or "").strip()
+        topic_clean, _ = sanitize_room_text(
+            desc_raw or f"团队 {title_clean} 专属 Web 协作室",
+            max_bytes=240,
+        )
+        topic_clean = " ".join(topic_clean.split())
+        with self._rooms_lock():
+            idx = self._ensure_index_locked()
+            if room_id in idx["rooms"] and isinstance(idx["rooms"][room_id], dict):
+                idx["rooms"][room_id]["title"] = title_clean
+                idx["rooms"][room_id]["topic"] = topic_clean
+                idx["rooms"][room_id]["team_id"] = tid
+                idx["rooms"][room_id]["team_bound"] = True
+                _atomic_write_json_0600(self._index_path(), idx)
+
+    def delete_team_room(self, team_id: str) -> None:
+        """Delete a custom Team's bound room file & index entry immediately (never touches `lobby`)."""
+        tid = _sanitize_slug(str(team_id or "").strip().lower(), max_len=64)
+        room_id = f"team_{tid}"
+        if not tid or not is_valid_room_id(room_id):
+            return
+        with self._rooms_lock():
+            idx = self._ensure_index_locked()
+            if room_id in idx["rooms"]:
+                idx["rooms"].pop(room_id, None)
+                _atomic_write_json_0600(self._index_path(), idx)
+            rp = self._rooms_dir() / f"{room_id}.json"
+            try:
+                st = os.lstat(rp)
+                if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    rp.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+        self._recent_dispatches.pop(room_id, None)
+        for k in [k for k in list(self._active_web_room_turns.keys()) if k[0] == room_id]:
+            self._active_web_room_turns.pop(k, None)
+
+    def append_federated_relay_message_if_alive(
+        self,
+        *,
+        team_id: str,
+        room_id: str,
+        agent_id: str,
+        content: str,
+        chain_id: str = "",
+        hop: int = 0,
+        job_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Atomically append an external federated reply ONLY if both Team and Room still exist (`W6-C5`)."""
+        if self._closed:
+            return None
+        with self._rooms_lock():
+            ok_t, live_team, _err_t = self._resolve_team_for_room(room_id)
+            if not ok_t or live_team is None:
+                return None
+            if str(live_team.get("team_id") or "").strip().lower() != str(team_id or "").strip().lower():
+                return None
+            idx_raw = _read_json_safe(self._index_path(), {})
+            rooms_map = idx_raw.get("rooms") if isinstance(idx_raw, dict) else {}
+            if not isinstance(rooms_map, dict) or room_id not in rooms_map:
+                return None
+            return self._append_message_locked(
+                room_id,
+                sender_type="bot",
+                sender=agent_id,
+                content=content,
+                chain_id=chain_id,
+                hop=hop,
+                status="done",
+                record_bot_turn=False,
+                source="federation",
+                job_id=job_id,
+            )
+
+    @staticmethod
+    def _team_member_ordered_ids(team: dict[str, Any]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        leader = _sanitize_slug(str(team.get("leader_agent_id") or "").lstrip("@").lower(), max_len=64)
+        if leader:
+            seen.add(leader)
+            out.append(leader)
+        for raw in list(team.get("co_leaders") or []) + list(team.get("members") or []):
+            mid = _sanitize_slug(str(raw or "").lstrip("@").lower(), max_len=64)
+            if mid and mid not in seen:
+                seen.add(mid)
+                out.append(mid)
+        return out
+
+    def _resolve_team_default_bot_label(
+        self,
+        team: dict[str, Any],
+        local_bots: dict[str, dict[str, Any]],
+        external_agents: dict[str, dict[str, Any]],
+    ) -> str:
+        ordered = self._team_member_ordered_ids(team)
+        for mid in ordered:
+            if mid in local_bots and local_bots[mid].get("online") and local_bots[mid].get("ipc_online"):
+                return mid
+            if mid in external_agents and external_agents[mid].get("can_dispatch"):
+                return str(external_agents[mid]["agent_id"])
+        for mid in ordered:
+            if mid in local_bots and local_bots[mid].get("online"):
+                return mid
+        return ordered[0] if ordered else ""
+
     def _resolve_mirror_dispatch_targets_with_status(
         self, raw_content: str
     ) -> tuple[list[str], str | None, int]:
@@ -817,20 +1218,27 @@ class StudioRoomService:
                     if group_members is None or h in group_members:
                         online_coordinators.append(h)
 
+        known_fed_handles: set[str] = set()
+        if group_members is not None and self.federation_service is not None:
+            ok_l, _lb, ext_map, _agm, _now, _el = self.federation_service._collect_team_member_lookup_sync()
+            if ok_l:
+                known_fed_handles = set(ext_map.keys())
+
         mentioned_all = extract_room_mentions(raw_content)
         if mentioned_all:
             if group_members is not None:
-                # Online local bot NOT in non-empty team_config["bots"] -> fail-closed HTTP 400 (zero /ipc/tg_group/send)
-                non_member_online = [
+                # Known local/federated bot NOT in non-empty team_config["bots"] -> fail-closed HTTP 400 (zero /ipc/tg_group/send)
+                non_member_known = [
                     h
                     for h in mentioned_all
-                    if (h in online_roster_handles or h in online_ipc_handles) and h not in group_members
+                    if (h in online_roster_handles or h in online_ipc_handles or h in known_fed_handles)
+                    and h not in group_members
                 ]
-                if non_member_online:
-                    bad_label = ", ".join(f"@{h}" for h in non_member_online[:4])
+                if non_member_known:
+                    bad_label = ", ".join(f"@{h}" for h in non_member_known[:4])
                     return (
                         [],
-                        f"该 Bot（{bad_label}）不在当前 Team 群成员中，请切换到「单 Bot 直连」对话",
+                        f"该 Bot（{bad_label}）不在当前 Team 群成员中，请切换到「单 Bot 直连」或所属团队对话",
                         400,
                     )
                 online_hits = [
@@ -861,12 +1269,51 @@ class StudioRoomService:
         default_bot: str | None = None,
         mirror_entries: list[dict[str, Any]] | None = None,
         mirror_max_seq: int | None = None,
+        bound_team: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         meta = dict(raw_meta)
         rid = str(meta.get("room_id") or "")
         m = mirror if mirror is not None else self.data_sources.resolve_tg_mirror()
         is_bound = rid == "lobby" and bool(m.get("bound"))
-        if is_bound:
+        team_id_from_rid = self._extract_team_id_from_room_id(rid)
+
+        if team_id_from_rid:
+            team_rec = bound_team
+            if team_rec is None:
+                ok_t, live_t, _err_t = self._resolve_team_for_room(rid)
+                team_rec = live_t if ok_t else None
+            meta["mode"] = "web_room"
+            meta["mirror_bound"] = False
+            meta["team_id"] = team_id_from_rid
+            meta["team_bound"] = True
+            if isinstance(team_rec, dict):
+                t_name = str(team_rec.get("display_name") or team_id_from_rid).strip()
+                t_desc = str(team_rec.get("description") or "").strip()
+                meta["title"] = t_name or team_id_from_rid
+                if t_desc:
+                    meta["topic"] = t_desc
+                elif not str(meta.get("topic") or "").strip():
+                    meta["topic"] = f"团队 {meta['title']} 专属 Web 协作室"
+                ok_md, details, local_bots, ext_agents, _em = self._build_team_member_details(team_rec)
+                if ok_md:
+                    part_ids = [d["id"] for d in details]
+                    meta["participants"] = part_ids
+                    meta["mentionable_bots"] = list(part_ids)
+                    meta["participant_details"] = details
+                    meta["default_bot"] = self._resolve_team_default_bot_label(
+                        team_rec, local_bots, ext_agents
+                    )
+                else:
+                    meta["participants"] = []
+                    meta["mentionable_bots"] = []
+                    meta["participant_details"] = []
+                    meta["default_bot"] = ""
+            else:
+                meta["participants"] = []
+                meta["mentionable_bots"] = []
+                meta["participant_details"] = []
+                meta["default_bot"] = ""
+        elif is_bound:
             group_members = self._read_team_group_member_handles()
             coord_h = (
                 default_bot
@@ -879,12 +1326,17 @@ class StudioRoomService:
             meta["mode"] = "tg_mirror"
             meta["mirror_bound"] = True
             meta["default_bot"] = _sanitize_slug(coord_h, max_len=64).lower() if coord_h else ""
+            def_tid = self._read_default_team_id_if_active()
+            if def_tid:
+                meta["team_id"] = def_tid
+                meta["team_bound"] = True
             if group_members is not None:
                 participants = sorted(group_members)
             else:
                 participants = sorted(self._online_roster_handles())
             meta["participants"] = participants
             meta["mentionable_bots"] = list(participants)
+            meta["participant_details"] = self._build_lobby_participant_details(participants)
             cur_topic = str(meta.get("topic") or "").strip()
             if not cur_topic or cur_topic == _DEFAULT_LOBBY_WEB_TOPIC or _is_legacy_isolated_lobby_text(cur_topic):
                 meta["topic"] = _DEFAULT_LOBBY_MIRROR_TOPIC
@@ -904,8 +1356,19 @@ class StudioRoomService:
             meta["mode"] = "web_room"
             meta["mirror_bound"] = False
             meta["default_bot"] = ""
-            if rid == "lobby" and _is_legacy_isolated_lobby_text(meta.get("topic")):
-                meta["topic"] = _DEFAULT_LOBBY_WEB_TOPIC
+            if rid == "lobby":
+                if _is_legacy_isolated_lobby_text(meta.get("topic")):
+                    meta["topic"] = _DEFAULT_LOBBY_WEB_TOPIC
+                group_members = self._read_team_group_member_handles()
+                if group_members is not None:
+                    def_tid = self._read_default_team_id_if_active()
+                    if def_tid:
+                        meta["team_id"] = def_tid
+                        meta["team_bound"] = True
+                    participants = sorted(group_members)
+                    meta["participants"] = participants
+                    meta["mentionable_bots"] = list(participants)
+                    meta["participant_details"] = self._build_lobby_participant_details(participants)
         # Defense-in-depth: guarantee raw TG IDs can NEVER appear in room metadata
         for forbidden_k in ("chat_id", "thread_id", "mirror_chat_id", "mirror_thread_id", "scope_key"):
             meta.pop(forbidden_k, None)
@@ -1120,6 +1583,7 @@ class StudioRoomService:
         online_handles: set[str],
         chain_id: str,
         current_hop: int,
+        allowed_members: set[str] | None = None,
     ) -> tuple[list[str], list[tuple[str, str]]]:
         """Return `(allowed_targets, blocked_entries)` where each blocked entry is `(target, reason)`."""
         now = float(self.clock_fn())
@@ -1137,6 +1601,10 @@ class StudioRoomService:
         for cand in raw_mentions[:MAX_ROOM_MENTIONS]:
             target = cand.strip().lower()
             if not target:
+                continue
+            # Rule 0 (Wave 6 W6-C1/W6-C5): Strict Team membership gate on Bot->Bot relays
+            if allowed_members is not None and target not in allowed_members:
+                blocked.append((target, "non_team_member"))
                 continue
             # Rule 1: Self-mention strictly rejected -> 0 deliveries
             if target == sender_low:
@@ -1218,7 +1686,14 @@ class StudioRoomService:
                 resp_data.get("error") or f"Bot @{target_bot} 回复失败 (HTTP {sc})",
                 max_bytes=512,
             )
+            is_team_room_err = bool(self._extract_team_id_from_room_id(room_id))
             with self._rooms_lock():
+                if is_team_room_err:
+                    ok_te, live_te, _ete = self._resolve_team_for_room(room_id)
+                    idx_e = _read_json_safe(self._index_path(), {})
+                    rooms_e = idx_e.get("rooms") if isinstance(idx_e, dict) else {}
+                    if not ok_te or live_te is None or not isinstance(rooms_e, dict) or room_id not in rooms_e:
+                        return
                 sys_msg = self._append_message_locked(
                     room_id,
                     sender_type="system",
@@ -1241,14 +1716,31 @@ class StudioRoomService:
         next_targets: list[str] = []
         blocked_entries: list[tuple[str, str]] = []
         sys_notices: list[dict[str, Any]] = []
+        is_team_room = bool(self._extract_team_id_from_room_id(room_id))
 
         with self._rooms_lock():
+            allowed_members: set[str] | None = None
+            if is_team_room:
+                ok_t, live_team, _et = self._resolve_team_for_room(room_id)
+                idx_now = _read_json_safe(self._index_path(), {})
+                rooms_now = idx_now.get("rooms") if isinstance(idx_now, dict) else {}
+                if not ok_t or live_team is None or not isinstance(rooms_now, dict) or room_id not in rooms_now:
+                    return
+                allowed_members = set(self._team_member_ordered_ids(live_team))
+            elif room_id == "lobby":
+                allowed_members = self._read_team_group_member_handles()
+
             bot_msg = self._append_message_locked(
                 room_id,
                 sender_type="bot",
                 sender=target_bot,
                 content=raw_reply,
-                mentions=[m for m in raw_mentions if m in online_handles or m == target_bot][:MAX_ROOM_MENTIONS],
+                mentions=[
+                    m
+                    for m in raw_mentions
+                    if (allowed_members is None or m in allowed_members)
+                    and (m in online_handles or m == target_bot)
+                ][:MAX_ROOM_MENTIONS],
                 chain_id=chain_id,
                 hop=hop,
                 status="done",
@@ -1263,6 +1755,7 @@ class StudioRoomService:
                     online_handles=online_handles,
                     chain_id=chain_id,
                     current_hop=hop,
+                    allowed_members=allowed_members,
                 )
                 for b_target, b_reason in blocked_entries:
                     notice = self._append_message_locked(
@@ -1336,17 +1829,76 @@ class StudioRoomService:
         ok, sess, err, sc = await self.auth_mgr.authenticate_request(request)
         if not ok or not sess:
             return studio_auth_error(err, status=sc)
-        with self._rooms_lock():
-            idx = self._ensure_index_locked()
+        try:
+            with self._rooms_lock():
+                idx = self._ensure_index_locked()
+        except PermissionError as exc:
+            return web.json_response(
+                {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": str(exc)},
+                status=403,
+            )
+        ok_tm, live_teams, err_tm = await asyncio.to_thread(self._list_live_custom_teams)
+        if not ok_tm:
+            return web.json_response(
+                {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": err_tm},
+                status=403,
+            )
+        live_teams_by_rid = {
+            f"team_{str(t.get('team_id') or '').strip().lower()}": t
+            for t in live_teams
+            if str(t.get("team_id") or "").strip()
+        }
         mirror = self.data_sources.resolve_tg_mirror()
-        default_bot = self._resolve_default_coordinator_handle(require_online_ipc=False) if mirror.get("bound") else ""
-        decorated = [
-            self._decorate_room_meta(r, mirror=mirror, default_bot=default_bot)
-            for r in idx["rooms"].values()
-        ]
+        default_bot = (
+            self._resolve_default_coordinator_handle(
+                require_online_ipc=False,
+                allowed_handles=self._read_team_group_member_handles(),
+            )
+            if mirror.get("bound")
+            else ""
+        )
+        decorated: list[dict[str, Any]] = []
+        seen_rids: set[str] = set()
+        for rid, r in idx["rooms"].items():
+            if not isinstance(r, dict):
+                continue
+            if self._extract_team_id_from_room_id(rid):
+                # Exclude orphaned team rooms whose team was deleted
+                if rid not in live_teams_by_rid:
+                    continue
+                decorated.append(
+                    self._decorate_room_meta(r, mirror=mirror, bound_team=live_teams_by_rid[rid])
+                )
+            else:
+                decorated.append(
+                    self._decorate_room_meta(r, mirror=mirror, default_bot=default_bot if rid == "lobby" else None)
+                )
+            seen_rids.add(rid)
+
+        # Synthesize read-only room entries for custom teams not yet persisted in index.json
+        for rid, team_rec in sorted(live_teams_by_rid.items()):
+            if rid in seen_rids or not is_valid_room_id(rid):
+                continue
+            now_ts = float(team_rec.get("updated_at") or team_rec.get("created_at") or self.clock_fn())
+            raw_synth = {
+                "room_id": rid,
+                "team_id": str(team_rec.get("team_id") or "").strip().lower(),
+                "team_bound": True,
+                "title": str(team_rec.get("display_name") or team_rec.get("team_id") or rid),
+                "topic": str(team_rec.get("description") or ""),
+                "created_at": float(team_rec.get("created_at") or now_ts),
+                "updated_at": now_ts,
+                "last_seq": 0,
+                "message_count": 0,
+            }
+            decorated.append(self._decorate_room_meta(raw_synth, mirror=mirror, bound_team=team_rec))
+
         rooms_list = sorted(
             decorated,
-            key=lambda r: (0 if r.get("room_id") == "lobby" else 1, -float(r.get("updated_at") or 0.0)),
+            key=lambda r: (
+                0 if r.get("room_id") == "lobby" else (1 if r.get("team_bound") else 2),
+                -float(r.get("updated_at") or 0.0),
+            ),
         )
         return web.json_response(
             {
@@ -1402,7 +1954,19 @@ class StudioRoomService:
                 {
                     "ok": False,
                     "source": "studio_api",
-                    "error": "room_id 须匹配 ^[a-z0-9][a-z0-9_-]{1,31}$",
+                    "error": "room_id 须匹配 ^[a-z0-9][a-z0-9_-]{1,71}$",
+                },
+                status=400,
+            )
+        if room_id.startswith("team_"):
+            self.audit.record(
+                action=action, status_code=400, outcome="denied_reserved_team_prefix", client_ip=client_ip, sess=sess
+            )
+            return web.json_response(
+                {
+                    "ok": False,
+                    "source": "studio_api",
+                    "error": "team_ 前缀保留给团队专属协作室，请通过团队管理创建",
                 },
                 status=400,
             )
@@ -1554,15 +2118,74 @@ class StudioRoomService:
                 }
             )
 
-        with self._rooms_lock():
-            idx = self._ensure_index_locked()
-            if room_id not in idx["rooms"]:
+        if self._extract_team_id_from_room_id(room_id):
+            ok_t, live_team, err_t = await asyncio.to_thread(self._resolve_team_for_room, room_id)
+            if not ok_t:
                 return web.json_response(
-                    {"ok": False, "source": "studio_api", "error": "频道不存在"},
+                    {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": err_t},
+                    status=403,
+                )
+            if live_team is None:
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "error": "团队频道不存在或已删除"},
                     status=404,
                 )
-            room_doc = self._load_room_locked(room_id)
-            rmeta = self._decorate_room_meta(idx["rooms"][room_id], mirror=mirror)
+            try:
+                with self._rooms_lock():
+                    idx = self._ensure_index_locked()
+                    if room_id in idx["rooms"]:
+                        room_doc = self._load_room_locked(room_id)
+                        rmeta = self._decorate_room_meta(idx["rooms"][room_id], mirror=mirror, bound_team=live_team)
+                    else:
+                        now_ts = float(live_team.get("updated_at") or live_team.get("created_at") or self.clock_fn())
+                        raw_meta = {
+                            "room_id": room_id,
+                            "team_id": str(live_team.get("team_id") or "").strip().lower(),
+                            "team_bound": True,
+                            "title": str(live_team.get("display_name") or room_id),
+                            "topic": str(live_team.get("description") or ""),
+                            "created_at": float(live_team.get("created_at") or now_ts),
+                            "updated_at": now_ts,
+                            "last_seq": 0,
+                            "message_count": 0,
+                        }
+                        room_doc = {"next_seq": 1, "messages": []}
+                        rmeta = self._decorate_room_meta(raw_meta, mirror=mirror, bound_team=live_team)
+            except PermissionError as exc:
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": str(exc)},
+                    status=403,
+                )
+            msgs = [m for m in room_doc["messages"] if int(m.get("seq") or 0) > after_seq]
+            if len(msgs) > limit:
+                msgs = msgs[-limit:]
+            latest_seq = int(room_doc["next_seq"]) - 1
+            return web.json_response(
+                {
+                    "ok": True,
+                    "room": rmeta,
+                    "room_id": room_id,
+                    "latest_seq": latest_seq,
+                    "total": len(msgs),
+                    "messages": msgs,
+                }
+            )
+
+        try:
+            with self._rooms_lock():
+                idx = self._ensure_index_locked()
+                if room_id not in idx["rooms"]:
+                    return web.json_response(
+                        {"ok": False, "source": "studio_api", "error": "频道不存在"},
+                        status=404,
+                    )
+                room_doc = self._load_room_locked(room_id)
+                rmeta = self._decorate_room_meta(idx["rooms"][room_id], mirror=mirror)
+        except PermissionError as exc:
+            return web.json_response(
+                {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": str(exc)},
+                status=403,
+            )
 
         msgs = [m for m in room_doc["messages"] if int(m.get("seq") or 0) > after_seq]
         if len(msgs) > limit:
@@ -1594,14 +2217,36 @@ class StudioRoomService:
 
         mirror = self.data_sources.resolve_tg_mirror()
         mirror_bound = room_id == "lobby" and bool(mirror.get("bound"))
-        if room_id != "lobby":
-            with self._rooms_lock():
-                idx = self._ensure_index_locked()
-                if room_id not in idx["rooms"]:
-                    return web.json_response(
-                        {"ok": False, "source": "studio_api", "error": "频道不存在"},
-                        status=404,
-                    )
+        team_member_filter: set[str] | None = None
+        if self._extract_team_id_from_room_id(room_id):
+            ok_t, live_team, err_t = await asyncio.to_thread(self._resolve_team_for_room, room_id)
+            if not ok_t:
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": err_t},
+                    status=403,
+                )
+            if live_team is None:
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "error": "团队频道不存在或已删除"},
+                    status=404,
+                )
+            team_member_filter = set(self._team_member_ordered_ids(live_team))
+        elif room_id != "lobby":
+            try:
+                with self._rooms_lock():
+                    idx = self._ensure_index_locked()
+                    if room_id not in idx["rooms"]:
+                        return web.json_response(
+                            {"ok": False, "source": "studio_api", "error": "频道不存在"},
+                            status=404,
+                        )
+            except PermissionError as exc:
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": str(exc)},
+                    status=403,
+                )
+        else:
+            team_member_filter = self._read_team_group_member_handles()
 
         now = float(self.clock_fn())
         bots_info = self.data_sources.get_bots()
@@ -1610,6 +2255,7 @@ class StudioRoomService:
             str(b.get("handle") or "").strip().lower(): b
             for b in roster_bots
             if b.get("handle")
+            and (team_member_filter is None or str(b.get("handle") or "").strip().lower() in team_member_filter)
         }
 
         recent_jobs = self.data_sources.get_jobs_activity(limit=12) if (room_id == "lobby" or mirror_bound) else []
@@ -2216,8 +2862,468 @@ class StudioRoomService:
                 status=201,
             )
 
+        # Custom Team isolated web_room path (`team_<team_id>`, W6-C1..W6-C7)
+        bound_team_id = self._extract_team_id_from_room_id(raw_room_id)
+        if bound_team_id:
+            ok_t, live_team, err_t = await asyncio.to_thread(self._resolve_team_for_room, raw_room_id)
+            if not ok_t:
+                self.audit.record(
+                    action=action,
+                    status_code=403,
+                    outcome="denied_symlink",
+                    client_ip=client_ip,
+                    target_id=raw_room_id,
+                    sess=sess,
+                )
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": err_t},
+                    status=403,
+                )
+            if live_team is None:
+                self.audit.record(
+                    action=action,
+                    status_code=404,
+                    outcome="not_found",
+                    client_ip=client_ip,
+                    target_id=raw_room_id,
+                    sess=sess,
+                )
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "error": "团队频道不存在或已删除"},
+                    status=404,
+                )
+
+            ok_md, _details, local_bots_map, ext_agents_map, err_md = await asyncio.to_thread(
+                self._build_team_member_details, live_team
+            )
+            if not ok_md:
+                self.audit.record(
+                    action=action,
+                    status_code=403,
+                    outcome="denied_symlink",
+                    client_ip=client_ip,
+                    target_id=raw_room_id,
+                    sess=sess,
+                )
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": err_md},
+                    status=403,
+                )
+
+            ordered_members = self._team_member_ordered_ids(live_team)
+            member_set = set(ordered_members)
+            mentioned_all = extract_room_mentions(raw_content)
+
+            local_targets: list[str] = []
+            external_targets: list[dict[str, Any]] = []
+
+            if mentioned_all:
+                # W6-C1: ANY non-member at-mention (single or mixed) -> HTTP 400 (0 IPC, 0 enqueue, 0 disk write)
+                non_members = [h for h in mentioned_all if h not in member_set]
+                if non_members:
+                    bad_lbl = ", ".join(f"@{h}" for h in non_members[:4])
+                    self.audit.record(
+                        action=action,
+                        status_code=400,
+                        outcome="denied_non_team_member_mention",
+                        client_ip=client_ip,
+                        target_id=raw_room_id,
+                        sess=sess,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "source": "studio_api",
+                            "error": f"所点名的成员（{bad_lbl}）不属于当前团队，禁止跨队派工",
+                        },
+                        status=400,
+                    )
+
+                offline_locals: list[str] = []
+                for h in mentioned_all[:MAX_ROOM_MENTIONS]:
+                    if h in ext_agents_map:
+                        ext = ext_agents_map[h]
+                        if not ext.get("can_dispatch"):
+                            ag_rec = ext.get("agent") or {}
+                            kind_low = str(ag_rec.get("kind") or "").strip().lower()
+                            is_revoked_or_disabled = bool(ag_rec.get("revoked", False)) or not bool(
+                                ag_rec.get("enabled", True)
+                            )
+                            sc_in = 403 if is_revoked_or_disabled else (400 if kind_low in ("mcp_inbound_only", "agy_local") or not bool((ag_rec.get("capabilities") or {}).get("can_receive", True)) else 403)
+                            self.audit.record(
+                                action=action,
+                                status_code=sc_in,
+                                outcome="denied_ineligible_federated_member",
+                                client_ip=client_ip,
+                                target_id=raw_room_id,
+                                sess=sess,
+                            )
+                            return web.json_response(
+                                {
+                                    "ok": False,
+                                    "source": "studio_api",
+                                    "error": f"@{ext['agent_id']} 无法接收派工：{ext.get('disabled_reason') or '不可接收'}",
+                                },
+                                status=sc_in,
+                            )
+                        external_targets.append(ext)
+                    elif h in local_bots_map:
+                        lb = local_bots_map[h]
+                        if lb.get("online") and lb.get("ipc_online"):
+                            local_targets.append(h)
+                        else:
+                            offline_locals.append(h)
+                    else:
+                        offline_locals.append(h)
+
+                if offline_locals:
+                    miss_lbl = ", ".join(f"@{h}" for h in offline_locals[:4])
+                    self.audit.record(
+                        action=action,
+                        status_code=503,
+                        outcome="denied_team_member_offline",
+                        client_ip=client_ip,
+                        target_id=raw_room_id,
+                        sess=sess,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "source": "studio_api",
+                            "error": f"所点名的团队成员离线或 IPC 不可达：{miss_lbl}",
+                        },
+                        status=503,
+                    )
+            else:
+                # W6-C2: Bare message default route strictly inside this Team (leader -> co_leaders -> first online/receivable member)
+                # NEVER fall back to a non-member coordinator; return 503 if none available.
+                for cand in ordered_members:
+                    if cand in local_bots_map:
+                        lb = local_bots_map[cand]
+                        if lb.get("online") and lb.get("ipc_online"):
+                            local_targets = [cand]
+                            break
+                    elif cand in ext_agents_map:
+                        ext = ext_agents_map[cand]
+                        if ext.get("can_dispatch"):
+                            external_targets = [ext]
+                            break
+                if not local_targets and not external_targets:
+                    self.audit.record(
+                        action=action,
+                        status_code=503,
+                        outcome="denied_team_no_available_member",
+                        client_ip=client_ip,
+                        target_id=raw_room_id,
+                        sess=sess,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "source": "studio_api",
+                            "error": "当前团队内无在线或可接收派工的成员，消息未投递",
+                        },
+                        status=503,
+                    )
+
+            # Preflight external relay capacity & anti-symlink write paths BEFORE any disk write
+            reserved_slots = 0
+            if external_targets:
+                if self.federation_service is None:
+                    return web.json_response(
+                        {"ok": False, "source": "studio_api", "error": "联邦调度服务未就绪"},
+                        status=503,
+                    )
+                if not self.federation_service.reserve_relay_slots(len(external_targets)):
+                    self.audit.record(
+                        action=action,
+                        status_code=429,
+                        outcome="relay_capacity_exceeded",
+                        client_ip=client_ip,
+                        target_id=raw_room_id,
+                        sess=sess,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "source": "studio_api",
+                            "error": "外部节点在途回显任务已达并发上限，请稍后再试",
+                            "retry_after": 5,
+                        },
+                        status=429,
+                        headers={"Retry-After": "5"},
+                    )
+                reserved_slots = len(external_targets)
+
+            try:
+                if external_targets and self.federation_service is not None:
+                    ok_paths, err_paths = await asyncio.to_thread(
+                        self.federation_service.preflight_external_targets_sync, external_targets
+                    )
+                    if not ok_paths:
+                        self.audit.record(
+                            action=action,
+                            status_code=403,
+                            outcome="denied_symlink",
+                            client_ip=client_ip,
+                            target_id=raw_room_id,
+                            sess=sess,
+                        )
+                        return web.json_response(
+                            {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": err_paths},
+                            status=403,
+                        )
+
+                chain_id = f"rc-{uuid.uuid4().hex[:12]}"
+                sender_name = str(sess.get("username") or f"uid:{sess['user_id']}")
+                sys_blocked_msg_t: dict[str, Any] | None = None
+                all_requested_targets = list(local_targets) + [str(e["agent_id"]) for e in external_targets]
+
+                try:
+                    with self._rooms_lock():
+                        # Re-verify team still exists under lock to prevent race with DELETE /api/federation/teams/{id}
+                        ok_re, re_team, err_re = self._resolve_team_for_room(raw_room_id)
+                        if not ok_re:
+                            return web.json_response(
+                                {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": err_re},
+                                status=403,
+                            )
+                        if re_team is None:
+                            return web.json_response(
+                                {"ok": False, "source": "studio_api", "error": "团队频道不存在或已删除"},
+                                status=404,
+                            )
+                        idx = self._ensure_index_locked()
+                        if raw_room_id not in idx["rooms"]:
+                            now_init = round(float(self.clock_fn()), 3)
+                            t_title, _ = sanitize_room_text(re_team.get("display_name") or bound_team_id, max_bytes=120)
+                            t_topic, _ = sanitize_room_text(
+                                str(re_team.get("description") or "").strip() or f"团队 {t_title} 专属 Web 协作室",
+                                max_bytes=240,
+                            )
+                            idx["rooms"][raw_room_id] = {
+                                "room_id": raw_room_id,
+                                "team_id": bound_team_id,
+                                "team_bound": True,
+                                "title": t_title or bound_team_id,
+                                "topic": t_topic,
+                                "created_at": now_init,
+                                "updated_at": now_init,
+                                "last_seq": 0,
+                                "message_count": 0,
+                            }
+                            _atomic_write_json_0600(self._index_path(), idx)
+                            rp_init = self._room_path(raw_room_id)
+                            if not rp_init.exists():
+                                _atomic_write_json_0600(
+                                    rp_init,
+                                    {
+                                        "version": 1,
+                                        "room_id": raw_room_id,
+                                        "team_id": bound_team_id,
+                                        "team_bound": True,
+                                        "next_seq": 1,
+                                        "messages": [],
+                                        "bot_turn_ts": [],
+                                        "chains": {},
+                                    },
+                                )
+
+                        room_doc = self._load_room_locked(raw_room_id)
+                        recent_before = list(room_doc["messages"])
+                        now_t = float(self.clock_fn())
+                        cutoff_t = now_t - ROOM_BOT_WINDOW_SEC
+                        recent_bot_turns = [t for t in room_doc.get("bot_turn_ts") or [] if t >= cutoff_t]
+                        allowed_slots = max(
+                            0,
+                            min(MAX_CHAIN_BOT_REPLIES, MAX_ROOM_BOT_TURNS_5MIN - len(recent_bot_turns)),
+                        )
+                        to_dispatch_local = local_targets[:allowed_slots]
+                        dropped_local = local_targets[allowed_slots:]
+                        rem_slots = max(0, allowed_slots - len(to_dispatch_local))
+                        to_dispatch_ext = external_targets[:rem_slots]
+                        dropped_ext = [str(e["agent_id"]) for e in external_targets[rem_slots:]]
+                        dropped_all = dropped_local + dropped_ext
+                        dispatched_all = list(to_dispatch_local) + [str(e["agent_id"]) for e in to_dispatch_ext]
+                        routed_t = len(dispatched_all) > 0
+                        msg_status_t = "delivered" if routed_t else "unrouted"
+
+                        human_msg_t = self._append_message_locked(
+                            raw_room_id,
+                            sender_type="human",
+                            sender=sender_name,
+                            content=display_content,
+                            mentions=all_requested_targets[:MAX_ROOM_MENTIONS],
+                            attachments=public_atts or None,
+                            context_files=ctx_rel_list or None,
+                            chain_id=chain_id,
+                            hop=0,
+                            status=msg_status_t,
+                        )
+                        if dropped_all:
+                            sys_blocked_msg_t = self._append_message_locked(
+                                raw_room_id,
+                                sender_type="system",
+                                sender="room-guard",
+                                content=f"单频道 5 分钟 Bot 轮次已达上限，跳过投递：{', '.join('@' + b for b in dropped_all)}",
+                                mentions=dropped_all,
+                                chain_id=chain_id,
+                                hop=0,
+                                status="blocked",
+                                blocked_reason="room_bot_window_exceeded",
+                            )
+                        if dispatched_all:
+                            self._reserve_bot_turns_locked(
+                                raw_room_id,
+                                chain_id=chain_id,
+                                targets=dispatched_all,
+                                now=now_t,
+                            )
+                except PermissionError as exc:
+                    return web.json_response(
+                        {"ok": False, "source": "studio_api", "code": "SECURITY_SYMLINK_REJECTED", "error": str(exc)},
+                        status=403,
+                    )
+
+                self._publish_room_message_event(human_msg_t)
+                if sys_blocked_msg_t is not None:
+                    self._publish_room_message_event(sys_blocked_msg_t)
+                if dispatched_all:
+                    self._record_recent_dispatch(
+                        raw_room_id,
+                        dispatched_all,
+                        source="web_room_dispatch",
+                        human_seq=int(human_msg_t.get("seq") or 0),
+                        urgent=is_urgent_mode,
+                    )
+
+                for bot_h in to_dispatch_local:
+                    self._spawn_dispatch(
+                        self._run_bot_turn_and_relay(
+                            room_id=raw_room_id,
+                            target_bot=bot_h,
+                            trigger_msg=human_msg_t,
+                            user_id=int(sess["user_id"]),
+                            actor_username=str(sess.get("username") or ""),
+                            chain_id=chain_id,
+                            hop=0,
+                            project=project_arg,
+                            attachment_prompt_block=att_prompt_block,
+                            execution_mode=execution_mode,
+                        )
+                    )
+
+                external_jobs: list[dict[str, Any]] = []
+                if to_dispatch_ext and self.federation_service is not None:
+                    try:
+                        external_jobs = await asyncio.to_thread(
+                            self.federation_service.dispatch_team_external_agents_sync,
+                            external_targets=to_dispatch_ext,
+                            team_id=bound_team_id,
+                            room_id=raw_room_id,
+                            user_content=cli_content,
+                            recent_messages=recent_before,
+                            sess=sess,
+                        )
+                    except (PermissionError, ValueError) as exc:
+                        self.audit.record(
+                            action=action,
+                            status_code=400,
+                            outcome="external_dispatch_failed",
+                            client_ip=client_ip,
+                            target_id=raw_room_id,
+                            sess=sess,
+                        )
+                        return web.json_response(
+                            {"ok": False, "source": "studio_api", "error": str(exc)},
+                            status=400,
+                        )
+                    for ej in external_jobs:
+                        if reserved_slots > 0:
+                            self.federation_service.release_relay_slots(1)
+                            reserved_slots -= 1
+                        self.federation_service.spawn_team_room_external_relay(
+                            team_id=bound_team_id,
+                            room_id=raw_room_id,
+                            agent_id=str(ej["agent_id"]),
+                            job_id=str(ej["job_id"]),
+                            dispatch_mode=str(ej["dispatch_mode"]),
+                            chain_id=chain_id,
+                            hop=0,
+                        )
+            finally:
+                if reserved_slots > 0 and self.federation_service is not None:
+                    self.federation_service.release_relay_slots(reserved_slots)
+                    reserved_slots = 0
+
+            warning_t = (
+                f"单频道 5 分钟 Bot 轮次已达上限，以下点名已跳过：{'、'.join('@' + b for b in dropped_all)}"
+                if dropped_all
+                else ""
+            )
+            self.audit.record(
+                action=action,
+                status_code=201,
+                outcome="ok_interrupt" if is_urgent_mode else "ok",
+                client_ip=client_ip,
+                target_id=raw_room_id,
+                sess=sess,
+            )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "mode": "web_room",
+                    "mirror_bound": False,
+                    "team_id": bound_team_id,
+                    "routed": routed_t,
+                    "warning": warning_t,
+                    "execution_mode": execution_mode,
+                    "message": human_msg_t,
+                    "dispatched_bots": dispatched_all,
+                    "external_jobs": external_jobs,
+                    "failed_bots": [],
+                    "blocked_bots": dropped_all,
+                    "blocked_reason": "room_bot_window_exceeded" if dropped_all else "",
+                },
+                status=201,
+            )
+
         online_handles = self._online_roster_handles()
         mentioned_all = extract_room_mentions(raw_content)
+
+        # Unbound lobby with explicit team_config["bots"] still enforces W6-C1 non-member at-mention 400
+        if raw_room_id == "lobby" and mentioned_all:
+            group_members_u = self._read_team_group_member_handles()
+            if group_members_u is not None:
+                known_fed_u: set[str] = set()
+                if self.federation_service is not None:
+                    ok_lu, _lbu, ext_u, _agu, _nu, _elu = self.federation_service._collect_team_member_lookup_sync()
+                    if ok_lu:
+                        known_fed_u = set(ext_u.keys())
+                bad_u = [
+                    h
+                    for h in mentioned_all
+                    if (h in online_handles or h in known_fed_u) and h not in group_members_u
+                ]
+                if bad_u:
+                    bad_lbl_u = ", ".join(f"@{h}" for h in bad_u[:4])
+                    self.audit.record(
+                        action=action,
+                        status_code=400,
+                        outcome="denied_non_group_member_mention",
+                        client_ip=client_ip,
+                        target_id=raw_room_id,
+                        sess=sess,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "source": "studio_api",
+                            "error": f"该 Bot（{bad_lbl_u}）不在当前 Team 群成员中，请切换到「单 Bot 直连」或所属团队对话",
+                        },
+                        status=400,
+                    )
+
         dispatched_bots = [h for h in mentioned_all if h in online_handles][:MAX_ROOM_MENTIONS]
 
         chain_id = f"rc-{uuid.uuid4().hex[:12]}"

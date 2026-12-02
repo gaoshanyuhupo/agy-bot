@@ -32,6 +32,7 @@ export interface BotRosterItem {
   handle: string;
   display_name: string;
   role: "coordinator" | "worker" | "peer" | string;
+  driver?: string;
   online: boolean;
   busy: boolean;
   current_job: string | null;
@@ -1642,16 +1643,31 @@ export interface BotSkillDeleteResponse {
   rev: number;
 }
 
+export interface TeamMemberDetail {
+  id: string;
+  display_name: string;
+  source: "local" | "pi" | "federation";
+  kind: string;
+  role?: string;
+  online: boolean;
+  can_receive: boolean;
+  can_mention: boolean;
+  disabled_reason?: string;
+}
+
 // Phase B M2: Web Multi-Bot Chat Rooms, Unified Attention Queue & Multi-Pane Workbench
 export interface RoomSummary {
   room_id: string;
   title: string;
   topic: string;
+  team_id?: string;
+  team_bound?: boolean;
   mode?: "tg_mirror" | "web_room";
   mirror_bound?: boolean;
   default_bot?: string;
   participants?: string[];
   mentionable_bots?: string[];
+  participant_details?: TeamMemberDetail[];
   created_at: number;
   updated_at: number;
   last_seq: number;
@@ -1752,12 +1768,19 @@ export interface RoomSendResponse {
   ok: boolean;
   mode?: "tg_mirror" | "web_room";
   mirror_bound?: boolean;
+  team_id?: string;
   routed?: boolean;
   warning?: string;
   failed_bots?: string[];
   execution_mode?: ExecutionMode;
   message: RoomMessageItem;
   dispatched_bots: string[];
+  external_jobs?: {
+    agent_id: string;
+    job_id: string;
+    dispatch_mode: string;
+    status: string;
+  }[];
   blocked_bots: string[];
   blocked_reason: string;
 }
@@ -1931,12 +1954,19 @@ export interface FederationAgentItem {
 export interface FederationTeamItem {
   team_id: string;
   display_name: string;
+  description?: string;
   leader_agent_id: string;
   co_leaders: string[];
   members: string[];
   metadata?: Record<string, unknown>;
   leader_can_dispatch?: boolean | null;
   warnings?: string[];
+  room_id?: string;
+  room_mode?: "tg_mirror" | "web_room";
+  mirror_bound?: boolean;
+  is_default?: boolean;
+  builtin?: boolean;
+  member_details?: TeamMemberDetail[];
   created_at?: number;
   updated_at?: number;
 }
@@ -2033,6 +2063,7 @@ export interface FederationTokenResponse {
 export interface FederationTeamCreatePayload {
   team_id: string;
   display_name?: string;
+  description?: string;
   leader_agent_id?: string;
   co_leaders?: string[];
   members?: string[];
@@ -2042,6 +2073,7 @@ export interface FederationTeamCreatePayload {
 
 export interface FederationTeamPatchPayload {
   display_name?: string;
+  description?: string;
   leader_agent_id?: string;
   co_leaders?: string[];
   members?: string[];

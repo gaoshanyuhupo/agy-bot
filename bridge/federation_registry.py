@@ -1234,6 +1234,7 @@ def create_team(
     *,
     owner_auth: Any,
     display_name: str = "",
+    description: str = "",
     leader_agent_id: str = "",
     co_leaders: Optional[Sequence[str]] = None,
     members: Optional[Sequence[str]] = None,
@@ -1248,6 +1249,10 @@ def create_team(
     tid = validate_team_id(team_id)
     clean_display = str(display_name or tid).strip()[:120]
     reject_plaintext_secrets(clean_display, path="display_name")
+    if description is not None and not isinstance(description, str):
+        raise ValueError("description must be a string")
+    clean_description = str(description or "").strip()[:240]
+    reject_plaintext_secrets(clean_description, path="description")
     clean_meta = copy.deepcopy(metadata) if isinstance(metadata, dict) else {}
     if metadata is not None and not isinstance(metadata, dict):
         raise ValueError("metadata must be a dict")
@@ -1286,6 +1291,7 @@ def create_team(
         team = {
             "team_id": tid,
             "display_name": clean_display,
+            "description": clean_description,
             "leader_agent_id": clean_leader,
             "co_leaders": clean_co,
             "members": clean_members,
@@ -1303,6 +1309,7 @@ def update_team(
     *,
     owner_auth: Any,
     display_name: Optional[str] = None,
+    description: Optional[str] = None,
     leader_agent_id: Optional[str] = None,
     co_leaders: Optional[Sequence[str]] = None,
     members: Optional[Sequence[str]] = None,
@@ -1320,6 +1327,10 @@ def update_team(
         reject_plaintext_secrets(metadata, path="metadata")
     if display_name is not None:
         reject_plaintext_secrets(display_name, path="display_name")
+    if description is not None:
+        if not isinstance(description, str):
+            raise ValueError("description must be a string")
+        reject_plaintext_secrets(description, path="description")
 
     with _registry_lock(bus_dir):
         data = _load_teams_unlocked(bus_dir)
@@ -1329,6 +1340,10 @@ def update_team(
         team = copy.deepcopy(teams[tid])
         if display_name is not None:
             team["display_name"] = str(display_name or tid).strip()[:120]
+        if description is not None:
+            team["description"] = description.strip()[:240]
+        elif "description" not in team:
+            team["description"] = ""
         if leader_agent_id is not None:
             team["leader_agent_id"] = validate_agent_id(leader_agent_id) if leader_agent_id else ""
         if co_leaders is not None:

@@ -333,6 +333,8 @@ def create_app(
         hub_port=federation_hub_port,
         workbench_state_path=federation_workbench_state_path,
     )
+    room_service.set_federation_service(federation_svc)
+    federation_svc.set_room_service(room_service)
     egress_pool_svc = egress_pool_service or StudioEgressPoolService(
         auth,
         secrets_config,

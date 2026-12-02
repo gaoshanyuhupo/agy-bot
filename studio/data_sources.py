@@ -1760,11 +1760,14 @@ class StudioDataSources:
             role_val = str(merged.get("role") or "worker").lower()
             if role_val not in _ALLOWED_BOT_ROLES:
                 role_val = "worker"
+            raw_driver = str(merged.get("driver") or "agy").strip().lower()
+            clean_driver = _sanitize_slug(raw_driver or "agy", max_len=32) or "agy"
             # Strict whitelist: never expose raw chat IDs, host PIDs, raw paths, or unsanitized text
             items.append({
                 "handle": _sanitize_slug(merged.get("handle"), max_len=64),
                 "display_name": redact_sensitive_text(merged.get("display_name"), max_len=64),
                 "role": role_val,
+                "driver": clean_driver,
                 "online": bool(merged["online"]),
                 "busy": bool(merged["busy"]),
                 "current_job": _sanitize_slug(merged.get("current_job"), max_len=64) if merged.get("current_job") else None,

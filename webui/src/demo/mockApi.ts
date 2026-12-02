@@ -4499,12 +4499,36 @@ let demoFederationAgents: FederationAgentItem[] = [
 
 let demoFederationTeams: FederationTeamItem[] = [
   {
+    team_id: "default",
+    display_name: "AGB Team",
+    description: "默认本机主工作群协作团队",
+    leader_agent_id: "demo_coord",
+    co_leaders: [],
+    members: ["demo_coord", "demo_dev", "demo_qa"],
+    metadata: {},
+    is_default: true,
+    builtin: true,
+    room_id: "lobby",
+    room_mode: "tg_mirror",
+    mirror_bound: true,
+    leader_can_dispatch: true,
+    warnings: [],
+    created_at: nowSec() - 7200,
+    updated_at: nowSec() - 120,
+  },
+  {
     team_id: "demo-squad",
     display_name: "Demo Federated Squad",
+    description: "跨机联邦演示协作团队",
     leader_agent_id: "hermes_local_demo",
     co_leaders: ["hermes_remote_demo"],
     members: ["hermes_local_demo", "hermes_remote_demo"],
     metadata: {},
+    is_default: false,
+    builtin: false,
+    room_id: "team_demo-squad",
+    room_mode: "web_room",
+    mirror_bound: false,
     leader_can_dispatch: true,
     warnings: [],
     created_at: nowSec() - 3600,
@@ -4558,10 +4582,17 @@ function demoAnnotateTeam(team: FederationTeamItem): FederationTeamItem {
       warnings.push(`负责人 ${normLeader} 不在已注册 Agent 名册中或已被删除。`);
     }
   }
+  const isDefault = Boolean(team.is_default || team.builtin);
   return {
     ...team,
+    description: team.description || "",
     co_leaders: [...team.co_leaders],
     members: [...team.members],
+    is_default: isDefault,
+    builtin: isDefault,
+    room_id: isDefault ? "lobby" : `team_${team.team_id}`,
+    room_mode: isDefault ? "tg_mirror" : "web_room",
+    mirror_bound: isDefault,
     leader_can_dispatch: leaderCanDispatch,
     warnings,
   };
@@ -4810,10 +4841,16 @@ export async function createFederationTeam(
   const base: FederationTeamItem = {
     team_id: teamId,
     display_name: payload.display_name || teamId,
+    description: (payload.description || "").trim().slice(0, 240),
     leader_agent_id: payload.leader_agent_id || "",
     co_leaders: [...(payload.co_leaders || [])],
     members: [...(payload.members || [])],
     metadata: payload.metadata ? { ...payload.metadata } : {},
+    is_default: false,
+    builtin: false,
+    room_id: `team_${teamId}`,
+    room_mode: "web_room",
+    mirror_bound: false,
     created_at: now,
     updated_at: now,
   };
@@ -4841,6 +4878,7 @@ export async function updateFederationTeam(
   const updated: FederationTeamItem = {
     ...cur,
     display_name: payload.display_name ?? cur.display_name,
+    description: payload.description !== undefined ? payload.description.trim().slice(0, 240) : cur.description,
     leader_agent_id: payload.leader_agent_id ?? cur.leader_agent_id,
     co_leaders: payload.co_leaders ? [...payload.co_leaders] : [...cur.co_leaders],
     members: payload.members ? [...payload.members] : [...cur.members],
@@ -4871,6 +4909,10 @@ export async function deleteFederationTeam(
 ): Promise<{ ok: boolean; deleted: boolean; team_id: string }> {
   await delay(25);
   requireAuth();
+  const target = demoFederationTeams.find((t) => t.team_id === teamId);
+  if (target?.is_default || target?.builtin) {
+    throw new StudioApiError("默认主团队受保护，禁止删除", 403, "federation");
+  }
   const before = demoFederationTeams.length;
   demoFederationTeams = demoFederationTeams.filter((t) => t.team_id !== teamId);
   return { ok: true, deleted: demoFederationTeams.length < before, team_id: teamId };

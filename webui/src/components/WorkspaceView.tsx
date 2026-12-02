@@ -74,6 +74,7 @@ import type {
   ChatToolCall,
   ExecutionMode,
   FederationAgentItem,
+  FederationTeamItem,
   FederationWorkbenchAgentItem,
   ModelOption,
   ModelsResponse,
@@ -113,8 +114,19 @@ import { SafeMarkdown } from "./SafeMarkdown";
 
 const WORKBENCH_STORAGE_KEY = "agy_studio_workbench_v1";
 const TEAM_TARGET_ID = "__team__";
+const TEAM_PREFIX = "__team__";
 const FEDERATION_TARGET_ID = "__federation__";
 const FED_AGENT_PREFIX = "__fed__";
+
+function isTeamTarget(val?: string | null): boolean {
+  if (!val) return false;
+  return val === TEAM_TARGET_ID || (val.startsWith(TEAM_PREFIX) && val.length > TEAM_PREFIX.length);
+}
+
+function extractTeamId(val?: string | null): string {
+  if (!val || val === TEAM_TARGET_ID || !val.startsWith(TEAM_PREFIX)) return "";
+  return val.slice(TEAM_PREFIX.length);
+}
 
 function isFederationTarget(val?: string | null): boolean {
   if (!val) return false;
@@ -127,7 +139,7 @@ function extractFedAgentId(val?: string | null): string {
 }
 
 function isSpecialTarget(val?: string | null): boolean {
-  return val === TEAM_TARGET_ID || isFederationTarget(val);
+  return isTeamTarget(val) || isFederationTarget(val);
 }
 
 const DEFAULT_VISIBLE_SESSIONS_PER_PROJECT = 5;
@@ -533,7 +545,7 @@ function loadWorkbenchPrefs(): StoredWorkbenchPrefs {
         kind,
         bot: sanitizeShortSlug(item.bot, 96) || (wasLegacyRoom ? TEAM_TARGET_ID : undefined),
         project: sanitizeShortSlug(item.project, 64),
-        roomId: sanitizeShortSlug(item.roomId, 32) || (kind === "room" ? "lobby" : undefined),
+        roomId: sanitizeShortSlug(item.roomId, 72) || (kind === "room" ? "lobby" : undefined),
       });
     }
     const customProjects = sanitizeCustomProjects(parsed.customProjects);
@@ -613,7 +625,7 @@ function saveWorkbenchPrefs(prefs: StoredWorkbenchPrefs): void {
         kind: VALID_PANE_KINDS.has(p.kind) ? p.kind : "chat",
         ...(sanitizeShortSlug(p.bot, 96) ? { bot: sanitizeShortSlug(p.bot, 96) } : {}),
         ...(sanitizeShortSlug(p.project, 64) ? { project: sanitizeShortSlug(p.project, 64) } : {}),
-        ...(sanitizeShortSlug(p.roomId, 32) ? { roomId: sanitizeShortSlug(p.roomId, 32) } : {}),
+        ...(sanitizeShortSlug(p.roomId, 72) ? { roomId: sanitizeShortSlug(p.roomId, 72) } : {}),
       })),
       ...(cleanCustomProjects.length > 0 ? { customProjects: cleanCustomProjects } : {}),
       ...(Object.keys(cleanProjectRenames).length > 0
@@ -908,6 +920,7 @@ export function ChatPane({
 
   const [bots, setBots] = useState<BotRosterItem[]>([]);
   const [fedAgents, setFedAgents] = useState<FederationAgentItem[]>([]);
+  const [fedTeams, setFedTeams] = useState<FederationTeamItem[]>([]);
   const [fedRuntimeById, setFedRuntimeById] = useState<Record<string, FederationWorkbenchAgentItem>>(
     {},
   );
@@ -922,7 +935,24 @@ export function ChatPane({
   const [projectExpandOverrides, setProjectExpandOverrides] = useState<Record<string, boolean>>({});
   const [expandedSessionLists, setExpandedSessionLists] = useState<Record<string, boolean>>({});
 
-  const isTeamMode = selectedBot === TEAM_TARGET_ID;
+  const selectedCustomTeamId = extractTeamId(selectedBot);
+  const isDefaultTeamMode = selectedBot === TEAM_TARGET_ID;
+  const isTeamMode = isDefaultTeamMode || Boolean(selectedCustomTeamId);
+  const activeTeamRoomId = selectedCustomTeamId ? `team_${selectedCustomTeamId}` : "lobby";
+  const defaultTeamObj = useMemo(
+    () => fedTeams.find((t) => Boolean(t.is_default || t.builtin)) || null,
+    [fedTeams],
+  );
+  const customTeams = useMemo(
+    () => fedTeams.filter((t) => !t.is_default && !t.builtin),
+    [fedTeams],
+  );
+  const selectedTeamObj = useMemo(() => {
+    if (selectedCustomTeamId) {
+      return customTeams.find((t) => t.team_id === selectedCustomTeamId) || null;
+    }
+    return isDefaultTeamMode ? defaultTeamObj : null;
+  }, [selectedCustomTeamId, customTeams, isDefaultTeamMode, defaultTeamObj]);
   const isFedChatroomMode = selectedBot === FEDERATION_TARGET_ID;
   const selectedFedAgentId = extractFedAgentId(selectedBot);
   const isFederationMode = isFedChatroomMode || Boolean(selectedFedAgentId);
@@ -1224,7 +1254,7 @@ export function ChatPane({
     lastExternalTargetVerRef.current = externalTargetReq.ver;
     const nextTarget = (externalTargetReq.target || "").trim();
     if (!nextTarget) return;
-    const nextIsTeam = nextTarget === TEAM_TARGET_ID;
+    const nextIsTeam = isTeamTarget(nextTarget);
     const nextIsFed = isFederationTarget(nextTarget);
     isTeamModeRef.current = nextIsTeam;
     isFederationModeRef.current = nextIsFed;
@@ -1237,6 +1267,9 @@ export function ChatPane({
     setDraft("");
     setErrorBanner(null);
     setStatusNotice(null);
+    setTeamRoomMeta((prev) =>
+      nextIsTeam ? { ...prev, isMirrorMode: false, defaultBotHandle: "", loading: true } : prev,
+    );
     setSelectedBot(nextTarget);
     onBotChangeRef.current?.(nextTarget);
   }, [externalTargetReq, clearPendingQueue, resetStreamState]);
@@ -1313,6 +1346,7 @@ export function ChatPane({
       .then((res) => {
         if (!mountedRef.current || fedOverviewSeqRef.current !== seq) return;
         setFedAgents(res.agents || []);
+        setFedTeams(res.teams || []);
       })
       .catch((err) => {
         if (mountedRef.current && fedOverviewSeqRef.current === seq) {
@@ -3904,7 +3938,7 @@ export function ChatPane({
               onChange={(e) => {
                 const next = e.target.value;
                 const wasSpecial = isTeamModeRef.current || isFederationModeRef.current;
-                const nextIsTeam = next === TEAM_TARGET_ID;
+                const nextIsTeam = isTeamTarget(next);
                 const nextIsFed = isFederationTarget(next);
                 isTeamModeRef.current = nextIsTeam;
                 isFederationModeRef.current = nextIsFed;
@@ -3917,6 +3951,14 @@ export function ChatPane({
                 setDraft("");
                 setErrorBanner(null);
                 setStatusNotice(null);
+                if (nextIsTeam) {
+                  setTeamRoomMeta((prev) => ({
+                    ...prev,
+                    isMirrorMode: false,
+                    defaultBotHandle: "",
+                    loading: true,
+                  }));
+                }
                 if (!nextIsTeam && !nextIsFed && wasSpecial && activeCidRef.current) {
                   const resumeCid = activeCidRef.current;
                   const nextGen = genRef.current;
@@ -3944,20 +3986,26 @@ export function ChatPane({
               aria-label="选择工作台目标（Team / 联邦 / Bot）"
               title={
                 isTeamMode
-                  ? teamRoomMeta.isMirrorMode
-                    ? `TG 工作群实时镜像（${
+                  ? selectedCustomTeamId
+                    ? `团队「${selectedTeamObj?.display_name || selectedCustomTeamId}」独立 Web 团队房间${
                         teamRoomMeta.defaultBotHandle
-                          ? `默认 @${teamRoomMeta.defaultBotHandle} 总指挥接单`
-                          : "默认总指挥接单"
-                      }）`
-                    : "仅 Web 本地大厅 · 未绑定 TG 群（消息不会同步至 Telegram，请使用 @在线Bot 点名协作）"
+                          ? `（默认 @${teamRoomMeta.defaultBotHandle} 接单）`
+                          : ""
+                      }`
+                    : teamRoomMeta.isMirrorMode
+                      ? `TG 工作群实时镜像（${
+                          teamRoomMeta.defaultBotHandle
+                            ? `默认 @${teamRoomMeta.defaultBotHandle} 总指挥接单`
+                            : "默认总指挥接单"
+                        }）`
+                      : "仅 Web 本地大厅 · 未绑定 TG 群（消息不会同步至 Telegram，请使用 @在线Bot 点名协作）"
                   : isFedChatroomMode
                     ? "联邦聊天室（独立 TG 联邦群双向镜像）"
                     : selectedFedAgentId
                       ? `外部联邦节点直连对话：${selectedFedAgentObj?.display_name || selectedFedAgentId}`
                       : `本机单 Bot 直连模式：${selectedBotDisplayName || selectedBot || "默认 Bot"}`
               }
-              className={`h-7 rounded-md bg-slate-950 border px-2 text-xs focus:outline-none max-w-52 disabled:opacity-50 ${
+              className={`h-7 rounded-md bg-slate-950 border px-2 text-xs focus:outline-none max-w-56 disabled:opacity-50 ${
                 isTeamMode
                   ? "border-sky-500/50 text-sky-200 font-medium focus:border-sky-400"
                   : isFederationMode
@@ -3965,10 +4013,26 @@ export function ChatPane({
                     : "border-cyan-500/35 text-slate-200 focus:border-sky-500"
               }`}
             >
-              <optgroup label="群组大厅" className="bg-slate-950 text-slate-400">
+              <optgroup label="✦ 团队" className="bg-slate-950 text-sky-300">
                 <option value={TEAM_TARGET_ID} className="bg-slate-950 text-sky-200">
-                  ✦ Team
+                  {defaultTeamObj?.display_name
+                    ? `✦ Team · ${defaultTeamObj.display_name}`
+                    : "✦ Team"}
                 </option>
+                {customTeams.map((tm) => {
+                  const tVal = `${TEAM_PREFIX}${tm.team_id}`;
+                  return (
+                    <option key={tVal} value={tVal} className="bg-slate-950 text-sky-200">
+                      ✦ {tm.display_name || tm.team_id} ({tm.members.length})
+                    </option>
+                  );
+                })}
+                {selectedCustomTeamId &&
+                  !customTeams.some((tm) => tm.team_id === selectedCustomTeamId) && (
+                    <option value={selectedBot} className="bg-slate-950 text-sky-200">
+                      ✦ {selectedCustomTeamId}
+                    </option>
+                  )}
                 <option value={FEDERATION_TARGET_ID} className="bg-slate-950 text-violet-200">
                   ✦ 联邦
                 </option>
@@ -3983,11 +4047,12 @@ export function ChatPane({
                   </option>
                 )}
               {orderedBots.length > 0 && (
-                <optgroup label="Team · 本机 Bot" className="bg-slate-950 text-sky-300">
+                <optgroup label="单 Bot 直连 · 本机" className="bg-slate-950 text-cyan-300">
                   {orderedBots.map((b) => (
                     <option key={b.handle} value={b.handle} className="bg-slate-950 text-slate-200">
                       [Team] {b.online ? "● " : "○ "}
                       {b.display_name || b.handle}
+                      {b.driver === "pi" ? " [PI]" : ""}
                     </option>
                   ))}
                 </optgroup>
@@ -3999,7 +4064,7 @@ export function ChatPane({
                   </option>
                 )}
               {fedAgents.length > 0 && (
-                <optgroup label="联邦 · 外部节点" className="bg-slate-950 text-violet-300">
+                <optgroup label="单 Bot 直连 · 联邦节点" className="bg-slate-950 text-violet-300">
                   {fedAgents.map((ag) => {
                     const rt = fedRuntimeById[ag.agent_id];
                     const glyph = rt
@@ -4024,7 +4089,7 @@ export function ChatPane({
 
             {!isTeamMode && !isFederationMode && (
               <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-[10px] font-medium text-cyan-300 shrink-0">
-                Team
+                单 Bot 直连
               </span>
             )}
 
@@ -4039,7 +4104,22 @@ export function ChatPane({
             )}
             {isTeamMode ? (
               <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                {teamRoomMeta.isMirrorMode ? (
+                {selectedCustomTeamId ? (
+                  <>
+                    <span
+                      title="自定义团队专属 Web 协作室（与主工作群互不串写，严格仅限团队成员协作）"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] font-medium text-sky-300 shrink-0"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+                      独立 Web 团队房间
+                    </span>
+                    {teamRoomMeta.defaultBotHandle && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[10px] font-medium text-indigo-200 truncate max-w-48">
+                        默认 @{teamRoomMeta.defaultBotHandle} 接单
+                      </span>
+                    )}
+                  </>
+                ) : teamRoomMeta.isMirrorMode ? (
                   <>
                     <span
                       title="已绑定 Telegram 工作群实时镜像"
@@ -4210,7 +4290,7 @@ export function ChatPane({
 
         {isTeamMode ? (
           <RoomPanel
-            lockedRoomId="lobby"
+            lockedRoomId={activeTeamRoomId}
             hideHeader
             session={session}
             projectId={resolvedBackendProject}

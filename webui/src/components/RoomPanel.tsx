@@ -40,6 +40,7 @@ import type {
   RoomMessageItem,
   RoomSummary,
   StudioSession,
+  TeamMemberDetail,
 } from "../types";
 import {
   ComposerAttachmentTray,
@@ -191,6 +192,7 @@ export function RoomPanel({
   const normalizedLockedRoomId = (lockedRoomId || "").trim();
 
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
+  const [activeRoomSnapshot, setActiveRoomSnapshot] = useState<RoomSummary | null>(null);
   const [roomsLoading, setRoomsLoading] = useState(false);
   const [selectedRoomId, setSelectedRoomId] = useState<string>(
     normalizedLockedRoomId || initialRoomId || "lobby",
@@ -414,6 +416,7 @@ export function RoomPanel({
         }
         setMessages(res.messages || []);
         if (res.room && res.room.room_id === roomId) {
+          setActiveRoomSnapshot(res.room);
           setActivityMirrorBound(Boolean(res.room.mirror_bound || res.room.mode === "tg_mirror"));
         }
         window.setTimeout(() => {
@@ -443,14 +446,20 @@ export function RoomPanel({
   }, [loadRooms, loadBots]);
 
   useEffect(() => {
+    setMessages([]);
+    setActiveRoomSnapshot(null);
+    setActiveBots([]);
+    setRecentJobs([]);
     setTypingBots({});
     setQueueExpanded(false);
     setActivityMirrorBound(false);
     setRecentDispatch(null);
     setDispatchWarning(null);
+    setErrorMsg(null);
+    void loadRooms();
     void loadMessages(effectiveRoomId);
     void loadActivity(effectiveRoomId);
-  }, [effectiveRoomId, loadMessages, loadActivity]);
+  }, [effectiveRoomId, loadRooms, loadMessages, loadActivity]);
 
   useEffect(() => {
     if (refreshSignal === undefined || refreshSignal === lastRefreshSignalRef.current) return;
@@ -806,31 +815,62 @@ export function RoomPanel({
     }
     return m;
   }, [bots]);
-  const activeRoomMeta = rooms.find((r) => r.room_id === effectiveRoomId);
+  const activeRoomMeta =
+    (activeRoomSnapshot && activeRoomSnapshot.room_id === effectiveRoomId
+      ? activeRoomSnapshot
+      : null) || rooms.find((r) => r.room_id === effectiveRoomId);
   const isMirrorMode =
     effectiveRoomId === "lobby" &&
     (activeRoomMeta?.mode === "tg_mirror" ||
       Boolean(activeRoomMeta?.mirror_bound) ||
       activityMirrorBound);
   isMirrorModeRef.current = isMirrorMode;
+  const isTeamBoundRoom =
+    Boolean(activeRoomMeta?.team_bound) || effectiveRoomId.startsWith("team_");
   const mirrorMemberAllowSet = useMemo(() => {
-    if (!isMirrorMode) return null;
+    if (!isMirrorMode && !isTeamBoundRoom) return null;
     const list = activeRoomMeta?.mentionable_bots ?? activeRoomMeta?.participants;
-    if (!Array.isArray(list) || list.length === 0) return null;
+    if (!Array.isArray(list)) return null;
+    if (list.length === 0 && !isTeamBoundRoom) return null;
     return new Set(
       list.map((h) => h.replace(/^@/, "").trim().toLowerCase()).filter(Boolean),
     );
-  }, [isMirrorMode, activeRoomMeta?.mentionable_bots, activeRoomMeta?.participants]);
+  }, [isMirrorMode, isTeamBoundRoom, activeRoomMeta?.mentionable_bots, activeRoomMeta?.participants]);
   const quickMentionBots = useMemo(() => {
     if (!mirrorMemberAllowSet) return onlineBots;
     return onlineBots.filter((b) => mirrorMemberAllowSet.has(b.handle.toLowerCase()));
   }, [onlineBots, mirrorMemberAllowSet]);
+  const quickMentionParticipants = useMemo<TeamMemberDetail[]>(() => {
+    const details = activeRoomMeta?.participant_details;
+    if (Array.isArray(details) && (isTeamBoundRoom || isMirrorMode)) {
+      return details;
+    }
+    if (isTeamBoundRoom) {
+      return [];
+    }
+    return quickMentionBots.map((b) => ({
+      id: b.handle,
+      display_name: b.display_name || b.handle,
+      source: b.driver === "pi" ? "pi" : "local",
+      kind: b.driver === "pi" ? "pi_local" : "agy_local",
+      role: b.role,
+      online: Boolean(b.online),
+      can_receive: true,
+      can_mention: Boolean(b.online),
+      disabled_reason: "",
+    }));
+  }, [activeRoomMeta?.participant_details, isTeamBoundRoom, isMirrorMode, quickMentionBots]);
   const defaultBotHandle = isMirrorMode
     ? activeRoomMeta?.default_bot ||
       quickMentionBots.find((b) => b.role === "coordinator")?.handle ||
       onlineBots.find((b) => b.role === "coordinator")?.handle ||
       ""
     : "";
+  const effectiveDefaultBotHandle = isMirrorMode
+    ? defaultBotHandle
+    : isTeamBoundRoom
+      ? activeRoomMeta?.default_bot || ""
+      : "";
 
   const [sendingMode, setSendingMode] = useState<ExecutionMode | null>(null);
 
@@ -928,12 +968,12 @@ export function RoomPanel({
   useEffect(() => {
     onRoomMetaChangeRef.current?.({
       isMirrorMode,
-      defaultBotHandle,
+      defaultBotHandle: effectiveDefaultBotHandle,
       loading: roomMetaLoading,
       topic: roomMetaTopic,
       onlineBotCount,
     });
-  }, [isMirrorMode, defaultBotHandle, roomMetaLoading, roomMetaTopic, onlineBotCount]);
+  }, [isMirrorMode, effectiveDefaultBotHandle, roomMetaLoading, roomMetaTopic, onlineBotCount]);
 
   // Derived real-time pipeline collections
   const serverNowSec = nowSec + clockOffsetSec;
@@ -1365,6 +1405,21 @@ export function RoomPanel({
               <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[10px] font-medium text-sky-300">
                 {defaultBotHandle ? `默认 @${defaultBotHandle} 总指挥接单` : "默认总指挥接单"}
               </span>
+            </div>
+          ) : isTeamBoundRoom ? (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span
+                title="自定义团队专属 Web 协作室，不与主工作群互写，严格仅限团队成员协作"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-[10px] font-medium text-sky-300"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-sky-400" />
+                独立 Web 团队房间
+              </span>
+              {effectiveDefaultBotHandle && (
+                <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-[10px] font-medium text-indigo-200">
+                  默认 @{effectiveDefaultBotHandle} 接单
+                </span>
+              )}
             </div>
           ) : (
             <span
@@ -1975,37 +2030,72 @@ export function RoomPanel({
           </div>
         )}
 
-        {!isReadonly && quickMentionBots.length > 0 && (
-          <div className="flex items-center gap-1 flex-wrap">
+        {!isReadonly && quickMentionParticipants.length > 0 && (
+          <div className="flex items-center gap-1 flex-wrap" data-testid="room-quick-mentions">
             <span className="text-[10px] text-slate-500 mr-0.5">
-              {isMirrorMode ? "指定点名：" : "点名："}
+              {isMirrorMode || isTeamBoundRoom ? "团队点名：" : "点名："}
             </span>
-            {quickMentionBots.slice(0, 8).map((b) => {
+            {quickMentionParticipants.slice(0, 12).map((p) => {
+              const localMeta = botMetaByHandle[p.id.toLowerCase()];
               const isBusyNow =
-                b.busy ||
-                mergedActiveBots.some((ab) => ab.handle.toLowerCase() === b.handle.toLowerCase());
+                Boolean(localMeta?.busy) ||
+                mergedActiveBots.some((ab) => ab.handle.toLowerCase() === p.id.toLowerCase());
+              const canMention = Boolean(p.can_mention);
+              const sourceLabel =
+                p.source === "pi" ? "PI" : p.source === "federation" ? "联邦" : "本机";
+              const sourceCls =
+                p.source === "pi"
+                  ? "bg-teal-500/20 text-teal-200"
+                  : p.source === "federation"
+                    ? "bg-violet-500/20 text-violet-200"
+                    : "bg-cyan-500/20 text-cyan-200";
               return (
                 <button
-                  key={b.handle}
+                  key={p.id}
                   type="button"
-                  onClick={() =>
-                    setDraft((prev) =>
-                      prev.includes(`@${b.handle}`)
-                        ? prev
-                        : `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${b.handle} `,
-                    )
+                  disabled={!canMention}
+                  title={
+                    canMention
+                      ? `点名 @${p.id} (${sourceLabel})`
+                      : p.disabled_reason || "当前不可点名"
                   }
-                  className="px-2 py-0.5 rounded-full border border-slate-800 bg-slate-950 hover:bg-slate-800 text-[11px] text-sky-300 font-mono inline-flex items-center gap-1 cursor-pointer"
+                  onClick={() => {
+                    if (!canMention) return;
+                    setDraft((prev) =>
+                      prev.includes(`@${p.id}`)
+                        ? prev
+                        : `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${p.id} `,
+                    );
+                  }}
+                  className={`px-2 py-0.5 rounded-full border text-[11px] font-mono inline-flex items-center gap-1 ${
+                    canMention
+                      ? "border-slate-800 bg-slate-950 hover:bg-slate-800 text-sky-300 cursor-pointer"
+                      : "border-slate-800/70 bg-slate-900/50 text-slate-500 opacity-60 cursor-not-allowed"
+                  }`}
                 >
                   <span
                     className={`w-1.5 h-1.5 rounded-full ${
-                      isBusyNow ? "bg-amber-400 animate-pulse" : "bg-emerald-400"
+                      !canMention
+                        ? "bg-slate-600"
+                        : isBusyNow
+                          ? "bg-amber-400 animate-pulse"
+                          : p.online || p.source === "federation"
+                            ? "bg-emerald-400"
+                            : "bg-slate-500"
                     }`}
                   />
-                  <span>@{b.handle}</span>
-                  {b.role === "coordinator" && (
+                  <span>@{p.id}</span>
+                  <span className={`font-sans text-[9px] px-1 rounded ${sourceCls}`}>
+                    [{sourceLabel}]
+                  </span>
+                  {p.role === "coordinator" && (
                     <span className="font-sans text-[9px] px-1 rounded bg-sky-500/20 text-sky-200">
                       总指挥
+                    </span>
+                  )}
+                  {!canMention && p.disabled_reason && (
+                    <span className="font-sans text-[9px] text-slate-500 truncate max-w-24">
+                      ({p.disabled_reason})
                     </span>
                   )}
                 </button>

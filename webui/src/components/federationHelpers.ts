@@ -20,8 +20,11 @@ export interface UnifiedTeamCandidate {
   displayName: string;
   rawHandle: string;
   source: "local" | "federation";
+  memberSource?: "local" | "pi" | "federation";
   kindLabel: string;
   online: boolean;
+  canReceive?: boolean;
+  disabledReason?: string;
 }
 
 export const AGENT_KIND_OPTIONS: {
@@ -188,13 +191,17 @@ export function buildUnifiedTeamCandidates(
     const id = normalizeBotIdForTeam(bot.handle);
     if (!id || seen.has(id) || revokedIds.has(id)) continue;
     seen.add(id);
+    const isPi = (bot.driver || "").trim().toLowerCase() === "pi";
     result.push({
       id,
       displayName: bot.display_name || bot.handle,
       rawHandle: bot.handle,
       source: "local",
-      kindLabel: bot.role === "coordinator" ? "本机总指挥" : "本机 Bot",
+      memberSource: isPi ? "pi" : "local",
+      kindLabel: isPi ? "PI 本机节点" : bot.role === "coordinator" ? "本机总指挥" : "本机 Bot",
       online: Boolean(bot.online),
+      canReceive: true,
+      disabledReason: bot.online ? "" : "当前离线",
     });
   }
 
@@ -203,13 +210,27 @@ export function buildUnifiedTeamCandidates(
     const id = normalizeBotIdForTeam(ag.agent_id);
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const kindLow = (ag.kind || "").trim().toLowerCase();
+    const canRecvFlag = ag.capabilities?.can_receive !== false;
+    const canReceive = Boolean(ag.enabled && !ag.revoked && kindLow !== "mcp_inbound_only" && canRecvFlag);
+    let disabledReason = "";
+    if (!ag.enabled) {
+      disabledReason = "节点已停用";
+    } else if (kindLow === "mcp_inbound_only") {
+      disabledReason = "仅入站 MCP 节点不可接收主动派工";
+    } else if (!canRecvFlag) {
+      disabledReason = "节点未开启接收派工权限";
+    }
     result.push({
       id,
       displayName: ag.display_name || ag.agent_id,
       rawHandle: ag.agent_id,
       source: "federation",
+      memberSource: "federation",
       kindLabel: formatFederationKindLabel(ag.kind, ag.transport, ag.driver),
       online: Boolean(ag.enabled && !ag.revoked),
+      canReceive,
+      disabledReason,
     });
   }
 

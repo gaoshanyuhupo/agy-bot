@@ -144,6 +144,7 @@ export function BotsView({
     return isBotsRouteLocation() && parsed.hasTab ? parsed.tab : "members";
   });
   const [sourceFilter, setSourceFilter] = useState<MemberSourceFilter>("all");
+  const [teamFilter, setTeamFilter] = useState<string>("all");
 
   // Local bots state
   const [data, setData] = useState<BotsResponse | null>(null);
@@ -628,6 +629,33 @@ export function BotsView({
     [localBots, fedAgents],
   );
 
+  const teamsByMemberId = useMemo(() => {
+    const map = new Map<string, FederationTeamItem[]>();
+    for (const tm of fedTeams) {
+      const ids = new Set<string>(
+        [tm.leader_agent_id, ...(tm.co_leaders || []), ...(tm.members || [])]
+          .map((id) => normalizeBotIdForTeam(id || ""))
+          .filter(Boolean),
+      );
+      for (const mid of ids) {
+        const list = map.get(mid) || [];
+        list.push(tm);
+        map.set(mid, list);
+      }
+    }
+    return map;
+  }, [fedTeams]);
+
+  const matchesTeamFilter = (rawId: string): boolean => {
+    if (teamFilter === "all") return true;
+    const norm = normalizeBotIdForTeam(rawId);
+    const memberTeams = teamsByMemberId.get(norm) || [];
+    if (teamFilter === "__independent__") {
+      return memberTeams.length === 0;
+    }
+    return memberTeams.some((t) => t.team_id === teamFilter);
+  };
+
   const selectedFedAgent = useMemo(
     () =>
       selectedFedAgentId
@@ -636,8 +664,14 @@ export function BotsView({
     [fedAgents, selectedFedAgentId],
   );
 
-  const visibleLocalBots = sourceFilter === "federation" ? [] : localBots;
-  const visibleFedAgents = sourceFilter === "local" ? [] : fedAgents;
+  const visibleLocalBots =
+    sourceFilter === "federation"
+      ? []
+      : localBots.filter((b) => matchesTeamFilter(b.handle));
+  const visibleFedAgents =
+    sourceFilter === "local"
+      ? []
+      : fedAgents.filter((ag) => matchesTeamFilter(ag.agent_id));
 
   const configIpcOnline = Boolean(botConfig?.ipc_online ?? botProfile?.ipc_online);
   const profileIpcOnline = botProfile
@@ -1493,7 +1527,7 @@ export function BotsView({
       {/* SUB-TAB 1: 成员管理 (Unified Local Team Bots + External Federated Bots) */}
       {mainTab === "members" && (
         <div className="space-y-5">
-          {/* Source Filter Pills */}
+          {/* Source & Team Filter Pills */}
           <div className="flex flex-wrap items-center gap-2">
             {(
               [
@@ -1523,6 +1557,62 @@ export function BotsView({
                 </button>
               );
             })}
+
+            <span className="h-4 w-px bg-slate-800 mx-1 hidden sm:inline-block" />
+
+            <div className="flex flex-wrap items-center gap-1.5" data-testid="member-team-filters">
+              <button
+                type="button"
+                data-testid="team-filter-all"
+                onClick={() => {
+                  setOneTimeToken(null);
+                  setTeamFilter("all");
+                }}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                  teamFilter === "all"
+                    ? "bg-sky-500/20 text-sky-200 border-sky-500/45"
+                    : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
+                }`}
+              >
+                全部团队
+              </button>
+              <button
+                type="button"
+                data-testid="team-filter-independent"
+                onClick={() => {
+                  setOneTimeToken(null);
+                  setTeamFilter("__independent__");
+                }}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                  teamFilter === "__independent__"
+                    ? "bg-amber-500/20 text-amber-200 border-amber-500/45"
+                    : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
+                }`}
+              >
+                独立 Bot
+              </button>
+              {fedTeams.map((tm) => {
+                const active = teamFilter === tm.team_id;
+                return (
+                  <button
+                    key={tm.team_id}
+                    type="button"
+                    data-testid={`team-filter-${tm.team_id}`}
+                    onClick={() => {
+                      setOneTimeToken(null);
+                      setTeamFilter(tm.team_id);
+                    }}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                      active
+                        ? "bg-indigo-500/20 text-indigo-200 border-indigo-500/45"
+                        : "bg-slate-900/70 text-slate-400 border-slate-800 hover:text-slate-200"
+                    }`}
+                  >
+                    ✦ {tm.display_name || tm.team_id}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {!loading &&
@@ -1539,6 +1629,8 @@ export function BotsView({
             {/* Local Team Bot Cards */}
             {visibleLocalBots.map((b) => {
               const isSelected = selectedLocalHandle === b.handle;
+              const botTeams = teamsByMemberId.get(normalizeBotIdForTeam(b.handle)) || [];
+              const isPi = (b.driver || "").trim().toLowerCase() === "pi";
               return (
                 <button
                   key={`local:${b.handle}`}
@@ -1567,8 +1659,14 @@ export function BotsView({
                           <span className="text-sm font-semibold text-slate-100 truncate">
                             {b.display_name || b.handle}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 bg-cyan-500/15 text-cyan-300 border border-cyan-500/35">
-                            Team
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 border ${
+                              isPi
+                                ? "bg-teal-500/15 text-teal-300 border-teal-500/35"
+                                : "bg-cyan-500/15 text-cyan-300 border-cyan-500/35"
+                            }`}
+                          >
+                            {isPi ? "PI" : "Team"}
                           </span>
                         </div>
                         <div className="text-[11px] font-mono text-slate-500 truncate">
@@ -1585,6 +1683,24 @@ export function BotsView({
                     >
                       {b.role}
                     </span>
+                  </div>
+
+                  {/* Team Membership Badges */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {botTeams.length > 0 ? (
+                      botTeams.map((tm) => (
+                        <span
+                          key={tm.team_id}
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/30"
+                        >
+                          ✦ {tm.display_name || tm.team_id}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-800/90 text-slate-400 border border-slate-700/80">
+                        独立 Bot
+                      </span>
+                    )}
                   </div>
 
                   {b.specialty && (
@@ -1620,6 +1736,7 @@ export function BotsView({
             {/* External Federated Bot Cards */}
             {visibleFedAgents.map((agent) => {
               const isSelected = selectedFedAgentId === agent.agent_id;
+              const agentTeams = teamsByMemberId.get(normalizeBotIdForTeam(agent.agent_id)) || [];
               const kindLabel = formatFederationKindLabel(
                 agent.kind,
                 agent.transport,
@@ -1679,6 +1796,24 @@ export function BotsView({
                     >
                       {agent.revoked ? "已吊销" : agent.enabled ? "已启用" : "已停用"}
                     </span>
+                  </div>
+
+                  {/* Team Membership Badges */}
+                  <div className="flex flex-wrap items-center gap-1">
+                    {agentTeams.length > 0 ? (
+                      agentTeams.map((tm) => (
+                        <span
+                          key={tm.team_id}
+                          className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/30"
+                        >
+                          ✦ {tm.display_name || tm.team_id}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-800/90 text-slate-400 border border-slate-700/80">
+                        独立 Bot
+                      </span>
+                    )}
                   </div>
 
                   <dl className="space-y-1.5 text-xs border-t border-slate-800/80 pt-3">
@@ -2671,6 +2806,16 @@ export function BotsView({
           onUpdateTeam={handleUpdateTeam}
           onQuickLeaderChange={handleQuickLeaderChange}
           onDeleteTeam={handleDeleteTeam}
+          onOpenTeamWorkspace={
+            onNavigate
+              ? (team) => {
+                  setOneTimeToken(null);
+                  const target =
+                    team.is_default || team.builtin ? "__team__" : `__team__${team.team_id}`;
+                  onNavigate("workspace", { workspaceTarget: target });
+                }
+              : undefined
+          }
         />
       )}
 

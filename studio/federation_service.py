@@ -147,6 +147,36 @@ _OUTPUT_FORBIDDEN_KEYS = frozenset(
         "bot_token",
         "x_api_key",
         "x-api-key",
+        "chat_id",
+        "thread_id",
+        "target_chat_id",
+        "target_thread_id",
+        "mirror_chat_id",
+        "mirror_thread_id",
+        "origin_chat_id",
+        "origin_thread_id",
+        "scope_key",
+    }
+)
+
+_FORBIDDEN_TEAM_CLIENT_KEYS = frozenset(
+    {
+        "room_id",
+        "room_mode",
+        "chat_id",
+        "thread_id",
+        "target_chat_id",
+        "target_thread_id",
+        "mirror_chat_id",
+        "mirror_thread_id",
+        "origin_chat_id",
+        "origin_thread_id",
+        "scope_key",
+        "is_default",
+        "builtin",
+        "owner_auth",
+        "is_owner",
+        "token_records",
     }
 )
 
@@ -204,6 +234,7 @@ _ALLOWED_CREATE_TEAM_KEYS = frozenset(
     {
         "team_id",
         "display_name",
+        "description",
         "leader_agent_id",
         "co_leaders",
         "members",
@@ -215,6 +246,7 @@ _ALLOWED_CREATE_TEAM_KEYS = frozenset(
 _ALLOWED_PATCH_TEAM_KEYS = frozenset(
     {
         "display_name",
+        "description",
         "leader_agent_id",
         "co_leaders",
         "members",
@@ -398,21 +430,36 @@ def _api_error(message: str, *, status: int = 400, code: str = "") -> web.Respon
     return web.json_response(payload, status=status)
 
 
-def _find_forbidden_client_key(obj: Any, *, path: str = "body", _depth: int = 0) -> str | None:
+def _find_forbidden_client_key(
+    obj: Any,
+    *,
+    path: str = "body",
+    _depth: int = 0,
+    extra_forbidden: frozenset[str] | None = None,
+) -> str | None:
     if _depth > 12:
         return f"{path} (nesting too deep)"
     if isinstance(obj, dict):
         for k, v in obj.items():
             ks = str(k)
-            kn = ks.strip().lower().replace("-", "_")
-            if kn in _FORBIDDEN_CLIENT_INJECTION_KEYS or ks.strip().lower() in _FORBIDDEN_CLIENT_INJECTION_KEYS:
+            kl = ks.strip().lower()
+            kn = kl.replace("-", "_")
+            if (
+                kn in _FORBIDDEN_CLIENT_INJECTION_KEYS
+                or kl in _FORBIDDEN_CLIENT_INJECTION_KEYS
+                or (extra_forbidden is not None and (kn in extra_forbidden or kl in extra_forbidden))
+            ):
                 return f"{path}.{ks}"
-            nested = _find_forbidden_client_key(v, path=f"{path}.{ks}", _depth=_depth + 1)
+            nested = _find_forbidden_client_key(
+                v, path=f"{path}.{ks}", _depth=_depth + 1, extra_forbidden=extra_forbidden
+            )
             if nested:
                 return nested
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
-            nested = _find_forbidden_client_key(item, path=f"{path}[{idx}]", _depth=_depth + 1)
+            nested = _find_forbidden_client_key(
+                item, path=f"{path}[{idx}]", _depth=_depth + 1, extra_forbidden=extra_forbidden
+            )
             if nested:
                 return nested
     return None
@@ -945,6 +992,25 @@ def _read_agents_map_no_symlink(bus_dir: str) -> tuple[bool, dict[str, dict[str,
         if isinstance(aid, str) and isinstance(rec, dict):
             out[aid] = federation_registry.sanitize_agent_record(rec)
     return True, out, ""
+
+
+def _read_teams_map_no_symlink(bus_dir: str) -> tuple[bool, dict[str, dict[str, Any]], str]:
+    """Read `<bus_dir>/federation/teams.json` with zero symlinks and zero disk creation."""
+    ok_f, data, err_f = _read_single_json_no_symlink(bus_dir, ("federation",), "teams.json")
+    if not ok_f:
+        return False, {}, err_f
+    if not isinstance(data, dict) or not isinstance(data.get("teams"), dict):
+        return True, {}, ""
+    out: dict[str, dict[str, Any]] = {}
+    for tid, rec in data["teams"].items():
+        if isinstance(tid, str) and isinstance(rec, dict):
+            out[tid] = dict(rec)
+    return True, out, ""
+
+
+def _read_team_config_doc_no_symlink(bus_dir: str) -> tuple[bool, dict[str, Any] | None, str]:
+    """Read `<bus_dir>/team_config.json` with zero symlinks/FIFO blocking and zero disk creation."""
+    return _read_single_json_no_symlink(bus_dir, (), "team_config.json")
 
 
 def _read_roster_last_seen_no_symlink(bus_dir: str) -> dict[str, float]:
@@ -2692,9 +2758,14 @@ class StudioFederationService:
         self.clock_fn: Callable[[], float] = clock_fn or time.time
         self._chatroom_rate_buckets: dict[str, deque[float]] = {}
         self._relay_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._relay_task_rooms: dict[str, str] = {}
         self._relay_reserved: int = 0
         self._relayed_terminal_jobs: OrderedDict[str, float] = OrderedDict()
         self._closed: bool = False
+        self.room_service: Any | None = None
+
+    def set_room_service(self, room_service: Any | None) -> None:
+        self.room_service = room_service
 
     async def close_all(self) -> None:
         """Gracefully cancel and await all in-flight background external-agent relay tasks."""
@@ -2770,9 +2841,13 @@ class StudioFederationService:
 
     def _annotate_team_warnings(self, team: dict[str, Any]) -> tuple[dict[str, Any], bool | None, list[str]]:
         """Inspect team leader `can_dispatch` without mutating any agent record."""
-        clean_team = _sanitize_public_value(team)
+        clean_team = _sanitize_public_value(team, scrub_host_paths=True)
         if not isinstance(clean_team, dict):
             clean_team = {}
+        clean_team = _strip_chatroom_output_secrets(clean_team)
+        if not isinstance(clean_team, dict):
+            clean_team = {}
+        clean_team["description"] = str(clean_team.get("description") or "").strip()[:240]
         leader_id = str(clean_team.get("leader_agent_id") or "").strip()
         warnings: list[str] = []
         leader_can_dispatch: bool | None = None
@@ -2815,6 +2890,333 @@ class StudioFederationService:
         clean_team["leader_can_dispatch"] = leader_can_dispatch
         clean_team["warnings"] = warnings
         return clean_team, leader_can_dispatch, warnings
+
+    def _collect_team_member_lookup_sync(
+        self,
+    ) -> tuple[bool, dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]], float, str]:
+        """Pure read-only anti-symlink lookup tables for local/PI bots and external federation agents."""
+        ok_ag, agents_map, err_ag = _read_agents_map_no_symlink(self.bus_dir)
+        if not ok_ag:
+            return False, {}, {}, {}, 0.0, err_ag
+        now_ts = time.time()
+        ok_pr, presence_map, err_pr = _read_presence_map_no_symlink(self.bus_dir, now_ts=now_ts)
+        if not ok_pr:
+            return False, {}, {}, {}, 0.0, err_pr
+        for cfg_fname in ("team_config.json", "roster.json"):
+            ok_cfg, err_cfg = _assert_file_not_symlink(self.bus_dir, (), cfg_fname)
+            if not ok_cfg:
+                return False, {}, {}, {}, 0.0, err_cfg
+
+        bots_info = self.data_sources.get_bots()
+        local_bots: dict[str, dict[str, Any]] = {}
+        for b in bots_info.get("bots") or []:
+            h = _sanitize_slug(str(b.get("handle") or "").lstrip("@").lower(), max_len=64)
+            if not h:
+                continue
+            driver = str(b.get("driver") or "agy").strip().lower()
+            source = "pi" if driver == "pi" else "local"
+            role = str(b.get("role") or "worker").strip().lower()
+            ipc_ok = bool(b.get("online")) and self._resolve_local_bot_ipc(h) is not None
+            is_online = bool(b.get("online"))
+            local_bots[h] = {
+                "id": h,
+                "display_name": str(b.get("display_name") or h)[:64],
+                "source": source,
+                "kind": "pi_local" if source == "pi" else "agy_local",
+                "driver": driver or "agy",
+                "role": role,
+                "online": is_online,
+                "ipc_online": ipc_ok,
+                "can_receive": True,
+                "can_mention": is_online,
+                "disabled_reason": "" if is_online else "节点当前离线",
+            }
+
+        external_agents: dict[str, dict[str, Any]] = {}
+        for aid, agent in sorted(agents_map.items()):
+            kind_low = str(agent.get("kind") or "").strip().lower()
+            if kind_low == "agy_local":
+                continue
+            adapter_type, dispatch_mode, can_disp, disabled_reason = _classify_workbench_agent(agent)
+            pres = presence_map.get(aid) or {}
+            last_hb = _safe_float_ts(pres.get("last_heartbeat_at"))
+            rt_status = _compute_runtime_status(
+                agent,
+                last_live_ts=last_hb,
+                has_active_execution=False,
+                now_ts=now_ts,
+            )
+            aid_low = aid.strip().lower()
+            external_agents[aid_low] = {
+                "agent": agent,
+                "agent_id": aid,
+                "id": aid_low,
+                "display_name": str(agent.get("display_name") or aid)[:64],
+                "source": "federation",
+                "kind": kind_low or "external",
+                "role": "external",
+                "adapter_type": adapter_type,
+                "dispatch_mode": dispatch_mode,
+                "online": rt_status == "online",
+                "can_receive": bool(can_disp),
+                "can_dispatch": bool(can_disp),
+                "can_mention": bool(can_disp),
+                "disabled_reason": disabled_reason,
+                "runtime_status": rt_status,
+            }
+        return True, local_bots, external_agents, agents_map, now_ts, ""
+
+    def build_team_member_details_sync(
+        self,
+        team: dict[str, Any],
+        *,
+        local_bots: dict[str, dict[str, Any]] | None = None,
+        external_agents: dict[str, dict[str, Any]] | None = None,
+        agents_map: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[bool, list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]], str]:
+        """Build sanitized `member_details` list for a Team's members (local/pi/federation)."""
+        if local_bots is None or external_agents is None or agents_map is None:
+            ok_l, local_bots, external_agents, agents_map, _now, err_l = self._collect_team_member_lookup_sync()
+            if not ok_l:
+                return False, [], {}, {}, err_l
+
+        ordered_ids: list[str] = []
+        seen: set[str] = set()
+        raw_seq: list[Any] = list(team.get("members") or [])
+        if team.get("leader_agent_id"):
+            raw_seq = [team.get("leader_agent_id")] + list(team.get("co_leaders") or []) + raw_seq
+        for raw_m in raw_seq:
+            mid = _sanitize_slug(str(raw_m or "").lstrip("@").lower(), max_len=64)
+            if mid and mid not in seen:
+                seen.add(mid)
+                ordered_ids.append(mid)
+
+        details: list[dict[str, Any]] = []
+        for mid in ordered_ids:
+            if mid in local_bots:
+                lb = local_bots[mid]
+                details.append(
+                    {
+                        "id": mid,
+                        "display_name": lb["display_name"],
+                        "source": lb["source"],
+                        "kind": lb["kind"],
+                        "role": lb["role"],
+                        "online": bool(lb["online"]),
+                        "can_receive": bool(lb["can_receive"]),
+                        "can_mention": bool(lb["can_mention"]),
+                        "disabled_reason": str(lb["disabled_reason"] or ""),
+                    }
+                )
+            elif mid in external_agents:
+                ext = external_agents[mid]
+                details.append(
+                    {
+                        "id": ext["agent_id"],
+                        "display_name": ext["display_name"],
+                        "source": "federation",
+                        "kind": ext["kind"],
+                        "role": "external",
+                        "online": bool(ext["online"]),
+                        "can_receive": bool(ext["can_receive"]),
+                        "can_mention": bool(ext["can_mention"]),
+                        "disabled_reason": str(ext["disabled_reason"] or ""),
+                    }
+                )
+            else:
+                ag_raw = agents_map.get(mid)
+                if isinstance(ag_raw, dict) and str(ag_raw.get("kind") or "").strip().lower() == "agy_local":
+                    details.append(
+                        {
+                            "id": mid,
+                            "display_name": str(ag_raw.get("display_name") or mid)[:64],
+                            "source": "local",
+                            "kind": "agy_local",
+                            "role": "worker",
+                            "online": False,
+                            "can_receive": False,
+                            "can_mention": False,
+                            "disabled_reason": "本机节点当前离线",
+                        }
+                    )
+                else:
+                    details.append(
+                        {
+                            "id": mid,
+                            "display_name": mid,
+                            "source": "federation",
+                            "kind": "unknown",
+                            "role": "external",
+                            "online": False,
+                            "can_receive": False,
+                            "can_mention": False,
+                            "disabled_reason": "节点未注册或已离线",
+                        }
+                    )
+        return True, details, local_bots, external_agents, ""
+
+    def _get_default_team_spec_sync(self) -> tuple[bool, dict[str, Any] | None, str, str]:
+        """Read-only synthesis of the host default Team when `team_config.json["bots"]` is non-empty.
+
+        Returns `(ok, synthesized_team_or_none, default_team_id, err)`.
+        When `team_config.json` is missing or `bots` is empty, returns `(True, None, "", "")`
+        so empty test environments keep `teams == []` with zero regression.
+        """
+        ok_cfg, doc, err_cfg = _read_team_config_doc_no_symlink(self.bus_dir)
+        if not ok_cfg:
+            return False, None, "", err_cfg
+        if not isinstance(doc, dict):
+            return True, None, "", ""
+        bots_cfg = doc.get("bots")
+        if not isinstance(bots_cfg, dict) or not bots_cfg:
+            return True, None, "", ""
+
+        raw_tid = doc.get("default_team_id")
+        try:
+            default_tid = (
+                federation_registry.validate_team_id(raw_tid)
+                if isinstance(raw_tid, str) and raw_tid.strip()
+                else "default"
+            )
+        except ValueError:
+            default_tid = "default"
+
+        raw_tname = doc.get("default_team_name")
+        if isinstance(raw_tname, str) and raw_tname.strip():
+            default_tname = str(_sanitize_public_value(raw_tname.strip()[:80], scrub_host_paths=True))
+            default_tname = _TG_NEG_GROUP_ID_RE.sub("[REDACTED]", default_tname).strip() or "AGB Team"
+        else:
+            default_tname = "AGB Team"
+
+        raw_tdesc = doc.get("default_team_description")
+        if isinstance(raw_tdesc, str) and raw_tdesc.strip():
+            default_tdesc = str(_sanitize_public_value(raw_tdesc.strip()[:240], scrub_host_paths=True))
+            default_tdesc = _TG_NEG_GROUP_ID_RE.sub("[REDACTED]", default_tdesc).strip()
+        else:
+            default_tdesc = "默认本机主工作群协作团队"
+
+        members: list[str] = []
+        coordinators: list[str] = []
+        for raw_h, raw_entry in sorted(bots_cfg.items(), key=lambda kv: str(kv[0]).lower()):
+            clean_h = _sanitize_slug(str(raw_h or "").lstrip("@").lower(), max_len=64)
+            if not clean_h:
+                continue
+            if clean_h not in members:
+                members.append(clean_h)
+            entry_role = str((raw_entry or {}).get("role") or "").strip().lower() if isinstance(raw_entry, dict) else ""
+            if entry_role == "coordinator" and clean_h not in coordinators:
+                coordinators.append(clean_h)
+        if not members:
+            return True, None, "", ""
+
+        leader_id = coordinators[0] if coordinators else members[0]
+        synth = {
+            "team_id": default_tid,
+            "display_name": default_tname,
+            "description": default_tdesc,
+            "leader_agent_id": leader_id,
+            "co_leaders": coordinators[1:],
+            "members": members,
+            "metadata": {},
+            "is_default": True,
+            "builtin": True,
+        }
+        return True, synth, default_tid, ""
+
+    def _decorate_team_item(
+        self,
+        team: dict[str, Any],
+        *,
+        is_default: bool = False,
+        mirror: dict[str, Any] | None = None,
+        local_bots: dict[str, dict[str, Any]] | None = None,
+        external_agents: dict[str, dict[str, Any]] | None = None,
+        agents_map: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], bool | None, list[str]]:
+        annotated, leader_can_dispatch, warnings = self._annotate_team_warnings(team)
+        tid = str(annotated.get("team_id") or "").strip()
+        eff_default = bool(is_default or team.get("is_default"))
+        m = mirror if mirror is not None else self.data_sources.resolve_tg_mirror()
+        m_bound = bool(m.get("bound")) if eff_default else False
+        room_id = "lobby" if eff_default else (f"team_{tid}" if tid else "")
+        room_mode = "tg_mirror" if (eff_default and m_bound) else "web_room"
+
+        ok_d, member_details, _lb, _ext, _err = self.build_team_member_details_sync(
+            annotated,
+            local_bots=local_bots,
+            external_agents=external_agents,
+            agents_map=agents_map,
+        )
+        annotated["description"] = str(annotated.get("description") or "").strip()[:240]
+        annotated["is_default"] = eff_default
+        annotated["builtin"] = eff_default
+        annotated["room_id"] = room_id
+        annotated["room_mode"] = room_mode
+        annotated["mirror_bound"] = m_bound
+        annotated["member_details"] = member_details if ok_d else []
+        bound_cid = int(m["chat_id"]) if isinstance(m, dict) and m.get("bound") and m.get("chat_id") else None
+        annotated = _strip_chatroom_output_secrets(annotated, bound_chat_id=bound_cid)
+        return annotated, leader_can_dispatch, warnings
+
+    def get_team_by_id_sync(self, team_id: str) -> tuple[bool, dict[str, Any] | None, str]:
+        """Pure read-only anti-symlink lookup of a custom team in `teams.json` (zero disk creation)."""
+        try:
+            tid = federation_registry.validate_team_id(team_id)
+        except ValueError:
+            return True, None, ""
+        ok_t, teams_map, err_t = _read_teams_map_no_symlink(self.bus_dir)
+        if not ok_t:
+            return False, None, err_t
+        rec = teams_map.get(tid)
+        return True, (dict(rec) if isinstance(rec, dict) else None), ""
+
+    def list_stored_teams_sync(self) -> tuple[bool, list[dict[str, Any]], str]:
+        """Pure read-only anti-symlink list of custom teams from `teams.json` (zero disk creation)."""
+        ok_t, teams_map, err_t = _read_teams_map_no_symlink(self.bus_dir)
+        if not ok_t:
+            return False, [], err_t
+        return True, [dict(teams_map[tid]) for tid in sorted(teams_map.keys()) if isinstance(teams_map[tid], dict)], ""
+
+    def list_decorated_teams_sync(self) -> tuple[bool, list[dict[str, Any]], str]:
+        """Pure read-only anti-symlink list of all Teams (synthesized default + custom stored)."""
+        ok_t, teams_map, err_t = _read_teams_map_no_symlink(self.bus_dir)
+        if not ok_t:
+            return False, [], err_t
+        ok_def, synth_default, default_tid, err_def = self._get_default_team_spec_sync()
+        if not ok_def:
+            return False, [], err_def
+        ok_l, local_bots, external_agents, agents_map, _now, err_l = self._collect_team_member_lookup_sync()
+        if not ok_l:
+            return False, [], err_l
+
+        mirror = self.data_sources.resolve_tg_mirror()
+        out: list[dict[str, Any]] = []
+        if synth_default is not None and default_tid not in teams_map:
+            dec_def, _lcd, _w = self._decorate_team_item(
+                synth_default,
+                is_default=True,
+                mirror=mirror,
+                local_bots=local_bots,
+                external_agents=external_agents,
+                agents_map=agents_map,
+            )
+            out.append(dec_def)
+
+        for tid in sorted(teams_map.keys()):
+            raw_t = teams_map[tid]
+            if not isinstance(raw_t, dict):
+                continue
+            is_def = bool(default_tid and tid == default_tid and synth_default is not None)
+            dec_t, _lcd, _w = self._decorate_team_item(
+                raw_t,
+                is_default=is_def,
+                mirror=mirror,
+                local_bots=local_bots,
+                external_agents=external_agents,
+                agents_map=agents_map,
+            )
+            out.append(dec_t)
+        return True, out, ""
 
     # ------------------------------------------------------------------ 4-Layer Admin Write Gate (M3-C1)
     async def _enforce_write_gate(
@@ -2911,6 +3313,7 @@ class StudioFederationService:
         allow_empty: bool = False,
         target_id: str = "",
         skip_secret_value_fields: frozenset[str] = frozenset(),
+        extra_forbidden_keys: frozenset[str] | None = None,
     ) -> tuple[bool, dict[str, Any] | None, web.Response | None]:
         client_ip = self.auth_mgr.extract_client_ip(request)
         safe_tid = _sanitize_slug(target_id, max_len=64) if target_id else ""
@@ -2931,7 +3334,7 @@ class StudioFederationService:
             )
             return False, None, _api_error(body_err, status=body_sc)
 
-        bad_key = _find_forbidden_client_key(body)
+        bad_key = _find_forbidden_client_key(body, extra_forbidden=extra_forbidden_keys)
         if bad_key:
             self.audit.record(
                 action=action,
@@ -3100,21 +3503,19 @@ class StudioFederationService:
         if not ok or not sess:
             return studio_auth_error(err, status=sc)
 
-        agents_raw = await asyncio.to_thread(
-            federation_registry.list_agents,
-            bus_dir=self.bus_dir,
-            include_disabled=True,
-            include_revoked=True,
-        )
-        teams_raw = await asyncio.to_thread(
-            federation_registry.list_teams,
-            bus_dir=self.bus_dir,
-        )
+        ok_ag, agents_map, err_ag = await asyncio.to_thread(_read_agents_map_no_symlink, self.bus_dir)
+        if not ok_ag:
+            return _api_error(err_ag, status=403, code="SECURITY_SYMLINK_REJECTED")
+        ok_tm, teams, err_tm = await asyncio.to_thread(self.list_decorated_teams_sync)
+        if not ok_tm:
+            return _api_error(err_tm, status=403, code="SECURITY_SYMLINK_REJECTED")
         hub_health = await self.probe_hub_health()
 
         viewer_role = str(sess.get("role") or "")
-        agents = [_sanitize_agent_record(a, viewer_role=viewer_role) for a in agents_raw]
-        teams = [self._annotate_team_warnings(t)[0] for t in teams_raw]
+        agents = [
+            _sanitize_agent_record(agents_map[aid], viewer_role=viewer_role)
+            for aid in sorted(agents_map.keys())
+        ]
 
         hub_config = self._build_hub_config()
 
@@ -3202,8 +3603,9 @@ class StudioFederationService:
         ok, sess, err, sc = await self.auth_mgr.authenticate_request(request)
         if not ok or not sess:
             return studio_auth_error(err, status=sc)
-        teams_raw = await asyncio.to_thread(federation_registry.list_teams, bus_dir=self.bus_dir)
-        teams = [self._annotate_team_warnings(t)[0] for t in teams_raw]
+        ok_tm, teams, err_tm = await asyncio.to_thread(self.list_decorated_teams_sync)
+        if not ok_tm:
+            return _api_error(err_tm, status=403, code="SECURITY_SYMLINK_REJECTED")
         return web.json_response(
             {
                 "ok": True,
@@ -3793,6 +4195,7 @@ class StudioFederationService:
             action="federation.team.create",
             allowed_keys=_ALLOWED_CREATE_TEAM_KEYS,
             allow_empty=False,
+            extra_forbidden_keys=_FORBIDDEN_TEAM_CLIENT_KEYS,
         )
         if not ok_body or body is None:
             return body_resp  # type: ignore[return-value]
@@ -3802,6 +4205,25 @@ class StudioFederationService:
             tid = federation_registry.validate_team_id(body.get("team_id"))
         except ValueError as exc:
             return _api_error(str(exc), status=400)
+
+        ok_def, synth_def, default_tid, err_def = await asyncio.to_thread(self._get_default_team_spec_sync)
+        if not ok_def:
+            return _api_error(err_def, status=403, code="SECURITY_SYMLINK_REJECTED")
+        if synth_def is not None and tid == default_tid:
+            self.audit.record(
+                action="federation.team.create",
+                status_code=403,
+                outcome="denied_default_team_protected",
+                client_ip=client_ip,
+                target_id=tid,
+                sess=sess,
+            )
+            return _api_error("默认主团队 ID 受保护，请使用其他 team_id", status=403)
+
+        raw_desc = body.get("description")
+        if raw_desc is not None and not isinstance(raw_desc, str):
+            return _api_error("description 必须为字符串", status=400)
+        desc_val = raw_desc.strip()[:240] if isinstance(raw_desc, str) else ""
 
         ok_cl, co_leaders_val, err_cl = _validate_strict_str_list(body, "co_leaders")
         if not ok_cl:
@@ -3823,6 +4245,7 @@ class StudioFederationService:
                 tid,
                 owner_auth=owner_auth,
                 display_name=str(body.get("display_name") or ""),
+                description=desc_val,
                 leader_agent_id=str(body.get("leader_agent_id") or ""),
                 co_leaders=co_leaders_val,
                 members=members_val,
@@ -3846,7 +4269,14 @@ class StudioFederationService:
             )
             return _api_error(msg, status=sc)
 
-        annotated, leader_can_dispatch, warnings = self._annotate_team_warnings(team)
+        annotated, leader_can_dispatch, warnings = await asyncio.to_thread(
+            self._decorate_team_item, team, is_default=False
+        )
+        if self.room_service is not None:
+            try:
+                await asyncio.to_thread(self.room_service.ensure_team_room, annotated)
+            except Exception as exc:
+                log.warning("Failed to initialize team room for %s: %s", tid, type(exc).__name__)
         self.audit.record(
             action="federation.team.create",
             status_code=200,
@@ -3886,9 +4316,21 @@ class StudioFederationService:
             allowed_keys=_ALLOWED_PATCH_TEAM_KEYS,
             allow_empty=False,
             target_id=tid,
+            extra_forbidden_keys=_FORBIDDEN_TEAM_CLIENT_KEYS,
         )
         if not ok_body or body is None:
             return body_resp  # type: ignore[return-value]
+
+        ok_def, synth_def, default_tid, err_def = await asyncio.to_thread(self._get_default_team_spec_sync)
+        if not ok_def:
+            return _api_error(err_def, status=403, code="SECURITY_SYMLINK_REJECTED")
+        if synth_def is not None and tid == default_tid:
+            ok_exist, existing_rec, _err_e = await asyncio.to_thread(self.get_team_by_id_sync, tid)
+            if ok_exist and existing_rec is None:
+                return _api_error("默认主团队由宿主机配置管理，禁止直接修改", status=403)
+
+        if "description" in body and body["description"] is not None and not isinstance(body["description"], str):
+            return _api_error("description 必须为字符串", status=400)
 
         ok_cl, co_leaders_val, err_cl = _validate_strict_str_list(body, "co_leaders")
         if not ok_cl:
@@ -3907,6 +4349,7 @@ class StudioFederationService:
                 tid,
                 owner_auth=owner_auth,
                 display_name=body.get("display_name") if "display_name" in body else None,
+                description=(body.get("description") or "") if "description" in body else None,
                 leader_agent_id=body.get("leader_agent_id") if "leader_agent_id" in body else None,
                 co_leaders=co_leaders_val if "co_leaders" in body else None,
                 members=members_val if "members" in body else None,
@@ -3929,7 +4372,14 @@ class StudioFederationService:
             )
             return _api_error(msg, status=sc)
 
-        annotated, leader_can_dispatch, warnings = self._annotate_team_warnings(team)
+        annotated, leader_can_dispatch, warnings = await asyncio.to_thread(
+            self._decorate_team_item, team, is_default=False
+        )
+        if self.room_service is not None:
+            try:
+                await asyncio.to_thread(self.room_service.sync_team_room_meta, annotated)
+            except Exception as exc:
+                log.warning("Failed to sync team room meta for %s: %s", tid, type(exc).__name__)
         self.audit.record(
             action="federation.team.update",
             status_code=200,
@@ -3969,9 +4419,18 @@ class StudioFederationService:
             allowed_keys=_ALLOWED_SET_LEADER_KEYS,
             allow_empty=False,
             target_id=tid,
+            extra_forbidden_keys=_FORBIDDEN_TEAM_CLIENT_KEYS,
         )
         if not ok_body or body is None:
             return body_resp  # type: ignore[return-value]
+
+        ok_def, synth_def, default_tid, err_def = await asyncio.to_thread(self._get_default_team_spec_sync)
+        if not ok_def:
+            return _api_error(err_def, status=403, code="SECURITY_SYMLINK_REJECTED")
+        if synth_def is not None and tid == default_tid:
+            ok_exist, existing_rec, _err_e = await asyncio.to_thread(self.get_team_by_id_sync, tid)
+            if ok_exist and existing_rec is None:
+                return _api_error("默认主团队由宿主机配置管理，禁止直接修改", status=403)
 
         raw_leader = body.get("leader_agent_id")
         try:
@@ -4009,7 +4468,14 @@ class StudioFederationService:
             )
             return _api_error(msg, status=sc)
 
-        annotated, leader_can_dispatch, warnings = self._annotate_team_warnings(team)
+        annotated, leader_can_dispatch, warnings = await asyncio.to_thread(
+            self._decorate_team_item, team, is_default=False
+        )
+        if self.room_service is not None:
+            try:
+                await asyncio.to_thread(self.room_service.sync_team_room_meta, annotated)
+            except Exception as exc:
+                log.warning("Failed to sync team room meta for %s: %s", tid, type(exc).__name__)
         self.audit.record(
             action="federation.team.set_leader",
             status_code=200,
@@ -4049,9 +4515,24 @@ class StudioFederationService:
             allowed_keys=frozenset(),
             allow_empty=True,
             target_id=tid,
+            extra_forbidden_keys=_FORBIDDEN_TEAM_CLIENT_KEYS,
         )
         if not ok_body:
             return body_resp  # type: ignore[return-value]
+
+        ok_def, synth_def, default_tid, err_def = await asyncio.to_thread(self._get_default_team_spec_sync)
+        if not ok_def:
+            return _api_error(err_def, status=403, code="SECURITY_SYMLINK_REJECTED")
+        if synth_def is not None and tid == default_tid:
+            self.audit.record(
+                action="federation.team.delete",
+                status_code=403,
+                outcome="denied_default_team_protected",
+                client_ip=client_ip,
+                target_id=tid,
+                sess=sess,
+            )
+            return _api_error("默认主团队受保护，禁止删除", status=403)
 
         try:
             owner_auth = self._make_studio_owner_auth(sess)
@@ -4076,6 +4557,14 @@ class StudioFederationService:
                 sess=sess,
             )
             return _api_error(f"未找到团队: {tid}", status=404)
+
+        room_id = f"team_{tid}"
+        self.cancel_room_relays(room_id)
+        if self.room_service is not None:
+            try:
+                await asyncio.to_thread(self.room_service.delete_team_room, tid)
+            except Exception as exc:
+                log.warning("Failed to delete team room for %s: %s", tid, type(exc).__name__)
 
         self.audit.record(
             action="federation.team.delete",
@@ -5984,6 +6473,242 @@ class StudioFederationService:
             )
         )
         self._relay_tasks[job_id] = task
+        return True
+
+    # ------------------------------------------------------------------ Shared Team-Room External Dispatch & Relay (Wave 6)
+    def preflight_external_targets_sync(
+        self, external_targets: Sequence[dict[str, Any]]
+    ) -> tuple[bool, str]:
+        """Anti-symlink preflight on PullQueue & BotBus write paths before dispatching to external agents."""
+        for ext in external_targets:
+            aid_e = str(ext.get("agent_id") or ext.get("id") or "")
+            if str(ext.get("dispatch_mode") or "") == "pull":
+                ok_pq, err_pq = _assert_pull_queue_locks_safe(self.bus_dir)
+                if not ok_pq:
+                    return False, err_pq
+            else:
+                for dp in (("jobs",), ("inbox",), ("inbox", aid_e)):
+                    ok_d, err_d = _assert_dir_not_symlink(self.bus_dir, dp)
+                    if not ok_d:
+                        return False, err_d
+                for fdp, fn in ((("inbox",), ".last_pkt_ns"), ((), "bus.lock")):
+                    ok_f, err_f = _assert_file_not_symlink(self.bus_dir, fdp, fn)
+                    if not ok_f:
+                        return False, err_f
+        return True, ""
+
+    def reserve_relay_slots(self, count: int) -> bool:
+        """Atomically reserve bounded relay slots under `max_concurrent_relays`."""
+        needed = max(0, int(count))
+        if needed == 0:
+            return True
+        for k in [k for k, t in list(self._relay_tasks.items()) if t.done()]:
+            self._relay_tasks.pop(k, None)
+            self._relay_task_rooms.pop(k, None)
+        if len(self._relay_tasks) + self._relay_reserved + needed > self.max_concurrent_relays:
+            return False
+        self._relay_reserved += needed
+        return True
+
+    def release_relay_slots(self, count: int) -> None:
+        self._relay_reserved = max(0, self._relay_reserved - max(0, int(count)))
+
+    def cancel_room_relays(self, room_id: str) -> None:
+        """Cancel any in-flight external relay tasks bound to a deleted Team room."""
+        for jid, rid in list(self._relay_task_rooms.items()):
+            if rid == room_id:
+                task = self._relay_tasks.pop(jid, None)
+                self._relay_task_rooms.pop(jid, None)
+                if task is not None and not task.done():
+                    task.cancel()
+
+    def dispatch_team_external_agents_sync(
+        self,
+        *,
+        external_targets: Sequence[dict[str, Any]],
+        team_id: str,
+        room_id: str,
+        user_content: str,
+        recent_messages: Sequence[dict[str, Any]],
+        sess: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Dispatch scrubbed Team-room prompt to external federated members via PullWorkerQueue or BotBus."""
+        actor_name = str(sess.get("username") or sess.get("user_id") or "admin").strip()
+        actor_slug = _sanitize_slug(actor_name, max_len=64) or "admin"
+        context_block, _ctx_cnt = _build_chatroom_context_block(recent_messages, bound_chat_id=None)
+        scrubbed_user_msg, _ = _scrub_chatroom_text(user_content, bound_chat_id=None)
+        scrubbed_user_msg = scrubbed_user_msg.strip() or "[REDACTED]"
+        dispatched_prompt = (
+            f"{context_block}\n{scrubbed_user_msg}" if context_block else scrubbed_user_msg
+        )
+        safe_display_prompt = _sanitize_pull_meta_string(scrubbed_user_msg)
+        safe_label = _sanitize_pull_meta_string(
+            f"Team({team_id}): {scrubbed_user_msg[:48]}", max_len=120
+        )
+        owner_auth = self._make_studio_owner_auth(sess)
+
+        created: list[dict[str, Any]] = []
+        for ext in external_targets:
+            aid_e = str(ext.get("agent_id") or ext.get("id") or "")
+            dmode = str(ext.get("dispatch_mode") or "push")
+            if dmode == "pull":
+                meta = {
+                    "source": "studio",
+                    "from_actor": _sanitize_pull_meta_string(f"studio:{actor_slug}", max_len=80),
+                    "display_prompt": safe_display_prompt,
+                    "label": safe_label,
+                    "origin_channel": f"team_room:{team_id}",
+                    "team_id": team_id,
+                    "room_id": room_id,
+                }
+                rec = federation_registry.PullWorkerQueue(self.bus_dir).enqueue(
+                    aid_e,
+                    dispatched_prompt,
+                    from_agent_id="",
+                    metadata=meta,
+                    owner_auth=owner_auth,
+                    env={},
+                )
+                created.append(
+                    {
+                        "agent_id": aid_e,
+                        "job_id": str(rec["job_id"]),
+                        "dispatch_mode": "pull",
+                        "status": str(rec.get("status") or "queued"),
+                    }
+                )
+            else:
+                res = bot_bus.dispatch_jobs_in_dir(
+                    self.bus_dir,
+                    from_bot="studio",
+                    assignments=[
+                        {
+                            "bot": aid_e,
+                            "prompt": dispatched_prompt,
+                            "label": safe_label,
+                        }
+                    ],
+                )
+                jobs_c = res.get("jobs") or []
+                if jobs_c and isinstance(jobs_c[0], dict):
+                    created.append(
+                        {
+                            "agent_id": aid_e,
+                            "job_id": str(jobs_c[0]["job_id"]),
+                            "dispatch_mode": dmode,
+                            "status": str(jobs_c[0].get("status") or "queued"),
+                        }
+                    )
+        return created
+
+    async def _relay_team_room_external_job_reply(
+        self,
+        *,
+        team_id: str,
+        room_id: str,
+        agent_id: str,
+        job_id: str,
+        dispatch_mode: str,
+        chain_id: str,
+        hop: int,
+    ) -> None:
+        deadline = time.monotonic() + self.relay_timeout_sec
+        try:
+            while not self._closed and time.monotonic() < deadline:
+                snap = await asyncio.to_thread(
+                    self._read_external_job_status_sync, job_id, dispatch_mode
+                )
+                if isinstance(snap, dict):
+                    st = str(snap.get("status") or "").strip().lower()
+                    if st in _TERMINAL_JOB_STATUSES:
+                        if not self._note_terminal_job_relayed(job_id):
+                            return
+                        if st == "cancelled":
+                            return
+                        if st == "done":
+                            raw_reply = str(snap.get("result_text") or "").strip() or "（任务已完成，无正文输出）"
+                        else:
+                            err_msg = str(snap.get("error") or "执行失败").strip()
+                            raw_reply = f"❌ 执行失败：{err_msg}"
+
+                        clean_reply, was_trunc = _scrub_chatroom_text(
+                            raw_reply,
+                            bound_chat_id=None,
+                            max_bytes=MAX_RELAY_REPLY_BYTES,
+                        )
+                        if was_trunc:
+                            clean_reply = clean_reply.rstrip() + "…"
+                        clean_reply = clean_reply.strip()
+                        if not clean_reply:
+                            return
+
+                        if self.room_service is not None:
+                            relayed_msg = await asyncio.to_thread(
+                                self.room_service.append_federated_relay_message_if_alive,
+                                team_id=team_id,
+                                room_id=room_id,
+                                agent_id=agent_id,
+                                content=clean_reply,
+                                chain_id=chain_id,
+                                hop=hop,
+                                job_id=job_id,
+                            )
+                            if isinstance(relayed_msg, dict):
+                                self.room_service._publish_room_message_event(relayed_msg)
+                        return
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(self.relay_poll_interval_sec, remaining))
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            log.warning(
+                "Team room external relay failed for team=%s agent=%s job=%s: %s",
+                team_id,
+                agent_id,
+                job_id,
+                type(exc).__name__,
+            )
+        finally:
+            self._relay_tasks.pop(job_id, None)
+            self._relay_task_rooms.pop(job_id, None)
+
+    def spawn_team_room_external_relay(
+        self,
+        *,
+        team_id: str,
+        room_id: str,
+        agent_id: str,
+        job_id: str,
+        dispatch_mode: str,
+        chain_id: str = "",
+        hop: int = 0,
+    ) -> bool:
+        """Spawn a bounded, idempotent relay writing an external job result back to a Team `web_room`."""
+        if self._closed:
+            return False
+        for k in [k for k, t in list(self._relay_tasks.items()) if t.done()]:
+            self._relay_tasks.pop(k, None)
+            self._relay_task_rooms.pop(k, None)
+        if job_id in self._relay_tasks or job_id in self._relayed_terminal_jobs:
+            return False
+        if len(self._relay_tasks) + self._relay_reserved >= self.max_concurrent_relays:
+            return False
+        task = asyncio.create_task(
+            self._relay_team_room_external_job_reply(
+                team_id=team_id,
+                room_id=room_id,
+                agent_id=agent_id,
+                job_id=job_id,
+                dispatch_mode=dispatch_mode,
+                chain_id=chain_id,
+                hop=hop,
+            )
+        )
+        self._relay_tasks[job_id] = task
+        self._relay_task_rooms[job_id] = room_id
         return True
 
     async def handle_get_workbench_chatroom_messages(self, request: web.Request) -> web.Response:
