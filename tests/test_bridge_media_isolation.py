@@ -2425,5 +2425,1144 @@ class TestWave19Round2BlockerHardening(unittest.TestCase):
                 shutil.rmtree(outbox_coord, ignore_errors=True)
 
 
+class _PeekingDriverSession(_FakeDriverSession):
+    """Fake AgentSession supporting `peek_immediate_result` and prompt capture for Wave 1.9.1 E2E tests."""
+
+    def __init__(self, events, *, coalesce_immediate_result=True):
+        super().__init__(events)
+        self._coalesce = coalesce_immediate_result
+        self.sent_prompts: list[str] = []
+
+    def send_user_prompt(self, prompt, **kwargs):
+        self.sent_prompts.append(str(prompt))
+        return True
+
+    def peek_immediate_result(self, timeout=0.065):
+        if self._coalesce and self._events and self._events[0].get("event") == "result":
+            ev = self._events.pop(0)
+            return ev.get("result") or ev, False
+        return None, False
+
+
+class TestWave191HistoricalMdResend(unittest.TestCase):
+    """Wave 1.9.1 Prod-Release regression suite covering QA Pre-Flight Contract C1–C6."""
+
+    def test_c1_untrusted_readonly_hop_scheduled_non_admin_and_quoted_history_fail_closed(self):
+        """C1: Non-owner / untrusted / readonly / hop>0 / scheduled / non-local_admin / quoted / history -> 0 sends."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            yesterday = time.time() - 86400.0
+            hist_md = _write_md(Path(ws_dir) / "historical_guide.md", text="# Historical Guide\n", mtime=yesterday)
+
+            # 1) Direct unit assertions on reply-context stripping & explicit intent classifier
+            quoted_prompt = bridge._apply_reply_context(
+                "好的，我知道了",
+                {
+                    "reply_to_message": {
+                        "message_id": 9,
+                        "from": {"first_name": "Peer"},
+                        "text": "把指南文件发给我，不是路径",
+                    }
+                },
+            )
+            self.assertEqual("好的，我知道了", bridge._strip_reply_context_from_prompt(quoted_prompt))
+            self.assertFalse(bridge._is_explicit_file_send_request(quoted_prompt))
+            quote_only = bridge._apply_reply_context(
+                "",
+                {
+                    "reply_to_message": {
+                        "message_id": 10,
+                        "from": {"first_name": "Peer"},
+                        "text": "请把文件发成附件给我",
+                    }
+                },
+            )
+            self.assertFalse(bridge._is_explicit_file_send_request(quote_only))
+            self.assertFalse(bridge._is_explicit_file_send_request("[回复 Peer]:\n> 发文件给我\n\n帮我改一下标题"))
+            self.assertTrue(bridge._is_explicit_file_send_request("把指南文件发给我，不是路径"))
+            self.assertTrue(bridge._is_explicit_file_send_request("please send the md file"))
+
+            # 2) E2E `run_agy` fail-closed matrix (both natural-language resend AND [[SEND_FILE:...]])
+            reply_with_both = f"文件如下：{hist_md}\n[[SEND_FILE:{hist_md}]]"
+            blocked_cases = [
+                ("untrusted_true", {"user_role": "admin", "untrusted": True}, "把指南文件发给我，不是路径", ""),
+                ("session_readonly_role", {"user_role": "readonly"}, "把指南文件发给我，不是路径", ""),
+                ("trust_readonly_guest", {"user_role": "admin", "trust_level": "readonly_guest"}, "把指南文件发给我，不是路径", ""),
+                ("trust_local_worker", {"user_role": "admin", "trust_level": "local_worker"}, "把指南文件发给我，不是路径", ""),
+                ("trust_remote_trusted", {"user_role": "admin", "trust_level": "remote_trusted"}, "把指南文件发给我，不是路径", ""),
+                ("mention_hop_1", {"user_role": "admin", "mention_hop": 1}, "把指南文件发给我，不是路径", ""),
+                ("origin_scheduled", {"user_role": "admin", "agent_origin": "scheduled"}, "把指南文件发给我，不是路径", ""),
+                ("origin_scheduled_handoff", {"user_role": "admin", "agent_origin": "scheduled_handoff"}, "把指南文件发给我，不是路径", ""),
+                ("origin_webhook", {"user_role": "admin", "agent_origin": "webhook"}, "把指南文件发给我，不是路径", ""),
+                ("origin_remote_hub", {"user_role": "admin", "agent_origin": "remote_hub"}, "把指南文件发给我，不是路径", ""),
+                ("origin_local_bus", {"user_role": "admin", "agent_origin": "local_bus"}, "把指南文件发给我，不是路径", ""),
+                ("bus_scope", {"user_role": "admin", "scope_key": "bus:job-999"}, "把指南文件发给我，不是路径", ""),
+                ("web_turn", {"user_role": "admin", "event_sink": lambda *_a: None}, "把指南文件发给我，不是路径", ""),
+                (
+                    "history_block_only",
+                    {"user_role": "admin"},
+                    "帮我分析文档",
+                    "[群聊近期上下文]\n[05:00] other: 请把指南文件发给我，不是路径",
+                ),
+                ("quoted_reply_only", {"user_role": "admin"}, quoted_prompt, ""),
+            ]
+            for label, kwargs, user_prompt, fake_history in blocked_cases:
+                with self.subTest(case=label):
+                    # For history_block_only & quoted_reply_only, reply mentions plain path (no [[SEND_FILE]]).
+                    # For all untrusted/non-direct channels, reply includes BOTH plain path and [[SEND_FILE]].
+                    resp_body = (
+                        f"文档路径是 {hist_md}"
+                        if label in ("history_block_only", "quoted_reply_only")
+                        else reply_with_both
+                    )
+                    sess = _PeekingDriverSession(
+                        [
+                            {"event": "init", "conversation_id": f"conv-c1-{label}"},
+                            {
+                                "event": "result",
+                                "result": {
+                                    "status": "SUCCESS",
+                                    "conversation_id": f"conv-c1-{label}",
+                                    "response": resp_body,
+                                },
+                            },
+                        ]
+                    )
+                    chat_target = -1001234567890 if fake_history else 111
+                    with (
+                        mock.patch.object(bridge, "_acquire_session", return_value=(sess, False)),
+                        mock.patch.object(bridge, "send_rich", return_value=(101, "ok")),
+                        mock.patch.object(bridge, "send", return_value=101),
+                        mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                        mock.patch.object(bridge, "send_file") as send_file_mock,
+                        mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                        mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+                        mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                        mock.patch.object(
+                            bridge.bot_bus,
+                            "format_unseen_group_history",
+                            return_value=fake_history,
+                        ),
+                    ):
+                        bridge.run_agy(
+                            chat_target,
+                            user_prompt,
+                            user_id=111,
+                            override_workdir=ws_dir,
+                            **kwargs,
+                        )
+                    send_file_mock.assert_not_called()
+
+    def test_c2_send_file_marker_security_blacklist_secrets_encoding_fifo_and_toctou(self):
+        """C2: `[[SEND_FILE:...]]` strictly obeys all Wave 1.9 path, blacklist, secret, encoding, FIFO & TOCTOU guards."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            now = time.time()
+            turn_started = now - 5.0
+            old_mtime = now - 7200.0
+            uniq = f"{os.getpid()}_{int(now * 1000)}"
+
+            # Non-.md files
+            env_f = Path(ws_dir) / ".env"
+            env_f.write_text("API_KEY=demo\n", encoding="utf-8")
+            bots_json = Path(ws_dir) / "bots.json"
+            bots_json.write_text('{"bots": []}\n', encoding="utf-8")
+            py_f = Path(ws_dir) / "script.py"
+            py_f.write_text("print('hi')\n", encoding="utf-8")
+            png_f = _write_img(Path(ws_dir) / "pic.png", mtime=old_mtime)
+
+            # Outside / symlink / cross-session / peer-outbox / foreign-UID /tmp
+            outside_md = _write_md(Path(tmp) / "outside.md", text="# Outside\n", mtime=old_mtime)
+            sym_escape = Path(ws_dir) / "sym_escape.md"
+            os.symlink(outside_md, sym_escape)
+            other_brain = _write_md(
+                Path(bridge.BRAIN_ROOT) / "other-conv-cid" / "secret_plan.md",
+                text="# Other Conv\n",
+                mtime=old_mtime,
+            )
+            peer_outbox = Path("/tmp") / f"agy-outbox-peer_{uniq}"
+            peer_outbox.mkdir(parents=True, exist_ok=True)
+            peer_md = _write_md(peer_outbox / "peer_doc.md", text="# Peer Outbox\n", mtime=old_mtime)
+            tmp_foreign = _write_md(Path("/tmp") / f"agy_c2_uid_{uniq}.md", text="# Foreign\n", mtime=old_mtime)
+            tmp_foreign_rp = os.path.realpath(tmp_foreign)
+
+            # Blacklisted system docs & restricted dirs
+            agents_md = _write_md(Path(ws_dir) / "AGENTS.md", text="# Agents\n", mtime=old_mtime)
+            soul_md = _write_md(Path(ws_dir) / "SOUL.md", text="# Soul\n", mtime=old_mtime)
+            readme_md = _write_md(Path(ws_dir) / "README.md", text="# Readme\n", mtime=old_mtime)
+            skill_md = _write_md(
+                Path(ws_dir) / ".agents" / "skills" / "demo" / "SKILL.md",
+                text="# Skill\n",
+                mtime=old_mtime,
+            )
+            git_md = _write_md(Path(ws_dir) / ".git" / "notes.md", text="# Git\n", mtime=old_mtime)
+
+            # Plaintext credential (synthetically concatenated), UTF-16, NUL, FIFO, >15 MiB
+            synth_pat = "gh" + "p_" + "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
+            secret_md = _write_md(Path(ws_dir) / "has_secret.md", text=f"# Token\n{synth_pat}\n", mtime=old_mtime)
+            utf16_md = Path(ws_dir) / "utf16.md"
+            utf16_md.write_bytes("# UTF16 Doc\n".encode("utf-16"))
+            os.utime(utf16_md, (old_mtime, old_mtime))
+            nul_md = Path(ws_dir) / "nul.md"
+            nul_md.write_bytes(b"# NUL\x00Doc\n")
+            os.utime(nul_md, (old_mtime, old_mtime))
+            fifo_md = Path(ws_dir) / "pipe.md"
+            os.mkfifo(fifo_md)
+            big_md = _write_md(Path(ws_dir) / "oversize.md", text="# Big\n", mtime=old_mtime)
+            big_rp = os.path.realpath(big_md)
+
+            real_stat = os.stat
+
+            def _patched_stat(p, *a, **kw):
+                st = real_stat(p, *a, **kw)
+                rp_s = os.path.realpath(str(p))
+                if rp_s == tmp_foreign_rp:
+                    return os.stat_result(
+                        (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, os.getuid() + 1, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+                    )
+                if rp_s == big_rp:
+                    return os.stat_result(
+                        (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, bridge._MD_MAX_FILE_BYTES + 1, st.st_atime, st.st_mtime, st.st_ctime)
+                    )
+                return st
+
+            blocked_payloads = [
+                ("non_md_env", str(env_f)),
+                ("non_md_bots_json", str(bots_json)),
+                ("non_md_py", str(py_f)),
+                ("non_md_png", str(png_f)),
+                ("dotdot_traversal", f"{ws_dir}/../outside.md"),
+                ("non_file_http", "https://example.invalid/guide.md"),
+                ("non_file_ssh", f"ssh://host{outside_md}"),
+                ("unwhitelisted_env_var", "$SECRET_DIR/guide.md"),
+                ("tilde_other_user", "~root/guide.md"),
+                ("nul_in_path", f"{ws_dir}/bad\x00.md"),
+                ("symlink_escape", str(sym_escape)),
+                ("other_conv_brain", str(other_brain)),
+                ("peer_outbox", str(peer_md)),
+                ("foreign_uid_tmp", str(tmp_foreign)),
+                ("blacklist_agents", str(agents_md)),
+                ("blacklist_soul", str(soul_md)),
+                ("blacklist_readme", str(readme_md)),
+                ("blacklist_skill", str(skill_md)),
+                ("blacklist_git_dir", str(git_md)),
+                ("plaintext_secret", str(secret_md)),
+                ("utf16_doc", str(utf16_md)),
+                ("nul_bytes_doc", str(nul_md)),
+                ("fifo_pipe", str(fifo_md)),
+                ("oversize_gt_15mib", str(big_md)),
+            ]
+
+            try:
+                with (
+                    mock.patch.object(bridge.os, "stat", side_effect=_patched_stat),
+                    mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                ):
+                    for label, raw_target in blocked_payloads:
+                        with self.subTest(blocked=label):
+                            with mock.patch.object(bridge, "send_file") as send_mock:
+                                bridge.push_step_images(
+                                    111,
+                                    f"[[SEND_FILE:{raw_target}]]",
+                                    "own-conv-cid",
+                                    turn_started,
+                                    {},
+                                    {},
+                                    live_watch=False,
+                                    workdir=ws_dir,
+                                    allow_brain_access=True,
+                                    allow_historical_md_resend=True,
+                                    allow_send_file_markers=True,
+                                    send_file_markers=[raw_target],
+                                )
+                            send_mock.assert_not_called()
+
+                # TOCTOU: file swapped to a different inode between validation and single-FD read
+                toctou_md = _write_md(Path(ws_dir) / "toctou_hist.md", text="# Clean v1\n", mtime=old_mtime)
+                toctou_rp = os.path.realpath(toctou_md)
+                orig_open_verify = bridge._open_and_read_verified_md_bytes
+
+                def _swap_before_verify(rp, *, expected_dev_ino=None):
+                    if rp == toctou_rp:
+                        repl = Path(ws_dir) / "toctou_hist.md.new"
+                        repl.write_text("# Replaced inode\n", encoding="utf-8")
+                        os.replace(repl, toctou_md)
+                    return orig_open_verify(rp, expected_dev_ino=expected_dev_ino)
+
+                with (
+                    mock.patch.object(bridge, "_open_and_read_verified_md_bytes", side_effect=_swap_before_verify),
+                    mock.patch.object(bridge, "send_file") as toctou_send_mock,
+                    mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                ):
+                    bridge.push_step_images(
+                        111,
+                        f"[[SEND_FILE:{toctou_md}]]",
+                        "own-conv-cid",
+                        turn_started,
+                        {},
+                        {},
+                        live_watch=False,
+                        workdir=ws_dir,
+                        allow_brain_access=False,
+                        allow_send_file_markers=True,
+                        send_file_markers=[str(toctou_md)],
+                    )
+                toctou_send_mock.assert_not_called()
+            finally:
+                tmp_foreign.unlink(missing_ok=True)
+                shutil.rmtree(peer_outbox, ignore_errors=True)
+
+    def test_c3_anti_spam_ordinary_chat_and_strict_historical_scope(self):
+        """C3: Ordinary chat never resends old .md; explicit request resends ONLY step_text target (never tools/outbox/brain)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            yesterday = time.time() - 86400.0
+            cid = "conv-c3-scope"
+            target_md = _write_md(Path(ws_dir) / "target_guide.md", text="# Target Guide\n", mtime=yesterday)
+            tool_read_md = _write_md(Path(ws_dir) / "tool_read_old.md", text="# Tool Read Old\n", mtime=yesterday)
+            outbox_old_md = _write_md(Path(bridge.BOT_OUTBOX_DIR) / "old_outbox.md", text="# Old Outbox\n", mtime=yesterday)
+            brain_old_md = _write_md(Path(bridge.BRAIN_ROOT) / cid / "old_brain.md", text="# Old Brain\n", mtime=yesterday)
+
+            # 1) Ordinary Owner conversations mentioning yesterday's .md must NOT resend
+            for normal_prompt in ("帮我改一下这个文件", "看看路径在哪", "帮我分析文档内容"):
+                with self.subTest(normal_prompt=normal_prompt):
+                    sess = _PeekingDriverSession(
+                        [
+                            {"event": "init", "conversation_id": cid},
+                            {
+                                "event": "result",
+                                "result": {
+                                    "status": "SUCCESS",
+                                    "conversation_id": cid,
+                                    "response": f"已查看 {target_md}",
+                                },
+                            },
+                        ]
+                    )
+                    with (
+                        mock.patch.object(bridge, "_acquire_session", return_value=(sess, False)),
+                        mock.patch.object(bridge, "send_rich", return_value=(101, "ok")),
+                        mock.patch.object(bridge, "send", return_value=101),
+                        mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                        mock.patch.object(bridge, "send_file") as send_mock,
+                        mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                        mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+                    ):
+                        bridge.run_agy(111, normal_prompt, user_id=111, override_workdir=ws_dir)
+                    send_mock.assert_not_called()
+
+            # 2) Explicit Owner file request resends ONLY target_md referenced in step_text;
+            #    tool_read_md (read_file), outbox_old_md, and brain_old_md MUST NOT leak!
+            sess_req = _PeekingDriverSession(
+                [
+                    {"event": "init", "conversation_id": cid},
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "tool",
+                            "state": "ACTIVE",
+                            "tool_name": "read_file",
+                            "tool_info": {"Path": str(tool_read_md)},
+                        },
+                    },
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "conversation_id": cid,
+                            "response": f"好的，已为你补发指南文件：{target_md}",
+                        },
+                    },
+                ]
+            )
+            sent_paths: list[str] = []
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(sess_req, False)),
+                mock.patch.object(bridge, "send_rich", return_value=(102, "ok")),
+                mock.patch.object(bridge, "send", return_value=102),
+                mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                mock.patch.object(
+                    bridge,
+                    "send_file",
+                    side_effect=lambda _c, fp, **_kw: sent_paths.append(fp) or _FakeTgResp(),
+                ),
+                mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+            ):
+                bridge.run_agy(111, "把指南文件发给我，不是路径", user_id=111, override_workdir=ws_dir)
+
+            self.assertEqual([os.path.realpath(target_md)], sent_paths)
+            self.assertNotIn(os.path.realpath(tool_read_md), sent_paths)
+            self.assertNotIn(os.path.realpath(outbox_old_md), sent_paths)
+            self.assertNotIn(os.path.realpath(brain_old_md), sent_paths)
+
+    def test_c4_four_stale_gates_bypass_same_turn_dedup_and_max_cap(self):
+        """C4: Bypass all 4 stale gates (mtime, before_files, sent_mtimes, sibling claim) + same-turn dedup + max cap."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            now = time.time()
+            yesterday = now - 86400.0
+            guide_md = _write_md(Path(ws_dir) / "quad_stale_guide.md", text="# Quad Stale\n", mtime=yesterday)
+            guide_rp = os.path.realpath(guide_md)
+            st = os.stat(guide_rp)
+
+            # Seed ALL 4 stale/cross-bot blockers simultaneously:
+            # 1) mtime = yesterday (< turn_started - 1.5)
+            # 2) before_files unchanged
+            before_files = {str(guide_md): (st.st_mtime, st.st_size)}
+            # 3) sent_mtimes already recorded
+            sent_mtimes = {guide_rp: st.st_mtime}
+            # 4) sibling bot claimed within 1 hour in IMG_CLAIMS_FILE
+            claim_key = f"{guide_rp}|{st.st_mtime:.2f}"
+            Path(bridge.IMG_CLAIMS_FILE).write_text(
+                json.dumps({claim_key: {"bot": "sibling-other-bot", "ts": now - 120.0}}),
+                encoding="utf-8",
+            )
+
+            # A) Direct `push_step_images`: succeeds on 1st call, deduplicated on 2nd call in same turn
+            for mode_name, push_kw in (
+                ("natural_intent", {"allow_historical_md_resend": True, "allow_send_file_markers": False}),
+                ("send_file_marker", {"allow_historical_md_resend": False, "allow_send_file_markers": True, "send_file_markers": [str(guide_md)]}),
+            ):
+                with self.subTest(mode=mode_name):
+                    turn_sent: set[str] = set()
+                    calls: list[str] = []
+                    with (
+                        mock.patch.object(
+                            bridge,
+                            "send_file",
+                            side_effect=lambda _c, fp, **_kw: calls.append(fp) or _FakeTgResp(),
+                        ),
+                        mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                    ):
+                        body = str(guide_md) if mode_name == "natural_intent" else f"[[SEND_FILE:{guide_md}]]"
+                        bridge.push_step_images(
+                            111,
+                            body,
+                            "conv-c4",
+                            now - 5.0,
+                            before_files,
+                            dict(sent_mtimes),
+                            live_watch=False,
+                            workdir=ws_dir,
+                            allow_brain_access=False,
+                            turn_sent_md_rps=turn_sent,
+                            **push_kw,
+                        )
+                        # Second call in the SAME turn must deduplicate strictly!
+                        bridge.push_step_images(
+                            111,
+                            body,
+                            "conv-c4",
+                            now - 5.0,
+                            before_files,
+                            dict(sent_mtimes),
+                            live_watch=False,
+                            workdir=ws_dir,
+                            allow_brain_access=False,
+                            turn_sent_md_rps=turn_sent,
+                            **push_kw,
+                        )
+                    self.assertEqual([guide_rp], calls)
+
+            # B) E2E `run_agy` intermediate step (L7175) + post-loop (L7791) AND coalesced (L7150 + L7638) -> 1 send each
+            for coalesce_flag in (True, False):
+                with self.subTest(coalesce=coalesce_flag):
+                    sess = _PeekingDriverSession(
+                        [
+                            {"event": "init", "conversation_id": f"conv-c4-e2e-{coalesce_flag}"},
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "step_index": 0,
+                                    "state": "DONE",
+                                    "text_delta": f"已补发指南 [[SEND_FILE:{guide_md}]] {guide_md}",
+                                },
+                            },
+                            {
+                                "event": "result",
+                                "result": {
+                                    "status": "SUCCESS",
+                                    "conversation_id": f"conv-c4-e2e-{coalesce_flag}",
+                                    "response": f"已补发指南 [[SEND_FILE:{guide_md}]] {guide_md}",
+                                },
+                            },
+                        ],
+                        coalesce_immediate_result=coalesce_flag,
+                    )
+                    e2e_sends: list[str] = []
+                    with (
+                        mock.patch.object(bridge, "_acquire_session", return_value=(sess, False)),
+                        mock.patch.object(bridge, "send_rich", return_value=(111, "ok")),
+                        mock.patch.object(bridge, "send", return_value=111),
+                        mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                        mock.patch.object(
+                            bridge,
+                            "send_file",
+                            side_effect=lambda _c, fp, **_kw: e2e_sends.append(fp) or _FakeTgResp(),
+                        ),
+                        mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                        mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+                    ):
+                        bridge.run_agy(111, "把指南文件发给我", user_id=111, override_workdir=ws_dir)
+                    self.assertEqual([guide_rp], e2e_sends)
+
+            # C) Global cap `AGY_TG_AUTO_SEND_MD_MAX=2` across multiple files & multiple calls in same turn
+            cap_files = [
+                _write_md(Path(ws_dir) / f"cap_{i}.md", text=f"# Cap {i}\n", mtime=yesterday)
+                for i in range(4)
+            ]
+            turn_sent_cap: set[str] = set()
+            cap_calls: list[str] = []
+            with (
+                mock.patch.dict(os.environ, {"AGY_TG_AUTO_SEND_MD_MAX": "2"}, clear=False),
+                mock.patch.object(
+                    bridge,
+                    "send_file",
+                    side_effect=lambda _c, fp, **_kw: cap_calls.append(fp) or _FakeTgResp(),
+                ),
+                mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+            ):
+                bridge.push_step_images(
+                    111,
+                    "",
+                    "conv-c4-cap",
+                    now - 5.0,
+                    {},
+                    {},
+                    live_watch=False,
+                    workdir=ws_dir,
+                    allow_brain_access=False,
+                    allow_send_file_markers=True,
+                    send_file_markers=[str(cap_files[0]), str(cap_files[1])],
+                    turn_sent_md_rps=turn_sent_cap,
+                )
+                bridge.push_step_images(
+                    111,
+                    "",
+                    "conv-c4-cap",
+                    now - 5.0,
+                    {},
+                    {},
+                    live_watch=False,
+                    workdir=ws_dir,
+                    allow_brain_access=False,
+                    allow_send_file_markers=True,
+                    send_file_markers=[str(cap_files[2]), str(cap_files[3])],
+                    turn_sent_md_rps=turn_sent_cap,
+                )
+            self.assertEqual(2, len(cap_calls))
+            self.assertEqual([os.path.realpath(cap_files[0]), os.path.realpath(cap_files[1])], cap_calls)
+
+    def test_c5_marker_hygiene_multi_inline_fences_pure_marker_fallback_streaming_and_relay(self):
+        """C5: Multi-marker inline preservation, fenced block isolation, pure-marker fallback, streaming tail & group relay strip."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            yesterday = time.time() - 86400.0
+            md_a = _write_md(Path(ws_dir) / "doc_a.md", text="# Doc A\n", mtime=yesterday)
+            md_b = _write_md(Path(ws_dir) / "doc_b.md", text="# Doc B\n", mtime=yesterday)
+            md_code = _write_md(Path(ws_dir) / "in_code_block.md", text="# Code Example\n", mtime=yesterday)
+
+            # 1) Non-greedy multi-marker on same line preserves middle prose
+            inline_raw = f"[[SEND_FILE:{md_a}]] 说明文字 [[SEND_FILE:{md_b}]]"
+            self.assertEqual([str(md_a), str(md_b)], bridge._extract_send_file_markers(inline_raw))
+            self.assertEqual("说明文字", bridge._strip_send_file_markers(inline_raw))
+
+            # 2) Fenced code blocks (``` and ~~~) never execute and stay verbatim
+            fenced_raw = (
+                "用法示例：\n"
+                "```markdown\n"
+                f"[[SEND_FILE:{md_code}]]\n"
+                "```\n"
+                "~~~text\n"
+                f"[[SEND_FILE:{md_code}]]\n"
+                "~~~\n"
+                f"正式附件：[[SEND_FILE:{md_a}]]"
+            )
+            self.assertEqual([str(md_a)], bridge._extract_send_file_markers(fenced_raw))
+            stripped_fenced = bridge._strip_send_file_markers(fenced_raw)
+            self.assertIn(f"```markdown\n[[SEND_FILE:{md_code}]]\n```", stripped_fenced)
+            self.assertIn(f"~~~text\n[[SEND_FILE:{md_code}]]\n~~~", stripped_fenced)
+            self.assertNotIn(f"[[SEND_FILE:{md_a}]]", stripped_fenced)
+            self.assertIn("正式附件：", stripped_fenced)
+
+            # Verify collect_step_markdown_files never executes md_code inside fenced block even with bypass enabled
+            collected = bridge.collect_step_markdown_files(
+                fenced_raw,
+                "conv-c5-fence",
+                time.time() - 5.0,
+                {},
+                {},
+                live_watch=False,
+                workdir=ws_dir,
+                allow_brain_access=False,
+                allow_historical_md_resend=True,
+                allow_send_file_markers=True,
+            )
+            self.assertEqual([os.path.realpath(md_a)], [rp for rp, _ in collected])
+
+            # 3) Streaming tail masking (unclosed `[[SEND_FILE:...` masked; ordinary `[[wiki` & fenced unclosed preserved)
+            self.assertEqual(
+                "正在发送",
+                bridge._strip_send_file_markers("正在发送 [[SEND_FILE:/tmp/part", mask_incomplete_tail=True),
+            )
+            self.assertEqual(
+                "正在发送",
+                bridge._strip_send_file_markers("正在发送 [[SEND_F", mask_incomplete_tail=True),
+            )
+            self.assertEqual(
+                "",
+                bridge._strip_send_file_markers("[[SEND_FILE:/tmp/only", mask_incomplete_tail=True),
+            )
+            self.assertEqual(
+                "参考 [[other_note",
+                bridge._strip_send_file_markers("参考 [[other_note", mask_incomplete_tail=True),
+            )
+            unclosed_fence = "示例：\n```\n[[SEND_FILE:/tmp/code"
+            self.assertEqual(
+                unclosed_fence,
+                bridge._strip_send_file_markers(unclosed_fence, mask_incomplete_tail=True),
+            )
+
+            # 4) Pure-marker reply fallback in `run_agy` (both coalesced DONE and result-only):
+            #    MUST deliver attachment via `send_file` AND MUST NOT send empty Telegram text message!
+            for pure_mode in ("coalesced_done", "result_only"):
+                with self.subTest(pure_mode=pure_mode):
+                    events = [{"event": "init", "conversation_id": f"conv-c5-{pure_mode}"}]
+                    if pure_mode == "coalesced_done":
+                        events.append(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "step_index": 0,
+                                    "state": "ACTIVE",
+                                    "text_delta": f"[[SEND_FILE:{md_a}",
+                                },
+                            }
+                        )
+                        events.append(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "step_index": 0,
+                                    "state": "DONE",
+                                    "text_delta": "]]",
+                                },
+                            }
+                        )
+                    events.append(
+                        {
+                            "event": "result",
+                            "result": {
+                                "status": "SUCCESS",
+                                "conversation_id": f"conv-c5-{pure_mode}",
+                                "response": f"[[SEND_FILE:{md_a}]]",
+                            },
+                        }
+                    )
+                    sess = _PeekingDriverSession(events, coalesce_immediate_result=True)
+                    stream_deltas: list[str] = []
+                    sent_docs: list[str] = []
+                    with (
+                        mock.patch.object(bridge, "_acquire_session", return_value=(sess, False)),
+                        mock.patch.object(bridge, "send_rich", return_value=(201, "ok")) as send_rich_mock,
+                        mock.patch.object(bridge, "send", return_value=201),
+                        mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                        mock.patch.object(
+                            bridge,
+                            "send_file",
+                            side_effect=lambda _c, fp, **_kw: sent_docs.append(fp) or _FakeTgResp(),
+                        ),
+                        mock.patch.object(
+                            bridge.LiveDraftStreamer,
+                            "on_text_delta",
+                            side_effect=lambda txt: stream_deltas.append(txt),
+                        ),
+                        mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                        mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+                    ):
+                        bridge.run_agy(111, "补发一下", user_id=111, override_workdir=ws_dir)
+                    self.assertEqual([os.path.realpath(md_a)], sent_docs)
+                    send_rich_mock.assert_not_called()
+                    self.assertEqual([], stream_deltas, "Pure marker streaming delta must not flicker raw marker")
+
+            # 5) Group reply & `_record_and_relay_bot_group_msg` strip `[[SEND_FILE:...]]` cleanly
+            recorded_group_texts: list[str] = []
+            with (
+                mock.patch.object(
+                    bridge.bot_bus,
+                    "record_group_message",
+                    side_effect=lambda _cid, **kw: recorded_group_texts.append(kw.get("text", "")),
+                ),
+                mock.patch.object(
+                    bridge.bot_bus,
+                    "relay_group_mentions",
+                    return_value={"relayed": []},
+                ) as relay_mock,
+            ):
+                bridge._record_and_relay_bot_group_msg(
+                    -1001234567890,
+                    555,
+                    None,
+                    f"已发送附件 [[SEND_FILE:{md_a}]] 供参考",
+                    relay_mentions=True,
+                )
+            self.assertEqual(["已发送附件 供参考"], recorded_group_texts)
+            self.assertNotIn("SEND_FILE", relay_mock.call_args[0][2])
+
+    def test_c6_kill_switches_image_non_regression_and_profile_runtime_hint_gating(self):
+        """C6: Kill-switches veto all .md (preserving IMAGE_EXTS); runtime hint injects once for Owner & never for readonly/untrusted."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            now = time.time()
+            yesterday = now - 86400.0
+            hist_md = _write_md(Path(ws_dir) / "c6_guide.md", text="# C6 Guide\n", mtime=yesterday)
+            fresh_png = _write_img(Path(ws_dir) / "c6_fresh.png", mtime=now - 1.0)
+
+            # 1) Kill-switch: AGY_TG_AUTO_SEND_MD=0 vetoes historical .md & [[SEND_FILE]] while IMAGE_EXTS still sends
+            sent_files: list[str] = []
+            with (
+                mock.patch.dict(os.environ, {"AGY_TG_AUTO_SEND_MD": "0"}, clear=False),
+                mock.patch.object(
+                    bridge,
+                    "send_file",
+                    side_effect=lambda _c, fp, **_kw: sent_files.append(fp) or _FakeTgResp(),
+                ),
+                mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+            ):
+                bridge.push_step_images(
+                    111,
+                    f"截图 {fresh_png} 与指南 {hist_md} [[SEND_FILE:{hist_md}]]",
+                    "conv-c6-env0",
+                    now - 5.0,
+                    {},
+                    {},
+                    live_watch=False,
+                    workdir=ws_dir,
+                    allow_brain_access=False,
+                    allow_historical_md_resend=True,
+                    allow_send_file_markers=True,
+                    send_file_markers=[str(hist_md)],
+                )
+            self.assertEqual([os.path.realpath(fresh_png)], sent_files)
+
+            # 2) Kill-switch: live_watch=True and allow_md_send=False veto all .md (including [[SEND_FILE]])
+            for ks_label, ks_kw in (
+                ("live_watch", {"live_watch": True, "allow_md_send": True}),
+                ("allow_md_send_false", {"live_watch": False, "allow_md_send": False}),
+            ):
+                with self.subTest(kill_switch=ks_label):
+                    with (
+                        mock.patch.object(bridge, "send_file") as ks_send_mock,
+                        mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                    ):
+                        bridge.push_step_images(
+                            111,
+                            f"{hist_md} [[SEND_FILE:{hist_md}]]",
+                            f"conv-c6-{ks_label}",
+                            now - 5.0,
+                            {},
+                            {},
+                            workdir=ws_dir,
+                            allow_brain_access=False,
+                            allow_historical_md_resend=True,
+                            allow_send_file_markers=True,
+                            send_file_markers=[str(hist_md)],
+                            **ks_kw,
+                        )
+                    ks_send_mock.assert_not_called()
+
+            # 3) Profile runtime hint: injected on Owner turn 1, skipped on turn 2 (prefix cache),
+            #    and NEVER injected for `session_readonly=True` or `untrusted=True`.
+            prof_dir = Path(tmp) / "profiles"
+            bridge.bot_profiles.ensure_bot_profile("alpha_bot", role="worker", profiles_dir=prof_dir)
+
+            def _run_and_capture(scope_key: str, *, user_role="admin", untrusted=False, cid="conv-c6-hint"):
+                sess = _PeekingDriverSession(
+                    [
+                        {"event": "init", "conversation_id": cid},
+                        {
+                            "event": "result",
+                            "result": {"status": "SUCCESS", "conversation_id": cid, "response": "ok"},
+                        },
+                    ]
+                )
+                with (
+                    mock.patch.dict(os.environ, {"AGY_BOT_PROFILES_DIR": str(prof_dir)}, clear=False),
+                    mock.patch.object(bridge, "_current_bot_handle", return_value="alpha_bot"),
+                    mock.patch.object(bridge, "_current_bot_role", return_value="worker"),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess, False)),
+                    mock.patch.object(bridge, "send_rich", return_value=(301, "ok")),
+                    mock.patch.object(bridge, "send", return_value=301),
+                    mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                    mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+                ):
+                    bridge.run_agy(
+                        111,
+                        "hello",
+                        scope_key=scope_key,
+                        user_role=user_role,
+                        user_id=111,
+                        override_workdir=ws_dir,
+                        untrusted=untrusted,
+                    )
+                return sess.sent_prompts[0]
+
+            p_turn1 = _run_and_capture("c6-owner-scope", user_role="admin", untrusted=False, cid="conv-c6-owner")
+            self.assertIn("[ACB_MD_DELIVERY_HINT", p_turn1)
+            self.assertIn("[[SEND_FILE:", p_turn1)
+            self.assertIn("$AGY_OUTBOX_DIR/", p_turn1)
+            self.assertIn("bots.json", p_turn1)
+
+            # Turn 2 on same conv & rev: hint MUST NOT re-inject (prefix cache preserved)
+            p_turn2 = _run_and_capture("c6-owner-scope", user_role="admin", untrusted=False, cid="conv-c6-owner")
+            self.assertNotIn("[ACB_MD_DELIVERY_HINT", p_turn2)
+            self.assertNotIn("[[SEND_FILE:", p_turn2)
+
+            # Readonly & untrusted turns: hint MUST NEVER inject
+            p_ro = _run_and_capture("c6-ro-scope", user_role="readonly", untrusted=False, cid="conv-c6-ro")
+            self.assertNotIn("[ACB_MD_DELIVERY_HINT", p_ro)
+            self.assertNotIn("[[SEND_FILE:", p_ro)
+
+            p_untrusted = _run_and_capture("c6-untrusted-scope", user_role="admin", untrusted=True, cid="conv-c6-ut")
+            self.assertNotIn("[ACB_MD_DELIVERY_HINT", p_untrusted)
+            self.assertNotIn("[[SEND_FILE:", p_untrusted)
+
+    def test_p1_1_group_non_coalesced_pure_marker_discards_fallback_and_noop_duck_type(self):
+        """P1-1 (C5): Group/fallback pure-marker step cleans fallback_msg_id via deleteMessage (coalesced & non-coalesced),
+        start_next_segment never orphans fallback_msg_id, and _NoOpStreamer implements pause_for_finalize & discard_fallback."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            yesterday = time.time() - 86400.0
+            md_a = _write_md(Path(ws_dir) / "p1_1_doc.md", text="# P1-1\n", mtime=yesterday)
+            group_cid = -1001234567890
+
+            # 1) Direct LiveDraftStreamer unit checks: discard_fallback & start_next_segment
+            deleted_mids: list[tuple[int, int]] = []
+
+            def _fake_tg(method, **kw):
+                if method == "deleteMessage":
+                    deleted_mids.append((kw.get("chat_id"), kw.get("message_id")))
+                return _FakeTgResp()
+
+            with mock.patch.object(bridge, "tg", side_effect=_fake_tg):
+                s = bridge.LiveDraftStreamer(group_cid, time.time(), enabled=True, host=bridge)
+                self.assertFalse(s.use_draft_api)
+                s.fallback_msg_id = 701
+                s.discard_fallback()
+                self.assertTrue(s.paused)
+                self.assertIsNone(s.fallback_msg_id)
+                self.assertEqual([(group_cid, 701)], deleted_mids)
+                # Idempotent second call must not send duplicate deleteMessage
+                s.discard_fallback()
+                self.assertEqual([(group_cid, 701)], deleted_mids)
+
+                # start_next_segment must also clean any active fallback_msg_id instead of orphaning it
+                s.fallback_msg_id = 702
+                s.start_next_segment(12)
+                self.assertIsNone(s.fallback_msg_id)
+                self.assertFalse(s.paused)
+                self.assertEqual(12, s.start_line)
+                self.assertEqual([(group_cid, 701), (group_cid, 702)], deleted_mids)
+
+            # 2) _NoOpStreamer duck-type parity
+            noop = bridge._NoOpStreamer(cid="conv-noop", start_line=0)
+            self.assertTrue(callable(getattr(noop, "pause_for_finalize", None)))
+            self.assertTrue(callable(getattr(noop, "discard_fallback", None)))
+            noop.pause_for_finalize()
+            noop.discard_fallback()
+
+            # 3) E2E run_agy in group chat with active fallback_msg_id (both non-coalesced & coalesced pure-marker)
+            for coalesce_flag, seed_mid in ((False, 888), (True, 889)):
+                with self.subTest(coalesce=coalesce_flag):
+                    sess = _PeekingDriverSession(
+                        [
+                            {"event": "init", "conversation_id": f"conv-p1-1-{coalesce_flag}"},
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "step_type": "agent_response",
+                                    "step_index": 0,
+                                    "state": "DONE",
+                                    "text_delta": f"[[SEND_FILE:{md_a}]]",
+                                },
+                            },
+                            {
+                                "event": "result",
+                                "result": {
+                                    "status": "SUCCESS",
+                                    "conversation_id": f"conv-p1-1-{coalesce_flag}",
+                                    "response": f"[[SEND_FILE:{md_a}]]",
+                                },
+                            },
+                        ],
+                        coalesce_immediate_result=coalesce_flag,
+                    )
+                    call_order: list[str] = []
+                    sent_docs: list[str] = []
+                    created_streamers: list[object] = []
+
+                    orig_start = bridge.LiveDraftStreamer.start
+
+                    def _seed_fallback_on_start(self_streamer, _mid=seed_mid):
+                        created_streamers.append(self_streamer)
+                        self_streamer.fallback_msg_id = _mid
+                        return None
+
+                    def _track_tg(method, **kw):
+                        if method == "deleteMessage":
+                            call_order.append(f"delete:{kw.get('chat_id')}:{kw.get('message_id')}")
+                        return _FakeTgResp()
+
+                    def _track_send_file(_c, fp, **_kw):
+                        call_order.append("send_file")
+                        sent_docs.append(fp)
+                        return _FakeTgResp()
+
+                    with (
+                        mock.patch.object(bridge, "_acquire_session", return_value=(sess, False)),
+                        mock.patch.object(bridge.LiveDraftStreamer, "start", _seed_fallback_on_start),
+                        mock.patch.object(bridge, "send_rich", return_value=(301, "ok")) as send_rich_mock,
+                        mock.patch.object(bridge, "send", return_value=301),
+                        mock.patch.object(bridge, "tg", side_effect=_track_tg),
+                        mock.patch.object(bridge, "send_file", side_effect=_track_send_file),
+                        mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                        mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+                        mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                    ):
+                        bridge.run_agy(
+                            group_cid,
+                            "把文档发我",
+                            user_id=111,
+                            override_workdir=ws_dir,
+                        )
+                    self.assertIsNotNone(orig_start)
+                    self.assertEqual([os.path.realpath(md_a)], sent_docs)
+                    send_rich_mock.assert_not_called()
+                    # deleteMessage for fallback_msg_id MUST fire BEFORE send_file and leave zero orphan fallback_msg_id
+                    self.assertEqual(
+                        [f"delete:{group_cid}:{seed_mid}", "send_file"],
+                        call_order,
+                    )
+                    self.assertTrue(created_streamers)
+                    self.assertIsNone(created_streamers[0].fallback_msg_id)
+
+    def test_p1_2_colloquial_fa_wo_long_filename_and_bracketed_reply_nickname(self):
+        """P1-2 (C1): Support colloquial '把 xxx.md 发我' & long filenames (up to 80 chars),
+        and strip reply headers whose quoted nickname contains `]`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, _ws_dir = _load_isolated_bridge(tmp)
+
+            # Positive colloquial & long-filename file-send requests
+            for pos in (
+                "把 xxx.md 发我",
+                "把 report.md 发我一下",
+                "把 julian_goldie_n8n_claude_guide.md 发我",
+                "把 julian_goldie_n8n_claude_guide.md 作为附件发送",
+                "把 report.md 传我",
+                "把 report.md 推我",
+            ):
+                with self.subTest(positive=pos):
+                    self.assertTrue(bridge._is_explicit_file_send_request(pos))
+
+            # Ordinary code discussion / false-positive guards must remain False
+            for neg in (
+                "帮我改一下 xxx.md",
+                "帮我改一下开发我们的 xxx.md",
+                "触发我们的告警了",
+                "看看 julian_goldie_n8n_claude_guide.md 里面写了什么",
+            ):
+                with self.subTest(negative=neg):
+                    self.assertFalse(bridge._is_explicit_file_send_request(neg))
+
+            # Quoted reply whose nickname contains `]` (both multiline > quote and single-line header)
+            bracketed_quote = (
+                "[引用回复自 Alice [Bot] 12:34]:\n"
+                "> 原文: 把报告发给我\n\n"
+                "帮我看看这段代码"
+            )
+            self.assertEqual(
+                "帮我看看这段代码",
+                bridge._strip_reply_context_from_prompt(bracketed_quote),
+            )
+            self.assertFalse(bridge._is_explicit_file_send_request(bracketed_quote))
+
+            bracketed_single_line = (
+                "[引用回复自 Alice [Bot] 12:34]: 原文把报告发给我\n\n"
+                "帮我看看这段代码"
+            )
+            self.assertEqual(
+                "帮我看看这段代码",
+                bridge._strip_reply_context_from_prompt(bracketed_single_line),
+            )
+            self.assertFalse(bridge._is_explicit_file_send_request(bracketed_single_line))
+
+    def test_p1_3_single_bracket_streaming_mask_and_markdown_link_passthrough(self):
+        """P1-3 (C5): Mask trailing single `[` during streaming to prevent `[ ▍` flicker on pure-marker replies,
+        while immediately rendering normal Markdown links `[link](...)` on the next token."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _drv, _fake_home, ws_dir = _load_isolated_bridge(tmp)
+            yesterday = time.time() - 86400.0
+            md_a = _write_md(Path(ws_dir) / "p1_3_doc.md", text="# P1-3\n", mtime=yesterday)
+
+            # 1) Direct unit assertions on _strip_send_file_markers(..., mask_incomplete_tail=True)
+            self.assertEqual("", bridge._strip_send_file_markers("[", mask_incomplete_tail=True))
+            self.assertEqual("", bridge._strip_send_file_markers("[[", mask_incomplete_tail=True))
+            self.assertEqual(
+                "好的，发给你：",
+                bridge._strip_send_file_markers("好的，发给你：\n[", mask_incomplete_tail=True),
+            )
+            self.assertEqual(
+                "[link](https://example.com)",
+                bridge._strip_send_file_markers("[link](https://example.com)", mask_incomplete_tail=True),
+            )
+            self.assertEqual(
+                "好的，发给你：\n[link](https://example.com)",
+                bridge._strip_send_file_markers(
+                    "好的，发给你：\n[link](https://example.com)",
+                    mask_incomplete_tail=True,
+                ),
+            )
+            self.assertEqual(
+                "示例：\n```\n[",
+                bridge._strip_send_file_markers("示例：\n```\n[", mask_incomplete_tail=True),
+            )
+
+            # 2) Token-by-token streaming pure marker `["[", "[SEND_FILE:<md>]]"]`: never push "[" to on_text_delta
+            sess_marker = _PeekingDriverSession(
+                [
+                    {"event": "init", "conversation_id": "conv-p1-3-marker"},
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "step_index": 0,
+                            "state": "ACTIVE",
+                            "text_delta": "[",
+                        },
+                    },
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "step_index": 0,
+                            "state": "ACTIVE",
+                            "text_delta": f"[SEND_FILE:{md_a}]]",
+                        },
+                    },
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "step_index": 0,
+                            "state": "DONE",
+                            "text_delta": "",
+                        },
+                    },
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "conversation_id": "conv-p1-3-marker",
+                            "response": f"[[SEND_FILE:{md_a}]]",
+                        },
+                    },
+                ],
+                coalesce_immediate_result=True,
+            )
+            marker_deltas: list[str] = []
+            marker_sent_docs: list[str] = []
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(sess_marker, False)),
+                mock.patch.object(bridge, "send_rich", return_value=(401, "ok")) as marker_rich_mock,
+                mock.patch.object(bridge, "send", return_value=401),
+                mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                mock.patch.object(
+                    bridge,
+                    "send_file",
+                    side_effect=lambda _c, fp, **_kw: marker_sent_docs.append(fp) or _FakeTgResp(),
+                ),
+                mock.patch.object(
+                    bridge.LiveDraftStreamer,
+                    "on_text_delta",
+                    side_effect=lambda txt: marker_deltas.append(txt),
+                ),
+                mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+            ):
+                bridge.run_agy(111, "把 p1_3_doc.md 发我", user_id=111, override_workdir=ws_dir)
+            self.assertEqual([], marker_deltas)
+            self.assertEqual([os.path.realpath(md_a)], marker_sent_docs)
+            marker_rich_mock.assert_not_called()
+
+            # 3) Token-by-token Markdown link `["[", "link](https://example.com)"]`: passes through cleanly on 2nd token
+            sess_link = _PeekingDriverSession(
+                [
+                    {"event": "init", "conversation_id": "conv-p1-3-link"},
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "step_index": 0,
+                            "state": "ACTIVE",
+                            "text_delta": "[",
+                        },
+                    },
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "step_index": 0,
+                            "state": "ACTIVE",
+                            "text_delta": "link](https://example.com)",
+                        },
+                    },
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "step_index": 0,
+                            "state": "DONE",
+                            "text_delta": "",
+                        },
+                    },
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "conversation_id": "conv-p1-3-link",
+                            "response": "[link](https://example.com)",
+                        },
+                    },
+                ],
+                coalesce_immediate_result=True,
+            )
+            link_deltas: list[str] = []
+            delivered_texts: list[str] = []
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(sess_link, False)),
+                mock.patch.object(
+                    bridge,
+                    "send_rich",
+                    side_effect=lambda _c, txt, **_kw: delivered_texts.append(txt) or (402, "ok"),
+                ),
+                mock.patch.object(bridge, "send", return_value=402),
+                mock.patch.object(bridge, "tg", return_value=_FakeTgResp()),
+                mock.patch.object(
+                    bridge.LiveDraftStreamer,
+                    "on_text_delta",
+                    side_effect=lambda txt: link_deltas.append(txt),
+                ),
+                mock.patch.object(bridge, "_tg_flood_remaining", return_value=0.0),
+                mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+            ):
+                bridge.run_agy(111, "给个链接示例", user_id=111, override_workdir=ws_dir)
+            self.assertEqual(["[link](https://example.com)"], link_deltas)
+            self.assertEqual(["[link](https://example.com)"], delivered_texts)
+
+
 if __name__ == "__main__":
     unittest.main()

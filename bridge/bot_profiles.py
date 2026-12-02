@@ -1325,6 +1325,18 @@ def _clip_section(text: str, limit: int) -> str:
     return s[: max(64, limit - 40)].rstrip() + "\n...[truncated]"
 
 
+MD_DELIVERY_HINT_REV: int = 1
+
+
+def build_md_delivery_runtime_hint() -> str:
+    """Return a compact 2-line runtime hint for Telegram `.md` attachment delivery."""
+    return (
+        f"[ACB_MD_DELIVERY_HINT rev={MD_DELIVERY_HINT_REV}]\n"
+        "- 本轮新建/更新的 `.md` 文档将由 Telegram 桥原生自动作为文件附件下发（无需手动调用 Telegram API，严禁读取 `bots.json` 或 Bot Token）。\n"
+        "- 如需按需补发已有历史 `.md`，可复制到 `$AGY_OUTBOX_DIR/` 或在回复正文（非代码块内）输出 `[[SEND_FILE:/绝对路径/file.md]]`。"
+    )
+
+
 def render_bot_profile_prompt(
     handle: str,
     *,
@@ -1332,6 +1344,7 @@ def render_bot_profile_prompt(
     profiles_dir: str | Path | None = None,
     catalog_dirs: Sequence[str | Path] | None = None,
     max_section_chars: int = 4000,
+    include_md_delivery_hint: bool = False,
 ) -> tuple[int, str]:
     """Render a compact `[ACB_BOT_PROFILE ...]` block for first-turn / rev-change / post-compact injection."""
     norm = normalize_bot_handle(handle)
@@ -1412,6 +1425,9 @@ def render_bot_profile_prompt(
             "- You hold full read visibility across all bots' memories (`bot-*`) and team skills. "
             "New memories you write default to `bot-" + norm + "`."
         )
+
+    if include_md_delivery_hint:
+        lines.append("## TELEGRAM FILE DELIVERY\n" + build_md_delivery_runtime_hint())
 
     lines.append("[/ACB_BOT_PROFILE]")
     return rev, "\n\n".join(lines)

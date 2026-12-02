@@ -366,6 +366,21 @@ class LiveDraftStreamer:
         with self.io_lock:
             pass
 
+    def discard_fallback(self):
+        """Pause streaming and delete any active fallback placeholder message to prevent orphan leaks."""
+        self.pause_for_finalize()
+        with self.lock:
+            fb_mid = self.fallback_msg_id
+            self.fallback_msg_id = None
+        if fb_mid is not None:
+            self._tg(
+                "deleteMessage",
+                _timeout=self._fast_timeout(),
+                _retry_429=False,
+                chat_id=self.chat_id,
+                message_id=fb_mid,
+            )
+
     def finalize_step(self, final_text, header_html=None, footer_str=None, reply_markup=None):
         """Deliver permanent step message cleanly, replacing the live draft without losing output."""
         self.pause_for_finalize()
@@ -436,6 +451,7 @@ class LiveDraftStreamer:
 
     def start_next_segment(self, new_start_line):
         """Prepare a fresh draft pair if the turn continues after an intermediate response."""
+        self.discard_fallback()
         alloc_fn = _host_attr("alloc_draft_pair", alloc_draft_pair, host=self._get_host())
         d1, d2 = alloc_fn()
         with self.lock:
@@ -805,6 +821,12 @@ class _NoOpStreamer:
         return
 
     def on_text_delta(self, text):
+        return
+
+    def pause_for_finalize(self):
+        return
+
+    def discard_fallback(self):
         return
 
     def finalize_step(self, *args, **kwargs):

@@ -3242,6 +3242,227 @@ def _iter_md_refs_in_text(text):
             yield path_tok
 
 
+_MD_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_SEND_FILE_MARKER_RE = re.compile(r"\[\[SEND_FILE:([^\]\r\n]+)\]\]")
+_SEND_FILE_STREAM_TAIL_RE = re.compile(
+    r"\[(?:\[(?:S(?:E(?:N(?:D(?:_(?:F(?:I(?:L(?:E(?::[^\]\r\n]*\]?)?)?)?)?)?)?)?)?)?)?)?$"
+)
+_OWNER_DIRECT_ORIGINS = frozenset(
+    {"", "local_tg", "tg", "telegram", "local_owner", "local_admin"}
+)
+_NON_DIRECT_PROMPT_PREFIXES = (
+    "[ACB_SCHEDULED_TASK",
+    "[ACB_SCHEDULED_HANDOFF",
+    "[ACB_TEAM_DELEGATION",
+    "[ACB_TEAM_ASYNC_DONE",
+    "[REMOTE_AGENT_UNTRUSTED",
+)
+_REPLY_CONTEXT_PREFIX_RE = re.compile(
+    r"^(?:\[BRIDGE_NOTICE\][^\n]*\r?\n\r?\n)?"
+    r"(?:"
+    r"\[(?:引用)?回复[^\n]*\]:?[ \t]*\r?\n(?:>[ \t]?[^\n]*(?:\r?\n|$))+(?:[ \t]*\r?\n)*"
+    r"|\[(?:引用)?回复[^\n]*\]:?[^\n]*\r?\n[ \t]*\r?\n+"
+    r")+"
+)
+_EXPLICIT_FILE_SEND_INTENT_RE = re.compile(
+    r"(?i)"
+    r"(?:"
+    r"(?:发|传|推|推送|给|补发|重发|发送)\s*(?:成|为|作|作为|一份|一个|个|下|一下)?\s*(?:文件|附件|文档|markdown|\.?\s*md\b)"
+    r"|(?:文件|附件|文档|指南|报告|手册|总结|markdown|\.md)\S{0,8}?(?:发给?我|发过来|发出来|传给?我|传过来|推给?我|补发|重发|发成附件|发成文件|作为附件|以附件)"
+    r"|(?:把|将)[^，。！？\n]{1,80}(?:发给?我|传给?我|推给?我|发成附件|发成文件|作为附件发送|以附件发送)"
+    r"|(?:补发|重发)(?:\s*(?:一下|给我|过来|文件|附件|文档|\.?\s*md\b))?"
+    r"|(?:发给我|传给我|推给我|(?<![科研触引启宣])(?:发|传|推)我(?!们)|发成附件|发成文件|发文件|发附件)"
+    r"|(?:不是|不要|别只发|别发|别给)\s*(?:只发|仅发|给)?\s*(?:路径|链接|地址)"
+    r"|(?:作为|以)\s*(?:文件|附件)\s*(?:发|传|推|送)"
+    r"|\b(?:re-?send|send|attach|upload|deliver)\b[^\n.!?]{0,40}\b(?:file|files|attachment|attachments|document|doc|md|markdown|\.md)\b"
+    r"|\b(?:file|attachment|markdown|\.md)\b[^\n.!?]{0,24}\bnot\s+(?:just\s+)?(?:the\s+)?path\b"
+    r")"
+)
+
+
+def _split_markdown_fenced_segments(text):
+    """Split markdown text into `(is_fenced, segment)` tuples, preserving exact characters."""
+    if not text:
+        return []
+    segments = []
+    buf = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines(keepends=True):
+        if not in_fence:
+            m = _MD_FENCE_OPEN_RE.match(line)
+            if m:
+                marker = m.group(1)
+                rest = m.group(2) or ""
+                if not (marker[0] == "`" and "`" in rest):
+                    if buf:
+                        segments.append((False, "".join(buf)))
+                        buf = []
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    buf.append(line)
+                    continue
+            buf.append(line)
+        else:
+            buf.append(line)
+            stripped = line.rstrip("\r\n")
+            if re.match(
+                r"^[ \t]{0,3}" + re.escape(fence_char) + r"{%d,}[ \t]*$" % fence_len,
+                stripped,
+            ):
+                segments.append((True, "".join(buf)))
+                buf = []
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+
+    if buf:
+        segments.append((in_fence, "".join(buf)))
+    return segments
+
+
+def _extract_send_file_markers(text):
+    """Extract raw path payloads from `[[SEND_FILE:<path>]]` markers outside fenced code blocks."""
+    if not text or "[[SEND_FILE:" not in text:
+        return []
+    paths = []
+    for is_fenced, seg in _split_markdown_fenced_segments(text):
+        if is_fenced:
+            continue
+        for m in _SEND_FILE_MARKER_RE.finditer(seg):
+            raw_p = (m.group(1) or "").strip()
+            if raw_p:
+                paths.append(raw_p)
+    return paths
+
+
+def _strip_send_file_markers(text, *, mask_incomplete_tail=False):
+    """Strip `[[SEND_FILE:<path>]]` markers outside fenced code blocks while keeping fenced
+    code blocks verbatim. When `mask_incomplete_tail=True`, also masks an unclosed trailing
+    `[[SEND_FILE:...` prefix in the final non-fenced segment to avoid streaming flicker.
+    """
+    if not text:
+        return ""
+    if "[[SEND_FILE:" not in text and not (mask_incomplete_tail and "[" in text):
+        return text
+    segments = _split_markdown_fenced_segments(text)
+    out = []
+    last_idx = len(segments) - 1
+    for idx, (is_fenced, seg) in enumerate(segments):
+        if is_fenced:
+            out.append(seg)
+            continue
+        cleaned = seg
+        changed = False
+        if "[[SEND_FILE:" in cleaned:
+            rebuilt = []
+            for ln in cleaned.splitlines(keepends=True):
+                if "[[SEND_FILE:" not in ln:
+                    rebuilt.append(ln)
+                    continue
+                eol = ""
+                body = ln
+                if body.endswith("\r\n"):
+                    eol = "\r\n"
+                    body = body[:-2]
+                elif body.endswith("\n"):
+                    eol = "\n"
+                    body = body[:-1]
+                new_body = _SEND_FILE_MARKER_RE.sub("", body)
+                if not new_body.strip():
+                    continue
+                lead_len = len(new_body) - len(new_body.lstrip(" \t"))
+                lead = new_body[:lead_len]
+                rest = re.sub(r"[ \t]{2,}", " ", new_body[lead_len:]).strip()
+                if rest:
+                    rebuilt.append(lead + rest + eol)
+            cleaned = "".join(rebuilt)
+            changed = True
+        if mask_incomplete_tail and idx == last_idx and "[" in cleaned:
+            masked = _SEND_FILE_STREAM_TAIL_RE.sub("", cleaned)
+            if masked != cleaned:
+                cleaned = masked
+                changed = True
+        if changed:
+            cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        out.append(cleaned)
+    res = "".join(out)
+    if res != text:
+        res = res.strip()
+    return res
+
+
+def _strip_reply_context_from_prompt(prompt_text):
+    """Strip leading `_apply_reply_context` quoted blocks (and `[BRIDGE_NOTICE]` prefix) so
+    intent detection scans ONLY the user's actual typed text in this turn.
+    """
+    if not prompt_text:
+        return ""
+    s = str(prompt_text).lstrip()
+    # Handle case where user replied with no own text (entire prompt is `[引用回复自 ...]:\n> ...`)
+    stripped = _REPLY_CONTEXT_PREFIX_RE.sub("", s, count=1)
+    return stripped.strip()
+
+
+def _is_explicit_file_send_request(prompt_text):
+    """Detect whether the user's own typed text in this turn explicitly asks to send/resend
+    a file or attachment (ignoring quoted reply blocks and never scanning history/system blocks).
+    """
+    user_only = _strip_reply_context_from_prompt(prompt_text)
+    if not user_only:
+        return False
+    return bool(_EXPLICIT_FILE_SEND_INTENT_RE.search(user_only))
+
+
+def _is_owner_direct_md_resend_allowed(
+    *,
+    is_owner_direct,
+    turn_untrusted,
+    session_readonly,
+    mention_hop=0,
+    is_web_turn=False,
+    user_role="admin",
+    trust_level=None,
+    agent_origin=None,
+    scope_key="",
+    prompt="",
+    is_internal_sync=False,
+):
+    """Strict Fail-Closed C1 gate for historical `.md` resend and `[[SEND_FILE:...]]` markers.
+    Returns True ONLY on verified direct Owner Telegram turns (`local_admin`, hop=0, non-web,
+    non-readonly, non-untrusted, non-external/non-bus/non-scheduled).
+    """
+    if not is_owner_direct or turn_untrusted or session_readonly or is_web_turn or is_internal_sync:
+        return False
+    try:
+        if int(mention_hop or 0) != 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if str(user_role or "").strip().lower() != "admin":
+        return False
+    raw_tl = str(trust_level or "").strip()
+    if raw_tl:
+        norm_tl = agent_driver.normalize_trust_level(raw_tl, default="readonly_guest")
+        if norm_tl != "local_admin":
+            return False
+    norm_origin = str(agent_origin or "").strip().lower()
+    if memory_guard.is_external_agent_origin(norm_origin):
+        return False
+    if norm_origin not in _OWNER_DIRECT_ORIGINS:
+        return False
+    sk = str(scope_key or "").strip().lower()
+    if sk.startswith(("bus:", "room:")):
+        return False
+    p_lead = str(prompt or "").lstrip()
+    if p_lead.startswith(_NON_DIRECT_PROMPT_PREFIXES):
+        return False
+    return True
+
+
 def _normalize_and_expand_md_path(raw_path):
     """Strictly validate and normalize a candidate `.md` path.
     Rejects NUL bytes, `..` traversal, non-`file://` URL schemes, unwhitelisted `$VAR` / `~otheruser`.
@@ -4003,6 +4224,7 @@ def _create_md_candidate_validator(
     claim_isolated=False,
     allow_peer_outbox=False,
     identities_out=None,
+    turn_sent_md_rps=None,
 ):
     """Build a shared fail-closed `.md` candidate validator (enforcing C2, C3, C4, C5)
     reused by both `collect_step_markdown_files` and Bus Job `artifacts` filtering.
@@ -4010,6 +4232,8 @@ def _create_md_candidate_validator(
     candidates = []
     candidate_rps = set()
     cap = _get_auto_send_md_max() if max_md is None else max(0, min(int(max_md), _AUTO_SEND_MD_MAX_CAP))
+    turn_sent_set = turn_sent_md_rps if isinstance(turn_sent_md_rps, set) else None
+    remaining_cap = max(0, cap - len(turn_sent_set)) if turn_sent_set is not None else cap
 
     active_wdir = workdir or current_workdir()
     active_wdir_abs = os.path.abspath(active_wdir)
@@ -4096,8 +4320,8 @@ def _create_md_candidate_validator(
         except (TypeError, ValueError):
             return True
 
-    def try_add_md(raw_path, *, explicit=False):
-        if len(candidates) >= cap:
+    def try_add_md(raw_path, *, explicit=False, bypass_freshness=False):
+        if len(candidates) >= remaining_cap:
             return False
         expanded = _normalize_and_expand_md_path(raw_path)
         if not expanded:
@@ -4166,18 +4390,20 @@ def _create_md_candidate_validator(
         if rp.startswith(tmp_root_prefix) and st.st_uid != my_uid:
             return False
 
-        # C2 mandatory current-turn freshness (NO from_reply_text exemption!)
-        if turn_ts <= 0 or st.st_mtime < (turn_ts - 1.5):
-            return False
-        if _is_unchanged_before_md(p, rp, st.st_mtime, st.st_size):
+        # Same-turn deduplication (applies unconditionally to both normal and historical resend)
+        if rp in candidate_rps or (turn_sent_set is not None and rp in turn_sent_set):
             return False
 
-        # C2 sent_mtimes dedup
-        prev_sent = sent_map.get(rp)
-        if prev_sent is not None and st.st_mtime <= (float(prev_sent) + 0.8):
-            return False
-        if rp in candidate_rps:
-            return False
+        # C2/C4 freshness, before_files, and historical sent_mtimes dedup
+        # (bypassed ONLY for explicitly authorized historical resend / [[SEND_FILE]] markers)
+        if not bypass_freshness:
+            if turn_ts <= 0 or st.st_mtime < (turn_ts - 1.5):
+                return False
+            if _is_unchanged_before_md(p, rp, st.st_mtime, st.st_size):
+                return False
+            prev_sent = sent_map.get(rp)
+            if prev_sent is not None and st.st_mtime <= (float(prev_sent) + 0.8):
+                return False
 
         # C5 pre-send plaintext credential / sensitive content fail-closed block
         blocked, rule_name = _scan_md_file_for_secrets(rp)
@@ -4188,10 +4414,16 @@ def _create_md_candidate_validator(
             )
             return False
 
-        # C3 atomic shared lock for non-isolated directories (and isolated dirs when `claim_isolated=True`,
+        # C3/C4 atomic shared lock for non-isolated directories (and isolated dirs when `claim_isolated=True`,
         # e.g. Bus Job artifacts shared between Worker mirror & Coordinator fallback).
+        # Bypassed ONLY when `bypass_freshness=True` (authorized historical resend).
         is_isolated = in_outbox or in_own_brain
-        if claim and (claim_isolated or not is_isolated) and not _claim_shared_image(rp, st.st_mtime):
+        if (
+            (not bypass_freshness)
+            and claim
+            and (claim_isolated or not is_isolated)
+            and not _claim_shared_image(rp, st.st_mtime)
+        ):
             return False
 
         if isinstance(identities_out, dict):
@@ -4217,9 +4449,17 @@ def collect_step_markdown_files(
     *,
     claim=True,
     _identities_out=None,
+    allow_historical_md_resend=False,
+    allow_send_file_markers=False,
+    send_file_markers=None,
+    turn_sent_md_rps=None,
 ):
     """Collect newly generated/updated `.md` documents from the 4 controlled sources ONLY
     (never blind-scans shared `active_wdir`, default `WORKDIR`, or `/tmp`; skipped during `live_watch`).
+    Historical freshness bypass is strictly restricted to:
+      (a) explicitly authorized `[[SEND_FILE:<path>]]` markers (`allow_send_file_markers=True`), and
+      (b) explicit `.md` references in non-fenced `step_text` when `allow_historical_md_resend=True`.
+    Sources 2–4 (tool calls, outbox scan, brain scan) NEVER bypass freshness.
     """
     if live_watch or not _is_auto_send_md_enabled():
         return []
@@ -4239,20 +4479,41 @@ def collect_step_markdown_files(
         claim_isolated=False,
         allow_peer_outbox=False,
         identities_out=_identities_out,
+        turn_sent_md_rps=turn_sent_md_rps,
     )
 
-    # 1. Explicit `.md` references in THIS bot's reply text
-    if step_text:
-        for ref in _iter_md_refs_in_text(step_text):
-            try_add_md(ref, explicit=True)
+    # 0. Authorized `[[SEND_FILE:<path>]]` markers (strictly gated by `allow_send_file_markers`)
+    if allow_send_file_markers:
+        marker_paths = (
+            list(send_file_markers)
+            if send_file_markers is not None
+            else _extract_send_file_markers(step_text)
+        )
+        for mp in marker_paths:
+            try_add_md(mp, explicit=True, bypass_freshness=True)
 
-    # 2. Explicit `.md` paths in THIS bot's own ACTIVE tool calls (never DONE stdout)
+    # 1. Explicit `.md` references in THIS bot's non-fenced reply text
+    #    (strip non-fenced `[[SEND_FILE:...]]` first so unauthorized markers never leak through;
+    #    never execute or bypass freshness inside fenced code blocks)
+    if step_text:
+        sanitized_step = _strip_send_file_markers(step_text)
+        for is_fenced, seg in _split_markdown_fenced_segments(sanitized_step):
+            if is_fenced:
+                continue
+            for ref in _iter_md_refs_in_text(seg):
+                try_add_md(
+                    ref,
+                    explicit=True,
+                    bypass_freshness=bool(allow_historical_md_resend),
+                )
+
+    # 2. Explicit `.md` paths in THIS bot's own ACTIVE tool calls (never DONE stdout; NEVER bypasses freshness)
     for tp in _extract_turn_md_paths(
         cid, turn_start_line, turn_tool_texts, allow_transcript_read=allow_brain_access
     ):
-        try_add_md(tp, explicit=True)
+        try_add_md(tp, explicit=True, bypass_freshness=False)
 
-    # 3. Current bot's dedicated outbox (`BOT_OUTBOX_DIR/*.md`, strictly follow_symlinks=False)
+    # 3. Current bot's dedicated outbox (`BOT_OUTBOX_DIR/*.md`, strictly follow_symlinks=False; NEVER bypasses freshness)
     if os.path.isdir(BOT_OUTBOX_DIR):
         try:
             with os.scandir(BOT_OUTBOX_DIR) as it:
@@ -4261,11 +4522,11 @@ def collect_step_markdown_files(
                         entry.is_file(follow_symlinks=False)
                         and os.path.splitext(entry.name)[1].lower() in _MD_EXTS
                     ):
-                        try_add_md(entry.path, explicit=False)
+                        try_add_md(entry.path, explicit=False, bypass_freshness=False)
         except Exception:
             pass
 
-    # 4. Current conversation's own `brain/<cid>/*.md` (excluding scratch/ and .system_generated/)
+    # 4. Current conversation's own `brain/<cid>/*.md` (excluding scratch/ and .system_generated/; NEVER bypasses freshness)
     if own_brain_dir and os.path.isdir(own_brain_dir) and not os.path.islink(own_brain_dir):
         try:
             for root, dirs, fnames in os.walk(own_brain_dir, followlinks=False):
@@ -4279,7 +4540,7 @@ def collect_step_markdown_files(
                     if os.path.splitext(fn)[1].lower() in _MD_EXTS:
                         fp = os.path.join(root, fn)
                         if not os.path.islink(fp):
-                            try_add_md(fp, explicit=False)
+                            try_add_md(fp, explicit=False, bypass_freshness=False)
         except Exception:
             pass
 
@@ -4400,9 +4661,14 @@ def push_step_images(
     workdir=None,
     allow_brain_access=True,
     allow_md_send=True,
+    allow_historical_md_resend=False,
+    allow_send_file_markers=False,
+    send_file_markers=None,
+    turn_sent_md_rps=None,
 ):
+    img_scan_text = _strip_send_file_markers(step_text) if step_text else step_text
     imgs = collect_step_images(
-        step_text,
+        img_scan_text,
         cid,
         turn_started,
         before_files,
@@ -4472,6 +4738,10 @@ def push_step_images(
         workdir=workdir,
         allow_brain_access=allow_brain_access,
         _identities_out=md_identities,
+        allow_historical_md_resend=allow_historical_md_resend,
+        allow_send_file_markers=allow_send_file_markers,
+        send_file_markers=send_file_markers,
+        turn_sent_md_rps=turn_sent_md_rps,
     )
     if not md_files:
         return
@@ -4490,6 +4760,8 @@ def push_step_images(
             )
             continue
         sent_mtimes[rp] = mtime
+        if isinstance(turn_sent_md_rps, set):
+            turn_sent_md_rps.add(rp)
         log("Auto-pushing generated/referenced markdown doc: %s" % rp)
         send_file(
             chat_id,
@@ -5711,7 +5983,7 @@ def _record_and_relay_bot_group_msg(
     mid = int(msg_id or 0)
     if mid <= 0:
         return
-    body = (text or "").strip()
+    body = _strip_send_file_markers(text or "").strip()
     if not body:
         return
     my_handle = _current_bot_handle()
@@ -5728,7 +6000,11 @@ def _record_and_relay_bot_group_msg(
         source="tg",
     )
     if relay_mentions:
-        scan = mention_scan_text if mention_scan_text is not None else body
+        scan = (
+            _strip_send_file_markers(mention_scan_text).strip()
+            if mention_scan_text is not None
+            else body
+        )
         max_hops = int(_current_bot_cfg().get("max_hops") or bot_bus.DEFAULT_MAX_HOPS)
         res = bot_bus.relay_group_mentions(
             my_handle,
@@ -5973,6 +6249,7 @@ def _run_fast_group_reply(
                     )
             else:
                 reply_text = raw_out
+        reply_text = _strip_send_file_markers(reply_text).strip()
         if not reply_text:
             reply_text = (
                 f"⏳ 我这边正在处理 {busy_desc or '后台任务'}（刚才快答通道未返回完整文本，stderr rc={rc}），"
@@ -6322,13 +6599,56 @@ def run_agy(
     )
 
     base_prompt = prompt
+
+    # Trust-channel routing (Owner direct permanently exempt; non-Owner 100% Fail-Closed).
+    # - Authenticated Owner direct (`user_role != readonly`, `untrusted=False`, non-external origin,
+    #   and explicit `norm_explicit_trust` if set MUST be `"local_admin"` — explicitly excluding
+    #   `remote_trusted`, `remote_untrusted`, `readonly_guest`) NEVER taints or downgrades on group
+    #   history markers/keywords or stale `memory_taint.json` entries.
+    # - Any non-Owner turn is Fail-Closed session-tainted; scan pure untrusted payload BEFORE system blocks.
+    is_external_origin = memory_guard.is_external_agent_origin(agent_origin)
+    explicit_non_owner_trust = bool(norm_explicit_trust) and norm_explicit_trust != "local_admin"
+    is_owner_direct = (
+        (not session_readonly)
+        and (not untrusted)
+        and (not is_external_origin)
+        and (not explicit_non_owner_trust)
+    )
+    turn_untrusted = not is_owner_direct
+    owner_history_turn_taint = False
+    persist_sticky_taint = True
+
+    is_internal_sync = _is_internal_turn_for_sync(
+        exec_skey, base_prompt, cid_val=conv, workdir_val=workdir
+    )
+    owner_direct_md_channel = _is_owner_direct_md_resend_allowed(
+        is_owner_direct=is_owner_direct,
+        turn_untrusted=turn_untrusted,
+        session_readonly=session_readonly,
+        mention_hop=mention_hop,
+        is_web_turn=is_web_turn,
+        user_role=user_role,
+        trust_level=trust_level,
+        agent_origin=agent_origin,
+        scope_key=exec_skey,
+        prompt=base_prompt,
+        is_internal_sync=is_internal_sync,
+    )
+    allow_send_file_markers = bool(owner_direct_md_channel)
+    allow_historical_md_resend = bool(
+        owner_direct_md_channel and _is_explicit_file_send_request(base_prompt)
+    )
+    _can_inject_md_hint = bool(owner_direct_md_channel and _is_auto_send_md_enabled())
+
     prompt_parts = []
     profile_injected_rev = None
+    md_hint_injected_rev = None
     try:
         _cur_prof_rev, _prof_block = bot_profiles.render_bot_profile_prompt(
             _current_bot_handle(),
             role=_current_bot_role(),
             catalog_dirs=[os.path.join(WORKDIR, ".agents", "skills")],
+            include_md_delivery_hint=_can_inject_md_hint,
         )
     except Exception:
         _cur_prof_rev, _prof_block = 0, ""
@@ -6345,6 +6665,7 @@ def run_agy(
     with state_lock:
         _sc_prof = _ensure_scope_locked(exec_skey)
         _prev_prof_rev = _sc_prof.get("injected_profile_rev")
+        _prev_md_hint_rev = _sc_prof.get("injected_md_hint_rev")
         _prev_ckpts = _sc_prof.get("last_seen_checkpoints")
         if (
             _detected_compact
@@ -6352,13 +6673,23 @@ def run_agy(
         ):
             _sc_prof["profile_reinject_needed"] = True
         _need_reinject = bool(_sc_prof.get("profile_reinject_needed"))
+    _cur_md_hint_rev = int(getattr(bot_profiles, "MD_DELIVERY_HINT_REV", 1))
     _should_inject_profile = bool(
         _prof_block
-        and (conv is None or _need_reinject or _prev_prof_rev != _cur_prof_rev)
+        and (
+            conv is None
+            or _need_reinject
+            or _prev_prof_rev != _cur_prof_rev
+            or (_can_inject_md_hint and _prev_md_hint_rev != _cur_md_hint_rev)
+        )
     )
     if _should_inject_profile:
         prompt_parts.append(_prof_block)
         profile_injected_rev = _cur_prof_rev
+        if _can_inject_md_hint:
+            if "[ACB_MD_DELIVERY_HINT" not in _prof_block:
+                prompt_parts.append(bot_profiles.build_md_delivery_runtime_hint())
+            md_hint_injected_rev = _cur_md_hint_rev
     if session_readonly:
         prompt_parts.append(access_control.build_readonly_prompt_prefix(user_id))
     elif (
@@ -6384,36 +6715,21 @@ def run_agy(
             prompt_parts.append(history_block)
     prompt_parts.append(prompt)
     effective_prompt = "\n\n".join(prompt_parts)
-    if profile_injected_rev is not None:
+    if profile_injected_rev is not None or md_hint_injected_rev is not None:
         with state_lock:
             _sc_prof_w = _ensure_scope_locked(exec_skey)
-            _sc_prof_w["injected_profile_rev"] = int(profile_injected_rev)
+            if profile_injected_rev is not None:
+                _sc_prof_w["injected_profile_rev"] = int(profile_injected_rev)
+            if md_hint_injected_rev is not None:
+                _sc_prof_w["injected_md_hint_rev"] = int(md_hint_injected_rev)
             _sc_prof_w["last_seen_checkpoints"] = int(_cur_conv_ckpts or 0)
             _sc_prof_w.pop("profile_reinject_needed", None)
 
-    # Trust-channel routing (Owner direct permanently exempt; non-Owner 100% Fail-Closed).
-    # - Authenticated Owner direct (`user_role != readonly`, `untrusted=False`, non-external origin,
-    #   and explicit `norm_explicit_trust` if set MUST be `"local_admin"` — explicitly excluding
-    #   `remote_trusted`, `remote_untrusted`, `readonly_guest`) NEVER taints or downgrades on group
-    #   history markers/keywords or stale `memory_taint.json` entries.
-    # - Any non-Owner turn is Fail-Closed session-tainted; scan pure untrusted payload BEFORE system blocks.
-    is_external_origin = memory_guard.is_external_agent_origin(agent_origin)
-    explicit_non_owner_trust = bool(norm_explicit_trust) and norm_explicit_trust != "local_admin"
-    is_owner_direct = (
-        (not session_readonly)
-        and (not untrusted)
-        and (not is_external_origin)
-        and (not explicit_non_owner_trust)
-    )
-    owner_history_turn_taint = False
-    persist_sticky_taint = True
     if is_owner_direct:
-        turn_untrusted = False
         taint_reason = ""
         taint_source = ""
     else:
         conv_already_tainted = bool(conv and memory_guard.is_tainted(conv, taint_file=MEMORY_TAINT_FILE))
-        turn_untrusted = True
         untrusted_payload = "\n\n".join(x for x in (history_block, str(base_prompt or "")) if x)
         prompt_taint = memory_guard.inspect_text(untrusted_payload)
         remote_markers_hit = [m for m in bot_bus.REMOTE_UNTRUSTED_MARKERS if m in untrusted_payload]
@@ -6558,10 +6874,6 @@ def run_agy(
     )
     save_state()
 
-    is_internal_sync = _is_internal_turn_for_sync(
-        exec_skey, base_prompt, cid_val=conv, workdir_val=workdir
-    )
-
     def _write_chat_sync_safe(cid_val, status_val):
         nonlocal chat_sync_running_cid
         if session_readonly or is_internal_sync:
@@ -6607,10 +6919,12 @@ def run_agy(
         )
 
     sent_images = {}  # realpath -> last_sent_mtime
+    turn_sent_md_rps = set()  # per-turn dedup & global cap tracking for `.md` sends
     turn_start_line = segment_start_line
     turn_tool_texts = []
     last_live_img_scan = time.time()
     delivered_steps = 0
+    delivered_marker_only_step = False
     last_msg_info = (None, None)
     step_buffers = {}
     active_step_idx = None
@@ -6804,6 +7118,7 @@ def run_agy(
                         live_watch=True, turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                         thread_id=norm_tid, workdir=workdir,
                         allow_brain_access=sess_supports_transcript,
+                        turn_sent_md_rps=turn_sent_md_rps,
                     )
                 if ev is None:
                     if _is_my_turn_preempted():
@@ -7049,13 +7364,26 @@ def run_agy(
                         if state_kind == "ACTIVE":
                             if cur_text.strip():
                                 active_step_idx = step_idx
-                                streamer.on_text_delta(cur_text)
+                                stream_display = _strip_send_file_markers(
+                                    cur_text, mask_incomplete_tail=True
+                                )
+                                if stream_display.strip():
+                                    streamer.on_text_delta(stream_display)
 
                         elif state_kind == "DONE":
                             if active_step_idx == step_idx:
                                 active_step_idx = None
-                            final_step_text = cur_text.strip()
-                            if not final_step_text:
+                            raw_step_text = cur_text.strip()
+                            if not raw_step_text:
+                                continue
+                            step_raw_markers = _extract_send_file_markers(raw_step_text)
+                            step_send_file_markers = (
+                                step_raw_markers if allow_send_file_markers else []
+                            )
+                            final_step_text = _strip_send_file_markers(raw_step_text).strip()
+                            if not final_step_text and not step_send_file_markers:
+                                if step_raw_markers:
+                                    delivered_marker_only_step = True
                                 continue
 
                             if is_web_turn:
@@ -7123,60 +7451,76 @@ def run_agy(
                                     )
                             if imm_res is not None and imm_res.get("status") == "SUCCESS":
                                 result = imm_res
-                                fb_from = (primary_model_label or "default") if candidate_idx > 0 else None
-                                footer_str, reply_markup = _compute_workspace_diff_and_footer(
-                                    result, before_files, started, active_model, effort,
-                                    cid=cur_cid, turn_start_line=turn_start_line,
-                                    turn_tool_texts=turn_tool_texts, step_text=final_step_text,
-                                    workdir=workdir, fallback_from=fb_from, mode=mode,
-                                    readonly=session_readonly,
-                                    allow_brain_access=sess_supports_transcript,
-                                )
-                                last_msg_info = streamer.finalize_step(
-                                    final_step_text, header_html=header_html,
-                                    footer_str=footer_str, reply_markup=reply_markup,
-                                )
-                                if last_msg_info[0]:
-                                    _record_and_relay_bot_group_msg(
-                                        chat_id,
-                                        last_msg_info[0],
-                                        norm_tid,
-                                        final_step_text,
-                                        relay_mentions=(not session_readonly),
-                                        source_hop=mention_hop,
+                                if final_step_text:
+                                    fb_from = (primary_model_label or "default") if candidate_idx > 0 else None
+                                    footer_str, reply_markup = _compute_workspace_diff_and_footer(
+                                        result, before_files, started, active_model, effort,
+                                        cid=cur_cid, turn_start_line=turn_start_line,
+                                        turn_tool_texts=turn_tool_texts, step_text=final_step_text,
+                                        workdir=workdir, fallback_from=fb_from, mode=mode,
+                                        readonly=session_readonly,
+                                        allow_brain_access=sess_supports_transcript,
                                     )
-                                delivered_steps += 1
+                                    last_msg_info = streamer.finalize_step(
+                                        final_step_text, header_html=header_html,
+                                        footer_str=footer_str, reply_markup=reply_markup,
+                                    )
+                                    if last_msg_info[0]:
+                                        _record_and_relay_bot_group_msg(
+                                            chat_id,
+                                            last_msg_info[0],
+                                            norm_tid,
+                                            final_step_text,
+                                            relay_mentions=(not session_readonly),
+                                            source_hop=mention_hop,
+                                        )
+                                    delivered_steps += 1
+                                else:
+                                    streamer.discard_fallback()
+                                    delivered_marker_only_step = True
                                 coalesced_final_delivered = True
                                 push_step_images(
                                     chat_id, final_step_text, cur_cid, started, before_files, sent_images,
                                     turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                                     thread_id=norm_tid, workdir=workdir,
                                     allow_brain_access=sess_supports_transcript,
+                                    allow_historical_md_resend=allow_historical_md_resend,
+                                    allow_send_file_markers=allow_send_file_markers,
+                                    send_file_markers=step_send_file_markers,
+                                    turn_sent_md_rps=turn_sent_md_rps,
                                 )
                                 break
                             else:
                                 # Intermediate step (e.g. QR code / milestone while background task runs)!
-                                last_msg_info = streamer.finalize_step(final_step_text, header_html=header_html)
-                                if last_msg_info[0]:
-                                    _record_and_relay_bot_group_msg(
-                                        chat_id,
-                                        last_msg_info[0],
-                                        norm_tid,
-                                        final_step_text,
-                                        relay_mentions=(not session_readonly),
-                                        source_hop=mention_hop,
-                                    )
-                                delivered_steps += 1
-                                with state_lock:
-                                    sc_w = _ensure_scope_locked(exec_skey)
-                                    if isinstance(sc_w.get("in_flight"), dict):
-                                        sc_w["in_flight"]["last_delivered_text"] = final_step_text
-                                save_state()
+                                if final_step_text:
+                                    last_msg_info = streamer.finalize_step(final_step_text, header_html=header_html)
+                                    if last_msg_info[0]:
+                                        _record_and_relay_bot_group_msg(
+                                            chat_id,
+                                            last_msg_info[0],
+                                            norm_tid,
+                                            final_step_text,
+                                            relay_mentions=(not session_readonly),
+                                            source_hop=mention_hop,
+                                        )
+                                    delivered_steps += 1
+                                    with state_lock:
+                                        sc_w = _ensure_scope_locked(exec_skey)
+                                        if isinstance(sc_w.get("in_flight"), dict):
+                                            sc_w["in_flight"]["last_delivered_text"] = final_step_text
+                                    save_state()
+                                else:
+                                    streamer.discard_fallback()
+                                    delivered_marker_only_step = True
                                 push_step_images(
                                     chat_id, final_step_text, cur_cid, started, before_files, sent_images,
                                     turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                                     thread_id=norm_tid, workdir=workdir,
                                     allow_brain_access=sess_supports_transcript,
+                                    allow_historical_md_resend=allow_historical_md_resend,
+                                    allow_send_file_markers=allow_send_file_markers,
+                                    send_file_markers=step_send_file_markers,
+                                    turn_sent_md_rps=turn_sent_md_rps,
                                 )
                                 if imm_res is not None:
                                     # Non-SUCCESS terminal result (e.g. WAITING / ERROR)
@@ -7621,7 +7965,8 @@ def run_agy(
                 sc_w = _ensure_scope_locked(exec_skey)
                 if isinstance(sc_w.get("last_turn"), dict):
                     sc_w["last_turn"]["status"] = "SUCCESS"
-            coalesced_resp = (result.get("response") or "").strip() or _latest_step_buffer_text(step_buffers)
+            coalesced_raw = (result.get("response") or "").strip() or _latest_step_buffer_text(step_buffers)
+            coalesced_resp = _strip_send_file_markers(coalesced_raw).strip()
             done_coalesced_payload = {
                 "conversation_id": conv,
                 "response": coalesced_resp,
@@ -7640,6 +7985,10 @@ def run_agy(
                 turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
                 thread_id=norm_tid, workdir=workdir,
                 allow_brain_access=sess_supports_transcript,
+                allow_historical_md_resend=allow_historical_md_resend,
+                allow_send_file_markers=allow_send_file_markers,
+                send_file_markers=[],
+                turn_sent_md_rps=turn_sent_md_rps,
             )
             if not session_readonly and sess_supports_transcript:
                 _maybe_post_turn_auto_compact(
@@ -7674,7 +8023,15 @@ def run_agy(
                     post_rec_text,
                 )
 
-        if status == "SUCCESS" and delivered_steps == 0 and not resp:
+        resp_raw_markers = _extract_send_file_markers(resp)
+        resp_send_file_markers = resp_raw_markers if allow_send_file_markers else []
+        if resp_raw_markers:
+            resp = _strip_send_file_markers(resp).strip()
+        is_marker_only_resp = bool(
+            (not resp) and (resp_send_file_markers or delivered_marker_only_step or resp_raw_markers)
+        )
+
+        if status == "SUCCESS" and delivered_steps == 0 and not resp and not is_marker_only_resp:
             # 1) First try recovering reply text from current turn's transcript slice
             recovered_txt = (
                 _recover_turn_reply_from_transcript(conv, turn_start_line)
@@ -7793,6 +8150,10 @@ def run_agy(
             turn_tool_texts=turn_tool_texts, turn_start_line=turn_start_line,
             thread_id=norm_tid, workdir=workdir,
             allow_brain_access=sess_supports_transcript,
+            allow_historical_md_resend=allow_historical_md_resend,
+            allow_send_file_markers=allow_send_file_markers,
+            send_file_markers=resp_send_file_markers,
+            turn_sent_md_rps=turn_sent_md_rps,
         )
 
         if status == "SUCCESS":
@@ -7823,6 +8184,10 @@ def run_agy(
                     if reply_markup:
                         kw["reply_markup"] = reply_markup
                     tg_send_in_route("sendMessage", chat_id, thread_id=norm_tid, **kw)
+            elif is_marker_only_resp:
+                # Pure `[[SEND_FILE:...]]` response: attachments were already handled by
+                # `push_step_images`; never emit an empty Telegram text message.
+                pass
             else:
                 header_html = None
                 if show_thinking and sess_supports_transcript:
@@ -8876,6 +9241,7 @@ def execute_scheduled_task(task):
             else:
                 final_text = resp_text or err or "[NO_OUTPUT]"
                 has_no_handoff, clean_text = _extract_no_handoff_marker(final_text)
+                clean_text = _strip_send_file_markers(clean_text).strip()
                 scheduler.task_mgr.record_completion(tid, "success", last_snippet=(clean_text or final_text)[:300])
                 is_silent = silent_enabled and _is_silent_scheduled_reply(clean_text)
                 if not is_silent:
