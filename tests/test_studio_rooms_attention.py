@@ -2094,6 +2094,746 @@ class TestPhaseBM2RoomsAttentionWorkbench(unittest.IsolatedAsyncioTestCase):
             await admin_cli.close()
             await ro_cli.close()
 
+    # ======================================================================
+    # Wave 0 Prod-Release Contracts (W0-C1 .. W0-C8)
+    # ======================================================================
+    async def test_w0_c1_mirror_config_isolation_dynamic_bind_and_symlink_fifo_fail_closed(self) -> None:
+        """W0-C1: Zero fallback to federation_mirror, invalid mirror types, dynamic bind, symlink & FIFO fail-closed."""
+        import studio_ipc_handlers as ipc_handlers
+
+        mirror_gid = -1001234567890
+        fed_gid = mirror_gid - 1
+        mirror_tid = 42
+        cfg_path = self.bus_dir / "team_config.json"
+
+        ro_cli, _ = await self._login("viewer", TEST_PASS_RO)
+        try:
+            # 1. team_config.json with ONLY federation_mirror -> bound=False, lobby=web_room, default_bot=""
+            cfg_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "federation_mirror": {"chat_id": fed_gid, "thread_id": 7},
+                    "bots": {"alpha_bot": {"role": "coordinator"}},
+                }),
+                encoding="utf-8",
+            )
+            res_fed_only = self.sources.resolve_tg_mirror()
+            self.assertFalse(res_fed_only["bound"])
+            self.assertEqual(res_fed_only["chat_id"], 0)
+            r_rooms = await ro_cli.get("/api/rooms")
+            self.assertEqual(r_rooms.status, 200)
+            d_rooms = await r_rooms.json()
+            lobby = next(r for r in d_rooms["rooms"] if r["room_id"] == "lobby")
+            self.assertEqual(lobby["mode"], "web_room")
+            self.assertFalse(lobby["mirror_bound"])
+            self.assertEqual(lobby["default_bot"], "")
+
+            # 2. Invalid mirror chat_id variants (0, positive, bool, float, non-numeric str, None, enabled=False)
+            invalid_mirrors = [
+                {"chat_id": 0},
+                {"chat_id": 123456789},
+                {"chat_id": True},
+                {"chat_id": False},
+                {"chat_id": float(mirror_gid) + 0.5},
+                {"chat_id": "not-a-chat-id"},
+                {"chat_id": None},
+                {"chat_id": mirror_gid, "enabled": False},
+            ]
+            for bad_m in invalid_mirrors:
+                cfg_path.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "mirror": bad_m,
+                        "federation_mirror": {"chat_id": fed_gid},
+                        "bots": {"alpha_bot": {"role": "coordinator"}},
+                    }),
+                    encoding="utf-8",
+                )
+                resolved = self.sources.resolve_tg_mirror()
+                self.assertFalse(resolved["bound"], f"expected bound=False for {bad_m!r}")
+
+            # 3. Dynamic write of valid mirror takes effect immediately WITHOUT restarting Studio
+            cfg_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "mirror": {"chat_id": mirror_gid, "thread_id": mirror_tid},
+                    "federation_mirror": {"chat_id": fed_gid},
+                    "bots": {"alpha_bot": {"role": "coordinator"}},
+                }),
+                encoding="utf-8",
+            )
+            resolved_ok = self.sources.resolve_tg_mirror()
+            self.assertTrue(resolved_ok["bound"])
+            self.assertEqual(resolved_ok["chat_id"], mirror_gid)
+            self.assertEqual(resolved_ok["thread_id"], mirror_tid)
+            r_dyn = await ro_cli.get("/api/rooms")
+            self.assertEqual(r_dyn.status, 200)
+            lobby_dyn = next(r for r in (await r_dyn.json())["rooms"] if r["room_id"] == "lobby")
+            self.assertEqual(lobby_dyn["mode"], "tg_mirror")
+            self.assertTrue(lobby_dyn["mirror_bound"])
+            self.assertEqual(lobby_dyn["default_bot"], "alpha_bot")
+
+            # 4. Symlink team_config.json -> fail-closed bound=False (never follows symlink)
+            outside_cfg = self.tmp / "outside_team_config.json"
+            outside_cfg.write_text(
+                json.dumps({"version": 1, "mirror": {"chat_id": mirror_gid, "thread_id": mirror_tid}}),
+                encoding="utf-8",
+            )
+            cfg_path.unlink()
+            cfg_path.symlink_to(outside_cfg)
+            resolved_sym = self.sources.resolve_tg_mirror()
+            self.assertFalse(resolved_sym["bound"])
+            self.assertEqual(resolved_sym["source"], "symlink_rejected")
+            r_sym = await ro_cli.get("/api/rooms")
+            self.assertEqual(r_sym.status, 200)
+            lobby_sym = next(r for r in (await r_sym.json())["rooms"] if r["room_id"] == "lobby")
+            self.assertEqual(lobby_sym["mode"], "web_room")
+            self.assertFalse(lobby_sym["mirror_bound"])
+            self.assertEqual(lobby_sym["default_bot"], "")
+
+            # Also verify Bridge anti-symlink target resolver rejects symlink team_config.json
+            ok_br, _doc_br, err_br = ipc_handlers._read_team_config_no_symlink(str(self.bus_dir))
+            self.assertFalse(ok_br)
+            self.assertIn("SECURITY_SYMLINK_REJECTED", err_br)
+
+            # 5. FIFO team_config.json -> fail-closed immediately without hanging
+            cfg_path.unlink()
+            os.mkfifo(cfg_path)
+            t0 = time.monotonic()
+            resolved_fifo = self.sources.resolve_tg_mirror()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, "FIFO team_config.json must not block")
+            self.assertFalse(resolved_fifo["bound"])
+            self.assertEqual(resolved_fifo["source"], "symlink_rejected")
+            r_fifo = await ro_cli.get("/api/rooms")
+            self.assertEqual(r_fifo.status, 200)
+            lobby_fifo = next(r for r in (await r_fifo.json())["rooms"] if r["room_id"] == "lobby")
+            self.assertEqual(lobby_fifo["mode"], "web_room")
+            self.assertFalse(lobby_fifo["mirror_bound"])
+        finally:
+            if cfg_path.is_symlink() or cfg_path.exists():
+                cfg_path.unlink(missing_ok=True)
+            await ro_cli.close()
+
+    async def test_w0_c2_tg_mirror_default_coordinator_delivery_and_offline_503(self) -> None:
+        """W0-C2: Bound lobby bare message routes to online coordinator with full contract fields & 0 lobby.json writes; offline -> 503."""
+        mirror_gid = -1001234567890
+        mirror_tid = 42
+        (self.bus_dir / "team_config.json").write_text(
+            json.dumps({
+                "version": 1,
+                "mirror": {"chat_id": mirror_gid, "thread_id": mirror_tid},
+                "bots": {
+                    "alpha_bot": {"role": "coordinator"},
+                    "beta_bot": {"role": "worker"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        self.app[ROOM_SERVICE_KEY].rate_limit_max = 50
+        admin_cli, admin_csrf = await self._login("admin", TEST_PASS_ADMIN)
+        try:
+            lobby_file = self.bus_dir / "studio_rooms" / "lobby.json"
+            before_exists = lobby_file.exists()
+            before_raw = lobby_file.read_text(encoding="utf-8") if before_exists else None
+
+            self.room_turn_calls.clear()
+            self.tg_group_send_calls.clear()
+            r_bare = await admin_cli.post(
+                "/api/rooms/lobby/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={"content": "请总指挥安排今日回归计划"},
+            )
+            self.assertEqual(r_bare.status, 201)
+            d_bare = await r_bare.json()
+            self.assertTrue(d_bare["ok"])
+            self.assertEqual(d_bare["mode"], "tg_mirror")
+            self.assertTrue(d_bare["mirror_bound"])
+            self.assertTrue(d_bare["routed"])
+            self.assertEqual(d_bare["dispatched_bots"], ["alpha_bot"])
+            self.assertEqual(d_bare["failed_bots"], [])
+            self.assertEqual(d_bare["warning"], "")
+            self.assertEqual(self.room_turn_calls, [])
+            self.assertEqual(len(self.tg_group_send_calls), 1)
+            self.assertEqual(self.tg_group_send_calls[0]["bot"], "alpha_bot")
+            self.assertTrue(self.tg_group_send_calls[0]["mirror_human_to_tg"])
+            # Zero writes to local studio_rooms/lobby.json
+            if before_exists:
+                self.assertEqual(lobby_file.read_text(encoding="utf-8"), before_raw)
+            else:
+                self.assertFalse(lobby_file.exists())
+
+            hist_p = self.bus_dir / "group_history" / f"{mirror_gid}.json"
+            hist_before = hist_p.read_text(encoding="utf-8")
+
+            # Explicit offline bot mention -> 503, 0 IPC calls, 0 ledger writes
+            self.tg_group_send_calls.clear()
+            at_ghost = "@" + "ghost_offline_bot"
+            r_off = await admin_cli.post(
+                "/api/rooms/lobby/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={"content": f"{at_ghost} 检查服务"},
+            )
+            self.assertEqual(r_off.status, 503)
+            self.assertEqual(self.tg_group_send_calls, [])
+            self.assertEqual(hist_p.read_text(encoding="utf-8"), hist_before)
+
+            # Coordinator offline -> bare message 503, 0 IPC calls, 0 ledger writes
+            roster_p = self.bus_dir / "roster.json"
+            roster_doc = json.loads(roster_p.read_text(encoding="utf-8"))
+            roster_doc["bots"]["alpha_bot"]["last_seen"] = 0.0
+            roster_p.write_text(json.dumps(roster_doc), encoding="utf-8")
+
+            r_no_coord = await admin_cli.post(
+                "/api/rooms/lobby/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={"content": "总指挥离线时的裸消息"},
+            )
+            self.assertEqual(r_no_coord.status, 503)
+            self.assertEqual(self.tg_group_send_calls, [])
+            self.assertEqual(hist_p.read_text(encoding="utf-8"), hist_before)
+            if not before_exists:
+                self.assertFalse(lobby_file.exists())
+        finally:
+            await admin_cli.close()
+
+    async def test_w0_c3_tg_mirror_ipc_failure_no_fake_success_and_secondary_partial_warning(self) -> None:
+        """W0-C3: Primary IPC/TG 502/403/400/UDS failure never returns 201 or broadcasts fake SSE; secondary fail reports failed_bots + warning."""
+        mirror_gid = -1001234567890
+        mirror_tid = 42
+        (self.bus_dir / "team_config.json").write_text(
+            json.dumps({
+                "version": 1,
+                "mirror": {"chat_id": mirror_gid, "thread_id": mirror_tid},
+                "bots": {
+                    "alpha_bot": {"role": "coordinator"},
+                    "beta_bot": {"role": "worker"},
+                    "gamma_bot": {"role": "worker"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        room_svc = self.app[ROOM_SERVICE_KEY]
+        hub = self.app[EVENT_HUB_KEY]
+        room_svc.rate_limit_max = 50
+        lobby_file = self.bus_dir / "studio_rooms" / "lobby.json"
+        admin_cli, admin_csrf = await self._login("admin", TEST_PASS_ADMIN)
+        try:
+            # 1. Primary IPC returns 502 / 403 / 400 with sensitive tokens/paths/IDs -> exact 4xx/5xx, sanitized, 0 SSE, 0 lobby.json, audit=ipc_error
+            for err_status in (502, 403, 400):
+                ev_before = len(hub._events)
+                audit_before = len(self._audit_entries())
+                raw_err = (
+                    f"TG API fail mirror_chat_id={mirror_gid} mirror_thread_id={mirror_tid} "
+                    f"origin_msg_id=8888 path={SYNTH_HOME_KEY} tok={SYNTH_GH_TOK}"
+                )
+                with mock.patch.object(
+                    room_svc,
+                    "_call_bot_tg_group_send",
+                    new=mock.AsyncMock(return_value=(err_status, {"ok": False, "error": raw_err})),
+                ):
+                    resp = await admin_cli.post(
+                        "/api/rooms/lobby/messages",
+                        headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                        json={"content": f"测试主投递失败 {err_status}"},
+                    )
+                self.assertEqual(resp.status, err_status)
+                raw_body = await resp.text()
+                data = json.loads(raw_body)
+                self.assertFalse(data["ok"])
+                for forbidden_lit in (
+                    str(mirror_gid),
+                    "mirror_chat_id",
+                    "mirror_thread_id",
+                    "origin_msg_id",
+                    SYNTH_HOME_KEY,
+                    SYNTH_GH_TOK,
+                ):
+                    self.assertNotIn(forbidden_lit, raw_body)
+                new_evs = list(hub._events)[ev_before:]
+                self.assertFalse(any(ev[1] == "room_message" for ev in new_evs))
+                self.assertFalse(lobby_file.exists())
+                new_audits = self._audit_entries()[audit_before:]
+                self.assertTrue(
+                    any(e["outcome"] == "ipc_error" and e["status_code"] == err_status for e in new_audits),
+                    f"expected ipc_error audit for {err_status}, got {new_audits}",
+                )
+
+            # 2. UDS exception inside _call_bot_tg_group_send -> 502, 0 SSE, 0 lobby.json, audit=ipc_error
+            ev_before = len(hub._events)
+            audit_before = len(self._audit_entries())
+            with mock.patch("studio.room_service.aiohttp.UnixConnector", side_effect=OSError("uds reset")):
+                resp_uds = await admin_cli.post(
+                    "/api/rooms/lobby/messages",
+                    headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                    json={"content": "测试 UDS 断连异常"},
+                )
+            self.assertEqual(resp_uds.status, 502)
+            d_uds = await resp_uds.json()
+            self.assertFalse(d_uds["ok"])
+            self.assertFalse(any(ev[1] == "room_message" for ev in list(hub._events)[ev_before:]))
+            self.assertFalse(lobby_file.exists())
+            self.assertTrue(
+                any(e["outcome"] == "ipc_error" and e["status_code"] == 502 for e in self._audit_entries()[audit_before:])
+            )
+
+            # 3. Multi-@ where primary succeeds and secondary fails -> 201 with explicit failed_bots & non-empty warning
+            orig_ipc = room_svc._call_bot_tg_group_send
+
+            async def _partial_fail(*args, **kwargs):
+                if kwargs.get("bot_handle") == "gamma_bot":
+                    return 502, {"ok": False, "error": "gamma ipc timeout"}
+                return await orig_ipc(*args, **kwargs)
+
+            with mock.patch.object(room_svc, "_call_bot_tg_group_send", side_effect=_partial_fail):
+                r_part = await admin_cli.post(
+                    "/api/rooms/lobby/messages",
+                    headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                    json={"content": f"{AT_BETA} {AT_GAMMA} 联合排查"},
+                )
+            self.assertEqual(r_part.status, 201)
+            d_part = await r_part.json()
+            self.assertEqual(d_part["mode"], "tg_mirror")
+            self.assertTrue(d_part["mirror_bound"])
+            self.assertTrue(d_part["routed"])
+            self.assertEqual(d_part["dispatched_bots"], ["beta_bot"])
+            self.assertEqual(d_part["failed_bots"], ["gamma_bot"])
+            self.assertTrue(d_part["warning"])
+            self.assertIn("gamma_bot", d_part["warning"])
+        finally:
+            await admin_cli.close()
+
+    async def test_w0_c4_web_room_unrouted_status_warning_and_sse_parity(self) -> None:
+        """W0-C4: Unbound lobby & custom web_room unrouted messages return 201 with routed=False, status=unrouted, warning & SSE parity."""
+        hub = self.app[EVENT_HUB_KEY]
+        self.app[ROOM_SERVICE_KEY].rate_limit_max = 50
+        forbidden_phrases = ("完全" + "隔离", "大厅" + "隔离", "必须 @")
+
+        admin_cli, admin_csrf = await self._login("admin", TEST_PASS_ADMIN)
+        try:
+            # 1. Unbound lobby without explicit online bot mention -> 201, routed=False, status=unrouted, non-empty warning, SSE status=unrouted
+            ev_before = len(hub._events)
+            r_unrouted = await admin_cli.post(
+                "/api/rooms/lobby/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={"content": "未绑定群时发送的裸消息"},
+            )
+            self.assertEqual(r_unrouted.status, 201)
+            d_u = await r_unrouted.json()
+            self.assertEqual(d_u["mode"], "web_room")
+            self.assertFalse(d_u["mirror_bound"])
+            self.assertFalse(d_u["routed"])
+            self.assertEqual(d_u["dispatched_bots"], [])
+            self.assertEqual(d_u["message"]["status"], "unrouted")
+            self.assertTrue(d_u["warning"])
+            for phrase in forbidden_phrases:
+                self.assertNotIn(phrase, d_u["warning"])
+
+            # Disk persistence matches status="unrouted"
+            persisted = json.loads((self.bus_dir / "studio_rooms" / "lobby.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["messages"][-1]["status"], "unrouted")
+
+            # SSE carries status="unrouted" and does NOT emit fake dispatched room_activity
+            new_evs = list(hub._events)[ev_before:]
+            msg_evs = [ev for ev in new_evs if ev[1] == "room_message"]
+            self.assertEqual(len(msg_evs), 1)
+            self.assertEqual(msg_evs[0][2]["status"], "unrouted")
+            self.assertFalse(
+                any(ev[1] == "room_activity" and ev[2].get("phase") == "dispatched" for ev in new_evs)
+            )
+
+            # 2. Custom web room without explicit online bot mention -> same unrouted contract
+            r_cr = await admin_cli.post(
+                "/api/rooms",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={"room_id": "custom-unrouted", "title": "Custom"},
+            )
+            self.assertEqual(r_cr.status, 201)
+            ev_before = len(hub._events)
+            r_cu = await admin_cli.post(
+                "/api/rooms/custom-unrouted/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={"content": "自定义频道裸消息"},
+            )
+            self.assertEqual(r_cu.status, 201)
+            d_cu = await r_cu.json()
+            self.assertEqual(d_cu["mode"], "web_room")
+            self.assertFalse(d_cu["mirror_bound"])
+            self.assertFalse(d_cu["routed"])
+            self.assertEqual(d_cu["dispatched_bots"], [])
+            self.assertEqual(d_cu["message"]["status"], "unrouted")
+            self.assertTrue(d_cu["warning"])
+            for phrase in forbidden_phrases:
+                self.assertNotIn(phrase, d_cu["warning"])
+            cu_evs = [ev for ev in list(hub._events)[ev_before:] if ev[1] == "room_message"]
+            self.assertEqual(len(cu_evs), 1)
+            self.assertEqual(cu_evs[0][2]["status"], "unrouted")
+
+            # 3. Online @bot mention in web_room -> 201, routed=True, status=delivered, warning=""
+            ev_before = len(hub._events)
+            r_routed = await admin_cli.post(
+                "/api/rooms/custom-unrouted/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={"content": f"{AT_ALPHA} 请确认进度"},
+            )
+            self.assertEqual(r_routed.status, 201)
+            d_r = await r_routed.json()
+            self.assertEqual(d_r["mode"], "web_room")
+            self.assertFalse(d_r["mirror_bound"])
+            self.assertTrue(d_r["routed"])
+            self.assertEqual(d_r["dispatched_bots"], ["alpha_bot"])
+            self.assertEqual(d_r["message"]["status"], "delivered")
+            self.assertEqual(d_r["warning"], "")
+            await self.app[ROOM_SERVICE_KEY].wait_idle(timeout=5.0)
+            human_evs = [
+                ev
+                for ev in list(hub._events)[ev_before:]
+                if ev[1] == "room_message" and ev[2].get("sender_type") == "human"
+            ]
+            self.assertEqual(len(human_evs), 1)
+            self.assertEqual(human_evs[0][2]["status"], "delivered")
+        finally:
+            await admin_cli.close()
+
+    async def test_w0_c5_frontend_zero_fake_delivery_and_dual_mode_visual_assertions(self) -> None:
+        """W0-C5: Frontend static contract — zero fake delivery bubbles, defaultBotHandle mirror-gated, dual-mode amber/emerald badges, RoomSendResponse types."""
+        room_tsx = (REPO_ROOT / "webui/src/components/RoomPanel.tsx").read_text(encoding="utf-8")
+        ws_tsx = (REPO_ROOT / "webui/src/components/WorkspaceView.tsx").read_text(encoding="utf-8")
+        types_ts = (REPO_ROOT / "webui/src/types.ts").read_text(encoding="utf-8")
+        mobile_tsx = (REPO_ROOT / "webui/src/components/MobileMoreSheet.tsx").read_text(encoding="utf-8")
+        room_py = (REPO_ROOT / "studio/room_service.py").read_text(encoding="utf-8")
+
+        # 1. Zero forbidden legacy isolation phrases
+        forbidden_phrases = ("完全" + "隔离", "大厅" + "隔离", "必须 @")
+        for label, src in (
+            ("studio/room_service.py", room_py),
+            ("RoomPanel.tsx", room_tsx),
+            ("MobileMoreSheet.tsx", mobile_tsx),
+        ):
+            for phrase in forbidden_phrases:
+                self.assertNotIn(phrase, src, f"forbidden phrase {phrase!r} found in {label}")
+
+        # 2. RoomPanel.tsx: defaultBotHandle gated by isMirrorMode; no fallback to "coordinator"; unrouted & warning handled
+        self.assertIn("const defaultBotHandle = isMirrorMode", room_tsx)
+        self.assertNotIn('targets[0] || "coordinator"', room_tsx)
+        self.assertIn('incoming.status === "unrouted"', room_tsx)
+        self.assertIn("res.routed === false", room_tsx)
+        self.assertIn("dispatchWarning", room_tsx)
+        self.assertIn("TG 工作群镜像", room_tsx)
+        self.assertIn("仅 Web 本地大厅 · 未绑定 TG 群", room_tsx)
+        self.assertIn("bg-amber-500/15", room_tsx)
+        self.assertIn("bg-emerald-500/15", room_tsx)
+
+        # 3. WorkspaceView.tsx: prominent emerald vs amber dual-mode badges
+        self.assertIn("TG 工作群镜像", ws_tsx)
+        self.assertIn("仅 Web 本地大厅 · 未绑定 TG 群", ws_tsx)
+        self.assertIn("bg-amber-500/15 border border-amber-500/40 text-[10px] font-medium text-amber-200", ws_tsx)
+        self.assertIn("bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-medium text-emerald-300", ws_tsx)
+
+        # 4. webui/src/types.ts: RoomSendResponse has optional mode/mirror_bound/routed/warning/failed_bots
+        m_iface = re.search(r"export interface RoomSendResponse \{[\s\S]*?\}", types_ts)
+        self.assertIsNotNone(m_iface)
+        iface_body = m_iface.group(0) if m_iface else ""
+        for field in ("mode?:", "mirror_bound?:", "routed?:", "warning?:", "failed_bots?:"):
+            self.assertIn(field, iface_body, f"missing {field} in RoomSendResponse")
+
+    async def test_w0_c6_dynamic_bind_first_post_concurrent_poll_dedup_and_thread_isolation(self) -> None:
+        """W0-C6: Dynamic bind web_room -> tg_mirror + first POST + concurrent poll + other thread_id mix: 0 dupes, 0 drops, 0 thread leaks, typing=False converges."""
+        mirror_gid = -1001234567890
+        mirror_tid = 42
+        hub = self.app[EVENT_HUB_KEY]
+        room_svc = self.app[ROOM_SERVICE_KEY]
+        room_svc.rate_limit_max = 50
+
+        # Start in unbound web_room state & run bootstrap poll
+        hub._poll_tg_mirror_history(bootstrap=True)
+        self.assertIsNone(hub._mirror_key)
+
+        # Seed pre-existing history (seq=1 on bound topic) BEFORE dynamic binding
+        hist_dir = self.bus_dir / "group_history"
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        hist_p = hist_dir / f"{mirror_gid}.json"
+        hist_p.write_text(
+            json.dumps({
+                "version": 1,
+                "next_seq": 2,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "msg_id": 7001,
+                        "ts": float(self.clock()),
+                        "thread_id": mirror_tid,
+                        "sender_handle": "tg_init",
+                        "sender_role": "human",
+                        "is_bot": False,
+                        "text_excerpt": "动态绑定前历史消息",
+                        "full_text": "动态绑定前历史消息",
+                        "source": "tg",
+                    }
+                ],
+                "cursors": {},
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        # Dynamically bind mirror in team_config.json (NO Studio restart)
+        (self.bus_dir / "team_config.json").write_text(
+            json.dumps({
+                "version": 1,
+                "mirror": {"chat_id": mirror_gid, "thread_id": mirror_tid},
+                "bots": {"alpha_bot": {"role": "coordinator"}},
+            }),
+            encoding="utf-8",
+        )
+
+        admin_cli, admin_csrf = await self._login("admin", TEST_PASS_ADMIN)
+        try:
+            orig_ipc = room_svc._call_bot_tg_group_send
+
+            # Sub-case A: First POST after dynamic bind, concurrent TG N-1 & Bot N+1 + other thread_id=99,
+            # with watcher polling BEFORE POST resumes
+            async def _race_poll_first(*args, **kwargs):
+                # Inject concurrent TG msg (seq=2, N-1) before Web msg lands
+                doc = json.loads(hist_p.read_text(encoding="utf-8"))
+                doc["entries"].append({
+                    "seq": 2,
+                    "msg_id": 7002,
+                    "ts": float(self.clock()) + 1.0,
+                    "thread_id": mirror_tid,
+                    "sender_handle": "tg_peer",
+                    "sender_role": "human",
+                    "is_bot": False,
+                    "text_excerpt": "并发 TG 前置消息",
+                    "full_text": "并发 TG 前置消息",
+                    "source": "tg",
+                })
+                doc["next_seq"] = 3
+                hist_p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+                # Execute real mock IPC -> writes Web msg as seq=3 (N)
+                sc, resp = await orig_ipc(*args, **kwargs)
+                self.assertEqual(resp.get("seq"), 3)
+
+                # Inject other-topic msg (seq=4, thread_id=99) AND Bot reply (seq=5, N+1)
+                doc2 = json.loads(hist_p.read_text(encoding="utf-8"))
+                doc2["entries"].extend([
+                    {
+                        "seq": 4,
+                        "msg_id": 7004,
+                        "ts": float(self.clock()) + 2.0,
+                        "thread_id": 99,
+                        "sender_handle": "other_topic_user",
+                        "sender_role": "human",
+                        "is_bot": False,
+                        "text_excerpt": "OTHER_THREAD_99_MUST_NOT_LEAK",
+                        "full_text": "OTHER_THREAD_99_MUST_NOT_LEAK",
+                        "source": "tg",
+                    },
+                    {
+                        "seq": 5,
+                        "msg_id": 7005,
+                        "ts": float(self.clock()) + 3.0,
+                        "thread_id": mirror_tid,
+                        "sender_handle": "alpha_bot",
+                        "sender_role": "coordinator",
+                        "is_bot": True,
+                        "text_excerpt": "动态绑定后总指挥回复A",
+                        "full_text": "动态绑定后总指挥回复A",
+                        "source": "tg",
+                    },
+                ])
+                doc2["next_seq"] = 6
+                hist_p.write_text(json.dumps(doc2, ensure_ascii=False), encoding="utf-8")
+                # Poll runs BEFORE POST resumes
+                hub._poll_tg_mirror_history(bootstrap=False)
+                return sc, resp
+
+            ev_before = len(hub._events)
+            with mock.patch.object(room_svc, "_call_bot_tg_group_send", side_effect=_race_poll_first):
+                r1 = await admin_cli.post(
+                    "/api/rooms/lobby/messages",
+                    headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                    json={"content": "动态绑定后首次 Web 指令A"},
+                )
+            self.assertEqual(r1.status, 201)
+            d1 = await r1.json()
+            self.assertEqual(d1["message"]["seq"], 3)
+            # Re-poll to ensure idempotency
+            hub._poll_tg_mirror_history(bootstrap=False)
+
+            evs_a = list(hub._events)[ev_before:]
+            msg_evs_a = [ev for ev in evs_a if ev[1] == "room_message"]
+            seqs_a = [ev[2]["seq"] for ev in msg_evs_a]
+            self.assertEqual(seqs_a, [2, 3, 5], f"expected [2,3,5], got {seqs_a}")
+            self.assertEqual(seqs_a.count(3), 1)
+            for _s, _t, payload in msg_evs_a:
+                self.assertNotIn("OTHER_THREAD_99_MUST_NOT_LEAK", json.dumps(payload, ensure_ascii=False))
+            typing_a = [ev[2]["typing"] for ev in evs_a if ev[1] == "room_typing" and ev[2].get("bot") == "alpha_bot"]
+            self.assertTrue(typing_a and typing_a[-1] is False, f"expected typing False convergence, got {typing_a}")
+
+            # Sub-case B: POST resumes FIRST, THEN watcher polls (concurrent TG seq=6, Web seq=7, other topic seq=8, Bot seq=9)
+            async def _race_post_first(*args, **kwargs):
+                doc = json.loads(hist_p.read_text(encoding="utf-8"))
+                doc["entries"].append({
+                    "seq": 6,
+                    "msg_id": 7006,
+                    "ts": float(self.clock()) + 4.0,
+                    "thread_id": mirror_tid,
+                    "sender_handle": "tg_peer_b",
+                    "sender_role": "human",
+                    "is_bot": False,
+                    "text_excerpt": "并发 TG 前置消息B",
+                    "full_text": "并发 TG 前置消息B",
+                    "source": "tg",
+                })
+                doc["next_seq"] = 7
+                hist_p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+                sc, resp = await orig_ipc(*args, **kwargs)
+                self.assertEqual(resp.get("seq"), 7)
+                doc2 = json.loads(hist_p.read_text(encoding="utf-8"))
+                doc2["entries"].extend([
+                    {
+                        "seq": 8,
+                        "msg_id": 7008,
+                        "ts": float(self.clock()) + 5.0,
+                        "thread_id": 77,
+                        "sender_handle": "other_topic_b",
+                        "sender_role": "human",
+                        "is_bot": False,
+                        "text_excerpt": "OTHER_THREAD_77_MUST_NOT_LEAK",
+                        "full_text": "OTHER_THREAD_77_MUST_NOT_LEAK",
+                        "source": "tg",
+                    },
+                    {
+                        "seq": 9,
+                        "msg_id": 7009,
+                        "ts": float(self.clock()) + 6.0,
+                        "thread_id": mirror_tid,
+                        "sender_handle": "alpha_bot",
+                        "sender_role": "coordinator",
+                        "is_bot": True,
+                        "text_excerpt": "动态绑定后总指挥回复B",
+                        "full_text": "动态绑定后总指挥回复B",
+                        "source": "tg",
+                    },
+                ])
+                doc2["next_seq"] = 10
+                hist_p.write_text(json.dumps(doc2, ensure_ascii=False), encoding="utf-8")
+                return sc, resp
+
+            ev_before_b = len(hub._events)
+            with mock.patch.object(room_svc, "_call_bot_tg_group_send", side_effect=_race_post_first):
+                r2 = await admin_cli.post(
+                    "/api/rooms/lobby/messages",
+                    headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                    json={"content": "动态绑定后 Web 指令B"},
+                )
+            self.assertEqual(r2.status, 201)
+            self.assertEqual((await r2.json())["message"]["seq"], 7)
+            hub._poll_tg_mirror_history(bootstrap=False)
+
+            evs_b = list(hub._events)[ev_before_b:]
+            msg_evs_b = [ev for ev in evs_b if ev[1] == "room_message"]
+            seqs_b = [ev[2]["seq"] for ev in msg_evs_b]
+            self.assertEqual(sorted(seqs_b), [6, 7, 9], f"expected sorted [6,7,9], got {seqs_b}")
+            self.assertEqual(seqs_b.count(7), 1)
+            for _s, _t, payload in msg_evs_b:
+                self.assertNotIn("OTHER_THREAD_77_MUST_NOT_LEAK", json.dumps(payload, ensure_ascii=False))
+            typing_b = [ev[2]["typing"] for ev in evs_b if ev[1] == "room_typing" and ev[2].get("bot") == "alpha_bot"]
+            self.assertEqual(typing_b, [True, False], f"expected [True, False] typing convergence, got {typing_b}")
+        finally:
+            await admin_cli.close()
+
+    async def test_w0_c7_zero_internal_id_and_secret_leakage_across_http_sse_audit(self) -> None:
+        """W0-C7: Zero mirror_chat_id/mirror_thread_id/origin_msg_id/abs_path/secret across 201/400/403/502/503 HTTP, SSE & audit.jsonl."""
+        mirror_gid = -1001234567890
+        mirror_tid = 42
+        (self.bus_dir / "team_config.json").write_text(
+            json.dumps({
+                "version": 1,
+                "mirror": {"chat_id": mirror_gid, "thread_id": mirror_tid},
+                "bots": {"alpha_bot": {"role": "coordinator"}},
+            }),
+            encoding="utf-8",
+        )
+        room_svc = self.app[ROOM_SERVICE_KEY]
+        hub = self.app[EVENT_HUB_KEY]
+        room_svc.rate_limit_max = 50
+        admin_cli, admin_csrf = await self._login("admin", TEST_PASS_ADMIN)
+        ro_cli, ro_csrf = await self._login("viewer", TEST_PASS_RO)
+        forbidden_tokens = (
+            str(mirror_gid),
+            "mirror_chat_id",
+            "mirror_thread_id",
+            "origin_msg_id",
+            SYNTH_HOME_KEY,
+            SYNTH_GH_TOK,
+            SYNTH_SK_SEC1,
+        )
+        try:
+            # 1. Malicious forbidden fields -> 400 with ZERO echo of forbidden key names
+            for fk in ("mirror_chat_id", "mirror_thread_id", "origin_msg_id", "origin_chat_id", "origin_thread_id", "chat_id", "thread_id"):
+                r_400 = await admin_cli.post(
+                    "/api/rooms/lobby/messages",
+                    headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                    json={"content": "probe", fk: mirror_gid},
+                )
+                self.assertEqual(r_400.status, 400, f"expected 400 for {fk}")
+                body_400 = await r_400.text()
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, body_400, f"400 leaked {tok!r}: {body_400}")
+
+            # 2. Readonly 403
+            r_403 = await ro_cli.post(
+                "/api/rooms/lobby/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": ro_csrf},
+                json={"content": "readonly"},
+            )
+            self.assertEqual(r_403.status, 403)
+            body_403 = await r_403.text()
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, body_403)
+
+            # 3. Successful POST with embedded secret/path/group_id -> redacted in HTTP & SSE
+            ev_before = len(hub._events)
+            r_201 = await admin_cli.post(
+                "/api/rooms/lobby/messages",
+                headers={"Origin": self.origin, "X-Studio-CSRF": admin_csrf},
+                json={
+                    "content": (
+                        f"排查 mirror_chat_id={mirror_gid} mirror_thread_id={mirror_tid} "
+                        f"origin_msg_id=999 {SYNTH_HOME_KEY} {SYNTH_GH_TOK} {SYNTH_SK_SEC1}"
+                    )
+                },
+            )
+            self.assertEqual(r_201.status, 201)
+            body_201 = await r_201.text()
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, body_201, f"201 leaked {tok!r}")
+
+            # 4. GET /api/rooms, GET /api/rooms/lobby/messages, GET /api/rooms/lobby/activity
+            for url in ("/api/rooms", "/api/rooms/lobby/messages", "/api/rooms/lobby/activity"):
+                rg = await ro_cli.get(url)
+                self.assertEqual(rg.status, 200)
+                txt = await rg.text()
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, txt, f"{url} leaked {tok!r}")
+
+            # 5. SSE frames check
+            for seq_i, ev_type, ev_data in list(hub._events)[ev_before:]:
+                frame_txt = hub._format_sse_frame(ev_type, ev_data, seq=seq_i).decode("utf-8")
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, frame_txt, f"SSE {ev_type} leaked {tok!r}")
+
+            # 6. audit.jsonl check (0600 + zero forbidden tokens)
+            self.assertEqual(stat.S_IMODE(self.audit_log.stat().st_mode), 0o600)
+            raw_audit = self.audit_log.read_text(encoding="utf-8")
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, raw_audit, f"audit.jsonl leaked {tok!r}")
+        finally:
+            await admin_cli.close()
+            await ro_cli.close()
+
 
 if __name__ == "__main__":
     unittest.main()

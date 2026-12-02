@@ -756,27 +756,40 @@ class TestM3C4AuditSymlinkProtectionAndHealthAntiSSRF(_FederationTestBase):
 
 
 class TestM3C5FrontendZeroPersistenceCspAndSpaShell(_FederationTestBase):
-    """M3-C5: Static security invariants on FederationView + unauthenticated zero-data `/federation` shell."""
+    """M3-C5 (Wave 3 migrated): Static security invariants on unified BotsView + zero-data `/federation` & `/bots` shells."""
 
     async def test_m3_c5_frontend_static_invariants_and_spa_shell(self) -> None:
-        fed_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationView.tsx").read_text(encoding="utf-8")
-
+        self.assertFalse(
+            (REPO_ROOT / "webui" / "src" / "components" / "FederationView.tsx").exists(),
+            "FederationView.tsx must be physically deleted in Wave 3",
+        )
+        bots_tsx = (REPO_ROOT / "webui" / "src" / "components" / "BotsView.tsx").read_text(encoding="utf-8")
+        panel_files = (
+            "BotsView.tsx",
+            "FederationAgentPanel.tsx",
+            "FederationTeamsPanel.tsx",
+            "federationHelpers.ts",
+        )
         # Zero client persistence of one-time tokens
-        for forbidden_sink in (
-            "localStorage",
-            "sessionStorage",
-            "document.cookie",
-            "workbench/state",
-            "dangerouslySetInnerHTML",
-            "<script",
-            "unp" + "kg" + "." + "com",
-            "cdn." + "jsdelivr",
-            "cdnjs." + "cloudflare",
-        ):
-            self.assertNotIn(forbidden_sink, fed_tsx, f"Forbidden pattern {forbidden_sink!r} in FederationView.tsx")
+        for fname in panel_files:
+            src_txt = (REPO_ROOT / "webui" / "src" / "components" / fname).read_text(encoding="utf-8")
+            for forbidden_sink in (
+                "localStorage",
+                "sessionStorage",
+                "document.cookie",
+                "workbench/state",
+                "console.log",
+                "dangerouslySetInnerHTML",
+                "innerHTML",
+                "<script",
+                "unp" + "kg" + "." + "com",
+                "cdn." + "jsdelivr",
+                "cdnjs." + "cloudflare",
+            ):
+                self.assertNotIn(forbidden_sink, src_txt, f"Forbidden pattern {forbidden_sink!r} in {fname}")
 
         # Cleanup on close / tab switch / unmount present
-        self.assertIn("setOneTimeToken(null)", fed_tsx)
+        self.assertIn("setOneTimeToken(null)", bots_tsx)
 
         # Backend federation_service.py contains zero shell/subprocess calls
         svc_src = (REPO_ROOT / "studio" / "federation_service.py").read_text(encoding="utf-8")
@@ -789,15 +802,16 @@ class TestM3C5FrontendZeroPersistenceCspAndSpaShell(_FederationTestBase):
             if isinstance(node, ast.Attribute):
                 self.assertNotIn(node.attr, ("system", "popen", "Popen", "create_subprocess_shell"))
 
-        # Unauthenticated GET /federation returns zero-data SPA shell with no-store & CSP script-src 'self'
-        r_spa = await self.client.get("/federation")
-        self.assertEqual(r_spa.status, 200)
-        self.assertEqual(r_spa.headers.get("Cache-Control"), "no-store, max-age=0")
-        csp = r_spa.headers.get("Content-Security-Policy", "")
-        self.assertIn("script-src 'self'", csp)
-        body = await r_spa.text()
-        self.assertNotIn(SYNTH_PREFIX, body)
-        self.assertNotIn("token_records", body)
+        # Unauthenticated GET /federation & /bots return zero-data SPA shell with no-store & CSP script-src 'self'
+        for route in ("/federation", "/bots"):
+            r_spa = await self.client.get(route)
+            self.assertEqual(r_spa.status, 200)
+            self.assertEqual(r_spa.headers.get("Cache-Control"), "no-store, max-age=0")
+            csp = r_spa.headers.get("Content-Security-Policy", "")
+            self.assertIn("script-src 'self'", csp)
+            body = await r_spa.text()
+            self.assertNotIn(SYNTH_PREFIX, body)
+            self.assertNotIn("token_records", body)
 
 
 class TestM3C6AndC7TelegramCommands(unittest.TestCase):
@@ -1455,13 +1469,21 @@ class TestM3C8ExportWhitelistCoverage(unittest.TestCase):
 
         for core_rel in (
             "studio/federation_service.py",
-            "webui/src/components/FederationView.tsx",
-            "webui/src/components/FederationWorkbenchView.tsx",
+            "webui/src/components/BotsView.tsx",
+            "webui/src/components/FederationAgentPanel.tsx",
+            "webui/src/components/FederationTeamsPanel.tsx",
+            "webui/src/components/federationHelpers.ts",
+            "webui/src/components/WorkspaceView.tsx",
+            "webui/src/components/FederationPane.tsx",
             "bridge/federation_registry.py",
             "bridge/federation_hub.py",
             "bridge/external_drivers.py",
         ):
             self.assertTrue(export_public.is_public_core(core_rel), f"is_public_core({core_rel!r}) returned False")
+        self.assertFalse(
+            (REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").exists(),
+            "Legacy FederationWorkbenchView.tsx must be physically deleted in Wave 4",
+        )
 
 
 # ==============================================================================
@@ -2100,14 +2122,35 @@ class TestWorkbenchW4RedactionLeaderSummaryAndFrontendXSS(_FederationTestBase):
         self.assertNotIn(SYNTH_PREFIX, audit_txt)
         self.assertNotIn(minted_tok, audit_txt)
 
-        # Static XSS & zero-persistence guards on FederationWorkbenchView.tsx and FederationView.tsx
-        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").read_text(
+        # Static XSS & zero-persistence guards on FederationPane.tsx, WorkspaceView.tsx, and unified BotsView components
+        self.assertFalse(
+            (REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").exists()
+        )
+        fed_pane_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationPane.tsx").read_text(
             encoding="utf-8"
         )
-        fed_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationView.tsx").read_text(
+        ws_tsx = (REPO_ROOT / "webui" / "src" / "components" / "WorkspaceView.tsx").read_text(
             encoding="utf-8"
         )
-        for src_name, src_txt in (("FederationWorkbenchView.tsx", wb_tsx), ("FederationView.tsx", fed_tsx)):
+        bots_tsx = (REPO_ROOT / "webui" / "src" / "components" / "BotsView.tsx").read_text(
+            encoding="utf-8"
+        )
+        agent_panel_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationAgentPanel.tsx").read_text(
+            encoding="utf-8"
+        )
+        teams_panel_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationTeamsPanel.tsx").read_text(
+            encoding="utf-8"
+        )
+        helpers_ts = (REPO_ROOT / "webui" / "src" / "components" / "federationHelpers.ts").read_text(
+            encoding="utf-8"
+        )
+        for src_name, src_txt in (
+            ("FederationPane.tsx", fed_pane_tsx),
+            ("BotsView.tsx", bots_tsx),
+            ("FederationAgentPanel.tsx", agent_panel_tsx),
+            ("FederationTeamsPanel.tsx", teams_panel_tsx),
+            ("federationHelpers.ts", helpers_ts),
+        ):
             for sink in (
                 "dangerouslySetInnerHTML",
                 "innerHTML",
@@ -2121,8 +2164,20 @@ class TestWorkbenchW4RedactionLeaderSummaryAndFrontendXSS(_FederationTestBase):
                 "cdnjs." + "cloudflare",
             ):
                 self.assertNotIn(sink, src_txt, f"Forbidden sink {sink!r} in {src_name}")
-        self.assertIn("SafeMarkdown", wb_tsx)
-        self.assertIn("setOneTimeToken(null)", fed_tsx)
+        for sink in (
+            "dangerouslySetInnerHTML",
+            "innerHTML",
+            "<script",
+            "sessionStorage",
+            "document.cookie",
+            "unp" + "kg" + "." + "com",
+            "cdn." + "jsdelivr",
+            "cdnjs." + "cloudflare",
+        ):
+            self.assertNotIn(sink, ws_tsx, f"Forbidden sink {sink!r} in WorkspaceView.tsx")
+        self.assertIn("WORKBENCH_STORAGE_KEY", ws_tsx)
+        self.assertIn("SafeMarkdown", fed_pane_tsx)
+        self.assertIn("setOneTimeToken(null)", bots_tsx)
 
 
 class TestWorkbenchW5HubPublicUrlValidationAndAntiSSRF(_FederationTestBase):
@@ -2686,34 +2741,43 @@ class TestWorkbenchW7NavigationSpaShellDemoAndRedlines(_FederationTestBase):
     """W7: Navigation order, zero-data /federation-workbench SPA shell, zero personal domains."""
 
     async def test_w7_navigation_order_spa_shell_and_zero_personal_domains(self) -> None:
-        # 1. Desktop nav order: DESKTOP_NAV_ITEMS[0] == workspace, [1] == federation-workbench
+        # 1. Desktop nav final 7-item order (Wave 4): federation-workbench merged into unified /workspace
         app_tsx = (REPO_ROOT / "webui" / "src" / "App.tsx").read_text(encoding="utf-8")
         nav_match = re.search(r"const DESKTOP_NAV_ITEMS[^=]*=\s*\[(.*?)\];", app_tsx, re.DOTALL)
         self.assertIsNotNone(nav_match)
         desktop_ids = re.findall(r'id:\s*"([^"]+)"', nav_match.group(1))
-        self.assertGreaterEqual(len(desktop_ids), 2)
-        self.assertEqual(desktop_ids[0], "workspace")
-        self.assertEqual(desktop_ids[1], "federation-workbench")
-        self.assertIn('path === "federation-workbench"', app_tsx)
-        self.assertIn("FederationWorkbenchView", app_tsx)
+        self.assertEqual(
+            desktop_ids,
+            ["workspace", "attention", "schedules", "bots", "models", "openbao", "overview"],
+        )
+        self.assertNotIn("federation", desktop_ids)
+        self.assertNotIn("federation-workbench", desktop_ids)
+        self.assertIn('if (path === "federation-workbench")', app_tsx)
+        self.assertIn('redirectUrl: "/workspace"', app_tsx)
+        self.assertIn('workspaceTarget: "__federation__"', app_tsx)
+        self.assertIn('redirectUrl: "/bots"', app_tsx)
+        self.assertNotIn("FederationWorkbenchView", app_tsx)
 
-        # MobileMoreSheet order: SHEET_ITEMS[0] == federation-workbench
+        # MobileMoreSheet final 4-item order (Wave 4)
         sheet_tsx = (REPO_ROOT / "webui" / "src" / "components" / "MobileMoreSheet.tsx").read_text(
             encoding="utf-8"
         )
         sheet_match = re.search(r"const SHEET_ITEMS[^=]*=\s*\[(.*?)\];", sheet_tsx, re.DOTALL)
         self.assertIsNotNone(sheet_match)
         sheet_ids = re.findall(r'id:\s*"([^"]+)"', sheet_match.group(1))
-        self.assertGreaterEqual(len(sheet_ids), 1)
-        self.assertEqual(sheet_ids[0], "federation-workbench")
+        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview"])
+        self.assertNotIn("federation", sheet_ids)
+        self.assertNotIn("federation-workbench", sheet_ids)
 
-        # Two-way navigation buttons present
-        fed_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationView.tsx").read_text(encoding="utf-8")
-        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").read_text(
+        # Two-way navigation buttons present (Wave 4: unified BotsView <-> unified WorkspaceView/FederationPane)
+        self.assertFalse((REPO_ROOT / "webui" / "src" / "components" / "FederationView.tsx").exists())
+        self.assertFalse((REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").exists())
+        bots_tsx = (REPO_ROOT / "webui" / "src" / "components" / "BotsView.tsx").read_text(encoding="utf-8")
+        fed_pane_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationPane.tsx").read_text(
             encoding="utf-8"
         )
-        self.assertIn('onNavigate("federation-workbench")', fed_tsx)
-        self.assertIn('onNavigate("federation")', wb_tsx)
+        self.assertIn('onNavigate("workspace", { workspaceTarget: "__federation__" })', bots_tsx)
+        self.assertIn('onNavigate("bots")', fed_pane_tsx)
 
         # 2. Unauthenticated GET /federation-workbench returns 200 zero-data SPA shell with no-store & CSP
         r_spa = await self.client.get("/federation-workbench")
@@ -2733,8 +2797,12 @@ class TestWorkbenchW7NavigationSpaShellDemoAndRedlines(_FederationTestBase):
         for rel in (
             "studio/federation_service.py",
             "studio/server.py",
-            "webui/src/components/FederationView.tsx",
-            "webui/src/components/FederationWorkbenchView.tsx",
+            "webui/src/components/BotsView.tsx",
+            "webui/src/components/FederationAgentPanel.tsx",
+            "webui/src/components/FederationTeamsPanel.tsx",
+            "webui/src/components/federationHelpers.ts",
+            "webui/src/components/WorkspaceView.tsx",
+            "webui/src/components/FederationPane.tsx",
             "webui/src/demo/mockApi.ts",
         ):
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -2929,7 +2997,7 @@ class TestWorkbenchPresenceP4AndP6(_FederationTestBase):
         self.assertEqual(tl_ag_e2e["last_heartbeat_at"], wb_ag["last_heartbeat_at"])
 
     async def test_p6_frontend_presence_xss_guard_polling_and_demo_invariants(self) -> None:
-        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").read_text(encoding="utf-8")
+        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationPane.tsx").read_text(encoding="utf-8")
         types_ts = (REPO_ROOT / "webui" / "src" / "types.ts").read_text(encoding="utf-8")
         mock_ts = (REPO_ROOT / "webui" / "src" / "demo" / "mockApi.ts").read_text(encoding="utf-8")
 
@@ -3895,7 +3963,7 @@ class TestFederationWorkbenchUpgradeFW1ToFW7(_FederationTestBase):
             )
 
     async def test_fw6_and_fw7_frontend_invariants_demo_parity_and_redlines(self) -> None:
-        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").read_text(
+        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationPane.tsx").read_text(
             encoding="utf-8"
         )
         api_ts = (REPO_ROOT / "webui" / "src" / "api.ts").read_text(encoding="utf-8")
@@ -4899,7 +4967,7 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
 
     async def test_fc6_and_fc7_frontend_chatroom_invariants_and_server_cleanup(self) -> None:
         """FC6 & FC7: Frontend chatroom XSS/race/debounce/readonly invariants, server.py close_all wiring, demo parity."""
-        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationWorkbenchView.tsx").read_text(
+        wb_tsx = (REPO_ROOT / "webui" / "src" / "components" / "FederationPane.tsx").read_text(
             encoding="utf-8"
         )
         srv_py = (REPO_ROOT / "studio" / "server.py").read_text(encoding="utf-8")
@@ -5182,6 +5250,67 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
             await self.fed_svc.close_all()
             coord_srv.stop()
             worker_srv.stop()
+
+
+class TestWave1OverviewTransitionalCompat(_FederationTestBase):
+    """W1-C8 (Wave 3 migrated): THREE_HARD_LOCKS_SUMMARY & transitional hard_locks fully removed; peer-equal counts intact."""
+
+    async def test_w1_c8_overview_transitional_hard_locks_empty_and_peer_equal_counts(self) -> None:
+        from studio import federation_service as fed_svc_mod
+
+        self.assertFalse(hasattr(fed_svc_mod, "THREE_HARD_LOCKS_SUMMARY"))
+
+        admin_cookie, admin_csrf = await self._login("AdminUser", ADMIN_PASS)
+        admin_get = {"Cookie": f"{SESSION_COOKIE_NAME}={admin_cookie}"}
+        owner = federation_registry.make_owner_auth("owner")
+
+        # Seed mixed agents directly in registry: 2 active peer-equal (with legacy False caps), 1 readonly_guest, 1 revoked
+        federation_registry.register_agent(
+            "peer_mcp_legacy",
+            kind="mcp_inbound_only",
+            trust_level="remote_trusted",
+            capabilities={"coordinator_peer": False, "host_server_invoke": False, "can_dispatch": False},
+            owner_auth=owner,
+            bus_dir=str(self.bus_dir),
+        )
+        federation_registry.register_agent(
+            "peer_pull_legacy",
+            kind="http_a2a",
+            transport="pull_worker",
+            trust_level="remote_trusted",
+            capabilities={"coordinator_peer": False, "host_server_invoke": False, "can_dispatch": False},
+            owner_auth=owner,
+            bus_dir=str(self.bus_dir),
+        )
+        federation_registry.register_agent(
+            "guest_ro",
+            kind="mcp_inbound_only",
+            trust_level="readonly_guest",
+            owner_auth=owner,
+            bus_dir=str(self.bus_dir),
+        )
+        federation_registry.register_agent(
+            "peer_revoked",
+            kind="hermes_remote",
+            endpoint_url="https://revoked.example.com",
+            trust_level="remote_trusted",
+            owner_auth=owner,
+            bus_dir=str(self.bus_dir),
+        )
+        federation_registry.revoke_agent("peer_revoked", owner_auth=owner, bus_dir=str(self.bus_dir))
+
+        r = await self.client.get("/api/federation/overview", headers=admin_get)
+        self.assertEqual(r.status, 200)
+        data = await r.json()
+        self.assertTrue(data["ok"])
+        self.assertNotIn("hard_locks", data)
+        counts = data["counts"]
+        self.assertIsInstance(counts["agents_coordinator_peer"], int)
+        self.assertIsInstance(counts["agents_host_invoke"], int)
+        self.assertGreaterEqual(counts["agents_coordinator_peer"], 0)
+        self.assertGreaterEqual(counts["agents_host_invoke"], 0)
+        self.assertEqual(counts["agents_coordinator_peer"], 2)
+        self.assertEqual(counts["agents_host_invoke"], 2)
 
 
 if __name__ == "__main__":

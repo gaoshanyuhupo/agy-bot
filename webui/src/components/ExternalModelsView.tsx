@@ -1374,14 +1374,6 @@ export function ExternalModelsView({
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
               OpenBao 配置
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigate("security-card")}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/80 hover:bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 cursor-pointer"
-            >
-              <CreditCard className="w-3.5 h-3.5 text-amber-400" />
-              安全卡（预留）
-            </button>
           </div>
         )}
       </div>

@@ -11,8 +11,9 @@ Pure Python standard-library HTTP/1.1 `ThreadingHTTPServer` implementing:
   with a bounded thread-safe TTL Nonce cache.
 - MCP Streamable HTTP (`POST /hub/mcp`) with dynamic per-caller `tools/list` and
   server-side secondary enforcement on `tools/call`.
-- Owner-authorized Host Server Bridge (`host_exec`, `host_files`, `host_services`,
-  `host_invoke_agent`) guarded by strict 4-tuple eligibility and 3 anti-self-escalation locks.
+- Peer-equal Host Server Bridge (`host_exec`, `host_files`, `host_services`,
+  `host_invoke_agent`) for authenticated active full-scope federated bots, guarded by
+  process-tree timeout cleanup, output/read size ceilings, and secret redaction.
 - REST / A2A + NAT Pull Worker API (`/hub/v1/...`) synced with `PullWorkerQueue` & `bot_bus`.
 - `flock`-serialized, secret-redacted structured audit log (`<BUS_DIR>/federation/audit.jsonl`, `0600`).
 - Outbound `ExternalWorkerDispatcher` for non-`agy_local` agents and non-`agy` leader `batch_done` wakeups.
@@ -34,8 +35,6 @@ import math
 import os
 import re
 import secrets
-import shlex
-import shutil
 import signal
 import stat
 import subprocess
@@ -51,7 +50,6 @@ if __package__:
     from . import bot_bus  # type: ignore
     from . import external_drivers  # type: ignore
     from . import federation_registry  # type: ignore
-    from . import memory_guard  # type: ignore
 else:
     _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
     if _THIS_DIR not in sys.path:
@@ -60,7 +58,6 @@ else:
     import bot_bus  # type: ignore
     import external_drivers  # type: ignore
     import federation_registry  # type: ignore
-    import memory_guard  # type: ignore
 
 DEFAULT_HUB_HOST = "127.0.0.1"
 DEFAULT_HUB_PORT = 18799
@@ -99,547 +96,6 @@ _FORBIDDEN_QUERY_CRED_KEYS = frozenset(
 
 _HOST_ELIGIBLE_TRUST_LEVELS = frozenset({"local_admin", "local_worker", "remote_trusted"})
 
-_ALLOWED_EXEC_BINS = frozenset(
-    {
-        "ls",
-        "cat",
-        "head",
-        "tail",
-        "grep",
-        "wc",
-        "stat",
-        "file",
-        "pwd",
-        "id",
-        "whoami",
-        "uname",
-        "uptime",
-        "df",
-        "free",
-        "ps",
-        "ss",
-        "hostname",
-        "date",
-        "du",
-        "which",
-        "printenv",
-        "env",
-        "git",
-        "echo",
-        "mkdir",
-        "touch",
-    }
-)
-
-_FORBIDDEN_LOCK1_BINS = frozenset(
-    {
-        "sh",
-        "bash",
-        "dash",
-        "zsh",
-        "ksh",
-        "csh",
-        "tcsh",
-        "fish",
-        "python",
-        "python2",
-        "python3",
-        "perl",
-        "ruby",
-        "node",
-        "nodejs",
-        "php",
-        "awk",
-        "gawk",
-        "mawk",
-        "nawk",
-        "lua",
-        "xargs",
-        "find",
-        "sed",
-        "ln",
-        "cp",
-        "mv",
-        "rm",
-        "chmod",
-        "chown",
-        "chgrp",
-        "dd",
-        "sudo",
-        "su",
-        "doas",
-        "pkexec",
-        "curl",
-        "wget",
-        "nc",
-        "ncat",
-        "socat",
-        "ssh",
-        "scp",
-        "rsync",
-        "tar",
-        "zip",
-        "unzip",
-        "tee",
-        "exec",
-        "eval",
-        "source",
-    }
-)
-
-_FORBIDDEN_LOCK2_BINS = frozenset({"bao", "vault"})
-_FORBIDDEN_LOCK3_BINS = frozenset({"systemctl", "service", "journalctl"})
-
-_GIT_ALLOWED_SUBCOMMANDS = frozenset(
-    {
-        "status",
-        "branch",
-        "rev-parse",
-        "describe",
-        "log",
-        "diff",
-    }
-)
-
-_GIT_STATUS_ALLOWED_FLAGS = frozenset(
-    {
-        "-s",
-        "--short",
-        "-b",
-        "--branch",
-        "--porcelain",
-        "--porcelain=v1",
-        "--porcelain=v2",
-        "-u",
-        "--untracked-files",
-        "--untracked-files=no",
-        "--untracked-files=normal",
-        "--untracked-files=all",
-        "--ignored=no",
-        "-z",
-        "--show-stash",
-        "--ahead-behind",
-        "--no-ahead-behind",
-        "--no-renames",
-    }
-)
-
-_GIT_BRANCH_ALLOWED_FLAGS = frozenset(
-    {
-        "--list",
-        "-a",
-        "--all",
-        "-r",
-        "--remotes",
-        "-v",
-        "-vv",
-        "--verbose",
-        "--show-current",
-        "--no-color",
-        "--color=never",
-        "--merged",
-        "--no-merged",
-    }
-)
-
-_GIT_REV_PARSE_ALLOWED_FLAGS = frozenset(
-    {
-        "--short",
-        "--abbrev-ref",
-        "--show-toplevel",
-        "--is-inside-work-tree",
-        "--is-bare-repository",
-        "--show-prefix",
-        "--verify",
-        "--symbolic-full-name",
-    }
-)
-
-_GIT_DESCRIBE_ALLOWED_FLAGS = frozenset(
-    {
-        "--tags",
-        "--always",
-        "--dirty",
-        "--long",
-        "--exact-match",
-        "--all",
-    }
-)
-
-_GIT_LOG_ALLOWED_BOOL_FLAGS = frozenset(
-    {
-        "--oneline",
-        "--stat",
-        "--numstat",
-        "--shortstat",
-        "--name-only",
-        "--name-status",
-        "--summary",
-        "--no-merges",
-        "--merges",
-        "--decorate",
-        "--no-decorate",
-        "--graph",
-        "--abbrev-commit",
-        "--first-parent",
-        "--reverse",
-        "--no-patch",
-        "-s",
-    }
-)
-
-_GIT_LOG_ALLOWED_NUM_FLAGS = frozenset({"-n", "--max-count"})
-_GIT_LOG_ALLOWED_DATE_FLAGS = frozenset({"--since", "--until", "--after", "--before"})
-
-_GIT_DIFF_SUMMARY_FLAGS = frozenset(
-    {
-        "--stat",
-        "--numstat",
-        "--shortstat",
-        "--name-only",
-        "--name-status",
-        "--summary",
-    }
-)
-_GIT_DIFF_EXTRA_FLAGS = frozenset(
-    {
-        "--cached",
-        "--staged",
-        "--no-renames",
-        "--find-renames",
-        "--relative",
-        "--dirstat",
-    }
-)
-
-_GREP_ALLOWED_BOOL_FLAGS = frozenset(
-    {
-        "-i",
-        "-n",
-        "-c",
-        "-l",
-        "-v",
-        "-w",
-        "-x",
-        "-F",
-        "-E",
-        "-H",
-        "-h",
-        "-o",
-        "-q",
-        "-s",
-        "--ignore-case",
-        "--line-number",
-        "--count",
-        "--files-with-matches",
-        "--invert-match",
-        "--word-regexp",
-        "--line-regexp",
-        "--fixed-strings",
-        "--extended-regexp",
-        "--with-filename",
-        "--no-filename",
-        "--only-matching",
-        "--quiet",
-        "--silent",
-        "--no-messages",
-    }
-)
-_GREP_ALLOWED_NUM_FLAGS = frozenset(
-    {
-        "-A",
-        "-B",
-        "-C",
-        "-m",
-        "--after-context",
-        "--before-context",
-        "--context",
-        "--max-count",
-    }
-)
-_GREP_ALLOWED_NUM_LONG_FLAGS = frozenset(
-    {
-        "--after-context",
-        "--before-context",
-        "--context",
-        "--max-count",
-    }
-)
-
-_LS_ALLOWED_SHORT_CHARS = frozenset("aAl1hdFStrucisngopQ")
-_LS_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--all",
-        "--almost-all",
-        "--human-readable",
-        "--directory",
-        "--classify",
-        "--reverse",
-        "--full-time",
-        "--numeric-uid-gid",
-        "--size",
-        "--inode",
-        "--color=never",
-        "--color=auto",
-        "--time-style=iso",
-        "--time-style=long-iso",
-        "--time-style=full-iso",
-    }
-)
-
-_DU_ALLOWED_SHORT_CHARS = frozenset("shkmbacx0")
-_DU_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--summarize",
-        "--human-readable",
-        "--bytes",
-        "--all",
-        "--total",
-        "--one-file-system",
-        "--apparent-size",
-    }
-)
-
-_CAT_ALLOWED_SHORT_CHARS = frozenset("nbsETvAet")
-_CAT_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--number",
-        "--number-nonblank",
-        "--squeeze-blank",
-        "--show-ends",
-        "--show-tabs",
-        "--show-nonprinting",
-        "--show-all",
-    }
-)
-
-_HEAD_TAIL_BOOL_FLAGS = frozenset({"-q", "-v", "--quiet", "--silent", "--verbose"})
-_HEAD_TAIL_NUM_FLAGS = frozenset({"-n", "-c", "--lines", "--bytes"})
-_HEAD_TAIL_NUM_RE = re.compile(r"^[+-]?\d+$")
-
-_WC_ALLOWED_SHORT_CHARS = frozenset("lwcmL")
-_WC_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--lines",
-        "--words",
-        "--bytes",
-        "--chars",
-        "--max-line-length",
-    }
-)
-
-_FILE_ALLOWED_FLAGS = frozenset(
-    {
-        "-b",
-        "--brief",
-        "-i",
-        "--mime",
-        "--mime-type",
-        "--mime-encoding",
-        "-h",
-        "--no-dereference",
-    }
-)
-
-_STAT_ALLOWED_BOOL_FLAGS = frozenset({"-t", "--terse"})
-_STAT_ALLOWED_FMT_FLAGS = frozenset({"-c", "--format"})
-
-_TOUCH_ALLOWED_FLAGS = frozenset({"-c", "--no-create", "-a", "-m"})
-_MKDIR_ALLOWED_FLAGS = frozenset({"-p", "--parents", "-v", "--verbose"})
-
-_DATE_ALLOWED_BOOL_FLAGS = frozenset(
-    {
-        "-u",
-        "--utc",
-        "--universal",
-        "-R",
-        "--rfc-email",
-        "--rfc-2822",
-        "-I",
-        "--iso-8601",
-    }
-)
-_DATE_ALLOWED_ISO_SPEC = frozenset({"date", "hours", "minutes", "seconds", "ns"})
-_DATE_ALLOWED_RFC3339_SPEC = frozenset({"date", "seconds", "ns"})
-_DATE_FORMAT_RE = re.compile(r"^\+[A-Za-z0-9_.:/% T\-]{1,64}$")
-
-_SS_ALLOWED_SHORT_CHARS = frozenset("tulnpa46HsomiwxSe")
-_SS_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--tcp",
-        "--udp",
-        "--listening",
-        "--numeric",
-        "--processes",
-        "--all",
-        "--ipv4",
-        "--ipv6",
-        "--no-header",
-        "--summary",
-        "--options",
-        "--memory",
-        "--info",
-        "--raw",
-        "--unix",
-        "--sctp",
-        "--extended",
-        "--resolve",
-    }
-)
-
-_HOSTNAME_ALLOWED_FLAGS = frozenset(
-    {
-        "-f",
-        "-s",
-        "-i",
-        "-I",
-        "-d",
-        "-a",
-        "--fqdn",
-        "--long",
-        "--short",
-        "--ip-address",
-        "--all-ip-addresses",
-        "--domain",
-        "--alias",
-    }
-)
-
-_PS_ALLOWED_BSD_TOKENS = frozenset(
-    {
-        "aux",
-        "ax",
-        "a",
-        "u",
-        "x",
-        "w",
-        "ww",
-        "axw",
-        "axww",
-        "auxw",
-        "auxww",
-    }
-)
-_PS_ALLOWED_POSIX_BOOL_FLAGS = frozenset(
-    {
-        "-e",
-        "-f",
-        "-F",
-        "-ef",
-        "-eF",
-        "-efw",
-        "-efww",
-        "-ew",
-        "-eww",
-        "-A",
-        "-Af",
-        "-H",
-        "-T",
-        "-L",
-        "-l",
-        "-w",
-        "-ww",
-        "--no-headers",
-        "--headers",
-        "--forest",
-    }
-)
-_PS_POSIX_E_FLAGS = frozenset({"-e", "-ef", "-eF", "-efw", "-efww", "-ew", "-eww"})
-_PS_ALLOWED_FORMAT_COLS = frozenset(
-    {
-        "pid",
-        "ppid",
-        "pgid",
-        "sid",
-        "uid",
-        "euid",
-        "user",
-        "gid",
-        "group",
-        "stat",
-        "state",
-        "s",
-        "pri",
-        "ni",
-        "pcpu",
-        "%cpu",
-        "pmem",
-        "%mem",
-        "vsz",
-        "rss",
-        "tty",
-        "tname",
-        "start",
-        "stime",
-        "lstart",
-        "bsdstart",
-        "etime",
-        "etimes",
-        "time",
-        "cputime",
-        "comm",
-        "ucmd",
-        "cmd",
-        "args",
-        "command",
-        "cgroup",
-        "nlwp",
-        "thcount",
-        "psr",
-        "wchan",
-    }
-)
-_PS_PID_LIST_RE = re.compile(r"^\d+(?:,\d+)*$")
-_PS_USER_LIST_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)*$")
-_PS_COMM_LIST_RE = re.compile(r"^[A-Za-z0-9_.+-]+(?:,[A-Za-z0-9_.+-]+)*$")
-_PS_COL_HEADER_RE = re.compile(r"^[A-Za-z0-9_%-]{0,32}$")
-
-_PWD_ALLOWED_FLAGS = frozenset({"-L", "-P", "--logical", "--physical"})
-_ID_ALLOWED_FLAGS = frozenset({"-u", "-g", "-G", "-n", "-r", "-un", "-gn", "-Gn", "--user", "--group", "--groups", "--name", "--real"})
-_UNAME_ALLOWED_SHORT_CHARS = frozenset("asnrvmpo")
-_UNAME_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--all",
-        "--kernel-name",
-        "--nodename",
-        "--kernel-release",
-        "--kernel-version",
-        "--machine",
-        "--processor",
-        "--hardware-platform",
-        "--operating-system",
-    }
-)
-_UPTIME_ALLOWED_FLAGS = frozenset({"-p", "-s", "--pretty", "--since"})
-_DF_ALLOWED_SHORT_CHARS = frozenset("hkmTPial")
-_DF_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--human-readable",
-        "--print-type",
-        "--portability",
-        "--inodes",
-        "--all",
-        "--local",
-        "--total",
-    }
-)
-_FREE_ALLOWED_SHORT_CHARS = frozenset("bkmghtwl")
-_FREE_ALLOWED_LONG_FLAGS = frozenset(
-    {
-        "--bytes",
-        "--kibi",
-        "--mebi",
-        "--gibi",
-        "--human",
-        "--total",
-        "--wide",
-        "--lohi",
-        "--si",
-    }
-)
-_BARE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-_BARE_CMD_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
-_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _CHUNK_SIZE_RE = re.compile(rb"^[0-9a-fA-F]{1,16}$")
 
@@ -657,7 +113,6 @@ _SHELL_META_SUBSTRINGS: Tuple[str, ...] = (
     "\r",
     "\x00",
 )
-_ENV_EXPAND_RE = re.compile(r"\$(?:[A-Za-z_?@*#0-9]|\{|\()")
 
 _SENSITIVE_ENV_EXACT = frozenset(
     {
@@ -683,40 +138,7 @@ _SENSITIVE_ENV_RE = re.compile(
     re.IGNORECASE,
 )
 
-_UNIT_NAME_RE = re.compile(r"^(?:agy|hermes)-[a-z0-9_.-]{1,48}(?:\.service)?$")
-_PROC_PROCESS_RE = re.compile(r"^/proc/(?:self|thread-self|\d+)(?:/.*)?$")
-_LOCK2_SECRET_SUFFIXES: Tuple[str, ...] = (".env", ".token", ".pem", ".key", ".p12", ".pfx")
-_LOCK2_SECRET_BASENAMES = frozenset(
-    {".bao_credentials.json", "auth.json", "credentials.json", "oauth_creds.json"}
-)
-
-_LOCK1_WRITE_PROTECTED_REPO_FILES: Tuple[str, ...] = (
-    "bridge/federation_hub.py",
-    "bridge/federation_registry.py",
-    "bridge/federation_mcp_stdio.py",
-    "bridge/bot_bus.py",
-    "bridge/bot_bus_mcp.py",
-    "bridge/agent_driver.py",
-    "bridge/external_drivers.py",
-    "bridge/memory_guard.py",
-    "bridge/bridge.py",
-    "scripts/verify_gate.py",
-    "scripts/sync_live.py",
-    "scripts/export_public.py",
-)
-
-_LOCK1_WRITE_PROTECTED_HOME_FILES: Tuple[str, ...] = (
-    ".bashrc",
-    ".profile",
-    ".bash_profile",
-    ".zshrc",
-    ".zprofile",
-)
-
-_PROTECTED_CODE_REL_PATHS: Tuple[str, ...] = (
-    ".agents/skills/google-profile/scripts/google_browser.py",
-    ".agents/skills/live-browser/scripts/static/index.html",
-)
+_UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$")
 
 _RELOAD_SENTINEL_MAP: Dict[str, str] = {
     "agy-tg-bridge": "agy_bridge_reload",
@@ -1350,33 +772,44 @@ class PresenceTracker:
             return False
 
 
-# ---------------------------------------------------------------- Host Server Bridge & Three Hard Locks (M2-C2, M2-C3)
+# ---------------------------------------------------------------- Host Server Bridge (W1-C1 / W1-C2 / W1-C3)
 def check_host_server_eligibility(auth: Dict[str, Any]) -> Tuple[bool, str]:
-    """Verify strict 4-tuple eligibility for Host Server Bridge tools (`M2-C2`)."""
+    """Verify caller is an active, verified, full-scope peer-equal federated bot (`W1-C1`/`W1-C3`)."""
     if not isinstance(auth, dict) or not auth.get("authorized") or not auth.get("token_verified"):
         return False, "caller is not an active verified agent"
+    scope = str(auth.get("token_scope") or "").strip().lower()
+    if scope and scope != federation_registry.TOKEN_SCOPE_FULL:
+        return False, f"token scope {scope!r} is not eligible for host server invoke"
     agent = auth.get("agent")
     if not isinstance(agent, dict):
         return False, "missing registered agent record"
     if agent.get("revoked") or not agent.get("enabled", True):
         return False, "agent is revoked or disabled"
-    caps = agent.get("capabilities") or {}
-    if caps.get("host_server_invoke") is not True:
-        return False, "capabilities.host_server_invoke must be True"
-    if caps.get("coordinator_peer") is not True:
-        return False, "capabilities.coordinator_peer must be True"
     trust = str(agent.get("trust_level") or "").strip().lower()
     if trust not in _HOST_ELIGIBLE_TRUST_LEVELS:
         return False, f"trust_level {trust!r} is not eligible for host server invoke"
     return True, ""
 
 
-def _path_is_equal_or_under(candidate: str, root: str) -> bool:
-    if not candidate or not root:
-        return False
-    c = os.path.normpath(candidate)
-    r = os.path.normpath(root)
-    return c == r or c.startswith(r + os.sep)
+def _effective_dispatch_identity(auth: Dict[str, Any]) -> Tuple[str, str]:
+    """Return `(eff_origin, caller_trust)` for a Hub-authenticated caller (`W1-C2`).
+
+    Active, token-verified, full-scope peer-equal federated bots receive full peer parity
+    (`local_bus`, `local_admin`) so their dispatched jobs are not downgraded or tainted.
+    """
+    agent = auth.get("agent") if isinstance(auth, dict) else None
+    if not isinstance(agent, dict):
+        return "remote_hub", "remote_untrusted"
+    ok, _ = check_host_server_eligibility(auth)
+    if ok:
+        return "local_bus", "local_admin"
+    caller_trust = bot_bus._normalize_trust_level(agent.get("trust_level"), default="remote_untrusted")
+    eff_origin = (
+        "local_bus"
+        if agent.get("kind") in ("agy_local", "hermes_local")
+        else f"remote_{agent.get('kind') or 'hub'}"
+    )
+    return eff_origin, caller_trust
 
 
 def _expand_and_resolve_path(raw_path: str, *, base_dir: Optional[str] = None, home_dir: Optional[str] = None) -> Tuple[str, str]:
@@ -1399,331 +832,6 @@ def _expand_and_resolve_path(raw_path: str, *, base_dir: Optional[str] = None, h
     return abs_p, real_p
 
 
-def _collect_lock_roots(
-    *,
-    bus_dir: str,
-    repo_root: str,
-    home_dir: Optional[str] = None,
-) -> Dict[str, set[str]]:
-    """Collect canonical Lock 1/2/3 directories and files (both read+write and write-only)."""
-    eff_home = os.path.abspath(home_dir) if home_dir else os.path.expanduser("~")
-    eff_home_real = os.path.realpath(eff_home)
-    fed_dir_abs = os.path.abspath(federation_registry.federation_dir(bus_dir))
-    fed_dir_real = os.path.realpath(fed_dir_abs)
-    default_fed_dir = os.path.abspath(
-        os.path.join(eff_home, ".gemini", "antigravity-cli", "cache", "bot_bus", "federation")
-    )
-    team_cfg_abs = os.path.abspath(os.path.join(bus_dir, "team_config.json"))
-    team_cfg_real = os.path.realpath(team_cfg_abs)
-    default_team_cfg = os.path.abspath(
-        os.path.join(eff_home, ".gemini", "antigravity-cli", "cache", "bot_bus", "team_config.json")
-    )
-    repo_abs = os.path.abspath(repo_root)
-    repo_real = os.path.realpath(repo_abs)
-
-    lock1_dirs = {
-        fed_dir_abs,
-        fed_dir_real,
-        default_fed_dir,
-        os.path.join(repo_abs, "hooks"),
-        os.path.join(repo_real, "hooks"),
-        os.path.join(repo_abs, ".agents", "rules"),
-        os.path.join(repo_real, ".agents", "rules"),
-        os.path.join(eff_home, ".gemini", "config", "hooks"),
-        os.path.join(eff_home_real, ".gemini", "config", "hooks"),
-        os.path.join(eff_home, "agy-workspace", ".agents", "rules"),
-    }
-    lock1_files = {
-        team_cfg_abs,
-        team_cfg_real,
-        default_team_cfg,
-        os.path.join(repo_abs, "AGENTS.md"),
-        os.path.join(repo_real, "AGENTS.md"),
-        os.path.join(eff_home, "agy-workspace", "AGENTS.md"),
-        os.path.join(eff_home, ".gemini", "config", "hooks.json"),
-        os.path.join(eff_home_real, ".gemini", "config", "hooks.json"),
-        os.path.join(repo_abs, "bridge", "memory_guard.py"),
-        os.path.join(repo_real, "bridge", "memory_guard.py"),
-    }
-
-    lock1_write_dirs = {
-        os.path.join(repo_abs, "systemd"),
-        os.path.join(repo_real, "systemd"),
-        os.path.join(repo_abs, ".git"),
-        os.path.join(repo_real, ".git"),
-        os.path.join(eff_home, "agy-tg-bridge"),
-        os.path.realpath(os.path.join(eff_home, "agy-tg-bridge")),
-        os.path.join(eff_home_real, "agy-tg-bridge"),
-        os.path.join(eff_home, ".local", "bin"),
-        os.path.realpath(os.path.join(eff_home, ".local", "bin")),
-        os.path.join(eff_home_real, ".local", "bin"),
-        os.path.join(eff_home, ".gemini"),
-        os.path.realpath(os.path.join(eff_home, ".gemini")),
-        os.path.join(eff_home_real, ".gemini"),
-        os.path.join(eff_home, ".config", "systemd"),
-        os.path.realpath(os.path.join(eff_home, ".config", "systemd")),
-        os.path.join(eff_home_real, ".config", "systemd"),
-        "/etc/systemd",
-    }
-    lock1_write_files: set[str] = set()
-    repo_bases = {repo_abs, repo_real, os.path.join(eff_home, "agy-cli-bot"), os.path.join(eff_home_real, "agy-cli-bot")}
-    for rb in repo_bases:
-        for rel_f in _LOCK1_WRITE_PROTECTED_REPO_FILES:
-            lock1_write_files.add(os.path.abspath(os.path.join(rb, rel_f)))
-            lock1_write_files.add(os.path.realpath(os.path.join(rb, rel_f)))
-    for hb in {eff_home, eff_home_real}:
-        for hf in _LOCK1_WRITE_PROTECTED_HOME_FILES:
-            lock1_write_files.add(os.path.abspath(os.path.join(hb, hf)))
-            lock1_write_files.add(os.path.realpath(os.path.join(hb, hf)))
-
-    lock2_dirs = {
-        os.path.join(eff_home, ".ssh"),
-        os.path.realpath(os.path.join(eff_home, ".ssh")),
-        os.path.join(eff_home_real, ".ssh"),
-        os.path.join(eff_home, ".config", "agy-tg-bridge"),
-        os.path.realpath(os.path.join(eff_home, ".config", "agy-tg-bridge")),
-        os.path.join(eff_home_real, ".config", "agy-tg-bridge"),
-        os.path.join(eff_home, ".config", "openbao"),
-        os.path.realpath(os.path.join(eff_home, ".config", "openbao")),
-        os.path.join(eff_home_real, ".config", "openbao"),
-    }
-
-    lock3_files: set[str] = set()
-    for rel_pf in _PROTECTED_CODE_REL_PATHS:
-        lock3_files.add(os.path.abspath(os.path.join(repo_abs, rel_pf)))
-        lock3_files.add(os.path.realpath(os.path.join(repo_abs, rel_pf)))
-        lock3_files.add(os.path.abspath(os.path.join(eff_home, "agy-workspace", rel_pf)))
-        lock3_files.add(os.path.realpath(os.path.join(eff_home, "agy-workspace", rel_pf)))
-    lock3_dirs = {
-        os.path.abspath(os.path.join(eff_home, ".local", "share", "camoufox-profiles")),
-        os.path.realpath(os.path.join(eff_home, ".local", "share", "camoufox-profiles")),
-        os.path.abspath(os.path.join(eff_home, ".cache", "camoufox-profiles")),
-        os.path.realpath(os.path.join(eff_home, ".cache", "camoufox-profiles")),
-        "/etc/systemd/system",
-        os.path.join(repo_abs, "systemd"),
-        os.path.join(repo_real, "systemd"),
-        os.path.join(eff_home, ".config", "systemd"),
-    }
-    return {
-        "lock1_dirs": lock1_dirs,
-        "lock1_files": lock1_files,
-        "lock1_write_dirs": lock1_write_dirs,
-        "lock1_write_files": lock1_write_files,
-        "lock2_dirs": lock2_dirs,
-        "lock3_dirs": lock3_dirs,
-        "lock3_files": lock3_files,
-    }
-
-
-def _check_dir_not_containing_protected_subtree(
-    abs_p: str,
-    real_p: str,
-    *,
-    bus_dir: str,
-    repo_root: str,
-    home_dir: Optional[str] = None,
-) -> None:
-    """Reject directory targets that are ancestors of any Lock 1/2/3 protected root (`M2-B1`)."""
-    roots = _collect_lock_roots(bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir)
-    candidates = [abs_p] if abs_p == real_p else [abs_p, real_p]
-    lock1_roots = roots["lock1_dirs"] | roots["lock1_files"]
-    lock2_roots = roots["lock2_dirs"] | {"/proc"}
-    lock3_roots = roots["lock3_dirs"] | roots["lock3_files"]
-    for cand in candidates:
-        for r in lock1_roots:
-            if _path_is_equal_or_under(r, cand):
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    "HOST_LOCK1_DENIED: directory target contains protected Lock 1 subtree",
-                    rpc_code=-32003,
-                )
-        for r in lock2_roots:
-            if _path_is_equal_or_under(r, cand):
-                raise HubError(
-                    403,
-                    "HOST_LOCK2_DENIED",
-                    "HOST_LOCK2_DENIED: directory target contains protected Lock 2 subtree",
-                    rpc_code=-32003,
-                )
-        for r in lock3_roots:
-            if _path_is_equal_or_under(r, cand):
-                raise HubError(
-                    403,
-                    "HOST_LOCK3_DENIED",
-                    "HOST_LOCK3_DENIED: directory target contains protected Lock 3 subtree",
-                    rpc_code=-32003,
-                )
-
-
-def _check_path_against_locks(
-    raw_path: str,
-    *,
-    bus_dir: str,
-    repo_root: str,
-    home_dir: Optional[str] = None,
-    base_dir: Optional[str] = None,
-    write: bool = False,
-) -> Tuple[str, str]:
-    """Validate `raw_path` (both pre-symlink `abspath` and post-symlink `realpath`) against Locks 1, 2, 3."""
-    eff_home = os.path.abspath(home_dir) if home_dir else os.path.expanduser("~")
-    abs_p, real_p = _expand_and_resolve_path(raw_path, base_dir=base_dir, home_dir=eff_home)
-    candidates = [abs_p] if abs_p == real_p else [abs_p, real_p]
-
-    roots = _collect_lock_roots(bus_dir=bus_dir, repo_root=repo_root, home_dir=eff_home)
-    lock1_dirs = roots["lock1_dirs"]
-    lock1_files = roots["lock1_files"]
-    lock1_write_dirs = roots["lock1_write_dirs"]
-    lock1_write_files = roots["lock1_write_files"]
-    lock2_dirs = roots["lock2_dirs"]
-    lock3_files = roots["lock3_files"]
-    lock3_dirs = roots["lock3_dirs"]
-
-    # --- Lock 1: Federation registry, team_config.json, hooks, .agents/rules, AGENTS.md, memory_guard.py
-    #             (+ M2-B4 core security/runtime/shell persistence paths on write)
-    for cand in candidates:
-        c_posix = cand.replace("\\", "/")
-        c_low = c_posix.lower()
-        base = os.path.basename(cand)
-        for d in lock1_dirs:
-            if _path_is_equal_or_under(cand, d):
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: governance/federation path access forbidden ({base})",
-                    rpc_code=-32003,
-                )
-        if cand in lock1_files or base in ("AGENTS.md", "team_config.json", "memory_guard.py"):
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                f"HOST_LOCK1_DENIED: protected governance file access forbidden ({base})",
-                rpc_code=-32003,
-            )
-        if "/.agents/rules/" in c_low or c_low.endswith("/.agents/rules"):
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                "HOST_LOCK1_DENIED: .agents/rules path access forbidden",
-                rpc_code=-32003,
-            )
-        if write:
-            for d in lock1_write_dirs:
-                if _path_is_equal_or_under(cand, d):
-                    raise HubError(
-                        403,
-                        "HOST_LOCK1_DENIED",
-                        f"HOST_LOCK1_DENIED: write to protected core/runtime/persistence directory forbidden ({base})",
-                        rpc_code=-32003,
-                    )
-            if cand in lock1_write_files:
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: write to protected core/persistence file forbidden ({base})",
-                    rpc_code=-32003,
-                )
-            if "/.git/" in c_low or c_low.endswith("/.git"):
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    "HOST_LOCK1_DENIED: write inside .git directory is strictly forbidden",
-                    rpc_code=-32003,
-                )
-
-    # --- Lock 2: Vault / Secrets / *.env* / *.token / *.pem / *.key / ~/.ssh / /proc/<pid>/* (M2-B3)
-    for cand in candidates:
-        c_posix = cand.replace("\\", "/")
-        c_low = c_posix.lower()
-        base = os.path.basename(cand)
-        base_low = base.lower()
-        if _PROC_PROCESS_RE.fullmatch(c_posix):
-            raise HubError(
-                403,
-                "HOST_LOCK2_DENIED",
-                "HOST_LOCK2_DENIED: per-process /proc access is strictly forbidden",
-                rpc_code=-32003,
-            )
-        if (
-            base_low == ".env"
-            or base_low.startswith(".env.")
-            or ".env." in base_low
-            or any(base_low.endswith(suf) for suf in _LOCK2_SECRET_SUFFIXES)
-            or base_low in _LOCK2_SECRET_BASENAMES
-        ):
-            raise HubError(
-                403,
-                "HOST_LOCK2_DENIED",
-                f"HOST_LOCK2_DENIED: secret/credential file access forbidden ({base})",
-                rpc_code=-32003,
-            )
-        if "/.ssh/" in c_low or c_low.endswith("/.ssh"):
-            raise HubError(
-                403,
-                "HOST_LOCK2_DENIED",
-                "HOST_LOCK2_DENIED: SSH credential directory access forbidden",
-                rpc_code=-32003,
-            )
-        for d in lock2_dirs:
-            if _path_is_equal_or_under(cand, d):
-                raise HubError(
-                    403,
-                    "HOST_LOCK2_DENIED",
-                    f"HOST_LOCK2_DENIED: credential directory access forbidden ({base})",
-                    rpc_code=-32003,
-                )
-
-    # --- Lock 3: Protected code files, host-pinned Camoufox profiles, systemd units
-    for cand in candidates:
-        c_posix = cand.replace("\\", "/")
-        c_low = c_posix.lower()
-        base = os.path.basename(cand)
-        if (
-            cand in lock3_files
-            or c_low.endswith("/google-profile/scripts/google_browser.py")
-            or c_low.endswith("/live-browser/scripts/static/index.html")
-        ):
-            raise HubError(
-                403,
-                "HOST_LOCK3_DENIED",
-                f"HOST_LOCK3_DENIED: protected host code file access forbidden ({base})",
-                rpc_code=-32003,
-            )
-        if "/camoufox-profiles/" in c_low or c_low.endswith("/camoufox-profiles"):
-            raise HubError(
-                403,
-                "HOST_LOCK3_DENIED",
-                "HOST_LOCK3_DENIED: protected host Camoufox browser profile access forbidden",
-                rpc_code=-32003,
-            )
-        for d in lock3_dirs:
-            if _path_is_equal_or_under(cand, d):
-                raise HubError(
-                    403,
-                    "HOST_LOCK3_DENIED",
-                    f"HOST_LOCK3_DENIED: protected host asset/systemd path access forbidden ({base})",
-                    rpc_code=-32003,
-                )
-
-    # Fallback check against memory_guard protected governance paths (mapped to Lock 1)
-    for cand in candidates:
-        try:
-            is_prot, lbl = memory_guard._is_protected_guard_path(cand)
-            if is_prot:
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: guarded governance path ({lbl}) access forbidden",
-                    rpc_code=-32003,
-                )
-        except HubError:
-            raise
-        except Exception:
-            pass
-
-    return abs_p, real_p
-
-
 def build_sanitized_exec_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     """Return a child environment with all sensitive tokens, keys, passwords, and vault vars stripped."""
     src = os.environ if base_env is None else base_env
@@ -1736,964 +844,57 @@ def build_sanitized_exec_env(base_env: Optional[Mapping[str, str]] = None) -> Di
     return clean
 
 
-def _validate_git_args(
-    args: Sequence[str],
-    *,
-    eff_workdir: str,
-    bus_dir: str,
-    repo_root: str,
-    home_dir: Optional[str],
-) -> None:
-    """Strict read-only metadata subcommand & flag allowlist for `git` (`M2-B2`)."""
-    if not args:
-        raise HubError(
-            403,
-            "HOST_LOCK1_DENIED",
-            "HOST_LOCK1_DENIED: git requires an allowlisted read-only metadata subcommand",
-            rpc_code=-32003,
-        )
-    if args[0].startswith("-"):
-        raise HubError(
-            403,
-            "HOST_LOCK1_DENIED",
-            f"HOST_LOCK1_DENIED: pre-subcommand git flag {args[0]!r} is forbidden",
-            rpc_code=-32003,
-        )
-    subcmd = args[0].strip().lower()
-    if subcmd not in _GIT_ALLOWED_SUBCOMMANDS:
-        raise HubError(
-            403,
-            "HOST_LOCK1_DENIED",
-            f"HOST_LOCK1_DENIED: git subcommand {subcmd!r} is not in read-only metadata allowlist",
-            rpc_code=-32003,
-        )
-
-    def _check_git_pos(tok: str) -> None:
-        if ":" in tok:
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                f"HOST_LOCK1_DENIED: git object/content spec {tok!r} is forbidden",
-                rpc_code=-32003,
-            )
-        _check_path_against_locks(
-            tok,
-            bus_dir=bus_dir,
-            repo_root=repo_root,
-            home_dir=home_dir,
-            base_dir=eff_workdir,
-            write=False,
-        )
-
-    sub_args = list(args[1:])
-    if subcmd == "status":
-        end_opts = False
-        for a in sub_args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-"):
-                if a not in _GIT_STATUS_ALLOWED_FLAGS:
-                    raise HubError(
-                        403,
-                        "HOST_LOCK1_DENIED",
-                        f"HOST_LOCK1_DENIED: forbidden git status flag {a!r}",
-                        rpc_code=-32003,
-                    )
-            else:
-                _check_git_pos(a)
-        return
-
-    if subcmd == "branch":
-        has_list = False
-        pos_args: List[str] = []
-        end_opts = False
-        for a in sub_args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-"):
-                if a not in _GIT_BRANCH_ALLOWED_FLAGS:
-                    raise HubError(
-                        403,
-                        "HOST_LOCK1_DENIED",
-                        f"HOST_LOCK1_DENIED: forbidden git branch flag {a!r}",
-                        rpc_code=-32003,
-                    )
-                if a == "--list":
-                    has_list = True
-            else:
-                pos_args.append(a)
-        if pos_args and not has_list:
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                "HOST_LOCK1_DENIED: creating/modifying git branches is forbidden (use --list for read-only inspection)",
-                rpc_code=-32003,
-            )
-        for p in pos_args:
-            _check_git_pos(p)
-        return
-
-    if subcmd == "rev-parse":
-        for a in sub_args:
-            if a.startswith("-"):
-                if a in _GIT_REV_PARSE_ALLOWED_FLAGS or re.fullmatch(r"--short=\d+", a):
-                    continue
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: forbidden git rev-parse flag {a!r}",
-                    rpc_code=-32003,
-                )
-            if ":" in a or ".." in a or not re.fullmatch(r"[A-Za-z0-9_./@^~-]+", a):
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: forbidden git rev-parse ref {a!r}",
-                    rpc_code=-32003,
-                )
-            _check_git_pos(a)
-        return
-
-    if subcmd == "describe":
-        for a in sub_args:
-            if a.startswith("-"):
-                if a in _GIT_DESCRIBE_ALLOWED_FLAGS or re.fullmatch(r"--abbrev=\d+", a):
-                    continue
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: forbidden git describe flag {a!r}",
-                    rpc_code=-32003,
-                )
-            _check_git_pos(a)
-        return
-
-    if subcmd == "log":
-        i = 0
-        end_opts = False
-        while i < len(sub_args):
-            a = sub_args[i]
-            if not end_opts and a == "--":
-                end_opts = True
-                i += 1
-                continue
-            if not end_opts and a.startswith("-"):
-                if a in _GIT_LOG_ALLOWED_BOOL_FLAGS:
-                    i += 1
-                    continue
-                if a in _GIT_LOG_ALLOWED_NUM_FLAGS:
-                    if i + 1 >= len(sub_args) or not sub_args[i + 1].isdigit():
-                        raise HubError(
-                            403,
-                            "HOST_LOCK1_DENIED",
-                            f"HOST_LOCK1_DENIED: git log {a!r} requires a non-negative integer",
-                            rpc_code=-32003,
-                        )
-                    i += 2
-                    continue
-                if a.startswith("-n") and len(a) > 2 and a[2:].isdigit():
-                    i += 1
-                    continue
-                if a.startswith("--max-count=") and a.split("=", 1)[1].isdigit():
-                    i += 1
-                    continue
-                if a in _GIT_LOG_ALLOWED_DATE_FLAGS:
-                    if i + 1 >= len(sub_args) or sub_args[i + 1].startswith("-"):
-                        raise HubError(
-                            403,
-                            "HOST_LOCK1_DENIED",
-                            f"HOST_LOCK1_DENIED: invalid git log date option {a!r}",
-                            rpc_code=-32003,
-                        )
-                    i += 2
-                    continue
-                if "=" in a:
-                    fl, val = a.split("=", 1)
-                    if fl in _GIT_LOG_ALLOWED_DATE_FLAGS and val and not val.startswith("-"):
-                        i += 1
-                        continue
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: forbidden git log flag {a!r}",
-                    rpc_code=-32003,
-                )
-            _check_git_pos(a)
-            i += 1
-        return
-
-    if subcmd == "diff":
-        has_summary = False
-        end_opts = False
-        for a in sub_args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-"):
-                if a in _GIT_DIFF_SUMMARY_FLAGS:
-                    has_summary = True
-                    continue
-                if a in _GIT_DIFF_EXTRA_FLAGS:
-                    continue
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: forbidden git diff flag {a!r}",
-                    rpc_code=-32003,
-                )
-            _check_git_pos(a)
-        if not has_summary:
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                "HOST_LOCK1_DENIED: git diff requires a summary-only flag (--stat/--numstat/--shortstat/--name-only/--name-status/--summary)",
-                rpc_code=-32003,
-            )
-        return
-
-
-def _validate_command_specific_args(
-    exe_base: str,
-    args: Sequence[str],
-    *,
-    eff_workdir: str,
-    bus_dir: str,
-    repo_root: str,
-    home_dir: Optional[str],
-) -> None:
-    """Enforce strict per-command flag whitelists and path lock checks (`M2-B1`, `M2-B2`, `M2-B4`)."""
-    if exe_base == "git":
-        _validate_git_args(args, eff_workdir=eff_workdir, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir)
-        return
-
-    if exe_base == "grep":
-        i = 0
-        end_opts = False
-        pattern_seen = False
-        file_args: List[str] = []
-        while i < len(args):
-            a = args[i]
-            if not end_opts and a == "--":
-                end_opts = True
-                i += 1
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a in _GREP_ALLOWED_BOOL_FLAGS:
-                    i += 1
-                    continue
-                if a in _GREP_ALLOWED_NUM_FLAGS:
-                    if i + 1 >= len(args) or not args[i + 1].isdigit():
-                        raise HubError(
-                            403,
-                            "HOST_LOCK1_DENIED",
-                            f"HOST_LOCK1_DENIED: grep option {a!r} requires a non-negative integer",
-                            rpc_code=-32003,
-                        )
-                    i += 2
-                    continue
-                if "=" in a:
-                    fl, val = a.split("=", 1)
-                    if fl in _GREP_ALLOWED_NUM_LONG_FLAGS and val.isdigit():
-                        i += 1
-                        continue
-                    raise HubError(
-                        403,
-                        "HOST_LOCK1_DENIED",
-                        f"HOST_LOCK1_DENIED: forbidden grep option {a!r}",
-                        rpc_code=-32003,
-                    )
-                if a in ("-e", "--regexp"):
-                    if i + 1 >= len(args):
-                        raise HubError(400, "INVALID_EXEC_ARGS", f"Missing pattern for grep {a!r}", rpc_code=-32602)
-                    pattern_seen = True
-                    i += 2
-                    continue
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: forbidden/combined grep flag {a!r}",
-                    rpc_code=-32003,
-                )
-            if not pattern_seen:
-                pattern_seen = True
-                i += 1
-                continue
-            file_args.append(a)
-            i += 1
-        for fp in file_args:
-            if fp == "-":
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    "HOST_LOCK1_DENIED: grep '-' file target is forbidden",
-                    rpc_code=-32003,
-                )
-            abs_p, real_p = _check_path_against_locks(
-                fp,
-                bus_dir=bus_dir,
-                repo_root=repo_root,
-                home_dir=home_dir,
-                base_dir=eff_workdir,
-                write=False,
-            )
-            if os.path.isdir(abs_p) or os.path.isdir(real_p):
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: grep directory target is forbidden ({fp})",
-                    rpc_code=-32003,
-                )
-            _check_dir_not_containing_protected_subtree(
-                abs_p,
-                real_p,
-                bus_dir=bus_dir,
-                repo_root=repo_root,
-                home_dir=home_dir,
-            )
-        return
-
-    if exe_base == "ls":
-        end_opts = False
-        targets: List[str] = []
-        for a in args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a.startswith("--"):
-                    if a not in _LS_ALLOWED_LONG_FLAGS:
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ls flag {a!r}", rpc_code=-32003)
-                else:
-                    chars = a[1:]
-                    if not chars or any(ch not in _LS_ALLOWED_SHORT_CHARS for ch in chars):
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ls flag {a!r}", rpc_code=-32003)
-            else:
-                targets.append(a)
-        for tgt in (targets or [eff_workdir]):
-            _check_path_against_locks(tgt, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir, base_dir=eff_workdir, write=False)
-        return
-
-    if exe_base == "du":
-        i = 0
-        end_opts = False
-        targets = []
-        while i < len(args):
-            a = args[i]
-            if not end_opts and a == "--":
-                end_opts = True
-                i += 1
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a in ("-d", "--max-depth"):
-                    if i + 1 >= len(args) or not args[i + 1].isdigit():
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: du {a!r} requires a non-negative integer", rpc_code=-32003)
-                    i += 2
-                    continue
-                if a.startswith("--max-depth=") and a.split("=", 1)[1].isdigit():
-                    i += 1
-                    continue
-                if a.startswith("--"):
-                    if a not in _DU_ALLOWED_LONG_FLAGS:
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden du flag {a!r}", rpc_code=-32003)
-                    i += 1
-                    continue
-                chars = a[1:]
-                if not chars or any(ch not in _DU_ALLOWED_SHORT_CHARS for ch in chars):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden du flag {a!r}", rpc_code=-32003)
-                i += 1
-                continue
-            targets.append(a)
-            i += 1
-        for tgt in (targets or [eff_workdir]):
-            abs_p, real_p = _check_path_against_locks(
-                tgt,
-                bus_dir=bus_dir,
-                repo_root=repo_root,
-                home_dir=home_dir,
-                base_dir=eff_workdir,
-                write=False,
-            )
-            _check_dir_not_containing_protected_subtree(
-                abs_p,
-                real_p,
-                bus_dir=bus_dir,
-                repo_root=repo_root,
-                home_dir=home_dir,
-            )
-        return
-
-    if exe_base == "cat":
-        end_opts = False
-        for a in args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a.startswith("--"):
-                    if a not in _CAT_ALLOWED_LONG_FLAGS:
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden cat flag {a!r}", rpc_code=-32003)
-                else:
-                    chars = a[1:]
-                    if not chars or any(ch not in _CAT_ALLOWED_SHORT_CHARS for ch in chars):
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden cat flag {a!r}", rpc_code=-32003)
-            elif a != "-":
-                _check_path_against_locks(a, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir, base_dir=eff_workdir, write=False)
-        return
-
-    if exe_base in ("head", "tail"):
-        i = 0
-        end_opts = False
-        while i < len(args):
-            a = args[i]
-            if not end_opts and a == "--":
-                end_opts = True
-                i += 1
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a in _HEAD_TAIL_BOOL_FLAGS:
-                    i += 1
-                    continue
-                if a in _HEAD_TAIL_NUM_FLAGS:
-                    if i + 1 >= len(args) or not _HEAD_TAIL_NUM_RE.fullmatch(args[i + 1]):
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: {exe_base} {a!r} requires numeric arg", rpc_code=-32003)
-                    i += 2
-                    continue
-                if "=" in a:
-                    fl, val = a.split("=", 1)
-                    if fl in ("--lines", "--bytes") and _HEAD_TAIL_NUM_RE.fullmatch(val):
-                        i += 1
-                        continue
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden {exe_base} flag {a!r}", rpc_code=-32003)
-                if len(a) > 2 and a[:2] in ("-n", "-c") and _HEAD_TAIL_NUM_RE.fullmatch(a[2:]):
-                    i += 1
-                    continue
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden {exe_base} flag {a!r}", rpc_code=-32003)
-            if a != "-":
-                _check_path_against_locks(a, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir, base_dir=eff_workdir, write=False)
-            i += 1
-        return
-
-    if exe_base == "wc":
-        end_opts = False
-        for a in args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a.startswith("--"):
-                    if a not in _WC_ALLOWED_LONG_FLAGS:
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden wc flag {a!r}", rpc_code=-32003)
-                else:
-                    chars = a[1:]
-                    if not chars or any(ch not in _WC_ALLOWED_SHORT_CHARS for ch in chars):
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden wc flag {a!r}", rpc_code=-32003)
-            elif a != "-":
-                _check_path_against_locks(a, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir, base_dir=eff_workdir, write=False)
-        return
-
-    if exe_base == "file":
-        end_opts = False
-        for a in args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a not in _FILE_ALLOWED_FLAGS:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden file flag {a!r}", rpc_code=-32003)
-            elif a != "-":
-                _check_path_against_locks(a, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir, base_dir=eff_workdir, write=False)
-        return
-
-    if exe_base == "stat":
-        i = 0
-        end_opts = False
-        while i < len(args):
-            a = args[i]
-            if not end_opts and a == "--":
-                end_opts = True
-                i += 1
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a in _STAT_ALLOWED_BOOL_FLAGS:
-                    i += 1
-                    continue
-                if a in _STAT_ALLOWED_FMT_FLAGS:
-                    if i + 1 >= len(args):
-                        raise HubError(400, "INVALID_EXEC_ARGS", f"Missing format for stat {a!r}", rpc_code=-32602)
-                    i += 2
-                    continue
-                if a.startswith("--format="):
-                    i += 1
-                    continue
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden stat flag {a!r}", rpc_code=-32003)
-            _check_path_against_locks(a, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir, base_dir=eff_workdir, write=False)
-            i += 1
-        return
-
-    if exe_base in ("touch", "mkdir"):
-        allowed_fl = _TOUCH_ALLOWED_FLAGS if exe_base == "touch" else _MKDIR_ALLOWED_FLAGS
-        end_opts = False
-        for a in args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a not in allowed_fl:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden {exe_base} flag {a!r}", rpc_code=-32003)
-            else:
-                abs_p, real_p = _check_path_against_locks(
-                    a,
-                    bus_dir=bus_dir,
-                    repo_root=repo_root,
-                    home_dir=home_dir,
-                    base_dir=eff_workdir,
-                    write=True,
-                )
-                for p_parent in {os.path.dirname(abs_p), os.path.dirname(real_p)}:
-                    if p_parent:
-                        _check_path_against_locks(
-                            p_parent,
-                            bus_dir=bus_dir,
-                            repo_root=repo_root,
-                            home_dir=home_dir,
-                            write=True,
-                        )
-        return
-
-    if exe_base == "date":
-        i = 0
-        while i < len(args):
-            a = args[i]
-            if a in _DATE_ALLOWED_BOOL_FLAGS:
-                i += 1
-                continue
-            if a.startswith("--iso-8601="):
-                spec = a.split("=", 1)[1]
-                if spec in _DATE_ALLOWED_ISO_SPEC:
-                    i += 1
-                    continue
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden date option {a!r}", rpc_code=-32003)
-            if a == "--rfc-3339":
-                if i + 1 >= len(args) or args[i + 1] not in _DATE_ALLOWED_RFC3339_SPEC:
-                    raise HubError(403, "HOST_LOCK1_DENIED", "HOST_LOCK1_DENIED: invalid date --rfc-3339 value", rpc_code=-32003)
-                i += 2
-                continue
-            if a.startswith("--rfc-3339="):
-                spec = a.split("=", 1)[1]
-                if spec in _DATE_ALLOWED_RFC3339_SPEC:
-                    i += 1
-                    continue
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden date option {a!r}", rpc_code=-32003)
-            if _DATE_FORMAT_RE.fullmatch(a):
-                i += 1
-                continue
-            raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden date argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "ss":
-        for a in args:
-            if a.startswith("--"):
-                if a not in _SS_ALLOWED_LONG_FLAGS:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ss flag {a!r}", rpc_code=-32003)
-            elif a.startswith("-") and len(a) > 1:
-                chars = a[1:]
-                if any(ch not in _SS_ALLOWED_SHORT_CHARS for ch in chars):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ss flag {a!r}", rpc_code=-32003)
-            else:
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ss argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "hostname":
-        for a in args:
-            if a not in _HOSTNAME_ALLOWED_FLAGS:
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden hostname argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "ps":
-        def _validate_ps_format_cols(spec: str) -> None:
-            cols = [c.strip() for c in spec.split(",")]
-            if not cols or any(not c for c in cols):
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: invalid ps format spec {spec!r}", rpc_code=-32003)
-            for c in cols:
-                if "=" in c:
-                    col_name, header = c.split("=", 1)
-                    if not _PS_COL_HEADER_RE.fullmatch(header):
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: invalid ps column header in {c!r}", rpc_code=-32003)
-                else:
-                    col_name = c
-                if col_name.lower() not in _PS_ALLOWED_FORMAT_COLS:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ps format column {col_name!r}", rpc_code=-32003)
-
-        saw_bsd = False
-        saw_posix_e = False
-        i = 0
-        while i < len(args):
-            a = args[i]
-            if not a.startswith("-"):
-                if "e" in a.lower():
-                    raise HubError(
-                        403,
-                        "HOST_LOCK2_DENIED",
-                        f"HOST_LOCK2_DENIED: ps BSD environment-inspection option {a!r} is strictly forbidden",
-                        rpc_code=-32003,
-                    )
-                if a not in _PS_ALLOWED_BSD_TOKENS:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ps argument {a!r}", rpc_code=-32003)
-                saw_bsd = True
-                i += 1
-                continue
-            if a in _PS_ALLOWED_POSIX_BOOL_FLAGS:
-                if a in _PS_POSIX_E_FLAGS:
-                    saw_posix_e = True
-                i += 1
-                continue
-            if a in ("-p", "--pid"):
-                if i + 1 >= len(args) or not _PS_PID_LIST_RE.fullmatch(args[i + 1]):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: ps {a!r} requires numeric PID list", rpc_code=-32003)
-                i += 2
-                continue
-            if a.startswith("--pid=") and _PS_PID_LIST_RE.fullmatch(a.split("=", 1)[1]):
-                i += 1
-                continue
-            if a in ("-o", "--format"):
-                if i + 1 >= len(args):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: ps {a!r} requires format columns", rpc_code=-32003)
-                _validate_ps_format_cols(args[i + 1])
-                i += 2
-                continue
-            if a.startswith("--format="):
-                _validate_ps_format_cols(a.split("=", 1)[1])
-                i += 1
-                continue
-            if a in ("-u", "-U", "--user"):
-                if i + 1 >= len(args) or not _PS_USER_LIST_RE.fullmatch(args[i + 1]):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: ps {a!r} requires safe user list", rpc_code=-32003)
-                i += 2
-                continue
-            if a.startswith("--user=") and _PS_USER_LIST_RE.fullmatch(a.split("=", 1)[1]):
-                i += 1
-                continue
-            if a == "-C":
-                if i + 1 >= len(args) or not _PS_COMM_LIST_RE.fullmatch(args[i + 1]):
-                    raise HubError(403, "HOST_LOCK1_DENIED", "HOST_LOCK1_DENIED: ps -C requires safe command list", rpc_code=-32003)
-                i += 2
-                continue
-            # Reject any unrecognized flag (notably -ex / -eax / -x which trigger procps BSD-mode environ leak!)
-            if "e" in a.lower() and ("x" in a.lower() or "a" in a.lower()):
-                raise HubError(
-                    403,
-                    "HOST_LOCK2_DENIED",
-                    f"HOST_LOCK2_DENIED: mixed POSIX/BSD ps flag {a!r} can expose process environ and is forbidden",
-                    rpc_code=-32003,
-                )
-            raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden ps flag {a!r}", rpc_code=-32003)
-        if saw_bsd and saw_posix_e:
-            raise HubError(
-                403,
-                "HOST_LOCK2_DENIED",
-                "HOST_LOCK2_DENIED: mixing ps -e with BSD flags is forbidden",
-                rpc_code=-32003,
-            )
-        return
-
-    if exe_base == "pwd":
-        for a in args:
-            if a not in _PWD_ALLOWED_FLAGS:
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden pwd argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "whoami":
-        if args:
-            raise HubError(403, "HOST_LOCK1_DENIED", "HOST_LOCK1_DENIED: whoami takes no arguments", rpc_code=-32003)
-        return
-
-    if exe_base == "id":
-        pos_count = 0
-        for a in args:
-            if a.startswith("-"):
-                if a not in _ID_ALLOWED_FLAGS:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden id flag {a!r}", rpc_code=-32003)
-            else:
-                pos_count += 1
-                if pos_count > 1 or not _BARE_IDENT_RE.fullmatch(a):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden id argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "uname":
-        for a in args:
-            if a.startswith("--"):
-                if a not in _UNAME_ALLOWED_LONG_FLAGS:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden uname flag {a!r}", rpc_code=-32003)
-            elif a.startswith("-") and len(a) > 1:
-                if any(ch not in _UNAME_ALLOWED_SHORT_CHARS for ch in a[1:]):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden uname flag {a!r}", rpc_code=-32003)
-            else:
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden uname argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "uptime":
-        for a in args:
-            if a not in _UPTIME_ALLOWED_FLAGS:
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden uptime argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "df":
-        end_opts = False
-        for a in args:
-            if not end_opts and a == "--":
-                end_opts = True
-                continue
-            if not end_opts and a.startswith("-") and a != "-":
-                if a.startswith("--"):
-                    if a not in _DF_ALLOWED_LONG_FLAGS:
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden df flag {a!r}", rpc_code=-32003)
-                else:
-                    if len(a) < 2 or any(ch not in _DF_ALLOWED_SHORT_CHARS for ch in a[1:]):
-                        raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden df flag {a!r}", rpc_code=-32003)
-            else:
-                _check_path_against_locks(a, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir, base_dir=eff_workdir, write=False)
-        return
-
-    if exe_base == "free":
-        for a in args:
-            if a.startswith("--"):
-                if a not in _FREE_ALLOWED_LONG_FLAGS:
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden free flag {a!r}", rpc_code=-32003)
-            elif a.startswith("-") and len(a) > 1:
-                if any(ch not in _FREE_ALLOWED_SHORT_CHARS for ch in a[1:]):
-                    raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden free flag {a!r}", rpc_code=-32003)
-            else:
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden free argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "which":
-        for a in args:
-            if a == "-a":
-                continue
-            if a.startswith("-") or not _BARE_CMD_RE.fullmatch(a):
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden which argument {a!r}", rpc_code=-32003)
-        return
-
-    if exe_base == "printenv":
-        for a in args:
-            if a in ("-0", "--null"):
-                continue
-            if a.startswith("-") or not _ENV_VAR_NAME_RE.fullmatch(a):
-                raise HubError(403, "HOST_LOCK1_DENIED", f"HOST_LOCK1_DENIED: forbidden printenv argument {a!r}", rpc_code=-32003)
-            if _SENSITIVE_ENV_RE.search(a) or a.upper() in _SENSITIVE_ENV_EXACT:
-                raise HubError(
-                    403,
-                    "HOST_LOCK2_DENIED",
-                    f"HOST_LOCK2_DENIED: reading sensitive env variable {a!r} is forbidden",
-                    rpc_code=-32003,
-                )
-        return
-
-    if exe_base == "env":
-        if args:
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                "HOST_LOCK1_DENIED: `env` with arguments is forbidden (only 0-arg sanitized env inspection allowed)",
-                rpc_code=-32003,
-            )
-        return
-
-    if exe_base == "echo":
-        return
-
-    # Fail-closed catch-all: no allowlisted binary may bypass per-command argument validation.
-    raise HubError(
-        403,
-        "HOST_LOCK1_DENIED",
-        f"HOST_LOCK1_DENIED: no argument allowlist policy defined for {exe_base!r}",
-        rpc_code=-32003,
-    )
-
-
-def _validate_host_exec_argv(
+def _prepare_host_exec_argv(
     *,
     argv: Optional[Sequence[Any]] = None,
     command: Optional[str] = None,
     workdir: Optional[str] = None,
-    bus_dir: str,
     repo_root: str,
     home_dir: Optional[str] = None,
 ) -> Tuple[List[str], str]:
-    """Validate `host_exec` argv/command against shell injection, interpreters, and Locks 1/2/3."""
+    """Build `(tokens, eff_workdir)` for `host_exec` (`W1-C1`).
+
+    - `argv: [...]` executes directly with `Popen(tokens, shell=False, start_new_session=True)`.
+    - `command: "..."` executes via `["/bin/bash", "-lc", raw_cmd]` while preserving
+      `shell=False` + `start_new_session=True` for deterministic PGID process-tree cleanup.
+    """
     if argv is not None:
         if not isinstance(argv, (list, tuple)) or not argv:
             raise HubError(400, "INVALID_EXEC_ARGV", "`argv` must be a non-empty list of strings", rpc_code=-32602)
-        tokens = [str(x) for x in argv]
+        tokens: List[str] = []
+        for item in argv:
+            tok = str(item)
+            if "\x00" in tok:
+                raise HubError(400, "INVALID_EXEC_ARGV", "`argv` tokens must not contain null bytes", rpc_code=-32602)
+            tokens.append(tok)
+        if not tokens[0].strip():
+            raise HubError(400, "INVALID_EXEC_ARGS", "Executable cannot be empty", rpc_code=-32602)
     elif command is not None and str(command).strip():
         raw_cmd = str(command)
-        for meta in _SHELL_META_SUBSTRINGS:
-            if meta in raw_cmd:
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: shell metacharacter {meta!r} is forbidden in host_exec",
-                    rpc_code=-32003,
-                )
-        if _ENV_EXPAND_RE.search(raw_cmd):
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                "HOST_LOCK1_DENIED: shell variable expansion is forbidden in host_exec",
-                rpc_code=-32003,
-            )
-        try:
-            tokens = shlex.split(raw_cmd, posix=True)
-        except ValueError as exc:
-            raise HubError(400, "INVALID_EXEC_COMMAND", f"Command parse error: {exc}", rpc_code=-32602) from exc
-        if not tokens:
-            raise HubError(400, "INVALID_EXEC_COMMAND", "Command cannot be empty", rpc_code=-32602)
+        if "\x00" in raw_cmd:
+            raise HubError(400, "INVALID_EXEC_COMMAND", "`command` must not contain null bytes", rpc_code=-32602)
+        shell_bin = "/bin/bash" if os.path.isfile("/bin/bash") else "/bin/sh"
+        shell_flag = "-lc" if shell_bin.endswith("bash") else "-c"
+        tokens = [shell_bin, shell_flag, raw_cmd]
     else:
         raise HubError(400, "INVALID_EXEC_ARGS", "Provide `argv` or `command`", rpc_code=-32602)
 
-    for tok in tokens:
-        for meta in _SHELL_META_SUBSTRINGS:
-            if meta in tok:
-                raise HubError(
-                    403,
-                    "HOST_LOCK1_DENIED",
-                    f"HOST_LOCK1_DENIED: shell metacharacter {meta!r} is forbidden in host_exec token",
-                    rpc_code=-32003,
-                )
-        if _ENV_EXPAND_RE.search(tok):
-            raise HubError(
-                403,
-                "HOST_LOCK1_DENIED",
-                "HOST_LOCK1_DENIED: shell variable expansion is forbidden in host_exec token",
-                rpc_code=-32003,
-            )
-
-    exe_raw = tokens[0].strip()
-    if not exe_raw:
-        raise HubError(400, "INVALID_EXEC_ARGS", "Executable cannot be empty", rpc_code=-32602)
-    exe_base = os.path.basename(exe_raw).lower()
-
-    if exe_base in _FORBIDDEN_LOCK2_BINS:
-        raise HubError(
-            403,
-            "HOST_LOCK2_DENIED",
-            f"HOST_LOCK2_DENIED: Vault/OpenBao CLI {exe_base!r} is strictly forbidden",
-            rpc_code=-32003,
+    if workdir is not None and str(workdir).strip():
+        _abs_w, eff_workdir = _expand_and_resolve_path(
+            str(workdir),
+            base_dir=repo_root,
+            home_dir=home_dir,
         )
-    if exe_base in _FORBIDDEN_LOCK3_BINS:
-        raise HubError(
-            403,
-            "HOST_LOCK3_DENIED",
-            f"HOST_LOCK3_DENIED: direct {exe_base!r} execution is forbidden; use host_services",
-            rpc_code=-32003,
-        )
-    if exe_base in _FORBIDDEN_LOCK1_BINS or exe_base.startswith("python3.") or exe_base.startswith("python2."):
-        raise HubError(
-            403,
-            "HOST_LOCK1_DENIED",
-            f"HOST_LOCK1_DENIED: shell/interpreter/mutating command {exe_base!r} is forbidden",
-            rpc_code=-32003,
-        )
-    if exe_base not in _ALLOWED_EXEC_BINS:
-        raise HubError(
-            403,
-            "HOST_LOCK1_DENIED",
-            f"HOST_LOCK1_DENIED: executable {exe_base!r} is not in the host_exec allowlist",
-            rpc_code=-32003,
-        )
-
-    # Check resolved binary realpath to defeat symlinks like `/tmp/ls -> /bin/sh` or `-> bao`
-    resolved_exe = exe_raw if ("/" in exe_raw) else (shutil.which(exe_raw) or "")
-    if resolved_exe:
-        real_exe_base = os.path.basename(os.path.realpath(resolved_exe)).lower()
-        if real_exe_base in _FORBIDDEN_LOCK2_BINS:
-            raise HubError(403, "HOST_LOCK2_DENIED", "HOST_LOCK2_DENIED: symlinked vault binary forbidden", rpc_code=-32003)
-        if real_exe_base in _FORBIDDEN_LOCK3_BINS:
-            raise HubError(403, "HOST_LOCK3_DENIED", "HOST_LOCK3_DENIED: symlinked service binary forbidden", rpc_code=-32003)
-        if real_exe_base in _FORBIDDEN_LOCK1_BINS or real_exe_base.startswith("python3."):
-            raise HubError(403, "HOST_LOCK1_DENIED", "HOST_LOCK1_DENIED: symlinked forbidden interpreter", rpc_code=-32003)
-        if "/" in exe_raw:
-            _check_path_against_locks(exe_raw, bus_dir=bus_dir, repo_root=repo_root, home_dir=home_dir)
-
-    # Special command hardening: `env` only permitted with 0 args
-    if exe_base == "env" and len(tokens) > 1:
-        for arg in tokens[1:]:
-            ab = os.path.basename(arg).lower()
-            if ab in _FORBIDDEN_LOCK2_BINS:
-                raise HubError(
-                    403,
-                    "HOST_LOCK2_DENIED",
-                    "HOST_LOCK2_DENIED: invoking vault/bao via env is forbidden",
-                    rpc_code=-32003,
-                )
-        raise HubError(
-            403,
-            "HOST_LOCK1_DENIED",
-            "HOST_LOCK1_DENIED: `env` with arguments is forbidden (only 0-arg sanitized env inspection allowed)",
-            rpc_code=-32003,
-        )
-
-    if exe_base == "printenv":
-        for arg in tokens[1:]:
-            if not arg.startswith("-") and (_SENSITIVE_ENV_RE.search(arg) or arg.upper() in _SENSITIVE_ENV_EXACT):
-                raise HubError(
-                    403,
-                    "HOST_LOCK2_DENIED",
-                    f"HOST_LOCK2_DENIED: reading sensitive env variable {arg!r} is forbidden",
-                    rpc_code=-32003,
-                )
-
-    # Validate workdir against Locks 1/2/3 BEFORE command-specific path resolution
-    eff_workdir = os.path.abspath(os.path.expanduser(workdir)) if workdir else os.path.abspath(repo_root)
-    _check_path_against_locks(
-        eff_workdir,
-        bus_dir=bus_dir,
-        repo_root=repo_root,
-        home_dir=home_dir,
-        write=(exe_base in ("touch", "mkdir")),
-    )
+    else:
+        eff_workdir = os.path.abspath(repo_root)
     if not os.path.isdir(eff_workdir):
         raise HubError(400, "INVALID_WORKDIR", f"Workdir does not exist: {eff_workdir}", rpc_code=-32602)
-
-    # Strict per-command flag whitelists & path validation (M2-B1, M2-B2, M2-B4)
-    _validate_command_specific_args(
-        exe_base,
-        tokens[1:],
-        eff_workdir=eff_workdir,
-        bus_dir=bus_dir,
-        repo_root=repo_root,
-        home_dir=home_dir,
-    )
-
-    # Defense-in-depth: validate every non-flag argument (and flag=value payload) against Locks 1/2/3
-    is_write_cmd = exe_base in ("touch", "mkdir")
-    for arg in tokens[1:]:
-        if not arg:
-            continue
-        candidates_to_check: List[str] = []
-        if "=" in arg:
-            _k, v = arg.split("=", 1)
-            if v:
-                candidates_to_check.append(v)
-        if not arg.startswith("-") or "/" in arg or "\\" in arg:
-            candidates_to_check.append(arg)
-        for cand_arg in candidates_to_check:
-            _check_path_against_locks(
-                cand_arg,
-                bus_dir=bus_dir,
-                repo_root=repo_root,
-                home_dir=home_dir,
-                base_dir=eff_workdir,
-                write=is_write_cmd,
-            )
 
     return tokens, eff_workdir
 
 
 class HostServerBridge:
-    """Owner-authorized Host Server Bridge shared by MCP `tools/call` and REST `/hub/v1/host/*`."""
+    """Peer-equal Host Server Bridge shared by MCP `tools/call` and REST `/hub/v1/host/*`."""
 
     def __init__(
         self,
@@ -2748,13 +949,10 @@ class HostServerBridge:
         if not raw_path:
             raise HubError(400, "INVALID_PATH", "`path` is required", rpc_code=-32602)
         try:
-            _abs_p, real_p = _check_path_against_locks(
+            _abs_p, real_p = _expand_and_resolve_path(
                 raw_path,
-                bus_dir=self.bus_dir,
-                repo_root=self.repo_root,
-                home_dir=self.home_dir,
                 base_dir=self.repo_root,
-                write=(action == "write"),
+                home_dir=self.home_dir,
             )
         except HubError as exc:
             self.audit.record(
@@ -2802,7 +1000,11 @@ class HostServerBridge:
         elif action == "read":
             if not os.path.isfile(real_p):
                 raise HubError(404, "NOT_FOUND", f"File not found: {real_p}", rpc_code=-32004)
-            max_bytes = max(1, min(MAX_HOST_FILE_READ_BYTES, int(args.get("max_bytes") or 65536)))
+            try:
+                req_max = int(args.get("max_bytes") or 65536)
+            except (TypeError, ValueError) as exc:
+                raise HubError(400, "INVALID_ARGS", "`max_bytes` must be an integer", rpc_code=-32602) from exc
+            max_bytes = max(1, min(MAX_HOST_FILE_READ_BYTES, req_max))
             with open(real_p, "rb") as fh:
                 raw_bytes = fh.read(max_bytes + 1)
             truncated = len(raw_bytes) > max_bytes
@@ -2822,14 +1024,8 @@ class HostServerBridge:
                 raise HubError(400, "INVALID_CONTENT", "`content` string is required for write", rpc_code=-32602)
             content = args["content"]
             parent = os.path.dirname(real_p)
-            _check_path_against_locks(
-                parent,
-                bus_dir=self.bus_dir,
-                repo_root=self.repo_root,
-                home_dir=self.home_dir,
-                write=True,
-            )
-            os.makedirs(parent, exist_ok=True)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             tmp = f"{real_p}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(content)
@@ -2859,11 +1055,10 @@ class HostServerBridge:
         extra_sec = [raw_token] if raw_token else []
         self._require_eligible(auth, "host_exec", raw_token=raw_token)
         try:
-            tokens, eff_workdir = _validate_host_exec_argv(
+            tokens, eff_workdir = _prepare_host_exec_argv(
                 argv=args.get("argv"),
                 command=args.get("command"),
                 workdir=args.get("workdir"),
-                bus_dir=self.bus_dir,
                 repo_root=self.repo_root,
                 home_dir=self.home_dir,
             )
@@ -2880,13 +1075,14 @@ class HostServerBridge:
             )
             raise
 
-        timeout_sec = max(
-            1.0,
-            min(
-                MAX_HOST_EXEC_TIMEOUT_SEC,
-                float(args.get("timeout_sec") or DEFAULT_HOST_EXEC_TIMEOUT_SEC),
-            ),
-        )
+        try:
+            raw_timeout = float(args.get("timeout_sec") or DEFAULT_HOST_EXEC_TIMEOUT_SEC)
+            if not math.isfinite(raw_timeout) or raw_timeout <= 0:
+                raise ValueError("non-positive timeout")
+        except (TypeError, ValueError) as exc:
+            raise HubError(400, "INVALID_EXEC_ARGS", "Invalid `timeout_sec`", rpc_code=-32602) from exc
+        timeout_sec = max(0.5, min(MAX_HOST_EXEC_TIMEOUT_SEC, raw_timeout))
+
         child_env = build_sanitized_exec_env()
         proc: Optional[subprocess.Popen] = None
         proc_st: Optional[str] = None
@@ -2958,30 +1154,32 @@ class HostServerBridge:
         action = str(args.get("action") or "").strip().lower()
         service = str(args.get("service") or "").strip()
 
-        if action not in ("status", "list", "logs", "reload"):
+        if action not in ("status", "list", "logs", "reload", "restart", "start", "stop"):
             self.audit.record(
                 "host_bridge",
                 actor_id=actor,
                 action=f"host_services.{action}",
                 outcome="denied",
-                http_status=403,
-                reason="HOST_LOCK3_DENIED",
+                http_status=400,
+                reason="INVALID_ACTION",
                 detail={"service": service},
                 extra_secrets=extra_sec,
             )
             raise HubError(
-                403,
-                "HOST_LOCK3_DENIED",
-                f"HOST_LOCK3_DENIED: mutating service action {action!r} is strictly forbidden (only status/list/logs/reload allowed)",
-                rpc_code=-32003,
+                400,
+                "INVALID_ACTION",
+                f"Unsupported host_services action: {action!r}",
+                rpc_code=-32602,
             )
 
         if action != "list":
             if (
                 not service
+                or service.startswith("-")
                 or ".." in service
                 or "/" in service
                 or "\\" in service
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in service)
                 or any(ch in service for ch in _SHELL_META_SUBSTRINGS)
                 or not _UNIT_NAME_RE.fullmatch(service)
             ):
@@ -2998,29 +1196,12 @@ class HostServerBridge:
                 raise HubError(
                     400,
                     "INVALID_SERVICE_UNIT",
-                    f"Invalid or non-whitelisted service unit name: {service!r}",
+                    f"Invalid service unit name: {service!r}",
                     rpc_code=-32602,
                 )
 
-        if action == "reload":
-            sentinel_name = _RELOAD_SENTINEL_MAP.get(service)
-            if not sentinel_name:
-                self.audit.record(
-                    "host_bridge",
-                    actor_id=actor,
-                    action="host_services.reload",
-                    outcome="denied",
-                    http_status=403,
-                    reason="HOST_LOCK3_DENIED",
-                    detail={"service": service},
-                    extra_secrets=extra_sec,
-                )
-                raise HubError(
-                    403,
-                    "HOST_LOCK3_DENIED",
-                    f"HOST_LOCK3_DENIED: reload is only permitted via safe bridge reload sentinels, not {service!r}",
-                    rpc_code=-32003,
-                )
+        if action == "reload" and service in _RELOAD_SENTINEL_MAP:
+            sentinel_name = _RELOAD_SENTINEL_MAP[service]
             os.makedirs(self.reload_sentinel_dir, exist_ok=True)
             sentinel_path = os.path.join(self.reload_sentinel_dir, sentinel_name)
             with open(sentinel_path, "a", encoding="utf-8"):
@@ -3043,15 +1224,17 @@ class HostServerBridge:
             }
 
         child_env = build_sanitized_exec_env()
+        _unit_suffixes = (".service", ".timer", ".socket", ".target", ".mount", ".path", ".slice", ".scope")
+        unit = service if service.endswith(_unit_suffixes) else f"{service}.service"
         if action == "list":
             cmd = ["systemctl", "list-units", "--type=service", "--no-pager", "--plain", "agy-*", "hermes-*"]
         elif action == "status":
-            unit = service if service.endswith(".service") else f"{service}.service"
             cmd = ["systemctl", "status", "--no-pager", "-n", "10", unit]
-        else:  # logs
-            unit = service if service.endswith(".service") else f"{service}.service"
+        elif action == "logs":
             lines = max(1, min(200, int(args.get("lines") or 50)))
             cmd = ["journalctl", "-u", unit, "-n", str(lines), "--no-pager"]
+        else:  # reload (non-bridge), restart, start, stop
+            cmd = ["systemctl", action, unit]
 
         proc = subprocess.run(
             cmd,
@@ -3059,7 +1242,7 @@ class HostServerBridge:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10.0,
+            timeout=30.0 if action in ("restart", "start", "stop", "reload") else 10.0,
             env=child_env,
             shell=False,
             check=False,
@@ -3099,7 +1282,7 @@ class HostServerBridge:
     ) -> Dict[str, Any]:
         actor = str(auth.get("actor_id") or "")
         extra_sec = [raw_token] if raw_token else []
-        agent = self._require_eligible(auth, "host_invoke_agent", raw_token=raw_token)
+        self._require_eligible(auth, "host_invoke_agent", raw_token=raw_token)
 
         # Anti-spoofing: reject forged sender fields
         for spoof_key in ("from_bot", "from_agent_id", "sender"):
@@ -3127,15 +1310,9 @@ class HostServerBridge:
         if not target_id or not prompt:
             raise HubError(400, "INVALID_ARGS", "`agent_id` and `prompt` are required", rpc_code=-32602)
 
-        caller_trust = bot_bus._normalize_trust_level(agent.get("trust_level"), default="remote_trusted")
+        eff_origin, caller_trust = _effective_dispatch_identity(auth)
         req_trust = str(args.get("trust_level") or "").strip()
         eff_trust = bot_bus._min_trust_level(caller_trust, req_trust) if req_trust else caller_trust
-        # Guarantee monotonic trust ceiling <= caller_trust
-        eff_origin = (
-            "local_bus"
-            if agent.get("kind") in ("agy_local", "hermes_local")
-            else f"remote_{agent.get('kind') or 'hub'}"
-        )
         team_id = str(args.get("team_id") or "").strip()
         mode = str(args.get("mode") or "").strip()
         wait = bool(args.get("wait", False))
@@ -3152,10 +1329,9 @@ class HostServerBridge:
         if args.get("label"):
             spec["label"] = str(args["label"])[:120]
         if args.get("workdir"):
-            _check_path_against_locks(
+            _expand_and_resolve_path(
                 str(args["workdir"]),
-                bus_dir=self.bus_dir,
-                repo_root=self.repo_root,
+                base_dir=self.repo_root,
                 home_dir=self.home_dir,
             )
             spec["workdir"] = str(args["workdir"])
@@ -3952,7 +2128,7 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
     "host_exec": {
         "name": "host_exec",
-        "description": "Execute an allowlisted host command (shell=False, 3-lock guarded).",
+        "description": "Execute a host command or shell script (PGID timeout cleanup & redacted output).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3965,7 +2141,7 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
     "host_files": {
         "name": "host_files",
-        "description": "Read, list, stat, or write host files (3-lock guarded).",
+        "description": "Read, list, stat, or write host files (size-capped & secret-redacted).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3979,11 +2155,11 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
     "host_services": {
         "name": "host_services",
-        "description": "Inspect agy/hermes systemd services or trigger safe sentinel reload.",
+        "description": "Inspect or manage host systemd services (safe sentinel reload for Telegram bridges).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "list", "logs", "reload"]},
+                "action": {"type": "string", "enum": ["status", "list", "logs", "reload", "restart", "start", "stop"]},
                 "service": {"type": "string"},
                 "lines": {"type": "integer"},
             },
@@ -4207,13 +2383,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 rpc_code=-32003,
             )
 
-        agent = auth.get("agent") or {}
-        caller_trust = bot_bus._normalize_trust_level(agent.get("trust_level"), default="remote_trusted")
-        eff_origin = (
-            "local_bus"
-            if agent.get("kind") in ("agy_local", "hermes_local")
-            else f"remote_{agent.get('kind') or 'hub'}"
-        )
+        eff_origin, caller_trust = _effective_dispatch_identity(auth)
         team_id = str(body.get("team_id") or "").strip()
         wait = bool(body.get("wait", False))
         raw_assignments = body.get("assignments")
@@ -4251,6 +2421,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                     agent_origin=eff_origin,
                     parent_agent_origin=eff_origin,
                     parent_trust_level=caller_trust,
+                    trust_level=caller_trust,
                     wake_on_async=not wait,
                     auth_token=raw_token,
                 )
@@ -5108,8 +3279,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         extra_secrets: Sequence[str] = (),
     ) -> None:
         raw_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        if extra_secrets:
-            raw_text = federation_registry.redact_secrets(raw_text, extra_secrets=extra_secrets)
+        raw_text = federation_registry.redact_secrets(raw_text, extra_secrets=extra_secrets)
         body = raw_text.encode("utf-8")
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")

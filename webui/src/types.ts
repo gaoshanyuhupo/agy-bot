@@ -883,19 +883,13 @@ export interface LiveBrowserState {
 
 export type NavTab =
   | "workspace"
-  | "federation-workbench"
   | "attention"
-  | "files"
-  | "overview"
-  | "browser"
+  | "schedules"
   | "bots"
-  | "federation"
   | "models"
   | "openbao"
-  | "security-card"
-  | "jobs"
-  | "schedules"
-  | "costs";
+  | "overview"
+  | "browser";
 
 export type OpenBaoSource = "host_auto" | "custom" | "unconfigured";
 export type OpenBaoAuthMode = "host_card" | "token" | "approle";
@@ -1728,6 +1722,11 @@ export interface RoomCreateResponse {
 
 export interface RoomSendResponse {
   ok: boolean;
+  mode?: "tg_mirror" | "web_room";
+  mirror_bound?: boolean;
+  routed?: boolean;
+  warning?: string;
+  failed_bots?: string[];
   execution_mode?: ExecutionMode;
   message: RoomMessageItem;
   dispatched_bots: string[];
@@ -1925,12 +1924,6 @@ export interface FederationHubHealth {
   checked_at: string;
 }
 
-export interface FederationHardLockItem {
-  id: string;
-  title: string;
-  detail: string;
-}
-
 export interface FederationHubConfig {
   loopback_valid: boolean;
   host: string;
@@ -1955,7 +1948,6 @@ export interface FederationOverviewResponse {
   };
   hub_health: FederationHubHealth;
   hub_config: FederationHubConfig;
-  hard_locks: FederationHardLockItem[];
   updated_at: string;
 }
 

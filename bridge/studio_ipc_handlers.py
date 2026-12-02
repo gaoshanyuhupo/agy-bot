@@ -2038,7 +2038,10 @@ def _studio_ipc_attention_notify(req):
 
 
 def _resolve_studio_mirror_target():
-    """Resolve server-side Telegram mirror `(chat_id, thread_id)` from env or `team_config.json`."""
+    """Resolve server-side Telegram mirror `(chat_id, thread_id)` from env or `team_config.json["mirror"]`.
+
+    Hardened: strictly NEVER falls back to `federation_mirror`, rejects symlinks/FIFOs fail-closed.
+    """
     h = _h()
     bb = _mod("bot_bus", _default_bot_bus, host=h)
     raw_env = os.environ.get("AGY_STUDIO_MIRROR_CHAT_ID", "").strip()
@@ -2054,8 +2057,21 @@ def _resolve_studio_mirror_target():
         raw_tid = os.environ.get("AGY_STUDIO_MIRROR_THREAD_ID", "").strip()
         return env_cid, h._normalize_thread_id(raw_tid) if raw_tid else None
 
-    tm = bb.get_team_mirror()
-    cid = int(tm.get("chat_id") or 0)
+    ok_cfg, cfg_doc, err_cfg = _read_team_config_no_symlink(_bb_bus_dir(bb))
+    if not ok_cfg:
+        raise PermissionError(err_cfg)
+    if not isinstance(cfg_doc, dict):
+        return 0, None
+    tm = cfg_doc.get("mirror")
+    if not isinstance(tm, dict) or tm.get("enabled") is False:
+        return 0, None
+    raw_cid = tm.get("chat_id")
+    if isinstance(raw_cid, (bool, float)) or raw_cid is None:
+        return 0, None
+    try:
+        cid = int(raw_cid)
+    except (TypeError, ValueError):
+        return 0, None
     if cid >= 0:
         return 0, None
     return cid, h._normalize_thread_id(tm.get("thread_id"))
@@ -2198,7 +2214,10 @@ def _studio_ipc_tg_group_send(req):
             return 400, {"ok": False, "error": "服务端未配置有效的联邦聊天室 TG 镜像群"}
     else:
         resolve_mirror_fn = getattr(h, "_resolve_studio_mirror_target", _resolve_studio_mirror_target)
-        mirror_chat_id, mirror_thread_id = resolve_mirror_fn()
+        try:
+            mirror_chat_id, mirror_thread_id = resolve_mirror_fn()
+        except PermissionError as exc:
+            return 403, {"ok": False, "error": str(exc)}
         if not mirror_chat_id or int(mirror_chat_id) >= 0:
             return 400, {"ok": False, "error": "服务端未配置有效的 TG 镜像工作群"}
 

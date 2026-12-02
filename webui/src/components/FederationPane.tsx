@@ -27,7 +27,6 @@ import {
   Pin,
   Plus,
   Radio,
-  RefreshCw,
   Send,
   ShieldAlert,
   SlidersHorizontal,
@@ -70,11 +69,28 @@ import type {
   StudioSession,
 } from "../types";
 
-interface FederationWorkbenchViewProps {
+export interface FederationMetaSummary {
+  mode: "chatroom" | "agent";
+  chatroomBound: boolean;
+  chatroomMirrorStatus: string;
+  chatroomTitle: string;
+  chatroomUnreadCount: number;
+  selectedAgent: FederationWorkbenchAgentItem | null;
+  anyActive: boolean;
+  loading: boolean;
+}
+
+export interface FederationPaneProps {
   session: StudioSession;
+  mode: "chatroom" | "agent";
+  agentId?: string;
   federationEventVer?: number;
   jobsEventVer?: number;
+  refreshSignal?: number;
+  compactHeader?: boolean;
   onNavigate?: (tab: NavTab) => void;
+  onAgentsLoaded?: (agents: FederationWorkbenchAgentItem[]) => void;
+  onMetaChange?: (meta: FederationMetaSummary) => void;
   onSessionRevoked?: (reason: string) => void;
 }
 
@@ -125,7 +141,7 @@ function emptyUiPrefs(): FederationWorkbenchUiPrefs {
     showArchived: false,
     onlyPinned: false,
     onlyUnread: false,
-    telemetryOpen: true,
+    telemetryOpen: false,
     selectedAgentId: "",
     selectedProjectId: DEFAULT_PROJECT_ID,
     selectedConversationId: "",
@@ -307,7 +323,7 @@ function sanitizeFedWorkbenchState(raw: unknown): FederationWorkbenchState {
       showArchived: typeof up.showArchived === "boolean" ? up.showArchived : false,
       onlyPinned: typeof up.onlyPinned === "boolean" ? up.onlyPinned : false,
       onlyUnread: typeof up.onlyUnread === "boolean" ? up.onlyUnread : false,
-      telemetryOpen: typeof up.telemetryOpen === "boolean" ? up.telemetryOpen : true,
+      telemetryOpen: typeof up.telemetryOpen === "boolean" ? up.telemetryOpen : false,
       selectedAgentId:
         typeof up.selectedAgentId === "string" &&
         isSafeRecordKey(up.selectedAgentId) &&
@@ -450,7 +466,7 @@ function formatElapsed(sec?: number | null): string {
   return `${m}m ${s}s`;
 }
 
-function runtimeStatusMeta(status: FederationRuntimeStatus): {
+export function federationRuntimeStatusMeta(status: FederationRuntimeStatus): {
   label: string;
   dot: string;
   badge: string;
@@ -498,13 +514,13 @@ function runtimeStatusMeta(status: FederationRuntimeStatus): {
 function sourceBadgeMeta(source: FederationTimelineSource): { label: string; cls: string } {
   switch (source) {
     case "studio":
-      return { label: "Studio", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" };
+      return { label: "工作台", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" };
     case "telegram":
       return { label: "Telegram", cls: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30" };
     case "bus":
-      return { label: "Bus", cls: "bg-violet-500/15 text-violet-300 border-violet-500/30" };
+      return { label: "团队协同", cls: "bg-violet-500/15 text-violet-300 border-violet-500/30" };
     default:
-      return { label: "Pull", cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30" };
+      return { label: "外部任务", cls: "bg-violet-500/15 text-violet-300 border-violet-500/30" };
   }
 }
 
@@ -515,7 +531,7 @@ function jobStatusBadge(status: string): { label: string; cls: string } {
     case "running":
       return { label: "执行中", cls: "bg-sky-500/15 text-sky-300 border-sky-500/30" };
     case "claimed":
-      return { label: "已认领", cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30" };
+      return { label: "执行中", cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30" };
     case "queued":
       return { label: "排队中", cls: "bg-amber-500/15 text-amber-300 border-amber-500/30" };
     case "cancelled":
@@ -541,22 +557,28 @@ interface SidebarConversationView {
   isVirtual?: boolean;
 }
 
-export function FederationWorkbenchView({
+export function FederationPane({
   session,
+  mode,
+  agentId: propAgentId = "",
   federationEventVer = 0,
   jobsEventVer = 0,
+  refreshSignal = 0,
+  compactHeader = false,
   onNavigate,
+  onAgentsLoaded,
+  onMetaChange,
   onSessionRevoked,
-}: FederationWorkbenchViewProps) {
+}: FederationPaneProps) {
   const [agents, setAgents] = useState<FederationWorkbenchAgentItem[]>([]);
   const [hubConfig, setHubConfig] = useState<FederationHubConfig | null>(null);
   const [serverCanEdit, setServerCanEdit] = useState(session.role === "admin");
   const [wbState, setWbState] = useState<FederationWorkbenchState>(() => emptyFedWorkbenchState());
 
-  const [selectedAgentId, setSelectedAgentId] = useState<string>("");
+  const [selectedAgentId, setSelectedAgentId] = useState<string>(propAgentId || "");
   const [selectedProjectId, setSelectedProjectId] = useState<string>(DEFAULT_PROJECT_ID);
   const [selectedConversationId, setSelectedConversationId] = useState<string>("");
-  const [activePaneMode, setActivePaneMode] = useState<ActivePaneMode>("conversation");
+  const activePaneMode: ActivePaneMode = mode === "chatroom" ? "chatroom" : "conversation";
 
   // Standalone Federation Chatroom (TG Group Bidirectional Mirror) State
   const [chatroomData, setChatroomData] = useState<FederationChatroomMessagesResponse | null>(null);
@@ -576,7 +598,8 @@ export function FederationWorkbenchView({
   const [sending, setSending] = useState(false);
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
 
-  const [promptInput, setPromptInput] = useState("");
+  // Scoped per-agent drafts so switching agents never leaks draft text across targets
+  const [draftsByAgent, setDraftsByAgent] = useState<Record<string, string>>({});
   const [labelInput, setLabelInput] = useState("");
   const [showLabelInput, setShowLabelInput] = useState(false);
   const [includeContext, setIncludeContext] = useState(true);
@@ -584,8 +607,8 @@ export function FederationWorkbenchView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [showTelemetry, setShowTelemetry] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(!compactHeader);
+  const [showTelemetry, setShowTelemetry] = useState(false);
   const [mobilePane, setMobilePane] = useState<MobilePane>("chat");
   const [expandedProjectLists, setExpandedProjectLists] = useState<Record<string, boolean>>({});
 
@@ -611,10 +634,14 @@ export function FederationWorkbenchView({
   const chatroomSseDebounceRef = useRef<number | null>(null);
   const activePaneModeRef = useRef<ActivePaneMode>(activePaneMode);
   activePaneModeRef.current = activePaneMode;
-  const selectedAgentIdRef = useRef("");
+  const selectedAgentIdRef = useRef(selectedAgentId);
   selectedAgentIdRef.current = selectedAgentId;
-  const selectedConversationIdRef = useRef("");
+  const selectedConversationIdRef = useRef(selectedConversationId);
   selectedConversationIdRef.current = selectedConversationId;
+  const onAgentsLoadedRef = useRef(onAgentsLoaded);
+  onAgentsLoadedRef.current = onAgentsLoaded;
+  const onMetaChangeRef = useRef(onMetaChange);
+  onMetaChangeRef.current = onMetaChange;
 
   const stateServerVerRef = useRef(0);
   const stateFetchSeqRef = useRef(0);
@@ -628,6 +655,16 @@ export function FederationWorkbenchView({
   const chatroomEndRef = useRef<HTMLDivElement | null>(null);
 
   const canEdit = session.role === "admin" && serverCanEdit;
+
+  const promptInput =
+    selectedAgentId && Object.prototype.hasOwnProperty.call(draftsByAgent, selectedAgentId)
+      ? draftsByAgent[selectedAgentId]
+      : "";
+
+  const setPromptInputForAgent = useCallback((aid: string, val: string) => {
+    if (!aid) return;
+    setDraftsByAgent((prev) => (prev[aid] === val ? prev : { ...prev, [aid]: val }));
+  }, []);
 
   const selectedAgent = useMemo(
     () => agents.find((a) => a.agent_id === selectedAgentId) || null,
@@ -673,13 +710,13 @@ export function FederationWorkbenchView({
     [onSessionRevoked],
   );
 
-  // ------------------------------------------------------------------ Server State Sync Queue (WorkspaceView pattern)
+  // ------------------------------------------------------------------ Server State Sync Queue
   const applyRemoteState = useCallback((remote: FederationWorkbenchState, initialHydrate = false) => {
     const clean = sanitizeFedWorkbenchState(remote);
     setWbState(clean);
     if (initialHydrate) {
-      setSidebarOpen(!clean.uiPrefs.sidebarCollapsed);
-      setShowTelemetry(clean.uiPrefs.telemetryOpen);
+      setSidebarOpen(!compactHeader && !clean.uiPrefs.sidebarCollapsed);
+      setShowTelemetry(Boolean(clean.uiPrefs.telemetryOpen) && !compactHeader);
       if (clean.uiPrefs.selectedProjectId) {
         setSelectedProjectId(clean.uiPrefs.selectedProjectId);
       }
@@ -700,7 +737,7 @@ export function FederationWorkbenchView({
         }
       }
     }
-  }, []);
+  }, [compactHeader]);
 
   const flushStateSyncQueue = useCallback(async () => {
     if (!canEdit || stateSyncInFlightRef.current) return;
@@ -821,6 +858,35 @@ export function FederationWorkbenchView({
     [applyRemoteState, onSessionRevoked],
   );
 
+  // Sync controlled `agentId` / `mode` switches cleanly with generation invalidation
+  useEffect(() => {
+    setError(null);
+    setNotice(null);
+    if (mode === "chatroom") {
+      chatroomGenRef.current += 1;
+      setMobilePane("chat");
+      return;
+    }
+    const nextAid = (propAgentId || "").trim();
+    if (!nextAid) return;
+    if (nextAid !== selectedAgentIdRef.current) {
+      reqGenRef.current += 1;
+      selectedAgentIdRef.current = nextAid;
+      setSelectedAgentId(nextAid);
+      setLabelInput("");
+      const hidden = new Set(stateRef.current.hiddenConversationIds);
+      const archived = new Set(stateRef.current.archivedConversationIds);
+      const existingForNew = stateRef.current.conversations.find(
+        (c) => c.agentId === nextAid && !hidden.has(c.id) && !archived.has(c.id),
+      );
+      const nextConvId = existingForNew ? existingForNew.id : "";
+      const nextProjId = existingForNew ? existingForNew.projectId : DEFAULT_PROJECT_ID;
+      setSelectedConversationId(nextConvId);
+      setSelectedProjectId(nextProjId);
+      setMobilePane("chat");
+    }
+  }, [mode, propAgentId]);
+
   // ------------------------------------------------------------------ Roster & Timeline Loaders
   const loadWorkbench = useCallback(
     async (silent = false) => {
@@ -833,11 +899,15 @@ export function FederationWorkbenchView({
         if (!mountedRef.current || gen !== listGenRef.current) return;
         const nextAgents = res.agents || [];
         setAgents(nextAgents);
+        onAgentsLoadedRef.current?.(nextAgents);
         setHubConfig(res.hub_config || null);
         setServerCanEdit(Boolean(res.can_edit));
         const prevAid = selectedAgentIdRef.current;
+        const lockedPropAid = propAgentId.trim();
         let resolvedAid = "";
-        if (prevAid && nextAgents.some((a) => a.agent_id === prevAid)) {
+        if (lockedPropAid) {
+          resolvedAid = lockedPropAid;
+        } else if (prevAid && nextAgents.some((a) => a.agent_id === prevAid)) {
           resolvedAid = prevAid;
         } else {
           const prefAid = stateRef.current.uiPrefs.selectedAgentId;
@@ -862,14 +932,14 @@ export function FederationWorkbenchView({
         }
       } catch (err) {
         if (!mountedRef.current || gen !== listGenRef.current) return;
-        handleApiError(err, "加载联邦工作台节点失败");
+        handleApiError(err, "加载外部联邦节点失败");
       } finally {
         if (mountedRef.current && gen === listGenRef.current) {
           setLoadingList(false);
         }
       }
     },
-    [handleApiError],
+    [handleApiError, propAgentId],
   );
 
   const loadTimeline = useCallback(
@@ -901,7 +971,7 @@ export function FederationWorkbenchView({
         }
       } catch (err) {
         if (!mountedRef.current || gen !== reqGenRef.current) return;
-        handleApiError(err, "加载联邦节点时间线失败");
+        handleApiError(err, "加载外部节点对话记录失败");
       } finally {
         if (mountedRef.current && gen === reqGenRef.current) {
           setLoadingTimeline(false);
@@ -954,10 +1024,12 @@ export function FederationWorkbenchView({
     void loadWorkbench(federationEventVer > 0 || jobsEventVer > 0);
   }, [loadWorkbench, federationEventVer, jobsEventVer]);
 
-  // Initial chatroom load
+  // Load chatroom on mount or when entering chatroom mode
   useEffect(() => {
-    void loadChatroom(false);
-  }, [loadChatroom]);
+    if (activePaneMode === "chatroom") {
+      void loadChatroom(false);
+    }
+  }, [activePaneMode, loadChatroom]);
 
   // Debounced SSE refresh for Federation Chatroom (300ms, strictly cleaned up on unmount/re-trigger)
   useEffect(() => {
@@ -967,7 +1039,9 @@ export function FederationWorkbenchView({
     }
     chatroomSseDebounceRef.current = window.setTimeout(() => {
       chatroomSseDebounceRef.current = null;
-      void loadChatroom(true);
+      if (activePaneModeRef.current === "chatroom") {
+        void loadChatroom(true);
+      }
     }, CHATROOM_SSE_DEBOUNCE_MS);
     return () => {
       if (chatroomSseDebounceRef.current !== null) {
@@ -978,6 +1052,7 @@ export function FederationWorkbenchView({
   }, [federationEventVer, loadChatroom]);
 
   useEffect(() => {
+    if (activePaneMode !== "conversation") return;
     if (!selectedAgentId) {
       reqGenRef.current += 1;
       setTimeline([]);
@@ -987,12 +1062,27 @@ export function FederationWorkbenchView({
       return;
     }
     void loadTimeline(selectedAgentId, false);
-  }, [selectedAgentId, loadTimeline]);
+  }, [activePaneMode, selectedAgentId, loadTimeline]);
 
   useEffect(() => {
+    if (activePaneMode !== "conversation") return;
     if (!selectedAgentId || (federationEventVer === 0 && jobsEventVer === 0)) return;
     void loadTimeline(selectedAgentId, true);
-  }, [selectedAgentId, federationEventVer, jobsEventVer, loadTimeline]);
+  }, [activePaneMode, selectedAgentId, federationEventVer, jobsEventVer, loadTimeline]);
+
+  // External refresh trigger from WorkspaceView top bar
+  const prevRefreshSignalRef = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal === prevRefreshSignalRef.current) return;
+    prevRefreshSignalRef.current = refreshSignal;
+    void loadWorkbench(false);
+    void loadWorkbenchState(false);
+    if (activePaneModeRef.current === "chatroom") {
+      void loadChatroom(false);
+    } else if (selectedAgentIdRef.current) {
+      void loadTimeline(selectedAgentIdRef.current, false);
+    }
+  }, [refreshSignal, loadWorkbench, loadWorkbenchState, loadChatroom, loadTimeline]);
 
   const anyActiveInRoster = useMemo(
     () =>
@@ -1013,8 +1103,9 @@ export function FederationWorkbenchView({
     const intervalMs = anyActiveInRoster ? POLL_ACTIVE_INTERVAL_MS : POLL_IDLE_INTERVAL_MS;
     const timer = window.setInterval(() => {
       void loadWorkbench(true);
-      void loadChatroom(true);
-      if (anyActiveInRoster && selectedAgentId) {
+      if (activePaneModeRef.current === "chatroom") {
+        void loadChatroom(true);
+      } else if (anyActiveInRoster && selectedAgentId) {
         void loadTimeline(selectedAgentId, true);
       }
     }, intervalMs);
@@ -1050,7 +1141,6 @@ export function FederationWorkbenchView({
     if (!selectedAgentId) return [];
     const byId = new Map<string, SidebarConversationView>();
 
-    // 1. Saved conversations in synced state for this agent
     for (const c of wbState.conversations) {
       if (c.agentId !== selectedAgentId) continue;
       if (hiddenConvSet.has(c.id)) continue;
@@ -1078,7 +1168,6 @@ export function FederationWorkbenchView({
       });
     }
 
-    // 2. Virtual conversations discovered from timeline items not yet in state.conversations
     for (const [cid, jobs] of jobsByConversation.map.entries()) {
       if (byId.has(cid) || hiddenConvSet.has(cid)) continue;
       const first = jobs[0];
@@ -1155,7 +1244,6 @@ export function FederationWorkbenchView({
     const knownProjIds = new Set<string>([DEFAULT_PROJECT_ID]);
     for (const cp of wbState.customProjects) knownProjIds.add(cp.id);
 
-    // 1. Built-in Default Project
     if (!hiddenProjSet.has(DEFAULT_PROJECT_ID)) {
       groups.push({
         id: DEFAULT_PROJECT_ID,
@@ -1167,7 +1255,6 @@ export function FederationWorkbenchView({
       });
     }
 
-    // 2. Custom Logical Projects
     for (const cp of wbState.customProjects) {
       if (hiddenProjSet.has(cp.id)) continue;
       groups.push({
@@ -1179,7 +1266,6 @@ export function FederationWorkbenchView({
       });
     }
 
-    // 3. Automatic External History Section (Telegram / Bus / legacy jobs without conversation_id)
     if (!hiddenProjSet.has(EXTERNAL_HISTORY_PROJECT_ID)) {
       const extJobs = jobsByConversation.externalJobs;
       const extLatest = extJobs.reduce((acc, j) => Math.max(acc, j.finished_at || j.created_at || 0), 0);
@@ -1204,7 +1290,7 @@ export function FederationWorkbenchView({
       groups.push({
         id: EXTERNAL_HISTORY_PROJECT_ID,
         name: resolveProjName(EXTERNAL_HISTORY_PROJECT_ID, "外部历史"),
-        description: "Telegram / Bot Bus 与未归属历史派单",
+        description: "Telegram 与历史协作派单",
         isCustom: false,
         isExternalHistory: true,
         conversations: extConv,
@@ -1247,7 +1333,7 @@ export function FederationWorkbenchView({
 
   // Mark active conversation read when messages arrive
   useEffect(() => {
-    if (!canEdit || !selectedConversationId || isExternalHistoryView) return;
+    if (!canEdit || !selectedConversationId || isExternalHistoryView || activePaneMode !== "conversation") return;
     if (visibleMessages.length === 0) return;
     const latestTs = visibleMessages.reduce(
       (acc, j) => Math.max(acc, j.finished_at || j.created_at || 0),
@@ -1268,9 +1354,9 @@ export function FederationWorkbenchView({
         },
       }));
     }
-  }, [canEdit, selectedConversationId, isExternalHistoryView, visibleMessages, updateStateAndSync]);
+  }, [canEdit, selectedConversationId, isExternalHistoryView, activePaneMode, visibleMessages, updateStateAndSync]);
 
-  // ------------------------------------------------------------------ Actions
+  // ------------------------------------------------------------------ Chatroom Derived + Parent Meta Bridge
   const chatroomMessages = useMemo(
     () => chatroomData?.messages || [],
     [chatroomData?.messages],
@@ -1286,17 +1372,31 @@ export function FederationWorkbenchView({
     return chatroomMessages.filter((m) => m.seq > chatroomReadSeq).length;
   }, [activePaneMode, chatroomData?.bound, chatroomReadSeq, chatroomMessages]);
 
-  const handleOpenChatroom = () => {
-    setError(null);
-    setNotice(null);
-    setActivePaneMode("chatroom");
-    setMobilePane("chat");
-    if (chatroomData) {
-      setChatroomReadSeq(chatroomData.last_seq);
-    }
-    void loadChatroom(true);
-  };
+  useEffect(() => {
+    onMetaChangeRef.current?.({
+      mode,
+      chatroomBound: Boolean(chatroomData?.bound),
+      chatroomMirrorStatus: chatroomData?.mirror_status || "",
+      chatroomTitle: chatroomData?.title || "联邦聊天室",
+      chatroomUnreadCount,
+      selectedAgent,
+      anyActive: anyActiveInRoster,
+      loading: loadingList || loadingTimeline || chatroomLoading,
+    });
+  }, [
+    mode,
+    chatroomData?.bound,
+    chatroomData?.mirror_status,
+    chatroomData?.title,
+    chatroomUnreadCount,
+    selectedAgent,
+    anyActiveInRoster,
+    loadingList,
+    loadingTimeline,
+    chatroomLoading,
+  ]);
 
+  // ------------------------------------------------------------------ Actions
   const handleInsertChatroomMention = (participant: FederationChatroomParticipant) => {
     if (!canEdit || !chatroomData?.bound || !participant.can_mention) return;
     const tag = `@${participant.handle} `;
@@ -1322,7 +1422,7 @@ export function FederationWorkbenchView({
       setChatroomInput("");
       const routedParts: string[] = [];
       if (res.routed_local.length > 0) {
-        routedParts.push(`本地: ${res.routed_local.map((h) => `@${h}`).join(", ")}`);
+        routedParts.push(`本机: ${res.routed_local.map((h) => `@${h}`).join(", ")}`);
       }
       if (res.routed_external.length > 0) {
         routedParts.push(`外部联邦: ${res.routed_external.map((h) => `@${h}`).join(", ")}`);
@@ -1346,37 +1446,9 @@ export function FederationWorkbenchView({
     }
   };
 
-  const handleSelectAgent = (agentId: string) => {
-    if (agentId === selectedAgentId && activePaneMode === "conversation") return;
-    setError(null);
-    setNotice(null);
-    setActivePaneMode("conversation");
-    setSelectedAgentId(agentId);
-    // Keep conversation if it belongs to the new agent, else switch to draft new conversation
-    const existingForNew = wbState.conversations.find(
-      (c) => c.agentId === agentId && !hiddenConvSet.has(c.id) && !archivedSet.has(c.id),
-    );
-    const nextConvId = existingForNew ? existingForNew.id : "";
-    const nextProjId = existingForNew ? existingForNew.projectId : DEFAULT_PROJECT_ID;
-    setSelectedConversationId(nextConvId);
-    setSelectedProjectId(nextProjId);
-    if (canEdit) {
-      updateStateAndSync((prev) => ({
-        ...prev,
-        uiPrefs: {
-          ...prev.uiPrefs,
-          selectedAgentId: agentId,
-          selectedProjectId: nextProjId,
-          selectedConversationId: nextConvId,
-        },
-      }));
-    }
-  };
-
   const handleSelectConversation = (convId: string, projectId: string) => {
     setError(null);
     setNotice(null);
-    setActivePaneMode("conversation");
     setSelectedConversationId(convId);
     setSelectedProjectId(projectId);
     setMobilePane("chat");
@@ -1412,7 +1484,6 @@ export function FederationWorkbenchView({
           : DEFAULT_PROJECT_ID;
     setError(null);
     setNotice(null);
-    setActivePaneMode("conversation");
     setSelectedProjectId(targetProj);
     setSelectedConversationId("");
     setMobilePane("chat");
@@ -1638,7 +1709,6 @@ export function FederationWorkbenchView({
     const targetLabel = normalizeSingleLineText(labelInput, 120) || undefined;
     const useContext = includeContext && !isNewConv;
 
-    // Immediately register / bump conversation in state so UI switches cleanly to locked target
     setSelectedProjectId(targetProjectId);
     setSelectedConversationId(targetConversationId);
     updateStateAndSync((prev) => {
@@ -1688,17 +1758,19 @@ export function FederationWorkbenchView({
         include_context: useContext,
       });
       if (!mountedRef.current) return;
-      setPromptInput("");
+      setPromptInputForAgent(targetAgentId, "");
       setLabelInput("");
       setNotice(
         res.dispatch_mode === "pull"
-          ? `已入队 Pull 任务 ${res.job.job_id}（外部节点将自动拉取）`
+          ? `已提交任务 ${res.job.job_id}（等待外部节点接单）`
           : `已派发任务 ${res.job.job_id} 至 ${targetAgentId}`,
       );
       const activeAidNow = selectedAgentIdRef.current;
       await Promise.all([
         loadWorkbench(true),
-        activeAidNow ? loadTimeline(activeAidNow, true) : Promise.resolve(),
+        activeAidNow && activePaneModeRef.current === "conversation"
+          ? loadTimeline(activeAidNow, true)
+          : Promise.resolve(),
       ]);
       window.setTimeout(() => {
         timelineEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -1730,7 +1802,9 @@ export function FederationWorkbenchView({
       const activeAidNow = selectedAgentIdRef.current;
       await Promise.all([
         loadWorkbench(true),
-        activeAidNow ? loadTimeline(activeAidNow, true) : Promise.resolve(),
+        activeAidNow && activePaneModeRef.current === "conversation"
+          ? loadTimeline(activeAidNow, true)
+          : Promise.resolve(),
       ]);
     } catch (err) {
       if (!mountedRef.current) return;
@@ -1775,61 +1849,329 @@ export function FederationWorkbenchView({
     wbState.customProjects,
   ]);
 
+  if (activePaneMode === "chatroom") {
+    return (
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-slate-950">
+        {/* Federation Chatroom Sub-Header */}
+        <div className="shrink-0 px-3.5 py-2 border-b border-slate-800/80 bg-slate-900/40 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Users className="w-4 h-4 text-violet-400 shrink-0" />
+            <span className="text-xs font-semibold text-slate-100 truncate">
+              {chatroomData?.title || "联邦聊天室"}
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${
+                chatroomData?.bound
+                  ? chatroomData.mirror_status === "connected"
+                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                    : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                  : "bg-slate-800 text-slate-400 border-slate-700"
+              }`}
+            >
+              {chatroomData?.bound
+                ? chatroomData.mirror_status === "connected"
+                  ? "TG 群双向实时镜像"
+                  : "总指挥离线"
+                : "未绑定群聊"}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] text-slate-400 shrink-0">
+            <span className="font-mono">{chatroomMessages.length} 条消息</span>
+            <span className="hidden sm:inline">·</span>
+            <span className="hidden sm:inline">{chatroomParticipants.length} 位成员</span>
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate("bots")}
+                className="inline-flex items-center gap-1 h-6 rounded-md border border-violet-500/35 bg-violet-500/15 hover:bg-violet-500/25 px-2 text-[11px] font-medium text-violet-200 cursor-pointer"
+              >
+                <Network className="w-3 h-3" />
+                <span className="hidden sm:inline">管理节点</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Clickable @handle Participant Pills */}
+        {chatroomParticipants.length > 0 && (
+          <div className="shrink-0 px-3.5 py-1.5 border-b border-slate-800/60 bg-slate-900/20 flex items-center gap-1.5 overflow-x-auto">
+            <span className="text-[10px] text-slate-500 shrink-0">点击 @ 路由：</span>
+            {chatroomParticipants.map((p) => {
+              const isExt = p.kind === "external_agent";
+              return (
+                <button
+                  key={`${p.kind}:${p.handle}`}
+                  type="button"
+                  disabled={!canEdit || !chatroomData?.bound || !p.can_mention}
+                  onClick={() => handleInsertChatroomMention(p)}
+                  title={`${p.display_name} (${isExt ? "外部联邦节点" : p.role === "coordinator" ? "本机总指挥" : "本机 Bot"} · ${p.runtime_status})`}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] shrink-0 transition-colors ${
+                    isExt
+                      ? "border-violet-500/35 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20"
+                      : "border-sky-500/35 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                  } disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      p.online ? "bg-emerald-400" : "bg-slate-500"
+                    }`}
+                  />
+                  <span className="font-mono">@{p.handle}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Readonly / Error / Notice Banners */}
+        <div className="shrink-0 px-3.5 pt-2 space-y-1.5">
+          {!canEdit && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              当前账号为只读权限（readonly），仅可查看脱敏后的联邦聊天室消息，发言功能已禁用。
+            </div>
+          )}
+          {error && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                {error}
+              </span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-rose-300 hover:text-rose-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                {notice}
+              </span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="text-emerald-300 hover:text-emerald-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Chatroom Message Stream */}
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
+          {chatroomLoading && !chatroomData ? (
+            <div className="py-12 text-center text-xs text-slate-500">加载联邦聊天室记录中…</div>
+          ) : !chatroomData?.bound ? (
+            <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3">
+              <div className="h-11 w-11 rounded-2xl border border-slate-700 bg-slate-900 flex items-center justify-center text-slate-400">
+                <Users className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5 max-w-md">
+                <div className="text-sm font-semibold text-slate-100">
+                  尚未绑定独立「联邦聊天室」Telegram 群
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  为保证与主团队群硬隔离，联邦聊天室仅读取独立绑定配置（不会回退到主团队群）。请在服务端配置环境变量{" "}
+                  <code className="px-1 py-0.5 rounded bg-slate-800 text-violet-300 font-mono text-[11px]">
+                    AGY_STUDIO_FEDERATION_MIRROR_CHAT_ID
+                  </code>{" "}
+                  或在{" "}
+                  <code className="px-1 py-0.5 rounded bg-slate-800 text-violet-300 font-mono text-[11px]">
+                    team_config.json
+                  </code>{" "}
+                  中添加{" "}
+                  <code className="px-1 py-0.5 rounded bg-slate-800 text-violet-300 font-mono text-[11px]">
+                    federation_mirror
+                  </code>{" "}
+                  字段。
+                </p>
+              </div>
+            </div>
+          ) : chatroomMessages.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-2.5">
+              <div className="h-10 w-10 rounded-2xl border border-violet-500/30 bg-violet-500/10 flex items-center justify-center text-violet-400">
+                <MessageSquare className="w-5 h-5" />
+              </div>
+              <div className="text-sm font-semibold text-slate-100">联邦聊天室暂无历史消息</div>
+              <p className="text-xs text-slate-400 max-w-md">
+                直接发送消息将由本机总指挥接单并同步至 Telegram 联邦群；使用{" "}
+                <code className="font-mono text-violet-300">@外部节点</code>{" "}
+                将同步发言并直派外部联邦节点，完成后自动回贴结果。
+              </p>
+            </div>
+          ) : (
+            chatroomMessages.map((msg: FederationChatroomMessageItem) => {
+              const isHuman = msg.sender_kind === "human" || msg.sender_type === "human";
+              const isExternal = msg.sender_kind === "external_agent";
+              return (
+                <div
+                  key={`${msg.msg_id}-${msg.seq}`}
+                  className={`flex ${isHuman ? "justify-end" : "justify-start"}`}
+                >
+                  <div
+                    className={`max-w-[92%] md:max-w-[82%] rounded-2xl px-3.5 py-2.5 border space-y-1.5 ${
+                      isHuman
+                        ? "bg-sky-600/20 border-sky-500/35 text-slate-100"
+                        : isExternal
+                          ? "bg-violet-950/35 border-violet-500/35 text-slate-100"
+                          : "bg-slate-900/85 border-slate-800/90 text-slate-100"
+                    }`}
+                  >
+                    <div
+                      className={`flex flex-wrap items-center gap-1.5 text-[10px] ${
+                        isHuman ? "justify-end" : "justify-start"
+                      }`}
+                    >
+                      {!isHuman && (
+                        <Bot
+                          className={`w-3 h-3 shrink-0 ${
+                            isExternal ? "text-violet-300" : "text-emerald-300"
+                          }`}
+                        />
+                      )}
+                      <span className="font-semibold text-slate-200">{msg.sender}</span>
+                      {isHuman ? (
+                        <span className="px-1.5 py-0.2 rounded border border-sky-500/35 bg-sky-500/15 text-sky-200">
+                          {msg.source === "web" ? "主人 · Web" : "主人 · TG"}
+                        </span>
+                      ) : isExternal ? (
+                        <span className="px-1.5 py-0.2 rounded border border-violet-500/35 bg-violet-500/15 text-violet-200">
+                          联邦节点
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.2 rounded border border-emerald-500/35 bg-emerald-500/15 text-emerald-200">
+                          {msg.sender_role === "coordinator" ? "本机总指挥" : "本机 Bot"}
+                        </span>
+                      )}
+                      <span className="text-slate-400">{formatTs(msg.ts)}</span>
+                    </div>
+                    {isHuman ? (
+                      <div className="text-sm whitespace-pre-wrap break-words leading-relaxed">
+                        {msg.content}
+                      </div>
+                    ) : (
+                      <SafeMarkdown content={msg.content || ""} className="text-sm" />
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+          <div ref={chatroomEndRef} />
+        </div>
+
+        {/* Bottom Rounded Chatroom Composer */}
+        <footer className="shrink-0 border-t border-slate-800/90 bg-slate-900/70 p-2.5">
+          <div className="rounded-2xl border border-slate-800 bg-slate-950/95 focus-within:border-violet-500/70 transition-colors p-2 space-y-1.5">
+            <textarea
+              rows={2}
+              value={chatroomInput}
+              disabled={!canEdit || !chatroomData?.bound || chatroomSending}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+              }}
+              onChange={(e) => setChatroomInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (isComposingRef.current || e.nativeEvent.isComposing) return;
+                if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+                  e.preventDefault();
+                  void handleSendChatroomMessage();
+                }
+              }}
+              placeholder={
+                !canEdit
+                  ? "只读权限已禁用联邦聊天室发言"
+                  : !chatroomData?.bound
+                    ? "请先绑定独立联邦聊天室 TG 群后再发言"
+                    : "在联邦聊天室发言（默认路由总指挥；输入 @节点名 可直派本机 Bot 或外部联邦节点，Enter 发送）…"
+              }
+              className="w-full resize-none bg-transparent px-1.5 py-1 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
+            />
+            <div className="pt-1.5 border-t border-slate-800/75 flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {canEdit ? (
+                  <button
+                    type="button"
+                    disabled={!chatroomData?.bound}
+                    onClick={() => setChatroomIncludeContext((v) => !v)}
+                    title="点名外部联邦节点时自动附带近期已脱敏的群聊上下文"
+                    className={`h-7 px-2 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 ${
+                      chatroomIncludeContext
+                        ? "bg-violet-500/15 border-violet-500/40 text-violet-200"
+                        : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    <Layers className="w-3 h-3" />
+                    <span>外部节点附带群聊上下文</span>
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-amber-300/90">
+                    <Lock className="w-3 h-3" />
+                    只读模式
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={
+                  !canEdit ||
+                  !chatroomData?.bound ||
+                  chatroomSending ||
+                  !chatroomInput.trim()
+                }
+                onClick={() => void handleSendChatroomMessage()}
+                className="inline-flex items-center gap-1.5 h-8 rounded-xl bg-violet-600 hover:bg-violet-500 px-3.5 text-xs font-medium text-white cursor-pointer disabled:opacity-40 shrink-0"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{chatroomSending ? "发送中…" : "发送并同步群"}</span>
+              </button>
+            </div>
+          </div>
+        </footer>
+      </div>
+    );
+  }
+
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-slate-950">
-      {/* Top Navigation Bar (Aligned with WorkspaceView) */}
-      <header className="shrink-0 min-h-11 px-2.5 md:px-3.5 py-1.5 border-b border-slate-800/90 bg-slate-900/75 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0 flex-1">
+      {/* Compact Agent Controls Bar */}
+      <div className="shrink-0 px-3 py-1.5 border-b border-slate-800/80 bg-slate-900/35 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
           <button
             type="button"
             onClick={handleToggleSidebar}
-            title={sidebarOpen ? "收起项目与对话侧栏" : "展开项目与对话侧栏"}
-            className="hidden md:inline-flex h-7 w-7 rounded-md border border-slate-800 bg-slate-950/70 hover:bg-slate-800 items-center justify-center text-slate-300 cursor-pointer shrink-0"
+            title={sidebarOpen ? "收起联邦项目侧栏" : "展开联邦项目侧栏"}
+            className="hidden md:inline-flex h-6 w-6 rounded-md border border-slate-800 bg-slate-950/70 hover:bg-slate-800 items-center justify-center text-slate-300 cursor-pointer shrink-0"
           >
-            <PanelLeft className="w-3.5 h-3.5" />
+            <PanelLeft className="w-3 h-3" />
           </button>
 
-          <div className="inline-flex items-center gap-1.5 shrink-0">
-            <Radio className="w-4 h-4 text-sky-400 shrink-0" />
-            <span className="text-xs font-semibold text-slate-100 hidden sm:inline">
-              联邦工作台
-            </span>
-          </div>
-
-          {/* External Agent Selector */}
-          <select
-            value={selectedAgentId}
-            onChange={(e) => handleSelectAgent(e.target.value)}
-            disabled={loadingList && agents.length === 0}
-            aria-label="选择外部联邦节点"
-            className="h-7 rounded-md bg-slate-950 border border-slate-800 px-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500 max-w-[220px] truncate"
-          >
-            {agents.length === 0 ? (
-              <option value="">暂无外部节点</option>
-            ) : (
-              agents.map((ag) => {
-                const st = runtimeStatusMeta(ag.runtime_status);
-                return (
-                  <option key={ag.agent_id} value={ag.agent_id} className="bg-slate-950">
-                    {st.glyph} {ag.display_name || ag.agent_id} ({ag.adapter_type})
-                  </option>
-                );
-              })
-            )}
-          </select>
-
-          {selectedAgent && (
-            <div className="hidden lg:flex items-center gap-1.5 min-w-0">
-              <span
-                className={`px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${
-                  runtimeStatusMeta(selectedAgent.runtime_status).badge
-                }`}
-              >
-                {runtimeStatusMeta(selectedAgent.runtime_status).label}
+          {selectedAgent ? (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700/80 text-[10px] text-slate-300 shrink-0">
+                {currentProjectName}
+              </span>
+              <span className="text-slate-600 text-xs">/</span>
+              <span className="text-xs font-semibold text-slate-100 truncate">
+                {isExternalHistoryView
+                  ? "外部历史任务"
+                  : activeConversationObj?.title || "新对话"}
+              </span>
+              <span className="hidden lg:inline text-[10px] font-mono text-slate-500">
+                · {visibleMessages.length} 轮
               </span>
               {selectedHbLabel && (
                 <span
-                  className={`text-[10px] font-mono truncate ${
+                  className={`hidden xl:inline text-[10px] font-mono truncate ${
                     selectedAgent.runtime_status === "online"
                       ? "text-emerald-300/90"
                       : selectedAgent.runtime_status === "stale"
@@ -1838,16 +2180,13 @@ export function FederationWorkbenchView({
                   }`}
                   title={formatTs(selectedAgent.last_heartbeat_at)}
                 >
-                  {selectedHbLabel}
+                  · {selectedHbLabel}
                 </span>
               )}
             </div>
-          )}
-
-          {anyActiveInRoster && (
-            <span className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-sky-500/15 text-sky-300 border border-sky-500/30 shrink-0">
-              <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse" />
-              轮询中
+          ) : (
+            <span className="text-xs text-slate-400">
+              {loadingList ? "加载外部联邦节点中…" : "未找到对应的外部联邦节点"}
             </span>
           )}
         </div>
@@ -1858,8 +2197,8 @@ export function FederationWorkbenchView({
             <button
               type="button"
               onClick={() => setMobilePane("projects")}
-              className={`px-2 py-1 rounded-md cursor-pointer ${
-                mobilePane === "projects" ? "bg-sky-500/20 text-sky-300" : "text-slate-400"
+              className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                mobilePane === "projects" ? "bg-violet-500/20 text-violet-300" : "text-slate-400"
               }`}
             >
               项目
@@ -1867,8 +2206,8 @@ export function FederationWorkbenchView({
             <button
               type="button"
               onClick={() => setMobilePane("chat")}
-              className={`px-2 py-1 rounded-md cursor-pointer ${
-                mobilePane === "chat" ? "bg-sky-500/20 text-sky-300" : "text-slate-400"
+              className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                mobilePane === "chat" ? "bg-violet-500/20 text-violet-300" : "text-slate-400"
               }`}
             >
               对话
@@ -1876,11 +2215,11 @@ export function FederationWorkbenchView({
             <button
               type="button"
               onClick={() => setMobilePane("telemetry")}
-              className={`px-2 py-1 rounded-md cursor-pointer ${
-                mobilePane === "telemetry" ? "bg-sky-500/20 text-sky-300" : "text-slate-400"
+              className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                mobilePane === "telemetry" ? "bg-violet-500/20 text-violet-300" : "text-slate-400"
               }`}
             >
-              遥测
+              队列
             </button>
           </div>
 
@@ -1888,131 +2227,56 @@ export function FederationWorkbenchView({
             <button
               type="button"
               onClick={() => handleStartNewConversation()}
-              className="inline-flex items-center gap-1 h-7 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 text-xs text-slate-200 cursor-pointer"
+              className="inline-flex items-center gap-1 h-6 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 text-[11px] text-slate-200 cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5 text-sky-400" />
+              <Plus className="w-3 h-3 text-violet-400" />
               <span className="hidden sm:inline">新对话</span>
             </button>
           )}
 
           <button
             type="button"
-            onClick={() => {
-              void loadWorkbench(false);
-              void loadWorkbenchState(false);
-              void loadChatroom(false);
-              if (selectedAgentId) void loadTimeline(selectedAgentId, false);
-            }}
-            disabled={loadingList || loadingTimeline || chatroomLoading}
-            title="刷新节点状态、联邦聊天室与时间线"
-            className="inline-flex items-center gap-1 h-7 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 text-xs text-slate-200 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingList || loadingTimeline || chatroomLoading ? "animate-spin" : ""}`}
-            />
-            <span className="hidden sm:inline">刷新</span>
-          </button>
-
-          <button
-            type="button"
             onClick={handleToggleTelemetry}
-            title={showTelemetry ? "收起遥测抽屉" : "展开遥测抽屉"}
-            className="hidden lg:inline-flex items-center gap-1 h-7 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 text-xs text-slate-300 cursor-pointer"
+            title={showTelemetry ? "收起任务队列抽屉" : "展开任务队列抽屉"}
+            className="hidden lg:inline-flex items-center gap-1 h-6 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 px-2 text-[11px] text-slate-300 cursor-pointer"
           >
             {showTelemetry ? (
-              <PanelRightClose className="w-3.5 h-3.5" />
+              <PanelRightClose className="w-3 h-3" />
             ) : (
-              <PanelRightOpen className="w-3.5 h-3.5" />
+              <PanelRightOpen className="w-3 h-3" />
             )}
-            <span>遥测</span>
+            <span>队列 ({pullInbox.length})</span>
           </button>
 
           {onNavigate && (
             <button
               type="button"
-              onClick={() => onNavigate("federation")}
-              className="inline-flex items-center gap-1 h-7 rounded-md border border-sky-500/35 bg-sky-500/15 hover:bg-sky-500/25 px-2 text-xs font-medium text-sky-200 cursor-pointer"
+              onClick={() => onNavigate("bots")}
+              className="inline-flex items-center gap-1 h-6 rounded-md border border-violet-500/35 bg-violet-500/15 hover:bg-violet-500/25 px-2 text-[11px] font-medium text-violet-200 cursor-pointer"
             >
-              <Network className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">外部联邦设置</span>
+              <Network className="w-3 h-3" />
+              <span className="hidden sm:inline">Bot 团队</span>
             </button>
           )}
         </div>
-      </header>
+      </div>
 
-      {/* Main 3-Pane Body */}
+      {/* Main 3-Pane Body for External Agent DM */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Collapsible Sidebar: Pinned Federation Chatroom + Projects -> Conversations Tree */}
+        {/* Left Collapsible Federation Projects -> Conversations Sidebar */}
         <aside
           className={`${
             mobilePane === "projects"
               ? "flex w-full"
               : sidebarOpen
-                ? "hidden md:flex md:w-64 lg:w-72"
+                ? "hidden md:flex md:w-56 lg:w-64"
                 : "hidden"
           } shrink-0 flex-col border-r border-slate-800/90 bg-slate-900/45 min-h-0`}
         >
-          {/* Top Pinned Entry: Standalone Federation Chatroom (Symmetrical to Workspace Lobby) */}
-          <div className="shrink-0 p-2 border-b border-slate-800/80">
-            <button
-              type="button"
-              onClick={handleOpenChatroom}
-              className={`w-full rounded-xl border px-2.5 py-2 text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
-                activePaneMode === "chatroom"
-                  ? "bg-sky-500/15 border-sky-500/45 text-sky-100 shadow-xs"
-                  : "bg-slate-950/65 border-slate-800/90 text-slate-200 hover:bg-slate-800/60"
-              }`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <span
-                  className={`h-7 w-7 rounded-lg flex items-center justify-center shrink-0 border ${
-                    activePaneMode === "chatroom"
-                      ? "bg-sky-500/20 border-sky-400/40 text-sky-300"
-                      : "bg-slate-900 border-slate-700/80 text-indigo-300"
-                  }`}
-                >
-                  <Users className="w-3.5 h-3.5" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold truncate">
-                    {chatroomData?.title || "联邦聊天室"}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                        chatroomData?.bound
-                          ? chatroomData.mirror_status === "connected"
-                            ? "bg-emerald-400"
-                            : "bg-amber-400"
-                          : "bg-slate-500"
-                      }`}
-                    />
-                    <span className="truncate">
-                      {chatroomData?.bound
-                        ? chatroomData.mirror_status === "connected"
-                          ? "TG 群双向镜像"
-                          : "总指挥离线"
-                        : "未绑定 TG 群"}
-                    </span>
-                  </div>
-                </div>
-              </div>
-              {chatroomUnreadCount > 0 ? (
-                <span className="px-1.5 py-0.5 rounded-full bg-sky-500 text-white font-mono text-[10px] font-semibold shrink-0">
-                  {chatroomUnreadCount > 99 ? "99+" : chatroomUnreadCount}
-                </span>
-              ) : (
-                <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                  {chatroomMessages.length > 0 ? chatroomMessages.length : ""}
-                </span>
-              )}
-            </button>
-          </div>
-
           {/* Sidebar Header */}
           <div className="shrink-0 px-3 py-2 border-b border-slate-800/80 flex items-center justify-between gap-2 relative">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-xs font-semibold text-slate-200">项目</span>
+              <span className="text-xs font-semibold text-slate-200">联邦项目</span>
               {!canEdit && (
                 <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 text-[10px]">
                   只读
@@ -2021,7 +2285,6 @@ export function FederationWorkbenchView({
             </div>
 
             <div className="flex items-center gap-1">
-              {/* Filter Popover Trigger */}
               <div className="relative" onClick={(e) => e.stopPropagation()}>
                 <button
                   type="button"
@@ -2029,7 +2292,7 @@ export function FederationWorkbenchView({
                   title="筛选对话"
                   className={`h-6 px-1.5 rounded-md border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
                     filterOpen || activeFilterCount > 0
-                      ? "bg-sky-500/15 border-sky-500/40 text-sky-300"
+                      ? "bg-violet-500/15 border-violet-500/40 text-violet-300"
                       : "bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200"
                   }`}
                 >
@@ -2051,7 +2314,7 @@ export function FederationWorkbenchView({
                         显示已归档
                       </span>
                       {wbState.uiPrefs.showArchived && (
-                        <Check className="w-3.5 h-3.5 text-sky-400" />
+                        <Check className="w-3.5 h-3.5 text-violet-400" />
                       )}
                     </button>
                     <button
@@ -2064,7 +2327,7 @@ export function FederationWorkbenchView({
                         仅看置顶
                       </span>
                       {wbState.uiPrefs.onlyPinned && (
-                        <Check className="w-3.5 h-3.5 text-sky-400" />
+                        <Check className="w-3.5 h-3.5 text-violet-400" />
                       )}
                     </button>
                     <button
@@ -2077,7 +2340,7 @@ export function FederationWorkbenchView({
                         仅看未读
                       </span>
                       {wbState.uiPrefs.onlyUnread && (
-                        <Check className="w-3.5 h-3.5 text-sky-400" />
+                        <Check className="w-3.5 h-3.5 text-violet-400" />
                       )}
                     </button>
                     {canEdit && wbState.hiddenProjectIds.length > 0 && (
@@ -2089,7 +2352,7 @@ export function FederationWorkbenchView({
                             handleRestoreHiddenProjects();
                             setFilterOpen(false);
                           }}
-                          className="w-full px-3 py-1.5 text-left text-sky-300 hover:bg-slate-800/80 cursor-pointer"
+                          className="w-full px-3 py-1.5 text-left text-violet-300 hover:bg-slate-800/80 cursor-pointer"
                         >
                           恢复隐藏项目 ({wbState.hiddenProjectIds.length})
                         </button>
@@ -2104,7 +2367,7 @@ export function FederationWorkbenchView({
                   type="button"
                   onClick={() => setNewProjectModalOpen(true)}
                   title="新增逻辑项目"
-                  className="h-6 px-1.5 rounded-md border border-slate-800 bg-slate-950/60 hover:bg-slate-800 text-slate-300 hover:text-sky-300 inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                  className="h-6 px-1.5 rounded-md border border-slate-800 bg-slate-950/60 hover:bg-slate-800 text-slate-300 hover:text-violet-300 inline-flex items-center gap-1 text-[11px] cursor-pointer"
                 >
                   <FolderPlus className="w-3.5 h-3.5" />
                 </button>
@@ -2118,15 +2381,15 @@ export function FederationWorkbenchView({
               <div className="p-4 text-center text-xs text-slate-500">加载外部节点中…</div>
             ) : agents.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center space-y-2.5">
-                <div className="text-xs text-slate-400">尚未注册外部联邦 Agent</div>
+                <div className="text-xs text-slate-400">尚未注册外部联邦节点</div>
                 {onNavigate && (
                   <button
                     type="button"
-                    onClick={() => onNavigate("federation")}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+                    onClick={() => onNavigate("bots")}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
                   >
                     <Network className="w-3.5 h-3.5" />
-                    前往外部联邦设置注册
+                    前往 Bot 团队注册节点
                   </button>
                 )}
               </div>
@@ -2146,7 +2409,6 @@ export function FederationWorkbenchView({
 
                 return (
                   <div key={group.id} className="space-y-0.5">
-                    {/* Project Group Row */}
                     <div className="group/proj relative flex items-center gap-1 px-1.5 py-1 rounded-lg hover:bg-slate-800/55 transition-colors">
                       <button
                         type="button"
@@ -2161,7 +2423,7 @@ export function FederationWorkbenchView({
                         {group.isExternalHistory ? (
                           <History className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                         ) : (
-                          <Folder className="w-3.5 h-3.5 text-sky-400/90 shrink-0" />
+                          <Folder className="w-3.5 h-3.5 text-violet-400/90 shrink-0" />
                         )}
                         <span
                           className="text-xs font-medium text-slate-200 truncate"
@@ -2174,7 +2436,6 @@ export function FederationWorkbenchView({
                         </span>
                       </button>
 
-                      {/* Project Hover Actions */}
                       <div
                         className={`shrink-0 items-center gap-0.5 ${
                           projMenuOpen ? "flex" : "hidden sm:group-hover/proj:flex"
@@ -2186,7 +2447,7 @@ export function FederationWorkbenchView({
                             type="button"
                             onClick={() => handleStartNewConversation(group.id)}
                             title="在此项目新建对话"
-                            className="h-5 w-5 rounded hover:bg-slate-700/70 text-slate-400 hover:text-sky-300 inline-flex items-center justify-center cursor-pointer"
+                            className="h-5 w-5 rounded hover:bg-slate-700/70 text-slate-400 hover:text-violet-300 inline-flex items-center justify-center cursor-pointer"
                           >
                             <Plus className="w-3.5 h-3.5" />
                           </button>
@@ -2219,7 +2480,7 @@ export function FederationWorkbenchView({
                               }}
                               className="w-full px-3 py-1.5 text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
                             >
-                              <Plus className="w-3.5 h-3.5 text-sky-400" />
+                              <Plus className="w-3.5 h-3.5 text-violet-400" />
                               新建对话
                             </button>
                           )}
@@ -2269,7 +2530,6 @@ export function FederationWorkbenchView({
                       )}
                     </div>
 
-                    {/* Conversations under Project */}
                     {!isCollapsed && (
                       <div className="pl-3 space-y-0.5">
                         {shownConvs.length === 0 ? (
@@ -2278,9 +2538,7 @@ export function FederationWorkbenchView({
                           </div>
                         ) : (
                           shownConvs.map((conv) => {
-                            const isSelected =
-                              activePaneMode === "conversation" &&
-                              conv.id === selectedConversationId;
+                            const isSelected = conv.id === selectedConversationId;
                             const convMenuOpen = openConvMenuId === conv.id;
                             const isExtItem = conv.id === EXTERNAL_HISTORY_CONV_ID;
                             return (
@@ -2288,7 +2546,7 @@ export function FederationWorkbenchView({
                                 key={conv.id}
                                 className={`group/conv relative flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors ${
                                   isSelected
-                                    ? "bg-sky-500/15 text-sky-100 border border-sky-500/35"
+                                    ? "bg-violet-500/15 text-violet-100 border border-violet-500/35"
                                     : "text-slate-300 hover:bg-slate-800/55 border border-transparent"
                                 }`}
                               >
@@ -2298,14 +2556,14 @@ export function FederationWorkbenchView({
                                   className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
                                 >
                                   {conv.hasActive ? (
-                                    <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
+                                    <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse shrink-0" />
                                   ) : conv.isUnread ? (
                                     <span
                                       title="有未读回复"
-                                      className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0"
+                                      className="w-1.5 h-1.5 rounded-full bg-violet-400 shrink-0"
                                     />
                                   ) : conv.isPinned ? (
-                                    <Pin className="w-3 h-3 text-cyan-400 shrink-0" />
+                                    <Pin className="w-3 h-3 text-violet-400 shrink-0" />
                                   ) : (
                                     <MessageSquare className="w-3 h-3 text-slate-500 shrink-0" />
                                   )}
@@ -2319,7 +2577,6 @@ export function FederationWorkbenchView({
                                   </span>
                                 </button>
 
-                                {/* Compact Age (hidden on hover when actions show) */}
                                 <span
                                   className={`text-[10px] font-mono text-slate-500 shrink-0 ${
                                     !isExtItem && canEdit
@@ -2332,7 +2589,6 @@ export function FederationWorkbenchView({
                                   {formatCompactAge(conv.updatedAt)}
                                 </span>
 
-                                {/* Hover Quick Actions for Conversations */}
                                 {!isExtItem && canEdit && (
                                   <div
                                     className={`shrink-0 items-center gap-0.5 ${
@@ -2345,7 +2601,7 @@ export function FederationWorkbenchView({
                                       onClick={() => handleTogglePinConv(conv.id)}
                                       title={conv.isPinned ? "取消置顶" : "置顶"}
                                       className={`h-5 w-5 rounded hover:bg-slate-700/70 inline-flex items-center justify-center cursor-pointer ${
-                                        conv.isPinned ? "text-cyan-400" : "text-slate-400 hover:text-slate-100"
+                                        conv.isPinned ? "text-violet-400" : "text-slate-400 hover:text-slate-100"
                                       }`}
                                     >
                                       <Pin className="w-3 h-3" />
@@ -2457,326 +2713,12 @@ export function FederationWorkbenchView({
           </div>
         </aside>
 
-        {/* Center Pane: Standalone Federation Chatroom OR Bubble Multi-Turn Conversation Stage */}
+        {/* Center Pane: Bubble Multi-Turn Conversation Stage */}
         <section
           className={`${
             mobilePane === "chat" ? "flex" : "hidden"
           } md:flex flex-1 min-w-0 min-h-0 flex-col bg-slate-950`}
         >
-          {activePaneMode === "chatroom" ? (
-            <>
-              {/* Federation Chatroom Sub-Header */}
-              <div className="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-900/40 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Users className="w-4 h-4 text-sky-400 shrink-0" />
-                  <span className="text-xs font-semibold text-slate-100 truncate">
-                    {chatroomData?.title || "联邦聊天室"}
-                  </span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${
-                      chatroomData?.bound
-                        ? chatroomData.mirror_status === "connected"
-                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                          : "bg-amber-500/15 text-amber-300 border-amber-500/30"
-                        : "bg-slate-800 text-slate-400 border-slate-700"
-                    }`}
-                  >
-                    {chatroomData?.bound
-                      ? chatroomData.mirror_status === "connected"
-                        ? "TG 群双向实时镜像"
-                        : "总指挥 IPC 离线"
-                      : "未绑定群聊"}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 text-[11px] text-slate-400 shrink-0">
-                  <span className="font-mono">{chatroomMessages.length} 条消息</span>
-                  <span className="hidden sm:inline">·</span>
-                  <span className="hidden sm:inline">{chatroomParticipants.length} 位成员</span>
-                </div>
-              </div>
-
-              {/* Clickable @handle Participant Pills */}
-              {chatroomParticipants.length > 0 && (
-                <div className="shrink-0 px-4 py-1.5 border-b border-slate-800/60 bg-slate-900/20 flex items-center gap-1.5 overflow-x-auto">
-                  <span className="text-[10px] text-slate-500 shrink-0">点击 @ 路由：</span>
-                  {chatroomParticipants.map((p) => {
-                    const isExt = p.kind === "external_agent";
-                    return (
-                      <button
-                        key={`${p.kind}:${p.handle}`}
-                        type="button"
-                        disabled={!canEdit || !chatroomData?.bound || !p.can_mention}
-                        onClick={() => handleInsertChatroomMention(p)}
-                        title={`${p.display_name} (${isExt ? "外部联邦节点" : p.role === "coordinator" ? "本机总指挥" : "本机 Bot"} · ${p.runtime_status})`}
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] shrink-0 transition-colors ${
-                          isExt
-                            ? "border-violet-500/35 bg-violet-500/10 text-violet-200 hover:bg-violet-500/20"
-                            : "border-sky-500/35 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
-                        } disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer`}
-                      >
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            p.online ? "bg-emerald-400" : "bg-slate-500"
-                          }`}
-                        />
-                        <span className="font-mono">@{p.handle}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Readonly / Error / Notice Banners */}
-              <div className="shrink-0 px-4 pt-2 space-y-1.5">
-                {!canEdit && (
-                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200 flex items-center gap-2">
-                    <ShieldAlert className="w-4 h-4 shrink-0" />
-                    当前账号为只读权限（readonly），仅可查看脱敏后的联邦聊天室消息，发言功能已禁用。
-                  </div>
-                )}
-                {error && (
-                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      {error}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setError(null)}
-                      className="text-rose-300 hover:text-rose-100 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-                {notice && (
-                  <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs text-emerald-200 flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      {notice}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setNotice(null)}
-                      className="text-emerald-300 hover:text-emerald-100 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Chatroom Message Stream */}
-              <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 space-y-3">
-                {chatroomLoading && !chatroomData ? (
-                  <div className="py-12 text-center text-xs text-slate-500">加载联邦聊天室记录中…</div>
-                ) : !chatroomData?.bound ? (
-                  <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3">
-                    <div className="h-11 w-11 rounded-2xl border border-slate-700 bg-slate-900 flex items-center justify-center text-slate-400">
-                      <Users className="w-5 h-5" />
-                    </div>
-                    <div className="space-y-1.5 max-w-md">
-                      <div className="text-sm font-semibold text-slate-100">
-                        尚未绑定独立「联邦聊天室」Telegram 群
-                      </div>
-                      <p className="text-xs text-slate-400 leading-relaxed">
-                        为保证与主团队群硬隔离，联邦聊天室仅读取独立绑定配置（不会回退到主团队群）。请在服务端配置环境变量{" "}
-                        <code className="px-1 py-0.5 rounded bg-slate-800 text-sky-300 font-mono text-[11px]">
-                          AGY_STUDIO_FEDERATION_MIRROR_CHAT_ID
-                        </code>{" "}
-                        或在{" "}
-                        <code className="px-1 py-0.5 rounded bg-slate-800 text-sky-300 font-mono text-[11px]">
-                          team_config.json
-                        </code>{" "}
-                        中添加{" "}
-                        <code className="px-1 py-0.5 rounded bg-slate-800 text-sky-300 font-mono text-[11px]">
-                          federation_mirror
-                        </code>{" "}
-                        字段。
-                      </p>
-                    </div>
-                  </div>
-                ) : chatroomMessages.length === 0 ? (
-                  <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-2.5">
-                    <div className="h-10 w-10 rounded-2xl border border-sky-500/30 bg-sky-500/10 flex items-center justify-center text-sky-400">
-                      <MessageSquare className="w-5 h-5" />
-                    </div>
-                    <div className="text-sm font-semibold text-slate-100">联邦聊天室暂无历史消息</div>
-                    <p className="text-xs text-slate-400 max-w-md">
-                      直接发送消息将由本机总指挥接单并同步至 Telegram 联邦群；使用{" "}
-                      <code className="font-mono text-violet-300">@外部节点</code>{" "}
-                      将仅镜像人类消息并直派外部节点、自动脱敏回贴最终结果。
-                    </p>
-                  </div>
-                ) : (
-                  chatroomMessages.map((msg: FederationChatroomMessageItem) => {
-                    const isHuman = msg.sender_kind === "human" || msg.sender_type === "human";
-                    const isExternal = msg.sender_kind === "external_agent";
-                    return (
-                      <div
-                        key={`${msg.msg_id}-${msg.seq}`}
-                        className={`flex ${isHuman ? "justify-end" : "justify-start"}`}
-                      >
-                        <div
-                          className={`max-w-[92%] md:max-w-[82%] rounded-2xl px-3.5 py-2.5 border space-y-1.5 ${
-                            isHuman
-                              ? "bg-sky-600/20 border-sky-500/35 text-slate-100"
-                              : isExternal
-                                ? "bg-violet-950/35 border-violet-500/35 text-slate-100"
-                                : "bg-slate-900/85 border-slate-800/90 text-slate-100"
-                          }`}
-                        >
-                          <div
-                            className={`flex flex-wrap items-center gap-1.5 text-[10px] ${
-                              isHuman ? "justify-end" : "justify-start"
-                            }`}
-                          >
-                            {!isHuman && (
-                              <Bot
-                                className={`w-3 h-3 shrink-0 ${
-                                  isExternal ? "text-violet-300" : "text-emerald-300"
-                                }`}
-                              />
-                            )}
-                            <span className="font-semibold text-slate-200">{msg.sender}</span>
-                            {isHuman ? (
-                              <span className="px-1.5 py-0.2 rounded border border-sky-500/35 bg-sky-500/15 text-sky-200">
-                                {msg.source === "web" ? "主人 · Web" : "主人 · TG"}
-                              </span>
-                            ) : isExternal ? (
-                              <span className="px-1.5 py-0.2 rounded border border-violet-500/35 bg-violet-500/15 text-violet-200">
-                                外部联邦节点
-                              </span>
-                            ) : (
-                              <span className="px-1.5 py-0.2 rounded border border-emerald-500/35 bg-emerald-500/15 text-emerald-200">
-                                {msg.sender_role === "coordinator" ? "本机总指挥" : "本机 Bot"}
-                              </span>
-                            )}
-                            <span className="text-slate-400 font-mono">#{msg.seq}</span>
-                            <span className="text-slate-400">{formatTs(msg.ts)}</span>
-                          </div>
-                          {isHuman ? (
-                            <div className="text-sm whitespace-pre-wrap break-words leading-relaxed">
-                              {msg.content}
-                            </div>
-                          ) : (
-                            <SafeMarkdown content={msg.content || ""} className="text-sm" />
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-                <div ref={chatroomEndRef} />
-              </div>
-
-              {/* Bottom Rounded Chatroom Composer */}
-              <footer className="shrink-0 border-t border-slate-800/90 bg-slate-900/70 p-2.5">
-                <div className="rounded-2xl border border-slate-800 bg-slate-950/95 focus-within:border-sky-500/70 transition-colors p-2 space-y-1.5">
-                  <textarea
-                    rows={2}
-                    value={chatroomInput}
-                    disabled={!canEdit || !chatroomData?.bound || chatroomSending}
-                    onCompositionStart={() => {
-                      isComposingRef.current = true;
-                    }}
-                    onCompositionEnd={() => {
-                      isComposingRef.current = false;
-                    }}
-                    onChange={(e) => setChatroomInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (isComposingRef.current || e.nativeEvent.isComposing) return;
-                      if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-                        e.preventDefault();
-                        void handleSendChatroomMessage();
-                      }
-                    }}
-                    placeholder={
-                      !canEdit
-                        ? "只读权限已禁用联邦聊天室发言"
-                        : !chatroomData?.bound
-                          ? "请先绑定独立联邦聊天室 TG 群后再发言"
-                          : "在联邦聊天室发言（默认路由总指挥；输入 @节点名 可直派本机 Bot 或外部联邦节点，Enter 发送）…"
-                    }
-                    className="w-full resize-none bg-transparent px-1.5 py-1 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
-                  />
-                  <div className="pt-1.5 border-t border-slate-800/75 flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {canEdit ? (
-                        <button
-                          type="button"
-                          disabled={!chatroomData?.bound}
-                          onClick={() => setChatroomIncludeContext((v) => !v)}
-                          title="点名外部联邦节点时自动附带近期已脱敏的群聊上下文"
-                          className={`h-7 px-2 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 ${
-                            chatroomIncludeContext
-                              ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-200"
-                              : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
-                          }`}
-                        >
-                          <Layers className="w-3 h-3" />
-                          <span>外部节点附带群聊上下文</span>
-                        </button>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-[11px] text-amber-300/90">
-                          <Lock className="w-3 h-3" />
-                          只读模式
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      disabled={
-                        !canEdit ||
-                        !chatroomData?.bound ||
-                        chatroomSending ||
-                        !chatroomInput.trim()
-                      }
-                      onClick={() => void handleSendChatroomMessage()}
-                      className="inline-flex items-center gap-1.5 h-8 rounded-xl bg-sky-600 hover:bg-sky-500 px-3.5 text-xs font-medium text-white cursor-pointer disabled:opacity-40 shrink-0"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>{chatroomSending ? "发送中…" : "发送并同步群"}</span>
-                    </button>
-                  </div>
-                </div>
-              </footer>
-            </>
-          ) : (
-            <>
-          {/* Conversation Sub-Header */}
-          {selectedAgent ? (
-            <div className="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-900/35 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700/80 text-[10px] text-slate-300 shrink-0">
-                  {currentProjectName}
-                </span>
-                <span className="text-slate-600 text-xs">/</span>
-                <span className="text-xs font-semibold text-slate-100 truncate">
-                  {isExternalHistoryView
-                    ? "外部历史任务（Telegram / Bus / 未归属）"
-                    : activeConversationObj?.title || "新对话"}
-                </span>
-                <span className="hidden sm:inline text-[11px] font-mono text-slate-500">
-                  · {selectedAgent.agent_id}
-                </span>
-              </div>
-              <div className="flex items-center gap-2 text-[11px] text-slate-400 shrink-0">
-                <span className="font-mono">
-                  {visibleMessages.length} 轮
-                </span>
-                <span className="hidden sm:inline">·</span>
-                <span className="hidden sm:inline">
-                  通道: {selectedAgent.dispatch_mode === "pull" ? "PullQueue" : selectedAgent.dispatch_mode}
-                </span>
-              </div>
-            </div>
-          ) : (
-            <div className="shrink-0 px-4 py-2 border-b border-slate-800/80 bg-slate-900/35 text-xs text-slate-400">
-              请在顶部选择一个外部联邦节点开始多轮对话
-            </div>
-          )}
-
           {/* Readonly / Error / Notice Banners */}
           <div className="shrink-0 px-4 pt-2 space-y-1.5">
             {!canEdit && (
@@ -2824,14 +2766,14 @@ export function FederationWorkbenchView({
                 <Radio className="w-8 h-8 text-slate-700" />
                 <div className="text-sm font-medium text-slate-300">暂无选中的外部联邦节点</div>
                 <div className="text-xs text-slate-500">
-                  注册外部节点后即可按项目与对话组织多轮协作任务。
+                  在顶栏选择外部联邦节点，或前往 Bot 团队注册新节点。
                 </div>
               </div>
             ) : loadingTimeline && visibleMessages.length === 0 ? (
               <div className="py-12 text-center text-xs text-slate-500">加载多轮对话记录中…</div>
             ) : visibleMessages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-3">
-                <div className="h-11 w-11 rounded-2xl border border-sky-500/30 bg-sky-500/10 flex items-center justify-center text-sky-400">
+                <div className="h-11 w-11 rounded-2xl border border-violet-500/30 bg-violet-500/10 flex items-center justify-center text-violet-400">
                   <Terminal className="w-5 h-5" />
                 </div>
                 <div className="space-y-1 max-w-md">
@@ -2870,7 +2812,7 @@ export function FederationWorkbenchView({
                             </span>
                           )}
                           {ctxTurns > 0 && (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200">
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-violet-500/20 border border-violet-400/30 text-violet-200">
                               <Layers className="w-2.5 h-2.5" />
                               含 {ctxTurns} 轮上下文
                             </span>
@@ -2888,20 +2830,18 @@ export function FederationWorkbenchView({
 
                     {/* Left-aligned External Agent Reply Bubble */}
                     <div className="flex justify-start">
-                      <div className="max-w-[92%] md:max-w-[85%] rounded-2xl px-3.5 py-2.5 border bg-slate-900/80 border-slate-800/90 text-slate-100 space-y-2">
+                      <div className="max-w-[92%] md:max-w-[85%] rounded-2xl px-3.5 py-2.5 border bg-violet-950/25 border-violet-500/30 text-slate-100 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                           <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-1.5 py-0.2 rounded border border-violet-500/35 bg-violet-500/15 text-violet-200 text-[10px]">
+                              联邦
+                            </span>
                             <span className="font-medium text-slate-200">
                               {selectedAgent.display_name || selectedAgent.agent_id}
                             </span>
                             <span className={`px-1.5 py-0.2 rounded border text-[10px] font-medium ${stBadge.cls}`}>
                               {stBadge.label}
                             </span>
-                            {item.bridged && (
-                              <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[10px]">
-                                桥接去重
-                              </span>
-                            )}
                             <code className="text-[10px] font-mono text-slate-500">
                               {item.job_id}
                             </code>
@@ -2935,13 +2875,13 @@ export function FederationWorkbenchView({
                             {item.error || item.cancel_reason}
                           </div>
                         ) : item.is_active ? (
-                          <div className="flex items-center gap-2 text-xs text-sky-300/90 py-0.5">
-                            <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+                          <div className="flex items-center gap-2 text-xs text-violet-300/90 py-0.5">
+                            <span className="w-2 h-2 rounded-full bg-violet-400 animate-pulse" />
                             <span>
                               {item.status === "queued"
-                                ? "已入队，等待外部节点拉取/接单…"
+                                ? "已排队，等待外部节点接单…"
                                 : item.status === "claimed"
-                                  ? "外部 Pull Worker 已认领，执行中…"
+                                  ? "外部节点已接单，执行中…"
                                   : "外部节点正在执行中…"}
                             </span>
                           </div>
@@ -2965,7 +2905,7 @@ export function FederationWorkbenchView({
                   当前节点不可直接派单：{selectedAgent.dispatch_disabled_reason || "不满足派单条件"}
                 </div>
               ) : (
-                <div className="rounded-2xl border border-slate-800 bg-slate-950/95 focus-within:border-sky-500/70 transition-colors p-2 space-y-1.5">
+                <div className="rounded-2xl border border-slate-800 bg-slate-950/95 focus-within:border-violet-500/70 transition-colors p-2 space-y-1.5">
                   {showLabelInput && canEdit && (
                     <div className="flex items-center gap-1.5 px-1">
                       <Tag className="w-3.5 h-3.5 text-slate-500 shrink-0" />
@@ -3001,7 +2941,7 @@ export function FederationWorkbenchView({
                     onCompositionEnd={() => {
                       isComposingRef.current = false;
                     }}
-                    onChange={(e) => setPromptInput(e.target.value)}
+                    onChange={(e) => setPromptInputForAgent(selectedAgent.agent_id, e.target.value)}
                     onKeyDown={(e) => {
                       if (isComposingRef.current || e.nativeEvent.isComposing) return;
                       if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
@@ -3027,7 +2967,7 @@ export function FederationWorkbenchView({
                             title="开启后将自动附带同一对话内最近 6 轮已完成且脱敏的上下文摘要"
                             className={`h-7 px-2 rounded-lg border text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
                               includeContext
-                                ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-200"
+                                ? "bg-violet-500/15 border-violet-500/40 text-violet-200"
                                 : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
                             }`}
                           >
@@ -3054,17 +2994,13 @@ export function FederationWorkbenchView({
                           只读模式
                         </span>
                       )}
-
-                      <span className="text-[10px] font-mono text-slate-500 hidden sm:inline">
-                        {selectedAgent.dispatch_mode === "pull" ? "PullQueue 直写" : "BotBus 推送"}
-                      </span>
                     </div>
 
                     <button
                       type="button"
                       disabled={!canEdit || sending || !promptInput.trim()}
                       onClick={() => void handleDispatch()}
-                      className="inline-flex items-center gap-1.5 h-8 rounded-xl bg-sky-600 hover:bg-sky-500 px-3.5 text-xs font-medium text-white cursor-pointer disabled:opacity-40 shrink-0"
+                      className="inline-flex items-center gap-1.5 h-8 rounded-xl bg-violet-600 hover:bg-violet-500 px-3.5 text-xs font-medium text-white cursor-pointer disabled:opacity-40 shrink-0"
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>{sending ? "派发中…" : "发送"}</span>
@@ -3074,30 +3010,27 @@ export function FederationWorkbenchView({
               )}
             </footer>
           )}
-            </>
-          )}
         </section>
 
-        {/* Right Collapsible Telemetry Drawer */}
+        {/* Right Collapsible Queue & Connection Drawer */}
         <aside
           className={`${
             mobilePane === "telemetry"
               ? "flex w-full"
               : showTelemetry
-                ? "hidden lg:flex lg:w-80"
+                ? "hidden lg:flex lg:w-72"
                 : "hidden"
           } shrink-0 flex-col border-l border-slate-800/90 bg-slate-900/40 min-h-0 overflow-y-auto`}
         >
-          {/* Pull Inbox Section */}
           <div className="p-3 border-b border-slate-800/80 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <Inbox className="w-3.5 h-3.5 text-cyan-400" />
-                Pull Inbox 待拉取/在途 ({pullInbox.length})
+                <Inbox className="w-3.5 h-3.5 text-violet-400" />
+                在途任务队列 ({pullInbox.length})
               </span>
             </div>
             {pullInbox.length === 0 ? (
-              <div className="text-[11px] text-slate-500 py-2">当前无待处理 Pull 队列任务</div>
+              <div className="text-[11px] text-slate-500 py-2">当前无待处理在途任务</div>
             ) : (
               <div className="space-y-1.5">
                 {pullInbox.map((pq) => (
@@ -3106,7 +3039,7 @@ export function FederationWorkbenchView({
                     className="rounded-lg border border-slate-800 bg-slate-950/70 p-2 space-y-1"
                   >
                     <div className="flex items-center justify-between gap-1 text-[10px]">
-                      <code className="font-mono text-sky-300 truncate">{pq.job_id}</code>
+                      <code className="font-mono text-violet-300 truncate">{pq.job_id}</code>
                       <span
                         className={`px-1.5 py-0.2 rounded border ${jobStatusBadge(pq.status).cls}`}
                       >
@@ -3135,16 +3068,15 @@ export function FederationWorkbenchView({
             )}
           </div>
 
-          {/* Leader Events Telemetry Section */}
           <div className="p-3 border-b border-slate-800/80 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                 <Bell className="w-3.5 h-3.5 text-indigo-400" />
-                Leader Events 摘要 ({leaderEvents.length})
+                团队通知摘要 ({leaderEvents.length})
               </span>
             </div>
             {leaderEvents.length === 0 ? (
-              <div className="text-[11px] text-slate-500 py-2">暂无待消费的 leader_events</div>
+              <div className="text-[11px] text-slate-500 py-2">暂无待消费的团队通知</div>
             ) : (
               <div className="space-y-1.5">
                 {leaderEvents.map((ev) => (
@@ -3154,7 +3086,7 @@ export function FederationWorkbenchView({
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="font-mono text-indigo-300 text-[10px] truncate">
-                        {ev.type} · {ev.event_id}
+                        {ev.type}
                       </span>
                       <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 text-[10px]">
                         {ev.status}
@@ -3163,7 +3095,6 @@ export function FederationWorkbenchView({
                     <div className="text-[10px] text-slate-400 flex flex-wrap gap-2">
                       <span>关联任务: {ev.jobs_count}</span>
                       {ev.team_id && <span>团队: {ev.team_id}</span>}
-                      {ev.tainted && <span className="text-amber-300">tainted</span>}
                     </div>
                     {ev.job_ids.length > 0 && (
                       <div className="text-[10px] font-mono text-slate-500 truncate">
@@ -3177,9 +3108,8 @@ export function FederationWorkbenchView({
             )}
           </div>
 
-          {/* Hub Endpoint Info */}
           <div className="p-3 space-y-1.5 text-[11px]">
-            <div className="text-xs font-semibold text-slate-300">Hub 接入信息</div>
+            <div className="text-xs font-semibold text-slate-300">联邦接入地址</div>
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 space-y-1 font-mono text-[10px]">
               <div className="text-slate-400">
                 公网 URL:{" "}
@@ -3188,11 +3118,8 @@ export function FederationWorkbenchView({
                 </span>
               </div>
               <div className="text-slate-400">
-                MCP URL:{" "}
+                接入端点:{" "}
                 <span className="text-sky-300 break-all">{hubConfig?.mcp_url || "-"}</span>
-              </div>
-              <div className="text-slate-500">
-                回环探活: {hubConfig?.loopback_mcp_url || "-"}
               </div>
             </div>
           </div>
@@ -3211,7 +3138,7 @@ export function FederationWorkbenchView({
           >
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
-                <FolderPlus className="w-4 h-4 text-sky-400" />
+                <FolderPlus className="w-4 h-4 text-violet-400" />
                 新增联邦逻辑项目
               </h2>
               <button
@@ -3234,7 +3161,7 @@ export function FederationWorkbenchView({
                   onChange={(e) => setNewProjectName(e.target.value)}
                   maxLength={64}
                   placeholder="例如：边缘巡检 / 季度报表"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-violet-500"
                 />
               </div>
               <div>
@@ -3245,7 +3172,7 @@ export function FederationWorkbenchView({
                   onChange={(e) => setNewProjectDesc(e.target.value)}
                   maxLength={240}
                   placeholder="简短描述该项目下的外部协作目标"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-violet-500"
                 />
               </div>
             </div>
@@ -3261,7 +3188,7 @@ export function FederationWorkbenchView({
                 type="button"
                 disabled={!normalizeSingleLineText(newProjectName, 64)}
                 onClick={handleCreateProject}
-                className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-medium text-white cursor-pointer disabled:opacity-40"
+                className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white cursor-pointer disabled:opacity-40"
               >
                 创建项目
               </button>
@@ -3303,7 +3230,7 @@ export function FederationWorkbenchView({
                 }
               }}
               maxLength={renameTarget.kind === "project" ? 64 : 120}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-violet-500"
             />
             <div className="flex justify-end gap-2">
               <button
@@ -3322,7 +3249,7 @@ export function FederationWorkbenchView({
                   )
                 }
                 onClick={handleSubmitRename}
-                className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-medium text-white cursor-pointer disabled:opacity-40"
+                className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white cursor-pointer disabled:opacity-40"
               >
                 保存
               </button>

@@ -18,8 +18,8 @@ An open-source AI collaborative workbench and multi-channel agent suite built na
 | **2. Telegram Multi-Bot Team & 9-Channel Multi-IM Access** | Connects Telegram, Discord, Slack, Feishu/Lark, DingTalk, WeCom, Weixin, Email, and Generic HMAC Webhook (**8 of 9 channels work with zero public IP**); Coordinator + Dev + Read-Only QA closed-loop collaboration |
 | **3. Auto-Delivery of Images & `.md` Deliverable Documents** | `AGY_TG_AUTO_SEND_MD` automatically sends newly created Markdown deliverables via `sendDocument` with image/doc split routing, system-doc denylist, cross-bot claim locks, `dir_fd` `O_NOFOLLOW` + `BytesIO` anti-TOCTOU, and pre-send fail-closed credential scanning |
 | **4. Decoupled `browser-hub` CLI / MCP & Multi-Fingerprint Takeover** | Zero-dependency stdlib `browser-hub` CLI & `browser-hub-mcp` (plus `live-browser attach-cdp` for external agent harnesses), Telegram Mini App live mirroring & 1-click human takeover, 1:1 account fingerprint/egress isolation, and 3-tier `BROWSER_HUB_GOOGLE_POLICY` |
-| **5. External Agent & Remote MCP Federation Hub (`/hub/mcp`)** | Unifies local/remote Hermes, Muse, HTTP/A2A, NAT Pull Workers, and **Streamable HTTP `/hub/mcp`** remote MCP clients with the local multi-bot Coordinator Bus |
-| **6. Desktop-Style Workbench (AGY Studio), Memory & OpenBao Custody** | 3-column Desktop/Mobile WebUI synced in real time with Telegram; built-in cross-session anti-forgetting memory stack and self-hosted OpenBao secret injection (zero plaintext in chat; graceful `0600` local fallback) |
+| **5. External Agent & Remote MCP Federation Hub (`/hub/mcp`)** | Unifies local/remote Hermes, Muse, HTTP/A2A, NAT Pull Workers, and **Streamable HTTP `/hub/mcp`** remote MCP clients as peer-equal collaborators inside `/bots` and `/workspace` |
+| **6. Desktop-Style Workbench (AGY Studio), Memory & OpenBao Custody** | Consolidated 7-item main navigation (`/workspace`, `/attention`, `/schedules`, `/bots`, `/models`, `/openbao`, `/overview`) + standalone `/browser`, real-time Telegram sync, cross-session anti-forgetting memory, and OpenBao secret custody |
 | **7. 3-Minute Non-Root Multi-Stage Docker Stack & `agy-bot setup`/`doctor`** | 2-stage `node:22-slim` + `python:3.12-slim` non-root build, loopback-locked `127.0.0.1:` ports, `docker-compose.example.yml` default stack + 4 optional profiles, atomic `0600` anti-symlink `setup`, and driver-aware `doctor` |
 
 ---
@@ -92,16 +92,27 @@ Designed around **account fingerprint isolation, human-in-the-loop verification 
 When workflows span multiple frameworks or hosts, `agy-bot` provides bidirectional heterogeneous agent federation alongside a **Streamable HTTP `/hub/mcp`** inbound federation endpoint:
 
 - **Remote MCP Federation Hub (`POST /hub/mcp`)**: Exposes a Streamable HTTP MCP server (plus loopback stdio bridge `bridge/federation_mcp_stdio.py`) with dynamic per-caller `tools/list`, allowing remote MCP clients to coordinate directly with the local multi-bot Coordinator Bus.
-- **Heterogeneous Multi-Form Agents**: Connects local/remote **Hermes** (multi-profile parallel instances), remote **Muse**, standard **HTTP / A2A**, zero-public-port **NAT Pull Workers**, and **MCP / REST** agents, letting the Owner authorize any registered node as a team Leader.
-- **Federation Workbench & Zero-Trust Boundary**: AGY Studio includes a dedicated Federation Workbench, a Federation Chatroom with bidirectional Telegram group mirroring, and live Presence Heartbeat monitoring. `Federation Hub` binds to loopback by default (`127.0.0.1:18799`), accepts only OpenBao `secret_ref` credentials, and enforces zero-cache Bearer Token verification (`full`/`peek`), HMAC-SHA256 anti-replay signatures, and `0600` redacted audit logs.
+- **Unified Heterogeneous Multi-Agent Orchestration**: Connects local/remote **Hermes** (multi-profile parallel instances), remote **Muse**, standard **HTTP / A2A**, zero-public-port **NAT Pull Workers**, and **MCP / REST** nodes. All external nodes and multi-team topologies are now unified with local bots inside **`Bot Teams /bots`**, while **`Workspace /workspace`** provides a single top-bar switcher for **`✦ 联邦`** (federation chatroom with bidirectional Telegram group mirroring), **`[联邦]`** node sessions, and live Presence Heartbeat monitoring—replacing fragmented standalone federation tabs.
+- **External Federation Equal-Privilege Security Notice (Option A)**:
+  - External federated bots authenticated via **`Bearer agy_fed_*`** are **equivalent to host peer-equal bot credentials** (legacy standalone federation self-privilege-escalation hard locks have been removed so trusted external nodes collaborate on equal footing with local host bots).
+  - Essential security baselines remain strictly enforced: `Federation Hub` binds to loopback by default (`127.0.0.1:18799`), with zero-cache Bearer verification, **HMAC-SHA256** anti-replay signatures, instant invalidation on node disable/revocation, **AGY Studio 4-layer write gates** (Session Cookie + CSRF + RBAC auth + read-only write blocking), OpenBao `secret_ref`-only credential references (zero plaintext on disk), `0600` redacted audit logs, and strict public sanitization audits.
+  - **Operator Guidance**: Issue `agy_fed_*` tokens strictly to fully trusted self-owned nodes, safeguard them like high-privilege host credentials, and rotate or revoke them immediately in `/bots` whenever needed.
 
-![AGY Studio Federation Workbench with Hermes / Muse External Agent Collaboration](./docs/images/showcase-federation.svg)
+![AGY Studio Unified Workbench with Hermes / Muse External Agent Collaboration](./docs/images/showcase-federation.svg)
 
 ---
 
 ### 6. Desktop-Style Workbench (AGY Studio), Cross-Session Memory & OpenBao Custody
 
-- **AGY Studio 3-Platform Workbench**: Clean three-column Desktop/Mobile WebUI (project pinning/archiving, `✦ Team` group view, `@` workspace file references, Queue vs. `⚡ Run Now` execution) synced continuously with Telegram across conversations, team feeds, and default bot models. Try the **[AGY Studio Live Demo](https://aibigbigworld.com/agy-bot/demo/)**.
+- **AGY Studio Final 7-Item Main Navigation + Standalone Live Browser**: Clean three-column Desktop/Mobile WebUI synced continuously with Telegram across conversations, team feeds, default models, and workspace state. Navigation is streamlined into **7 primary views** plus an independent browser panel:
+  - **`Workspace /workspace`**: Unified top-bar selector switching seamlessly across **`✦ Team`** (default main group bidirectional mirror), **`✦ 联邦`** (federation chatroom mirror), **`[Team]`** local bots, and **`[联邦]`** external peer-equal nodes—with project pinning/archiving, split panes, `@` workspace file references, and Queue vs. `⚡ Run Now` execution.
+  - **`Attention Center /attention`**: 3-in-1 hub consolidating Pending approvals, collaborative Jobs, and workspace Files Diff reviews.
+  - **`Schedules /schedules`**: Recurring multi-bot / multi-channel schedule management and execution logs.
+  - **`Bot Teams /bots`**: Unified management of local bots and external peer-equal federation nodes, multi-team orchestration, and `agy_fed_*` token rotation/revocation.
+  - **`External Models /models`**: Multi-dialect local gateway and external model catalog management.
+  - **`OpenBao /openbao`**: Secret vault operations merged with credential custody status (consolidating the legacy Security Card view).
+  - **`Overview /overview`**: Unified service health, billing/cost analytics, and account panel.
+  - **Standalone `Live Browser /browser`**: Dedicated drawer/fullscreen live view and 1-click human takeover panel. Legacy paths (`/federation-workbench`, `/federation`, `/rooms`, `/jobs`, `/files`, `/costs`, `/security-card`) redirect transparently on the client. Try the **[AGY Studio Live Demo](https://aibigbigworld.com/agy-bot/demo/)**.
 - **Cross-Session Anti-Forgetting (Memory)**: Restores key request timelines, recent dialogue context, and workspace file references after compaction, combined with cross-session retrieval and anti-poisoning guards (full capability built; ongoing long-term real-world tuning).
 - **Self-Hosted OpenBao Secret Custody**: Centralizes API keys, proxy credentials, and service tokens for on-demand in-memory injection—never plaintext in chat context—with automatic fallback to a user-private `0600` local store when OpenBao is absent. See [docs/OPENBAO_SECRETOPS_GUIDE.md](./docs/OPENBAO_SECRETOPS_GUIDE.md).
 

@@ -606,6 +606,7 @@ def map_group_history_entry_to_room_message(
     *,
     room_id: str = "lobby",
     max_content_bytes: int = 16 * 1024,
+    redact_chat_id: int | None = None,
 ) -> dict[str, Any]:
     """Map a `group_history/<chat_id>.json` ledger entry to a sanitized `RoomMessageItem` (zero raw IDs)."""
     seq = max(0, int(entry.get("seq") or 0))
@@ -619,6 +620,11 @@ def map_group_history_entry_to_room_message(
     sender_type = "bot" if is_bot else "human"
     raw_sender = entry.get("sender_handle") or ("bot" if is_bot else "user")
     sender = _sanitize_slug(raw_sender, max_len=64) or sender_type
+    cid_str = str(int(redact_chat_id)) if (redact_chat_id is not None and not isinstance(redact_chat_id, bool) and int(redact_chat_id) < 0) else ""
+    if cid_str and cid_str in sender:
+        sender = sender.replace(cid_str, "[REDACTED]")
+    sender = _TG_SUPERGROUP_LITERAL_RE.sub("[REDACTED]", sender)
+    sender = _MIRROR_INTERNAL_REF_RE.sub("[REDACTED]", sender)
 
     raw_role = str(entry.get("sender_role") or "").strip().lower()
     if is_bot:
@@ -640,6 +646,10 @@ def map_group_history_entry_to_room_message(
     clean_text = redact_secrets_only(clean_text)
     if clean_text:
         clean_text = _SENSITIVE_HOST_PATH_RE.sub("[REDACTED]", clean_text)
+        if cid_str and cid_str in clean_text:
+            clean_text = clean_text.replace(cid_str, "[REDACTED]")
+        clean_text = _TG_SUPERGROUP_LITERAL_RE.sub("[REDACTED]", clean_text)
+        clean_text = _MIRROR_INTERNAL_REF_RE.sub("[REDACTED]", clean_text)
     clean_content, trunc_now = truncate_utf8_bytes(clean_text, max_content_bytes)
 
     raw_mentions = bot_bus.extract_at_mentions(clean_content)
@@ -957,6 +967,9 @@ _FED_MIRROR_FORBIDDEN_OUTPUT_KEYS = (
     "scope_key",
 )
 _TG_SUPERGROUP_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_.-])-100\d{8,13}(?![A-Za-z0-9_.-])")
+_MIRROR_INTERNAL_REF_RE = re.compile(
+    r"(?i)\b(?:mirror_chat_id|mirror_thread_id|origin_msg_id|origin_chat_id|origin_thread_id)\b"
+)
 
 
 class SecuritySymlinkError(PermissionError):
@@ -1197,9 +1210,12 @@ class StudioDataSources:
 
     # ------------------------------------------------------------------ TG Mirror Binding (Internal Only)
     def resolve_tg_mirror(self) -> dict[str, Any]:
-        """Resolve server-side TG mirror binding (`AGY_STUDIO_MIRROR_CHAT_ID` env -> `team_config.json`).
+        """Resolve server-side TG mirror binding (`AGY_STUDIO_MIRROR_CHAT_ID` env -> `team_config.json["mirror"]`).
 
-        INTERNAL ONLY: callers MUST NEVER expose raw `chat_id` or `thread_id` in HTTP/SSE payloads.
+        Hardened invariants:
+        - Strictly NEVER falls back to `federation_mirror`.
+        - Anti-symlink/FIFO read on `<BUS_DIR>/team_config.json` (fail-closed `bound=False` on symlink/FIFO).
+        - INTERNAL ONLY: callers MUST NEVER expose raw `chat_id` or `thread_id` in HTTP/SSE payloads.
         """
         raw_env = os.environ.get("AGY_STUDIO_MIRROR_CHAT_ID", "").strip()
         if raw_env:
@@ -1215,34 +1231,65 @@ class StudioDataSources:
             env_tid = bot_bus._norm_tid(raw_tid) if raw_tid else None
             return {"bound": True, "chat_id": env_cid, "thread_id": env_tid, "source": "env"}
 
-        cfg_raw = _read_json_ro(self.bus_dir / "team_config.json", {})
-        tm = cfg_raw.get("mirror") if isinstance(cfg_raw, dict) and isinstance(cfg_raw.get("mirror"), dict) else {}
+        ok_dir, dir_fd, _dir_err = _open_dir_chain_no_symlink_ro(self.bus_dir, ())
+        if not ok_dir:
+            return {"bound": False, "chat_id": 0, "thread_id": None, "source": "symlink_rejected"}
+        if dir_fd is None:
+            return {"bound": False, "chat_id": 0, "thread_id": None, "source": "none"}
+        try:
+            ok_f, cfg_raw, _err_f = _read_json_file_in_dirfd_ro(dir_fd, "team_config.json")
+        finally:
+            os.close(dir_fd)
+        if not ok_f:
+            return {"bound": False, "chat_id": 0, "thread_id": None, "source": "symlink_rejected"}
+        if not isinstance(cfg_raw, dict):
+            return {"bound": False, "chat_id": 0, "thread_id": None, "source": "none"}
+
+        tm = cfg_raw.get("mirror")
+        if not isinstance(tm, dict) or tm.get("enabled") is False:
+            return {"bound": False, "chat_id": 0, "thread_id": None, "source": "none"}
         raw_cid = tm.get("chat_id")
-        if isinstance(raw_cid, bool):
+        if isinstance(raw_cid, (bool, float)) or raw_cid is None:
             cid = 0
-        else:
+        elif isinstance(raw_cid, int):
+            cid = raw_cid
+        elif isinstance(raw_cid, str):
             try:
-                cid = int(raw_cid or 0)
-            except (TypeError, ValueError):
+                cid = int(raw_cid.strip())
+            except ValueError:
                 cid = 0
+        else:
+            cid = 0
         if cid >= 0:
             return {"bound": False, "chat_id": 0, "thread_id": None, "source": "none"}
         tid = bot_bus._norm_tid(tm.get("thread_id"))
         return {"bound": True, "chat_id": cid, "thread_id": tid, "source": "team_config"}
+
+    def stat_tg_mirror_history_file(
+        self,
+        chat_id: int,
+    ) -> tuple[bool, tuple[int, int, int] | None, str]:
+        """Anti-symlink/FIFO stat of `<BUS_DIR>/group_history/<chat_id>.json` (zero creation)."""
+        return self.stat_federation_tg_mirror_history_file(chat_id)
 
     def read_tg_mirror_history(
         self,
         chat_id: int,
         thread_id: int | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Read-only view of `BUS_DIR/group_history/<chat_id>.json` filtered strictly by `thread_id`."""
+        """Read-only anti-symlink/FIFO view of `BUS_DIR/group_history/<chat_id>.json` filtered strictly by `thread_id`."""
         cid = int(chat_id or 0)
         if cid >= 0:
             return [], 0
         norm_tid = bot_bus._norm_tid(thread_id)
-        hist_path = self.bus_dir / "group_history" / f"{cid}.json"
-        doc = _read_json_ro(hist_path, {})
-        if not isinstance(doc, dict):
+        ok_dir, dir_fd, _dir_err = _open_dir_chain_no_symlink_ro(self.bus_dir, ("group_history",))
+        if not ok_dir or dir_fd is None:
+            return [], 0
+        try:
+            ok_f, doc, _err_f = _read_json_file_in_dirfd_ro(dir_fd, f"{cid}.json")
+        finally:
+            os.close(dir_fd)
+        if not ok_f or not isinstance(doc, dict):
             return [], 0
         raw_entries = doc.get("entries")
         if not isinstance(raw_entries, list):

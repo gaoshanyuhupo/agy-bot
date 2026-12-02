@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  CreditCard,
   Eye,
   EyeOff,
   HardDrive,
@@ -15,7 +14,6 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
-  Server,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -754,81 +752,63 @@ export function OpenBaoConfigView({
             )}
           </form>
 
-          {/* Right 4 cols: Secret Storage Priority & Quick Navigation */}
+          {/* Right 4 cols: Compact Credential Custody Status Strip & Quick Link */}
           <div className="lg:col-span-4 space-y-4">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3.5">
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
-                <Server className="w-4 h-4 text-sky-400" />
-                密钥托管优先级联动
-              </div>
-              <p className="text-[11px] text-slate-400 leading-relaxed">
-                在「外部模型」粘贴明文 API Key 后，后端 <code className="font-mono text-slate-300">SecretStore</code> 将按以下优先级自动选择落盘引擎：
-              </p>
-
-              <div className="space-y-2">
-                <div
-                  className={`rounded-xl border p-3 space-y-1 ${
+            <div
+              data-testid="openbao-custody-status-strip"
+              className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
+                  {openBaoActive ? (
+                    <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                  ) : (
+                    <HardDrive className="w-4 h-4 text-sky-400 shrink-0" />
+                  )}
+                  当前凭据托管状态
+                </div>
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-medium border ${
                     openBaoActive
-                      ? "border-emerald-500/40 bg-emerald-500/10"
-                      : "border-slate-800 bg-slate-950/60"
+                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
+                      : "bg-sky-500/15 text-sky-300 border-sky-500/35"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-xs font-medium">
-                    <span className="text-slate-100">1. OpenBao 密码库</span>
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                        openBaoActive
-                          ? "bg-emerald-500/20 text-emerald-300"
-                          : "bg-slate-800 text-slate-400"
-                      }`}
-                    >
-                      {openBaoActive ? "当前生效" : "未激活"}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    配置且启用后最高优先，明文自动转存至 <code className="font-mono">{previewPrefix}/&lt;id&gt;</code>。
-                  </p>
-                </div>
-
-                <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-xs font-medium">
-                    <span className="text-slate-200">2. 内置安全卡</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/25">
-                      预留中
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    无 OpenBao 用户的项目内置加密卡片槽位（LV1/LV2 分级权限与轮换吊销）。
-                  </p>
-                </div>
-
-                <div
-                  className={`rounded-xl border p-3 space-y-1 ${
-                    !openBaoActive
-                      ? "border-sky-500/35 bg-sky-500/10"
-                      : "border-slate-800 bg-slate-950/60"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs font-medium">
-                    <span className="text-slate-200 flex items-center gap-1.5">
-                      <HardDrive className="w-3.5 h-3.5 text-slate-400" />
-                      3. 服务器 0600 兜底
-                    </span>
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                        !openBaoActive
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "bg-slate-800 text-slate-400"
-                      }`}
-                    >
-                      {!openBaoActive ? "当前兜底" : "备用"}
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    无 OpenBao 时由服务端按 0700 目录 / 0600 权限文件受控保存，前端绝不落 localStorage。
-                  </p>
-                </div>
+                  {openBaoActive ? "OpenBao 托管中" : "本机 0600 兜底"}
+                </span>
               </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                    openBaoActive
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                      : "border-slate-800 bg-slate-950/60 text-slate-400"
+                  }`}
+                >
+                  OpenBao：{openBaoActive ? "生效" : "未启用"}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                    !openBaoActive
+                      ? "border-sky-500/30 bg-sky-500/10 text-sky-200"
+                      : "border-slate-800 bg-slate-950/60 text-slate-400"
+                  }`}
+                >
+                  本地 0600：{!openBaoActive ? "当前兜底" : "备用"}
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-500/25 bg-amber-500/10 text-amber-300">
+                  安全卡槽位：预留
+                </span>
+              </div>
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                {openBaoActive
+                  ? isReadonly
+                    ? "已启用 OpenBao 集中托管，敏感密钥由服务端安全转存，不写入前端存储。"
+                    : `已启用 OpenBao 集中托管，新增网关密钥自动转存至 ${previewPrefix}/<id>，不落明文。`
+                  : "未启用 OpenBao 时由服务端自动降级至本机 0600 隔离存储，不写入前端存储。"}
+              </p>
             </div>
 
             {/* Quick Links Card */}
@@ -845,28 +825,6 @@ export function OpenBaoConfigView({
                     <div className="text-xs font-medium text-slate-100">外部模型与中转站</div>
                     <div className="text-[11px] text-slate-400 truncate">
                       粘贴 API Key 与 Base URL 接入第三方模型
-                    </div>
-                  </div>
-                </div>
-                <ArrowRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onNavigate?.("security-card")}
-                className="w-full flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 hover:bg-slate-800/80 px-3.5 py-2.5 text-left transition-colors cursor-pointer"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <CreditCard className="w-4 h-4 text-amber-400 shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-100 flex items-center gap-1.5">
-                      <span>安全卡</span>
-                      <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 text-[10px]">
-                        预留
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 truncate">
-                      查看无 OpenBao 用户的内置卡片规划
                     </div>
                   </div>
                 </div>

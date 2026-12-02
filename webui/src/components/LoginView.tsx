@@ -66,8 +66,8 @@ export function LoginView({
             </h1>
             <p className="text-xs text-slate-400">
               {authMode === "password"
-                ? "零信任账号密码鉴权 · 只读观测与同域浏览器工作台"
-                : "零信任双轨鉴权 · Phase 1 只读观测与同域浏览器工作台"}
+                ? "零信任账号密码鉴权 · 实时管控与同域浏览器工作台"
+                : "零信任双轨鉴权 · 实时管控与同域浏览器工作台"}
             </p>
           </div>
         </div>

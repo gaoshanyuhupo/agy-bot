@@ -6,11 +6,13 @@ type ListenerEntry = (ev: Event) => void;
 const APP_ROUTE_PATHS = new Set([
   "/",
   "/workspace",
+  "/federation-workbench",
   "/attention",
   "/files",
   "/overview",
   "/browser",
   "/bots",
+  "/federation",
   "/models",
   "/openbao",
   "/security-card",
@@ -31,8 +33,11 @@ function installSubpathHistoryGuard(): void {
     if (!raw.startsWith("/")) return null;
     const cleanPath = raw.split(/[?#]/, 1)[0];
     if (!APP_ROUTE_PATHS.has(cleanPath)) return null;
-    const tab = cleanPath === "/" || cleanPath === "/auth/magic" ? "workspace" : cleanPath.slice(1);
-    return `#/${tab}`;
+    if (cleanPath === "/" || cleanPath === "/auth/magic") {
+      return "#/workspace";
+    }
+    const suffix = raw.slice(cleanPath.length);
+    return `#/${cleanPath.slice(1)}${suffix}`;
   };
 
   const applySafeHistory = (

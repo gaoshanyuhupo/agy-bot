@@ -203,6 +203,7 @@ export function RoomPanel({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [dispatchWarning, setDispatchWarning] = useState<string | null>(null);
 
   // Live Pipeline & Activity state
   const [activeBots, setActiveBots] = useState<RoomActivityBotItem[]>([]);
@@ -225,6 +226,7 @@ export function RoomPanel({
   lockedRoomIdRef.current = normalizedLockedRoomId;
   const selectedRoomRef = useRef<string>(effectiveRoomId);
   selectedRoomRef.current = effectiveRoomId;
+  const isMirrorModeRef = useRef<boolean>(false);
   const onRoomChangeRef = useRef(onRoomChange);
   onRoomChangeRef.current = onRoomChange;
   const onQuoteConsumedRef = useRef(onQuoteConsumed);
@@ -303,6 +305,12 @@ export function RoomPanel({
       if (!mountedRef.current || roomsSeqRef.current !== seq) return;
       const nextRooms = res.rooms || [];
       setRooms(nextRooms);
+      const curRoomMeta = nextRooms.find((r) => r.room_id === selectedRoomRef.current);
+      if (curRoomMeta) {
+        setActivityMirrorBound(
+          curRoomMeta.mode === "tg_mirror" || Boolean(curRoomMeta.mirror_bound),
+        );
+      }
       if (!lockedRoomIdRef.current) {
         const exists = nextRooms.some((r) => r.room_id === selectedRoomRef.current);
         if (!exists && nextRooms.length > 0) {
@@ -357,7 +365,11 @@ export function RoomPanel({
         setActiveBots(res.active_bots || []);
         setRecentJobs(res.recent_jobs || []);
         setRecentDispatch(res.recent_dispatch || null);
-        setActivityMirrorBound(Boolean(res.mirror_bound));
+        const nextBound = Boolean(res.mirror_bound);
+        setActivityMirrorBound(nextBound);
+        if (roomId === "lobby" && nextBound !== isMirrorModeRef.current) {
+          void loadRooms();
+        }
       } catch (err) {
         if (
           !mountedRef.current ||
@@ -369,7 +381,7 @@ export function RoomPanel({
         handleAuthErr(err);
       }
     },
-    [handleAuthErr],
+    [handleAuthErr, loadRooms],
   );
 
   const scheduleActivityRefresh = useCallback(
@@ -401,6 +413,9 @@ export function RoomPanel({
           return;
         }
         setMessages(res.messages || []);
+        if (res.room && res.room.room_id === roomId) {
+          setActivityMirrorBound(Boolean(res.room.mirror_bound || res.room.mode === "tg_mirror"));
+        }
         window.setTimeout(() => {
           if (mountedRef.current && selectedRoomRef.current === roomId) {
             endRef.current?.scrollIntoView({ behavior: "auto" });
@@ -430,6 +445,9 @@ export function RoomPanel({
   useEffect(() => {
     setTypingBots({});
     setQueueExpanded(false);
+    setActivityMirrorBound(false);
+    setRecentDispatch(null);
+    setDispatchWarning(null);
     void loadMessages(effectiveRoomId);
     void loadActivity(effectiveRoomId);
   }, [effectiveRoomId, loadMessages, loadActivity]);
@@ -546,22 +564,25 @@ export function RoomPanel({
 
         if (phase === "dispatched" || phase === "received" || phase === "urgent_dispatched") {
           const targets = (ev.target_bots || []).filter(Boolean);
-          const isUrgent = phase === "urgent_dispatched";
-          setRecentDispatch({
-            phase,
-            target_bots: targets.length > 0 ? targets : ev.bot ? [ev.bot] : [],
-            dispatched_at: evTs,
-            stage_label:
-              ev.stage_label ||
-              (isUrgent
-                ? targets.length > 0
-                  ? `⚡ 插队指令已发送至 ${targets.map((b) => `@${b}`).join("、")}，优先调度处理`
-                  : "⚡ 插队指令已发送，优先调度处理"
-                : targets.length > 0
-                  ? `已送达 ${targets.map((b) => `@${b}`).join("、")}，等待接单处理`
-                  : "指令已送达，等待调度处理"),
-          });
-          setNowSec(Date.now() / 1000);
+          const resolvedTargets = targets.length > 0 ? targets : ev.bot ? [ev.bot] : [];
+          if (resolvedTargets.length > 0 || isMirrorModeRef.current) {
+            const isUrgent = phase === "urgent_dispatched";
+            setRecentDispatch({
+              phase,
+              target_bots: resolvedTargets,
+              dispatched_at: evTs,
+              stage_label:
+                ev.stage_label ||
+                (isUrgent
+                  ? resolvedTargets.length > 0
+                    ? `⚡ 插队指令已发送至 ${resolvedTargets.map((b) => `@${b}`).join("、")}，优先调度处理`
+                    : "⚡ 插队指令已发送，优先调度处理"
+                  : resolvedTargets.length > 0
+                    ? `已送达 ${resolvedTargets.map((b) => `@${b}`).join("、")}，等待接单处理`
+                    : "指令已送达，等待调度处理"),
+            });
+            setNowSec(Date.now() / 1000);
+          }
         } else if (
           ev.job_id &&
           (phase === "queued" ||
@@ -681,12 +702,19 @@ export function RoomPanel({
               return prev;
             });
           } else if (incoming.sender_type === "human") {
-            setRecentDispatch({
-              phase: "received",
-              target_bots: incoming.mentions || [],
-              dispatched_at: incoming.ts || Date.now() / 1000 + clockOffsetSec,
-              stage_label: "收到用户指令，等待调度处理",
-            });
+            const isUnrouted = incoming.status === "unrouted";
+            const mentionTargets = (incoming.mentions || []).filter(Boolean);
+            if (!isUnrouted && (isMirrorModeRef.current || mentionTargets.length > 0)) {
+              setRecentDispatch({
+                phase: "received",
+                target_bots: mentionTargets,
+                dispatched_at: incoming.ts || Date.now() / 1000 + clockOffsetSec,
+                stage_label:
+                  mentionTargets.length > 0
+                    ? `已送达 ${mentionTargets.map((b) => `@${b}`).join("、")}，等待接单处理`
+                    : "收到用户指令，等待调度处理",
+              });
+            }
           }
           setMessages((prev) => {
             if (
@@ -780,13 +808,16 @@ export function RoomPanel({
   }, [bots]);
   const activeRoomMeta = rooms.find((r) => r.room_id === effectiveRoomId);
   const isMirrorMode =
-    activeRoomMeta?.mode === "tg_mirror" ||
-    Boolean(activeRoomMeta?.mirror_bound) ||
-    activityMirrorBound;
-  const defaultBotHandle =
-    activeRoomMeta?.default_bot ||
-    onlineBots.find((b) => b.role === "coordinator")?.handle ||
-    "";
+    effectiveRoomId === "lobby" &&
+    (activeRoomMeta?.mode === "tg_mirror" ||
+      Boolean(activeRoomMeta?.mirror_bound) ||
+      activityMirrorBound);
+  isMirrorModeRef.current = isMirrorMode;
+  const defaultBotHandle = isMirrorMode
+    ? activeRoomMeta?.default_bot ||
+      onlineBots.find((b) => b.role === "coordinator")?.handle ||
+      ""
+    : "";
 
   const [sendingMode, setSendingMode] = useState<ExecutionMode | null>(null);
 
@@ -800,6 +831,7 @@ export function RoomPanel({
     setSending(true);
     setSendingMode(mode);
     setErrorMsg(null);
+    setDispatchWarning(null);
     setFilePickerOpen(false);
     try {
       const res = await sendRoomMessage(targetRoom, {
@@ -813,24 +845,34 @@ export function RoomPanel({
       setDraft("");
       composerAtts.clearAll();
       if (selectedRoomRef.current === targetRoom) {
-        const targets =
-          res.dispatched_bots && res.dispatched_bots.length > 0
-            ? res.dispatched_bots
-            : defaultBotHandle
-              ? [defaultBotHandle]
-              : [];
-        if (targets.length > 0) {
+        if (typeof res.mirror_bound === "boolean") {
+          setActivityMirrorBound(res.mirror_bound);
+        }
+        const dispatchedList = (res.dispatched_bots || []).filter(Boolean);
+        const wasRouted = res.routed !== false && dispatchedList.length > 0;
+        const resWarning = (res.warning || "").trim();
+        if (wasRouted) {
           const nowServer = Date.now() / 1000 + clockOffsetSec;
           const isUrgent = mode === "interrupt";
           setRecentDispatch({
             phase: isUrgent ? "urgent_dispatched" : "dispatched",
-            target_bots: targets,
+            target_bots: dispatchedList,
             dispatched_at: nowServer,
             stage_label: isUrgent
-              ? `⚡ 插队指令已发送至 ${targets.map((b) => `@${b}`).join("、")}，优先调度处理`
-              : `已送达 ${targets.map((b) => `@${b}`).join("、")}，等待接单处理`,
+              ? `⚡ 插队指令已发送至 ${dispatchedList.map((b) => `@${b}`).join("、")}，优先调度处理`
+              : `已送达 ${dispatchedList.map((b) => `@${b}`).join("、")}，等待接单处理`,
           });
           setNowSec(Date.now() / 1000);
+        } else {
+          setRecentDispatch(null);
+        }
+        if (res.routed === false || Boolean(resWarning)) {
+          setDispatchWarning(
+            resWarning ||
+              "消息已记录但未路由至任何 Bot，请在消息中使用 @在线Bot 点名或绑定 TG 工作群镜像。",
+          );
+        } else {
+          setDispatchWarning(null);
         }
         if (res.message) {
           setMessages((prev) => {
@@ -1170,27 +1212,37 @@ export function RoomPanel({
       const targets =
         recentDispatch.target_bots.length > 0
           ? recentDispatch.target_bots
-          : defaultBotHandle
+          : isMirrorMode && defaultBotHandle
             ? [defaultBotHandle]
             : [];
-      const primary = targets[0] || "coordinator";
-      const meta = botMetaByHandle[primary.toLowerCase()];
-      const elapsed = Math.max(0, serverNowSec - recentDispatch.dispatched_at);
-      items.push({
-        key: `live-dispatch-${primary}`,
-        handle: primary,
-        displayName: meta?.display_name || primary,
-        role: meta?.role || "coordinator",
-        state: "thinking",
-        stageLabel: recentDispatch.stage_label || `已送达 @${primary}，等待接单处理`,
-        jobId: null,
-        jobLabel: "",
-        elapsedStr: formatDurationClock(elapsed),
-      });
+      if (targets.length > 0) {
+        const primary = targets[0];
+        const meta = botMetaByHandle[primary.toLowerCase()];
+        const elapsed = Math.max(0, serverNowSec - recentDispatch.dispatched_at);
+        items.push({
+          key: `live-dispatch-${primary}`,
+          handle: primary,
+          displayName: meta?.display_name || primary,
+          role: meta?.role || (isMirrorMode ? "coordinator" : "worker"),
+          state: "thinking",
+          stageLabel: recentDispatch.stage_label || `已送达 @${primary}，等待接单处理`,
+          jobId: null,
+          jobLabel: "",
+          elapsedStr: formatDurationClock(elapsed),
+        });
+      }
     }
 
     return items;
-  }, [mergedActiveBots, isRecentDispatchActive, recentDispatch, defaultBotHandle, botMetaByHandle, serverNowSec]);
+  }, [
+    mergedActiveBots,
+    isRecentDispatchActive,
+    recentDispatch,
+    isMirrorMode,
+    defaultBotHandle,
+    botMetaByHandle,
+    serverNowSec,
+  ]);
 
   const activeTypingHandles = Object.keys(typingBots);
   const isUrgentDispatchActive =
@@ -1291,15 +1343,26 @@ export function RoomPanel({
             ))}
           </select>
 
-          {isMirrorMode && (
+          {isMirrorMode ? (
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300">
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-medium text-emerald-300">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                 TG 工作群镜像
               </span>
               <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[10px] font-medium text-sky-300">
                 {defaultBotHandle ? `默认 @${defaultBotHandle} 总指挥接单` : "默认总指挥接单"}
               </span>
             </div>
+          ) : (
+            <span
+              title="未绑定 Telegram 工作群镜像，直接发送不会同步至 TG，请使用 @在线Bot 点名协作"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[10px] font-medium text-amber-200"
+            >
+              <AlertTriangle className="w-3 h-3 shrink-0 text-amber-300" />
+              {effectiveRoomId === "lobby"
+                ? "仅 Web 本地大厅 · 未绑定 TG 群"
+                : "仅 Web 本地频道 · 未绑定 TG 群"}
+            </span>
           )}
 
           {activeRoomMeta?.topic && (
@@ -1368,6 +1431,15 @@ export function RoomPanel({
           >
             {creating ? "创建中…" : "创建"}
           </button>
+        </div>
+      )}
+
+      {hideHeader && !isMirrorMode && effectiveRoomId === "lobby" && (
+        <div className="shrink-0 px-3 py-1.5 border-b border-amber-500/35 bg-amber-500/10 text-xs text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+          <span>
+            仅 Web 本地大厅 · 未绑定 TG 群：发送消息不会同步至 Telegram 工作群，请使用下方 @在线Bot 点名协作。
+          </span>
         </div>
       )}
 
@@ -1721,6 +1793,12 @@ export function RoomPanel({
                         📨 指令
                       </span>
                     )}
+                    {isHuman && m.status === "unrouted" && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-500/35 text-[10px] font-medium text-amber-200">
+                        <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                        未派发 · 仅本地记录
+                      </span>
+                    )}
                     {stageBadge && (
                       <span className={`px-1.5 py-0.2 rounded text-[10px] font-medium ${stageBadge.cls}`}>
                         {stageBadge.label}
@@ -1859,6 +1937,24 @@ export function RoomPanel({
 
       {/* Typing + Quick Bot Mention Chips + Composer */}
       <footer className="shrink-0 border-t border-slate-800/90 bg-slate-900/70 p-2.5 space-y-2">
+        {dispatchWarning && (
+          <div
+            role="status"
+            className="rounded-xl border border-amber-500/45 bg-amber-500/15 px-3 py-2 text-xs text-amber-100 flex items-start justify-between gap-2"
+          >
+            <span className="inline-flex items-start gap-1.5 leading-relaxed">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+              <span>{dispatchWarning}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setDispatchWarning(null)}
+              className="underline text-amber-200 hover:text-amber-100 cursor-pointer shrink-0"
+            >
+              关闭
+            </button>
+          </div>
+        )}
         {activeTypingHandles.length > 0 && liveBubbles.length === 0 && (
           <div className="flex items-center gap-1.5 text-[11px] text-emerald-300">
             <Loader2 className="w-3 h-3 animate-spin" />

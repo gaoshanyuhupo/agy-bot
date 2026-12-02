@@ -18,8 +18,8 @@
 | **2. Telegram 多 Bot 协作 + 9 渠道多 IM 接入** | 覆盖 Telegram、Discord、Slack、飞书/Lark、钉钉、企业微信、个人微信、Email 与通用 HMAC Webhook（**9 渠道中 8 个支持零公网 IP 主动出站**）；群组 Coordinator + Dev + 只读 QA 闭环协作 |
 | **3. 图片与 `.md` 交付文档自动安全推送** | `AGY_TG_AUTO_SEND_MD` 自动以 `sendDocument` 推送本轮新生成 Markdown 交付文档，内置图文分流、系统文档黑名单、跨 Bot 抢占锁、`dir_fd` `O_NOFOLLOW` + `BytesIO` 防 TOCTOU 与发送前 Fail-Closed 凭据扫描 |
 | **4. 解耦 `browser-hub` CLI / MCP 与多指纹浏览器接管** | 零第三方依赖 `browser-hub` CLI / `browser-hub-mcp`（支持 `live-browser attach-cdp` 挂载任意外部 Agent Harness）、Telegram Mini App 实时同屏与一键人工接管、1:1 账号指纹/出口隔离与 3 级 `BROWSER_HUB_GOOGLE_POLICY` |
-| **5. 外部 Agent 与远程 MCP 联邦枢纽（`/hub/mcp`）** | 统一接入本机/远端 Hermes、Muse、HTTP/A2A、内网 NAT Pull Worker 与 **Streamable HTTP `/hub/mcp`** 远程 MCP 客户端，与本地多 Bot Coordinator Bus 协同派单 |
-| **6. 模拟桌面工作台（AGY Studio）+ 记忆与 OpenBao 托管** | 三栏桌面/移动 WebUI 与 Telegram 三端实时同步；内置跨会话防遗忘记忆栈与自部署 OpenBao 密钥按需注入（零明文进上下文，无 OpenBao 时平滑降级 `0600` 本地存储） |
+| **5. 外部 Agent 与远程 MCP 联邦枢纽（`/hub/mcp`）** | 统一接入本机/远端 Hermes、Muse、HTTP/A2A、内网 NAT Pull Worker 与 **Streamable HTTP `/hub/mcp`** 远程 MCP 客户端，与本地多 Bot 同权协同并统一收敛至 `/bots` 与 `/workspace` |
+| **6. 模拟桌面工作台（AGY Studio）+ 记忆与 OpenBao 托管** | 7 项主导航（`/workspace`、`/attention`、`/schedules`、`/bots`、`/models`、`/openbao`、`/overview`）+ 独立 `/browser`，桌面/移动与 Telegram 三端实时同步；内置跨会话防遗忘记忆栈与 OpenBao 密钥托管 |
 | **7. 3 分钟非 Root 多阶段 Docker 全栈 & `agy-bot setup`/`doctor`** | `node:22-slim` + `python:3.12-slim` 非 root 构建、全量 `127.0.0.1:` 回环端口、`docker-compose.example.yml` 默认栈 + 4 个可选 Profile，以及原子 `0600` 无软链 `setup` 与 Driver 感知 `doctor` |
 
 ---
@@ -92,16 +92,27 @@ Agent 在工作区生成图片、图表或长篇 Markdown 调研/方案文档时
 当你的工程团队跨越单一框架或跨主机分布时，`agy-bot` 提供异构外部 Agent 双向联邦体系与 **Streamable HTTP `/hub/mcp`** 入站联邦接口：
 
 - **远程 MCP Federation Hub（`POST /hub/mcp`）**：内置 Streamable HTTP MCP 服务端及回环 stdio 桥接（`bridge/federation_mcp_stdio.py`），按调用方动态生成 `tools/list`，让远程 MCP 客户端可直接接入本地多 Bot Coordinator Bus 参与协作派单与状态观测。
-- **多形态异构 Agent 统一编排**：支持本机/远程 **Hermes**（多 Profile 并行）、远程 **Muse**、标准 **HTTP / A2A**、无需公网端口的内网 **NAT Pull Worker** 及 **MCP / REST** 节点，支持所有者授权任意已注册节点担任团队 Leader。
-- **联邦工作台与零信任防线**：AGY Studio 内置联邦工作台、联邦群聊室（与 Telegram 群双向实时镜像）与 Presence Heartbeat 监测；`Federation Hub` 默认仅回环监听（`127.0.0.1:18799`），凭据仅接受 OpenBao `secret_ref`，入站强制零缓存 Bearer Token（`full`/`peek` 分级）+ HMAC-SHA256 防重放签名 + `0600` 脱敏审计日志。
+- **多形态异构 Agent 统一编排**：支持本机/远程 **Hermes**（多 Profile 并行）、远程 **Muse**、标准 **HTTP / A2A**、无需公网端口的内网 **NAT Pull Worker** 及 **MCP / REST** 节点；所有外部节点与本机 Bot 现已统一收敛至 **`Bot 团队（/bots）`** 进行同权编排与多团队管理，并在 **`工作台（/workspace）`** 顶栏一键切换 `✦ 联邦` 群聊室（与 Telegram 群双向实时镜像）与 `[联邦]` 节点对话及 Presence Heartbeat 监测，告别割裂的独立联邦页签。
+- **外部联邦同权化安全提示（Option A）**：
+  - 经 **`Bearer agy_fed_*`** 认证的外部联邦 Bot **等同宿主机同权 Bot 凭证**（已取消旧版独立的联邦防自我提权硬锁限制，使已认证外部节点可与本机 Bot 无缝同权协作）。
+  - 系统仍严格保留并执行最小安全底线：`Federation Hub` 默认仅回环监听（`127.0.0.1:18799`），强制入站零缓存 Bearer 令牌校验与 **HMAC-SHA256** 防重放验签、节点停用/吊销即时失效、**AGY Studio 四层写门禁**（Cookie 会话 + CSRF + RBAC 鉴权 + 只读角色拦截）、凭据仅接受 OpenBao `secret_ref` / 零明文落盘、`0600` 脱敏审计日志及严格公开脱敏审计。
+  - **操作建议**：请仅向完全受信任的自有节点签发 `agy_fed_*` 令牌，像宿主机高权限凭证一样妥善保管，并在 `/bots` 页面按需轮换或立即吊销不再使用的节点令牌。
 
-![AGY Studio 联邦工作台与 Hermes / Muse 外部 Agent 联邦协同](./docs/images/showcase-federation.svg)
+![AGY Studio 统一工作台与 Hermes / Muse 外部 Agent 联邦协同](./docs/images/showcase-federation.svg)
 
 ---
 
 ### 6. 模拟桌面工作台（AGY Studio）、跨会话记忆与 OpenBao 密钥托管
 
-- **AGY Studio 三端互通工作台**：三栏桌面/移动 WebUI（项目置顶/归档、`✦ Team` 群组视图、`@` 文件引用、排队发送 / `⚡ 马上执行` 插队），与 Telegram 实时同步对话、团队动态、默认模型与工作区状态。可直接体验 **[AGY Studio 在线 Demo](https://aibigbigworld.com/agy-bot/demo/)**。
+- **AGY Studio 终态 7 项主导航 + 独立实时浏览器**：三栏桌面/移动 WebUI 与 Telegram 三端实时同步对话、团队动态、默认模型与工作区状态。主导航精简收敛为 **7 项**，并配独立浏览器入口：
+  - **`工作台 /workspace`**：顶栏统一选择器无缝切换 **`✦ Team`**（默认主群双向镜像）、**`✦ 联邦`**（联邦群聊镜像）以及 **`[Team]`** 本机 Bot / **`[联邦]`** 外部同权节点，支持项目置顶/归档、多窗格分屏、`@` 文件引用、排队发送与 `⚡ 马上执行` 插队。
+  - **`审批中心 /attention`**：三合一聚合待处理确认（Pending）、协作任务流（Jobs）与文件变更 Diff 审查（Files）。
+  - **`定时任务 /schedules`**：多 Bot / 多渠道定时计划编排与执行回溯。
+  - **`Bot 团队 /bots`**：融合本机 Bot 与外部同权联邦节点配置、多团队协作编排及 `agy_fed_*` 令牌轮换/吊销。
+  - **`外部模型 /models`**：多方言本地网关与外部模型目录管理。
+  - **`OpenBao /openbao`**：合并密钥库管理与凭证托管状态面板（整合原独立安全卡视图）。
+  - **`总览 /overview`**：合并服务健康监控、账单成本统计与账号管理面板。
+  - **独立 `实时浏览器 /browser`**：抽屉/全屏实时画面与一键人工接管入口；旧版路径（`/federation-workbench`、`/federation`、`/rooms`、`/jobs`、`/files`、`/costs`、`/security-card`）自动客户端兼容跳转。可直接体验 **[AGY Studio 在线 Demo](https://aibigbigworld.com/agy-bot/demo/)**。
 - **跨会话防遗忘（记忆管理）**：上下文压缩后自动还原关键指令时间线、近期对话脉络与文件读取索引，结合跨会话检索与防投毒守卫（完整能力已就绪，持续在真实场景下打磨优化）。
 - **自部署 OpenBao 统一密钥托管**：API Key、代理凭据与服务令牌集中托管按需内存注入，彻底告别把密钥明文贴进聊天上下文；未部署 OpenBao 时自动降级至本机 `0600` 私有凭据存储。详见 [docs/OPENBAO_SECRETOPS_GUIDE.md](./docs/OPENBAO_SECRETOPS_GUIDE.md)。
 

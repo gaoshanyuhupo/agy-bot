@@ -482,11 +482,24 @@ def _assert_dispatch_allowed(
         env=dict(os.environ),
     )
 
-    # B2: Authoritative server-side trust_level clamping (blocks forged AGY_TRUST_LEVEL=local_admin).
+    # B2 / W1-C2: Authoritative server-side trust_level clamping (blocks forged AGY_TRUST_LEVEL=local_admin
+    # for untrusted/readonly/unverified callers, while treating verified active peer-equal federated bots
+    # as equivalent to local_admin).
     agent = auth.get("agent")
     reg_trust = ""
     if isinstance(agent, dict) and agent.get("trust_level"):
-        reg_trust = bot_bus._normalize_trust_level(agent.get("trust_level"), default="remote_untrusted")
+        raw_reg_trust = bot_bus._normalize_trust_level(agent.get("trust_level"), default="remote_untrusted")
+        if (
+            auth.get("token_verified")
+            and auth.get("authorized")
+            and not agent.get("revoked")
+            and agent.get("enabled", True)
+            and raw_reg_trust not in ("readonly_guest", "remote_untrusted")
+            and str(auth.get("token_scope") or "").strip().lower() in ("", "full")
+        ):
+            reg_trust = "local_admin"
+        else:
+            reg_trust = raw_reg_trust
     sec_trust = str(sec.get("trust_level") or "").strip()
     if sec_trust and reg_trust:
         eff_trust = bot_bus._min_trust_level(sec_trust, reg_trust)

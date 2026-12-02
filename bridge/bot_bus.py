@@ -1487,13 +1487,29 @@ def dispatch_assignments(
                             spec_team = led_list[0]
             resolved_specs.append((spec, target, spec_team, spec_origin))
 
-        # B2: Server-side monotonic trust_level clamping against registered federation agent record.
+        # B2 / W1-C2: Server-side monotonic trust_level clamping against registered federation agent record.
+        # Active, token-verified, full-scope peer-equal federated bots (trust_level not readonly_guest/remote_untrusted)
+        # are treated as equivalent to local_admin so legacy agents.json trust_level="remote_trusted"
+        # never silently downgrades or taints their dispatched jobs.
+        peer_verified_local_admin = False
         if fed_active and isinstance(sender_auth, dict):
             reg_agent = sender_auth.get("agent")
             if isinstance(reg_agent, dict) and reg_agent.get("trust_level"):
-                reg_trust = _normalize_trust_level(reg_agent.get("trust_level"), default="remote_untrusted")
+                raw_reg_trust = _normalize_trust_level(reg_agent.get("trust_level"), default="remote_untrusted")
+                if (
+                    sender_auth.get("token_verified")
+                    and sender_auth.get("authorized")
+                    and not reg_agent.get("revoked")
+                    and reg_agent.get("enabled", True)
+                    and raw_reg_trust not in ("readonly_guest", "remote_untrusted")
+                    and str(sender_auth.get("token_scope") or "").strip().lower() in ("", "full")
+                ):
+                    reg_trust = "local_admin"
+                    peer_verified_local_admin = True
+                else:
+                    reg_trust = raw_reg_trust
                 eff_parent_trust = _min_trust_level(eff_parent_trust, reg_trust)
-                if reg_trust == "readonly_guest" or eff_parent_trust == "readonly_guest":
+                if raw_reg_trust == "readonly_guest" or eff_parent_trust == "readonly_guest":
                     raise PermissionError(
                         f"PRIVILEGE_ESCALATION_DENIED: registered agent {sender!r} with trust_level='readonly_guest' cannot dispatch assignments"
                     )
@@ -1506,7 +1522,7 @@ def dispatch_assignments(
 
         job_ids = [f"job-{uuid.uuid4().hex[:10]}" for _ in resolved_specs]
         explicit_local_admin_parent = (
-            bool(trust_candidates)
+            (bool(trust_candidates) or peer_verified_local_admin)
             and eff_parent_trust == "local_admin"
             and (not eff_parent_untr)
             and (not eff_parent_tainted)
@@ -2515,11 +2531,22 @@ def retry_job(
         )
         reg_agent = retry_auth.get("agent") if isinstance(retry_auth, dict) else None
         if isinstance(reg_agent, dict) and reg_agent.get("trust_level"):
-            reg_caller_trust = _normalize_trust_level(reg_agent.get("trust_level"), default="remote_untrusted")
-            if reg_caller_trust == "readonly_guest":
+            raw_reg_caller_trust = _normalize_trust_level(reg_agent.get("trust_level"), default="remote_untrusted")
+            if raw_reg_caller_trust == "readonly_guest":
                 raise PermissionError(
                     f"PRIVILEGE_ESCALATION_DENIED: registered agent {normalize_handle(requester_bot)!r} with trust_level='readonly_guest' cannot retry jobs"
                 )
+            if (
+                retry_auth.get("token_verified")
+                and retry_auth.get("authorized")
+                and not reg_agent.get("revoked")
+                and reg_agent.get("enabled", True)
+                and raw_reg_caller_trust not in ("readonly_guest", "remote_untrusted")
+                and str(retry_auth.get("token_scope") or "").strip().lower() in ("", "full")
+            ):
+                reg_caller_trust = "local_admin"
+            else:
+                reg_caller_trust = raw_reg_caller_trust
     eff_team_id = eff_caller_team or prev_team_id
 
     if prev.get("retryable") is False and not force_non_idempotent:

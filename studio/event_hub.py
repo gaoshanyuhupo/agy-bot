@@ -26,6 +26,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import time
 from typing import Any
 
@@ -35,7 +36,9 @@ from .auth import StudioAuthManager, studio_auth_error
 from .data_sources import (
     SecuritySymlinkError,
     StudioDataSources,
+    _MIRROR_INTERNAL_REF_RE,
     _SENSITIVE_HOST_PATH_RE,
+    _TG_SUPERGROUP_LITERAL_RE,
     _sanitize_slug,
     map_group_history_entry_to_room_message,
     redact_secrets_only,
@@ -112,6 +115,8 @@ def _sanitize_event_value(val: Any, *, depth: int = 0) -> Any:
         red = redact_secrets_only(val)
         if red:
             red = _SENSITIVE_HOST_PATH_RE.sub("[REDACTED]", red)
+            red = _TG_SUPERGROUP_LITERAL_RE.sub("[REDACTED]", red)
+            red = _MIRROR_INTERNAL_REF_RE.sub("[REDACTED]", red)
         return red
     if isinstance(val, dict):
         out: dict[str, Any] = {}
@@ -187,8 +192,11 @@ class StudioEventHub:
         for fn in ("roster.json", "team_config.json"):
             p = bus_dir / fn
             try:
-                st = p.stat()
-                bots_fp.append((fn, st.st_mtime_ns, st.st_size))
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    bots_fp.append((fn, st.st_mtime_ns, st.st_size))
+                else:
+                    bots_fp.append((fn, 0, 0))
             except OSError:
                 bots_fp.append((fn, 0, 0))
 
@@ -541,12 +549,11 @@ class StudioEventHub:
 
         mkey = self._norm_mirror_key(int(mirror["chat_id"]), mirror["thread_id"])
         cid, tid = mkey
-        hist_path = self.data_sources.bus_dir / "group_history" / f"{cid}.json"
-        try:
-            st = hist_path.stat()
-            fp = (st.st_ino, st.st_mtime_ns, st.st_size)
-        except OSError:
-            fp = (0, 0, 0)
+        ok_stat, fp_opt, _err_stat = self.data_sources.stat_tg_mirror_history_file(cid)
+        if not ok_stat:
+            # Symlink or FIFO detected — fail closed safely without blocking
+            return
+        fp = fp_opt if fp_opt is not None else (0, 0, 0)
 
         if self._mirror_key != mkey:
             entries, max_seq = self.data_sources.read_tg_mirror_history(cid, tid)
@@ -575,7 +582,9 @@ class StudioEventHub:
             if seq_val in self._mirror_published_set:
                 continue
             self._record_mirror_published_seq(seq_val)
-            msg = map_group_history_entry_to_room_message(raw_entry, room_id="lobby")
+            msg = map_group_history_entry_to_room_message(
+                raw_entry, room_id="lobby", redact_chat_id=cid
+            )
             ev_text, _ = truncate_utf8_bytes(str(msg.get("content") or ""), 12 * 1024)
             ev_payload: dict[str, Any] = {
                 "room_id": "lobby",

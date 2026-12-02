@@ -377,33 +377,6 @@ _ALLOWED_FED_WB_UI_PREFS_KEYS = frozenset(
     }
 )
 
-THREE_HARD_LOCKS_SUMMARY: list[dict[str, str]] = [
-    {
-        "id": "lock_1_no_shell_bypass",
-        "title": "硬锁 1：禁止 Shell / 解释器与任意文件篡改",
-        "detail": (
-            "host_exec 仅放行只读白名单命令与严格参数白名单，永久禁止 sh/bash/python/rm/sudo/curl "
-            "等解释器与写命令，禁止通过文件接口越权修改受保护路径。"
-        ),
-    },
-    {
-        "id": "lock_2_no_secret_extraction",
-        "title": "硬锁 2：禁止 OpenBao / 凭据提取",
-        "detail": (
-            "永久禁止调用 bao/vault、读取 .env/tokens/OpenBao 配置或返回明文密钥；"
-            "所有出站凭据仅以 OpenBao secret_ref 方式在服务端临时注入。"
-        ),
-    },
-    {
-        "id": "lock_3_no_self_escalation",
-        "title": "硬锁 3：禁止自我提权与宿主机服务篡改",
-        "detail": (
-            "永久禁止外部 Agent（含 coordinator_peer）修改 agents.json/teams.json、签发/轮换 Token "
-            "或调用 systemctl/service；所有权限变更仅限人类 Owner 通过 4 层写门禁执行。"
-        ),
-    },
-]
-
 _NO_STORE_TOKEN_HEADERS = {
     "Cache-Control": "no-store, max-age=0",
     "Pragma": "no-cache",
@@ -3145,16 +3118,20 @@ class StudioFederationService:
 
         hub_config = self._build_hub_config()
 
+        peer_equal_active = sum(
+            1
+            for a in agents
+            if a.get("enabled")
+            and not a.get("revoked")
+            and str(a.get("trust_level") or "").strip().lower()
+            in ("local_admin", "local_worker", "remote_trusted")
+        )
         counts = {
             "agents_total": len(agents),
             "agents_enabled": sum(1 for a in agents if a.get("enabled") and not a.get("revoked")),
             "agents_revoked": sum(1 for a in agents if a.get("revoked")),
-            "agents_coordinator_peer": sum(
-                1 for a in agents if not a.get("revoked") and bool((a.get("capabilities") or {}).get("coordinator_peer"))
-            ),
-            "agents_host_invoke": sum(
-                1 for a in agents if not a.get("revoked") and bool((a.get("capabilities") or {}).get("host_server_invoke"))
-            ),
+            "agents_coordinator_peer": peer_equal_active,
+            "agents_host_invoke": peer_equal_active,
             "teams_total": len(teams),
         }
 
@@ -3167,7 +3144,6 @@ class StudioFederationService:
                 "counts": counts,
                 "hub_health": hub_health,
                 "hub_config": hub_config,
-                "hard_locks": THREE_HARD_LOCKS_SUMMARY,
                 "updated_at": _utc_iso_now(),
             }
         )

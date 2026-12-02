@@ -1,15 +1,9 @@
 import {
-  Bell,
-  Bot,
-  CreditCard,
-  DollarSign,
-  FileCode,
+  Clock,
   KeyRound,
   Layers,
   LayoutDashboard,
   LogOut,
-  Network,
-  Radio,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -31,29 +25,11 @@ const SHEET_ITEMS: {
   label: string;
   desc: string;
   icon: typeof LayoutDashboard;
-  badge?: string;
 }[] = [
-  {
-    id: "federation-workbench",
-    label: "联邦工作台",
-    desc: "外部联邦节点跨来源对话、派单与 Pull 队列遥测",
-    icon: Radio,
-  },
-  { id: "attention", label: "审批中心", desc: "统一审批队列与浏览器接管感知", icon: Bell },
-  { id: "files", label: "文件审查", desc: "项目文件树、Git Diff 与撤回/重做", icon: FileCode },
-  { id: "overview", label: "总览", desc: "多 Bot 状态与系统健康指标", icon: LayoutDashboard },
-  { id: "bots", label: "Bot 团队", desc: "在线节点、专长与当前任务", icon: Bot },
-  { id: "federation", label: "外部联邦", desc: "外部 Agent、多团队换帅、Token 与审计", icon: Network },
+  { id: "schedules", label: "定时任务", desc: "周期调度任务管理与立即触发", icon: Clock },
   { id: "models", label: "外部模型", desc: "中转站接入、方言适配与模型过滤", icon: Layers },
-  { id: "openbao", label: "OpenBao", desc: "中央密码库自动载入、连通性测试与路径配置", icon: ShieldCheck },
-  {
-    id: "security-card",
-    label: "安全卡",
-    desc: "无 OpenBao 用户的内置分级加密卡片存档",
-    icon: CreditCard,
-    badge: "预留",
-  },
-  { id: "costs", label: "用量账单", desc: "Token 消耗、缓存命中与额度", icon: DollarSign },
+  { id: "openbao", label: "OpenBao", desc: "中央密码库自动载入、连通性测试与凭据托管状态", icon: ShieldCheck },
+  { id: "overview", label: "总览", desc: "系统健康指标、账号配额与用量账单", icon: LayoutDashboard },
 ];
 
 export function MobileMoreSheet({
@@ -126,11 +102,6 @@ export function MobileMoreSheet({
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-medium flex items-center gap-1.5">
                     <span>{item.label}</span>
-                    {item.badge && (
-                      <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/25 text-[10px]">
-                        {item.badge}
-                      </span>
-                    )}
                   </div>
                   <div className="text-[11px] text-slate-400 truncate">{item.desc}</div>
                 </div>

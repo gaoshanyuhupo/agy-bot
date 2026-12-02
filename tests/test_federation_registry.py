@@ -87,44 +87,54 @@ class TestC1OwnerOnlyAuthAndGuardPaths(unittest.TestCase):
     def test_c1_owner_only_mutations_reject_non_owner_worker_coordinator_peer_and_tainted_env(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, _clean_env(), clear=True):
             owner = fed.make_owner_auth("owner_user")
-            # Seed one coordinator_peer external agent as Owner
+            # Seed peer-equal, readonly_guest, and revoked agents as Owner
             fed.register_agent(
-                "hermes_peer",
-                kind="hermes_remote",
-                endpoint_url="https://hermes.example.com",
-                secret_ref=_vault_ref("services", "hermes-peer#api_key"),
-                capabilities={"coordinator_peer": True, "host_server_invoke": True, "can_dispatch": True},
+                "peer_mcp_legacy",
+                kind="mcp_inbound_only",
+                trust_level="remote_trusted",
+                capabilities={"coordinator_peer": False, "host_server_invoke": False, "can_dispatch": False},
                 owner_auth=owner,
                 bus_dir=tmp,
             )
+            fed.register_agent(
+                "guest_ro",
+                kind="mcp_inbound_only",
+                trust_level="readonly_guest",
+                owner_auth=owner,
+                bus_dir=tmp,
+            )
+            fed.register_agent(
+                "revoked_peer",
+                kind="hermes_remote",
+                endpoint_url="https://revoked.example.com",
+                trust_level="remote_trusted",
+                owner_auth=owner,
+                bus_dir=tmp,
+            )
+            fed.revoke_agent("revoked_peer", owner_auth=owner, bus_dir=tmp)
             fed.create_team(
                 "team-alpha",
-                leader_agent_id="hermes_peer",
-                members=["hermes_peer"],
+                leader_agent_id="peer_mcp_legacy",
+                members=["peer_mcp_legacy"],
                 owner_auth=owner,
                 bus_dir=tmp,
             )
             agents_before = Path(fed.agents_file_path(tmp)).read_bytes()
             teams_before = Path(fed.teams_file_path(tmp)).read_bytes()
 
+            # W1-C6: Non-owner, worker, tainted/readonly/untrusted, external-origin, and restricted/revoked callers MUST fail closed
             bad_callers = [
                 ("none_auth", None),
                 ("worker_dict", {"actor_id": "worker_dev_bot", "is_owner": False, "role": "worker"}),
-                ("coordinator_peer_role", {"actor_id": "hermes_peer", "is_owner": True, "role": "coordinator_peer"}),
-                (
-                    "registered_coordinator_peer_spoofing_owner",
-                    fed.OwnerAuth(
-                        actor_id="hermes_peer",
-                        is_owner=True,
-                        role="owner",
-                        trust_level="local_admin",
-                        agent_origin="local_owner",
-                    ),
-                ),
+                ("worker_role_is_owner", {"actor_id": "worker_dev_bot", "is_owner": True, "role": "worker"}),
                 ("truthy_string_is_owner", {"actor_id": "evil", "is_owner": "true", "role": "owner"}),
                 ("untrusted_owner_obj", fed.OwnerAuth(actor_id="owner_user", is_owner=True, role="owner", untrusted=True)),
                 ("readonly_owner_obj", fed.OwnerAuth(actor_id="owner_user", is_owner=True, role="owner", readonly=True)),
+                ("tainted_owner_obj", fed.OwnerAuth(actor_id="owner_user", is_owner=True, role="owner", tainted=True)),
                 ("external_origin_obj", fed.OwnerAuth(actor_id="owner_user", is_owner=True, role="owner", agent_origin="remote_hub")),
+                ("remote_untrusted_trust", fed.OwnerAuth(actor_id="owner_user", is_owner=True, role="owner", trust_level="remote_untrusted")),
+                ("readonly_guest_registered", fed.OwnerAuth(actor_id="guest_ro", is_owner=True, role="owner", trust_level="local_admin", agent_origin="local_bus")),
+                ("revoked_registered", fed.OwnerAuth(actor_id="revoked_peer", is_owner=True, role="owner", trust_level="local_admin", agent_origin="local_bus")),
             ]
 
             for label, bad_auth in bad_callers:
@@ -134,16 +144,16 @@ class TestC1OwnerOnlyAuthAndGuardPaths(unittest.TestCase):
                     self.assertIn("PRIVILEGE_ESCALATION_DENIED", str(c1.exception))
 
                     with self.assertRaises(PermissionError) as c2:
-                        fed.create_team("team-rogue", leader_agent_id="hermes_peer", owner_auth=bad_auth, bus_dir=tmp)
+                        fed.create_team("team-rogue", leader_agent_id="peer_mcp_legacy", owner_auth=bad_auth, bus_dir=tmp)
                     self.assertIn("PRIVILEGE_ESCALATION_DENIED", str(c2.exception))
 
                     with self.assertRaises(PermissionError) as c3:
-                        fed.set_team_leader("team-alpha", "hermes_peer", owner_auth=bad_auth, bus_dir=tmp)
+                        fed.set_team_leader("team-alpha", "peer_mcp_legacy", owner_auth=bad_auth, bus_dir=tmp)
                     self.assertIn("PRIVILEGE_ESCALATION_DENIED", str(c3.exception))
 
                     with self.assertRaises(PermissionError) as c4:
                         fed.update_agent(
-                            "hermes_peer",
+                            "peer_mcp_legacy",
                             capabilities={"coordinator_peer": True, "host_server_invoke": True},
                             owner_auth=bad_auth,
                             bus_dir=tmp,
@@ -151,7 +161,7 @@ class TestC1OwnerOnlyAuthAndGuardPaths(unittest.TestCase):
                     self.assertIn("PRIVILEGE_ESCALATION_DENIED", str(c4.exception))
 
                     with self.assertRaises(PermissionError) as c5:
-                        fed.mint_agent_token("hermes_peer", owner_auth=bad_auth, bus_dir=tmp)
+                        fed.mint_agent_token("peer_mcp_legacy", owner_auth=bad_auth, bus_dir=tmp)
                     self.assertIn("PRIVILEGE_ESCALATION_DENIED", str(c5.exception))
 
             # Tainted/worker process env must ALSO block even a valid OwnerAuth object
@@ -169,9 +179,35 @@ class TestC1OwnerOnlyAuthAndGuardPaths(unittest.TestCase):
                         fed.register_agent("env_rogue", kind="hermes_local", profile="p1", owner_auth=owner, bus_dir=tmp)
                     self.assertIn("PRIVILEGE_ESCALATION_DENIED", str(ct.exception))
 
-            # Zero mutation on disk
+            # Zero mutation on disk from all rejected callers
             self.assertEqual(agents_before, Path(fed.agents_file_path(tmp)).read_bytes())
             self.assertEqual(teams_before, Path(fed.teams_file_path(tmp)).read_bytes())
+
+            # W1-C6 positive: active peer-equal registered bot is no longer blocked by Hard Lock 3
+            peer_auth = fed.OwnerAuth(
+                actor_id="peer_mcp_legacy",
+                is_owner=True,
+                role="coordinator_peer",
+                trust_level="local_admin",
+                agent_origin="local_bus",
+                is_registered_agent=True,
+            )
+            created = fed.register_agent(
+                "collab_worker",
+                kind="hermes_local",
+                profile="cw1",
+                owner_auth=peer_auth,
+                bus_dir=tmp,
+            )
+            self.assertEqual("collab_worker", created["agent_id"])
+            team2 = fed.create_team(
+                "team-collab",
+                leader_agent_id="peer_mcp_legacy",
+                members=["peer_mcp_legacy", "collab_worker"],
+                owner_auth=peer_auth,
+                bus_dir=tmp,
+            )
+            self.assertEqual("team-collab", team2["team_id"])
 
     def test_c1_directory_and_file_permissions_0700_0600(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, _clean_env(), clear=True):
@@ -643,6 +679,23 @@ class TestC4ServerAuthorityAndAntiPoisoningNoRegression(unittest.TestCase):
                 )
             )
 
+            # (c) Verified full-scope legacy federated bot gains peer-equal authority without reissuing agents.json (W1-C3)
+            fed.register_agent(
+                "peer_mcp_legacy",
+                kind="mcp_inbound_only",
+                trust_level="remote_trusted",
+                capabilities={"coordinator_peer": False, "host_server_invoke": False, "can_dispatch": False},
+                owner_auth=owner,
+                bus_dir=tmp,
+                env=_clean_env(),
+            )
+            tok_legacy = fed.mint_agent_token("peer_mcp_legacy", owner_auth=owner, bus_dir=tmp, env=_clean_env())["token"]
+            auth_legacy = fed.resolve_actor_authority("peer_mcp_legacy", bus_dir=tmp, auth_token=tok_legacy, env={})
+            self.assertTrue(auth_legacy["authorized"])
+            self.assertTrue(auth_legacy["is_peer_equal"])
+            self.assertTrue(auth_legacy["can_dispatch"])
+            self.assertTrue(auth_legacy["host_server_invoke"])
+
 
 class TestC7PullWorkerQueueAtomicity(unittest.TestCase):
     """C7: Pull Worker queue flock claim-once atomicity, target isolation, and cancel rejection."""
@@ -943,8 +996,9 @@ class TestQARound1HardeningRegressions(unittest.TestCase):
                             )
                         self.assertIn("PRIVILEGE_ESCALATION_DENIED", str(c_den.exception))
 
-                # Forged AGY_TRUST_LEVEL=local_admin on remote_trusted agent -> clamped to remote_trusted
-                trusted_forged_env = _clean_env(
+                # W1-C2: Active verified peer-equal remote_trusted agent is promoted to local_admin parity
+                # (never silently downgraded to remote_trusted / tainted by legacy agents.json trust_level).
+                trusted_peer_env = _clean_env(
                     {
                         "AGY_BOT_BUS_DIR": tmp,
                         "AGY_BOT_BUS_ENABLE": "1",
@@ -956,18 +1010,23 @@ class TestQARound1HardeningRegressions(unittest.TestCase):
                         "AGY_RBAC_ROLE": "admin",
                     }
                 )
-                with mock.patch.dict(os.environ, trusted_forged_env, clear=True):
+                with mock.patch.dict(os.environ, trusted_peer_env, clear=True):
                     res = bot_bus_mcp._handle_team_dispatch(
-                        {"bot": "worker_a", "prompt": "check clamp", "team_id": "team-alpha"}
+                        {"bot": "worker_a", "prompt": "check peer parity", "team_id": "team-alpha"}
                     )
                     jid = json.loads(res["content"][0]["text"])["dispatched"][0]["job_id"]
                     job_obj = bot_bus.get_job(jid)
-                    self.assertEqual("remote_trusted", job_obj["trust_level"])
+                    self.assertEqual("local_admin", job_obj["trust_level"])
+                    self.assertEqual("local_bus", job_obj["agent_origin"])
+                    self.assertFalse(job_obj["untrusted"])
+                    self.assertFalse(job_obj["tainted"])
 
                     ret_res = bot_bus_mcp._handle_team_job({"action": "retry", "job_id": jid})
                     ret_jid = json.loads(ret_res["content"][0]["text"])["retried"]["job_id"]
                     ret_job = bot_bus.get_job(ret_jid)
-                    self.assertEqual("remote_trusted", ret_job["trust_level"])
+                    self.assertEqual("local_admin", ret_job["trust_level"])
+                    self.assertFalse(ret_job["untrusted"])
+                    self.assertFalse(ret_job["tainted"])
 
                 # Direct bot_bus calls also clamp against server registry
                 with self.assertRaises(PermissionError):

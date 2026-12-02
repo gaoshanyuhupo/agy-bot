@@ -1,12 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Activity,
   Bell,
   Bot,
   Clock,
-  CreditCard,
-  DollarSign,
-  FileCode,
   Globe,
   KeyRound,
   Layers,
@@ -14,8 +10,6 @@ import {
   LogOut,
   MessageSquare,
   MoreHorizontal,
-  Network,
-  Radio,
   Shield,
   ShieldCheck,
 } from "lucide-react";
@@ -34,22 +28,16 @@ import {
   hasTelegramWebViewHint,
   loadTelegramSdkOnce,
 } from "./bootstrapAuth";
-import { AttentionPanel } from "./components/AttentionPanel";
+import { AttentionCenterView, type AttentionSubTab } from "./components/AttentionCenterView";
 import { BotsView } from "./components/BotsView";
 import { BrowserView } from "./components/BrowserView";
 import { ChangePasswordModal } from "./components/ChangePasswordModal";
-import { CostsView } from "./components/CostsView";
 import { ExternalModelsView } from "./components/ExternalModelsView";
-import { FederationView } from "./components/FederationView";
-import { FederationWorkbenchView } from "./components/FederationWorkbenchView";
-import { FilesDiffPanel } from "./components/FilesDiffPanel";
-import { JobsView } from "./components/JobsView";
 import { LoginView } from "./components/LoginView";
 import { MobileMoreSheet } from "./components/MobileMoreSheet";
 import { OpenBaoConfigView } from "./components/OpenBaoConfigView";
-import { OverviewView } from "./components/OverviewView";
+import { OverviewView, type OverviewNavigateOptions } from "./components/OverviewView";
 import { SchedulesView } from "./components/SchedulesView";
-import { SecurityCardView } from "./components/SecurityCardView";
 import { WorkspaceView } from "./components/WorkspaceView";
 import type {
   AuthMode,
@@ -69,49 +57,98 @@ const DESKTOP_NAV_ITEMS: {
   badge?: string;
 }[] = [
   { id: "workspace", label: "工作台", icon: MessageSquare },
-  { id: "federation-workbench", label: "联邦工作台", icon: Radio },
   { id: "attention", label: "审批中心", icon: Bell },
-  { id: "files", label: "文件审查", icon: FileCode },
-  { id: "jobs", label: "派工流水", icon: Activity },
   { id: "schedules", label: "定时任务", icon: Clock },
   { id: "bots", label: "Bot 团队", icon: Bot },
-  { id: "federation", label: "外部联邦", icon: Network },
   { id: "models", label: "外部模型", icon: Layers },
   { id: "openbao", label: "OpenBao", icon: ShieldCheck },
-  { id: "security-card", label: "安全卡", icon: CreditCard, badge: "预留" },
-  { id: "costs", label: "用量账单", icon: DollarSign },
   { id: "overview", label: "总览", icon: LayoutDashboard },
 ];
 
 const MOBILE_PRIMARY_TABS: { id: NavTab; label: string; icon: typeof MessageSquare }[] = [
-  { id: "workspace", label: "对话", icon: MessageSquare },
-  { id: "jobs", label: "派工", icon: Activity },
+  { id: "workspace", label: "工作台", icon: MessageSquare },
+  { id: "attention", label: "审批", icon: Bell },
   { id: "browser", label: "浏览器", icon: Globe },
-  { id: "schedules", label: "调度", icon: Clock },
+  { id: "bots", label: "Bot 团队", icon: Bot },
 ];
 
-function detectInitialTab(): NavTab {
-  const path = window.location.pathname.replace(/^\/+|\/+$/g, "");
+interface ResolvedRoute {
+  tab: NavTab;
+  redirectUrl?: string;
+  attentionSubTab?: AttentionSubTab;
+  overviewFocusCosts?: boolean;
+  workspaceTarget?: string;
+}
+
+function resolveRouteFromLocation(pathname: string, hash: string): ResolvedRoute {
+  let path = pathname.replace(/^\/+|\/+$/g, "");
+  const knownPaths = new Set([
+    "rooms",
+    "jobs",
+    "files",
+    "security-card",
+    "costs",
+    "federation",
+    "workspace",
+    "federation-workbench",
+    "attention",
+    "overview",
+    "browser",
+    "bots",
+    "models",
+    "openbao",
+    "schedules",
+  ]);
+  if (!knownPaths.has(path) && hash.startsWith("#/")) {
+    path = hash.slice(2).split(/[?#]/, 1)[0].replace(/^\/+|\/+$/g, "");
+  }
   if (path === "rooms") {
-    return "workspace";
+    return { tab: "workspace", redirectUrl: "/workspace" };
+  }
+  if (path === "jobs") {
+    return { tab: "attention", redirectUrl: "/attention?tab=jobs", attentionSubTab: "jobs" };
+  }
+  if (path === "files") {
+    return { tab: "attention", redirectUrl: "/attention?tab=files", attentionSubTab: "files" };
+  }
+  if (path === "security-card") {
+    return { tab: "openbao", redirectUrl: "/openbao" };
+  }
+  if (path === "costs") {
+    return { tab: "overview", redirectUrl: "/overview#costs", overviewFocusCosts: true };
+  }
+  if (path === "federation") {
+    return { tab: "bots", redirectUrl: "/bots" };
+  }
+  if (path === "federation-workbench") {
+    return {
+      tab: "workspace",
+      redirectUrl: "/workspace",
+      workspaceTarget: "__federation__",
+    };
   }
   if (
     path === "workspace" ||
-    path === "federation-workbench" ||
     path === "attention" ||
-    path === "files" ||
     path === "overview" ||
     path === "browser" ||
     path === "bots" ||
-    path === "federation" ||
     path === "models" ||
     path === "openbao" ||
-    path === "security-card" ||
-    path === "jobs" ||
-    path === "schedules" ||
-    path === "costs"
+    path === "schedules"
   ) {
-    return path;
+    return {
+      tab: path,
+      overviewFocusCosts: path === "overview" && (hash === "#costs" || hash.endsWith("#costs")),
+    };
+  }
+  return { tab: "workspace" };
+}
+
+function detectInitialTab(): NavTab {
+  const resolved = resolveRouteFromLocation(window.location.pathname, window.location.hash);
+  if (resolved.tab !== "workspace") {
+    return resolved.tab;
   }
   return "workspace";
 }
@@ -147,6 +184,28 @@ export function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [isMagicFlow, setIsMagicFlow] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>(detectInitialTab);
+  const [attentionNavReq, setAttentionNavReq] = useState<{
+    tab?: AttentionSubTab;
+    ver: number;
+  }>(() => ({
+    tab: resolveRouteFromLocation(window.location.pathname, window.location.hash).attentionSubTab,
+    ver: 0,
+  }));
+  const [overviewCostsAnchorVer, setOverviewCostsAnchorVer] = useState<number>(() =>
+    resolveRouteFromLocation(window.location.pathname, window.location.hash).overviewFocusCosts
+      ? 1
+      : 0,
+  );
+  const [workspaceTargetReq, setWorkspaceTargetReq] = useState<{
+    target?: string;
+    ver: number;
+  }>(() => {
+    const initialTarget = resolveRouteFromLocation(
+      window.location.pathname,
+      window.location.hash,
+    ).workspaceTarget;
+    return { target: initialTarget, ver: initialTarget ? 1 : 0 };
+  });
   const [isTelegramEnv, setIsTelegramEnv] = useState(false);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [browserOwner, setBrowserOwner] = useState<BrowserOwner>(() =>
@@ -318,15 +377,111 @@ export function App() {
     };
   }, [applySession, runTelegramAuth]);
 
-  const handleNavigate = (tab: NavTab) => {
+  // Legacy route lossless redirect (replaceState) on initial load & browser history popstate
+  useEffect(() => {
+    const syncFromLocation = () => {
+      const resolved = resolveRouteFromLocation(
+        window.location.pathname,
+        window.location.hash,
+      );
+      if (resolved.redirectUrl) {
+        window.history.replaceState({}, "", resolved.redirectUrl);
+      }
+      setActiveTab(resolved.tab);
+      if (resolved.tab === "browser") {
+        setBrowserOwner("tab");
+      } else {
+        setBrowserOwner((cur) => (cur === "tab" ? "none" : cur));
+      }
+      if (resolved.attentionSubTab) {
+        setAttentionNavReq((prev) => ({
+          tab: resolved.attentionSubTab,
+          ver: prev.ver + 1,
+        }));
+      } else if (resolved.tab !== "attention") {
+        setAttentionNavReq((prev) => (prev.tab ? { tab: undefined, ver: prev.ver } : prev));
+      }
+      if (resolved.overviewFocusCosts) {
+        setOverviewCostsAnchorVer((n) => n + 1);
+      }
+      if (resolved.workspaceTarget) {
+        setWorkspaceTargetReq((prev) => ({
+          target: resolved.workspaceTarget,
+          ver: prev.ver + 1,
+        }));
+      } else {
+        setWorkspaceTargetReq((prev) =>
+          prev.target ? { target: undefined, ver: prev.ver } : prev,
+        );
+      }
+    };
+
+    const initial = resolveRouteFromLocation(
+      window.location.pathname,
+      window.location.hash,
+    );
+    if (initial.redirectUrl) {
+      window.history.replaceState({}, "", initial.redirectUrl);
+    }
+
+    window.addEventListener("popstate", syncFromLocation);
+    return () => {
+      window.removeEventListener("popstate", syncFromLocation);
+    };
+  }, []);
+
+  const handleNavigate = (tab: NavTab, options?: OverviewNavigateOptions) => {
     setActiveTab(tab);
     if (tab === "browser") {
       setBrowserOwner("tab");
     } else if (browserOwner === "tab") {
       setBrowserOwner("none");
     }
-    if (window.location.pathname !== `/${tab}`) {
-      window.history.replaceState({}, "", `/${tab}`);
+
+    if (tab === "workspace" && options?.workspaceTarget) {
+      setWorkspaceTargetReq((prev) => ({
+        target: options.workspaceTarget,
+        ver: prev.ver + 1,
+      }));
+    } else {
+      setWorkspaceTargetReq((prev) =>
+        prev.target ? { target: undefined, ver: prev.ver } : prev,
+      );
+    }
+
+    if (tab === "attention") {
+      const nextSub = options?.attentionTab;
+      if (nextSub) {
+        setAttentionNavReq((prev) => ({ tab: nextSub, ver: prev.ver + 1 }));
+        const targetUrl = `/attention?tab=${nextSub}`;
+        if (`${window.location.pathname}${window.location.search}` !== targetUrl) {
+          window.history.pushState({}, "", targetUrl);
+        }
+        return;
+      }
+      setAttentionNavReq((prev) => ({ tab: "pending", ver: prev.ver + 1 }));
+      if (window.location.pathname !== "/attention" || window.location.search) {
+        window.history.pushState({}, "", "/attention");
+      }
+      return;
+    }
+
+    setAttentionNavReq((prev) => (prev.tab ? { tab: undefined, ver: prev.ver } : prev));
+
+    if (tab === "overview" && options?.hash === "costs") {
+      setOverviewCostsAnchorVer((n) => n + 1);
+      if (window.location.pathname !== "/overview" || window.location.hash !== "#costs") {
+        window.history.pushState({}, "", "/overview#costs");
+      }
+      return;
+    }
+
+    if (
+      window.location.pathname !== `/${tab}` ||
+      window.location.search ||
+      window.location.hash
+    ) {
+      window.history.pushState({}, "", `/${tab}`);
     }
   };
 
@@ -627,16 +782,10 @@ export function App() {
     ? session.username
     : `${session.bot} · #${session.user_id}`;
   const isMoreTabActive =
-    activeTab === "federation-workbench" ||
-    activeTab === "attention" ||
-    activeTab === "files" ||
-    activeTab === "overview" ||
-    activeTab === "bots" ||
-    activeTab === "federation" ||
+    activeTab === "schedules" ||
     activeTab === "models" ||
     activeTab === "openbao" ||
-    activeTab === "security-card" ||
-    activeTab === "costs";
+    activeTab === "overview";
   const showDesktopBrowserDrawer =
     !compactMode && browserOwner === "drawer" && activeTab !== "browser";
 
@@ -784,35 +933,30 @@ export function App() {
               roomEvent={roomEvents[roomEvents.length - 1] || null}
               roomEvents={roomEvents}
               botsEventVer={botsEventVer}
+              federationEventVer={federationEventVer}
               gatewaysEventVer={gatewaysEventVer}
               workbenchStateEventVer={workbenchStateEventVer}
               jobsEventVer={jobsEventVer}
               attentionEventVer={attentionEventVer}
+              initialWorkspaceTarget={workspaceTargetReq.target}
+              workspaceTargetVer={workspaceTargetReq.ver}
+              onNavigate={handleNavigate}
               onClaimBrowserOwner={setBrowserOwner}
               onToggleBrowserDrawer={handleToggleBrowserDrawer}
               onPendingAttentionCount={setPendingAttentionCount}
               onRoleChanged={handleRoleChanged}
               onSessionRevoked={handleSessionRevoked}
             />
-          ) : activeTab === "federation-workbench" ? (
-            <FederationWorkbenchView
-              session={session}
-              federationEventVer={federationEventVer}
-              jobsEventVer={jobsEventVer}
-              onNavigate={handleNavigate}
-              onSessionRevoked={handleSessionRevoked}
-            />
           ) : activeTab === "attention" ? (
-            <AttentionPanel
+            <AttentionCenterView
               session={session}
-              eventVersion={attentionEventVer}
+              initialSubTab={attentionNavReq.tab}
+              requestedSubTabVer={attentionNavReq.ver}
+              attentionEventVer={attentionEventVer}
+              jobsEventVer={jobsEventVer}
+              pendingAttentionCount={pendingAttentionCount}
               onOpenBrowser={() => handleNavigate("browser")}
               onPendingCountChange={setPendingAttentionCount}
-              onSessionRevoked={handleSessionRevoked}
-            />
-          ) : activeTab === "files" ? (
-            <FilesDiffPanel
-              session={session}
               onSessionRevoked={handleSessionRevoked}
             />
           ) : activeTab === "browser" ? (
@@ -828,21 +972,20 @@ export function App() {
             <div className="flex-1 min-h-0 overflow-y-auto">
               {activeTab === "overview" && (
                 <OverviewView
+                  session={session}
                   onNavigate={handleNavigate}
                   eventVersion={overviewEventVer}
+                  accountsEventVer={accountsEventVer}
+                  costsAnchorVer={overviewCostsAnchorVer}
+                  onSessionRevoked={handleSessionRevoked}
                 />
               )}
               {activeTab === "bots" && (
                 <BotsView
                   session={session}
                   eventVersion={botsEventVer}
-                  onSessionRevoked={handleSessionRevoked}
-                />
-              )}
-              {activeTab === "federation" && (
-                <FederationView
-                  session={session}
-                  eventVersion={federationEventVer}
+                  botsEventVer={botsEventVer}
+                  federationEventVer={federationEventVer}
                   onNavigate={handleNavigate}
                   onSessionRevoked={handleSessionRevoked}
                 />
@@ -861,27 +1004,10 @@ export function App() {
                   onSessionRevoked={handleSessionRevoked}
                 />
               )}
-              {activeTab === "security-card" && (
-                <SecurityCardView onNavigate={handleNavigate} />
-              )}
-              {activeTab === "jobs" && (
-                <JobsView
-                  session={session}
-                  eventVersion={jobsEventVer}
-                  onSessionRevoked={handleSessionRevoked}
-                />
-              )}
               {activeTab === "schedules" && (
                 <SchedulesView
                   session={session}
                   eventVersion={schedulesEventVer}
-                  onSessionRevoked={handleSessionRevoked}
-                />
-              )}
-              {activeTab === "costs" && (
-                <CostsView
-                  session={session}
-                  eventVersion={accountsEventVer}
                   onSessionRevoked={handleSessionRevoked}
                 />
               )}
@@ -923,12 +1049,17 @@ export function App() {
               key={item.id}
               type="button"
               onClick={() => handleNavigate(item.id)}
-              className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-lg text-[10px] cursor-pointer ${
+              className={`relative flex-1 flex flex-col items-center justify-center gap-0.5 py-1 rounded-lg text-[10px] cursor-pointer ${
                 active ? "text-sky-400 font-semibold" : "text-slate-400"
               }`}
             >
               <Icon className="w-4 h-4" />
               <span>{item.label}</span>
+              {item.id === "attention" && pendingAttentionCount > 0 && (
+                <span className="absolute top-0.5 right-1/4 px-1 py-0 rounded-full bg-amber-500/25 text-amber-300 text-[9px] font-mono leading-tight">
+                  {pendingAttentionCount}
+                </span>
+              )}
             </button>
           );
         })}

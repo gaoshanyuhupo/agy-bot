@@ -2083,7 +2083,7 @@ console.log("MARKDOWN_PARSE_OK", elapsed.toFixed(2));
         m_mob = re.search(r"const MOBILE_PRIMARY_TABS[\s\S]*?\];", app_src)
         self.assertIsNotNone(m_mob)
         mob_ids = re.findall(r'id:\s*"([a-z]+)"', m_mob.group(0))
-        self.assertEqual(mob_ids, ["workspace", "jobs", "browser", "schedules"])
+        self.assertEqual(mob_ids, ["workspace", "attention", "browser", "bots"])
         self.assertIn("MobileMoreSheet", app_src)
 
     def test_pa_c7_export_public_hold_and_zero_private_hardcoding(self) -> None:

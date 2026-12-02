@@ -52,6 +52,7 @@ import {
   fetchActiveSessionTurn,
   fetchBotConfig,
   fetchBots,
+  fetchFederationOverview,
   fetchModels,
   fetchSessionMessages,
   fetchSessions,
@@ -72,8 +73,11 @@ import type {
   ChatMessageItem,
   ChatToolCall,
   ExecutionMode,
+  FederationAgentItem,
+  FederationWorkbenchAgentItem,
   ModelOption,
   ModelsResponse,
+  NavTab,
   PaneKind,
   RoomLiveEvent,
   SessionSummaryItem,
@@ -98,12 +102,33 @@ import {
   useAttachmentComposer,
 } from "./ComposerAttachments";
 import { FilesDiffPanel } from "./FilesDiffPanel";
+import {
+  FederationPane,
+  federationRuntimeStatusMeta,
+  type FederationMetaSummary,
+} from "./FederationPane";
 import { JobsView } from "./JobsView";
 import { RoomPanel, type RoomMetaSummary } from "./RoomPanel";
 import { SafeMarkdown } from "./SafeMarkdown";
 
 const WORKBENCH_STORAGE_KEY = "agy_studio_workbench_v1";
 const TEAM_TARGET_ID = "__team__";
+const FEDERATION_TARGET_ID = "__federation__";
+const FED_AGENT_PREFIX = "__fed__";
+
+function isFederationTarget(val?: string | null): boolean {
+  if (!val) return false;
+  return val === FEDERATION_TARGET_ID || val.startsWith(FED_AGENT_PREFIX);
+}
+
+function extractFedAgentId(val?: string | null): string {
+  if (!val || !val.startsWith(FED_AGENT_PREFIX)) return "";
+  return val.slice(FED_AGENT_PREFIX.length);
+}
+
+function isSpecialTarget(val?: string | null): boolean {
+  return val === TEAM_TARGET_ID || isFederationTarget(val);
+}
 
 const DEFAULT_VISIBLE_SESSIONS_PER_PROJECT = 5;
 const TEMP_PROJECT_NAME_RE = /^tmp[a-z0-9_]{6,}$/i;
@@ -506,7 +531,7 @@ function loadWorkbenchPrefs(): StoredWorkbenchPrefs {
       panes.push({
         id,
         kind,
-        bot: sanitizeShortSlug(item.bot, 64) || (wasLegacyRoom ? TEAM_TARGET_ID : undefined),
+        bot: sanitizeShortSlug(item.bot, 96) || (wasLegacyRoom ? TEAM_TARGET_ID : undefined),
         project: sanitizeShortSlug(item.project, 64),
         roomId: sanitizeShortSlug(item.roomId, 32) || (kind === "room" ? "lobby" : undefined),
       });
@@ -586,7 +611,7 @@ function saveWorkbenchPrefs(prefs: StoredWorkbenchPrefs): void {
       panes: prefs.panes.slice(0, 4).map((p, idx) => ({
         id: `pane-${idx + 1}`,
         kind: VALID_PANE_KINDS.has(p.kind) ? p.kind : "chat",
-        ...(sanitizeShortSlug(p.bot, 64) ? { bot: sanitizeShortSlug(p.bot, 64) } : {}),
+        ...(sanitizeShortSlug(p.bot, 96) ? { bot: sanitizeShortSlug(p.bot, 96) } : {}),
         ...(sanitizeShortSlug(p.project, 64) ? { project: sanitizeShortSlug(p.project, 64) } : {}),
         ...(sanitizeShortSlug(p.roomId, 32) ? { roomId: sanitizeShortSlug(p.roomId, 32) } : {}),
       })),
@@ -728,7 +753,11 @@ export interface ChatPaneProps {
   roomEvent?: RoomLiveEvent | null;
   roomEvents?: RoomLiveEvent[];
   botsEventVer?: number;
+  federationEventVer?: number;
+  jobsEventVer?: number;
   gatewaysEventVer?: number;
+  externalTargetReq?: { target: string; ver: number } | null;
+  onNavigate?: (tab: NavTab) => void;
   pendingQuote?: PendingQuotePayload | null;
   onQuoteConsumed?: (quoteId: number) => void;
   pendingOpenSession?: PendingOpenSessionPayload | null;
@@ -774,7 +803,11 @@ export function ChatPane({
   roomEvent,
   roomEvents,
   botsEventVer = 0,
+  federationEventVer = 0,
+  jobsEventVer = 0,
   gatewaysEventVer = 0,
+  externalTargetReq,
+  onNavigate,
   pendingQuote,
   onQuoteConsumed,
   pendingOpenSession,
@@ -874,7 +907,11 @@ export function ChatPane({
   const [sessionsLoading, setSessionsLoading] = useState(false);
 
   const [bots, setBots] = useState<BotRosterItem[]>([]);
-  const [selectedBot, setSelectedBot] = useState<string>(initialBot || "");
+  const [fedAgents, setFedAgents] = useState<FederationAgentItem[]>([]);
+  const [fedRuntimeById, setFedRuntimeById] = useState<Record<string, FederationWorkbenchAgentItem>>(
+    {},
+  );
+  const [selectedBot, setSelectedBot] = useState<string>(initialBot || TEAM_TARGET_ID);
   const [meta, setMeta] = useState<ModelsResponse | null>(null);
   const [selectedProject, setSelectedProject] = useState<string>(initialProject || "");
   const [selectedProvider, setSelectedProvider] = useState<string>(ALL_PROVIDERS_ID);
@@ -886,11 +923,51 @@ export function ChatPane({
   const [expandedSessionLists, setExpandedSessionLists] = useState<Record<string, boolean>>({});
 
   const isTeamMode = selectedBot === TEAM_TARGET_ID;
+  const isFedChatroomMode = selectedBot === FEDERATION_TARGET_ID;
+  const selectedFedAgentId = extractFedAgentId(selectedBot);
+  const isFederationMode = isFedChatroomMode || Boolean(selectedFedAgentId);
   const isTeamModeRef = useRef<boolean>(isTeamMode);
   isTeamModeRef.current = isTeamMode;
+  const isFederationModeRef = useRef<boolean>(isFederationMode);
+  isFederationModeRef.current = isFederationMode;
   const selectedBotRef = useRef<string>(selectedBot);
   selectedBotRef.current = selectedBot;
   const [teamRefreshSignal, setTeamRefreshSignal] = useState(0);
+  const [fedRefreshSignal, setFedRefreshSignal] = useState(0);
+  const [fedMeta, setFedMeta] = useState<FederationMetaSummary>({
+    mode: "chatroom",
+    chatroomBound: false,
+    chatroomMirrorStatus: "",
+    chatroomTitle: "联邦聊天室",
+    chatroomUnreadCount: 0,
+    selectedAgent: null,
+    anyActive: false,
+    loading: false,
+  });
+  const handleFedMetaChange = useCallback((nextMeta: FederationMetaSummary) => {
+    setFedMeta((prev) =>
+      prev.mode === nextMeta.mode &&
+      prev.chatroomBound === nextMeta.chatroomBound &&
+      prev.chatroomMirrorStatus === nextMeta.chatroomMirrorStatus &&
+      prev.chatroomTitle === nextMeta.chatroomTitle &&
+      prev.chatroomUnreadCount === nextMeta.chatroomUnreadCount &&
+      prev.selectedAgent?.agent_id === nextMeta.selectedAgent?.agent_id &&
+      prev.selectedAgent?.runtime_status === nextMeta.selectedAgent?.runtime_status &&
+      prev.anyActive === nextMeta.anyActive &&
+      prev.loading === nextMeta.loading
+        ? prev
+        : nextMeta,
+    );
+  }, []);
+  const handleFedAgentsLoaded = useCallback((loaded: FederationWorkbenchAgentItem[]) => {
+    setFedRuntimeById((prev) => {
+      const next: Record<string, FederationWorkbenchAgentItem> = { ...prev };
+      for (const ag of loaded) {
+        next[ag.agent_id] = ag;
+      }
+      return next;
+    });
+  }, []);
   const [teamRoomMeta, setTeamRoomMeta] = useState<RoomMetaSummary>({
     isMirrorMode: false,
     defaultBotHandle: "",
@@ -928,23 +1005,24 @@ export function ChatPane({
 
   const resolveSingleBotTarget = useCallback((preferredBot?: string | null): string => {
     const candidate = (preferredBot || "").trim();
-    if (candidate && candidate !== TEAM_TARGET_ID) {
+    if (candidate && !isSpecialTarget(candidate)) {
       return candidate;
     }
     const coord = onlineCoordinatorRef.current?.handle;
-    if (coord && coord !== TEAM_TARGET_ID) {
+    if (coord && !isSpecialTarget(coord)) {
       return coord;
     }
     const firstOnline = orderedBotsRef.current.find(
-      (b) => b.online && b.handle && b.handle !== TEAM_TARGET_ID,
+      (b) => b.online && b.handle && !isSpecialTarget(b.handle),
     )?.handle;
     if (firstOnline) return firstOnline;
     const firstAny = orderedBotsRef.current.find(
-      (b) => b.handle && b.handle !== TEAM_TARGET_ID,
+      (b) => b.handle && !isSpecialTarget(b.handle),
     )?.handle;
     return firstAny || "";
   }, []);
   const effectiveBot = useMemo(() => {
+    if (isFederationMode) return "";
     if (isTeamMode) {
       return (
         onlineCoordinator?.handle ||
@@ -954,17 +1032,30 @@ export function ChatPane({
       );
     }
     return selectedBot;
-  }, [isTeamMode, onlineCoordinator, bots, selectedBot]);
+  }, [isFederationMode, isTeamMode, onlineCoordinator, bots, selectedBot]);
   const selectedBotObj = useMemo(
-    () => (isTeamMode ? null : bots.find((b) => b.handle === selectedBot) || null),
-    [isTeamMode, bots, selectedBot],
+    () =>
+      isTeamMode || isFederationMode
+        ? null
+        : bots.find((b) => b.handle === selectedBot) || null,
+    [isTeamMode, isFederationMode, bots, selectedBot],
   );
   const effectiveBotObj = useMemo(
     () => bots.find((b) => b.handle === effectiveBot) || null,
     [bots, effectiveBot],
   );
-  const selectedBotDisplayName = selectedBotObj?.display_name || (isTeamMode ? "" : selectedBot);
+  const selectedBotDisplayName =
+    selectedBotObj?.display_name || (isTeamMode || isFederationMode ? "" : selectedBot);
   const effectiveBotDisplayName = effectiveBotObj?.display_name || effectiveBot;
+  const selectedFedAgentObj = useMemo(() => {
+    if (!selectedFedAgentId) return null;
+    return (
+      fedRuntimeById[selectedFedAgentId] ||
+      fedMeta.selectedAgent ||
+      fedAgents.find((a) => a.agent_id === selectedFedAgentId) ||
+      null
+    );
+  }, [selectedFedAgentId, fedRuntimeById, fedMeta.selectedAgent, fedAgents]);
 
   const [activeCid, setActiveCid] = useState<string | null>(null);
   const [worktreeEnabled, setWorktreeEnabled] = useState<boolean>(false);
@@ -1034,6 +1125,8 @@ export function ChatPane({
   const sessionsSeqRef = useRef<number>(0);
   const modelsSeqRef = useRef<number>(0);
   const botsSeqRef = useRef<number>(0);
+  const fedOverviewSeqRef = useRef<number>(0);
+  const lastExternalTargetVerRef = useRef<number>(0);
   const consumedQuoteIdRef = useRef<number>(0);
   const degradePollRef = useRef<number | null>(null);
   const onBotChangeRef = useRef(onBotChange);
@@ -1064,7 +1157,13 @@ export function ChatPane({
   }, []);
 
   useEffect(() => {
-    if (isTeamMode || isReadonly || !pendingQuote || pendingQuote.id === consumedQuoteIdRef.current) {
+    if (
+      isTeamMode ||
+      isFederationMode ||
+      isReadonly ||
+      !pendingQuote ||
+      pendingQuote.id === consumedQuoteIdRef.current
+    ) {
       return;
     }
     consumedQuoteIdRef.current = pendingQuote.id;
@@ -1073,7 +1172,7 @@ export function ChatPane({
       setDraft((prev) => (prev.trim() ? `${prev}\n\n${snippet}` : snippet));
     }
     onQuoteConsumedRef.current?.(pendingQuote.id);
-  }, [isTeamMode, isReadonly, pendingQuote]);
+  }, [isTeamMode, isFederationMode, isReadonly, pendingQuote]);
 
   const stopDegradePoll = useCallback(() => {
     if (degradePollRef.current !== null) {
@@ -1113,12 +1212,34 @@ export function ChatPane({
   }, []);
 
   useEffect(() => {
-    if (!isTeamMode) return;
+    if (!isTeamMode && !isFederationMode) return;
     genRef.current += 1;
     attachInFlightRef.current = null;
     clearPendingQueue();
     resetStreamState();
-  }, [isTeamMode, clearPendingQueue, resetStreamState]);
+  }, [isTeamMode, isFederationMode, clearPendingQueue, resetStreamState]);
+
+  useEffect(() => {
+    if (!externalTargetReq || externalTargetReq.ver === lastExternalTargetVerRef.current) return;
+    lastExternalTargetVerRef.current = externalTargetReq.ver;
+    const nextTarget = (externalTargetReq.target || "").trim();
+    if (!nextTarget) return;
+    const nextIsTeam = nextTarget === TEAM_TARGET_ID;
+    const nextIsFed = isFederationTarget(nextTarget);
+    isTeamModeRef.current = nextIsTeam;
+    isFederationModeRef.current = nextIsFed;
+    selectedBotRef.current = nextTarget;
+    genRef.current += 1;
+    modelsSeqRef.current += 1;
+    attachInFlightRef.current = null;
+    clearPendingQueue();
+    resetStreamState();
+    setDraft("");
+    setErrorBanner(null);
+    setStatusNotice(null);
+    setSelectedBot(nextTarget);
+    onBotChangeRef.current?.(nextTarget);
+  }, [externalTargetReq, clearPendingQueue, resetStreamState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1161,7 +1282,7 @@ export function ChatPane({
         const roster = res.bots || [];
         setBots(roster);
         setSelectedBot((cur) => {
-          if (cur && !(preferSingleBotOnRosterLoadRef.current && cur === TEAM_TARGET_ID)) {
+          if (cur && !(preferSingleBotOnRosterLoadRef.current && isSpecialTarget(cur))) {
             return cur;
           }
           const onlineCoord = roster.find((b) => b.online && b.role === "coordinator");
@@ -1173,9 +1294,7 @@ export function ChatPane({
             "";
           const pick = preferSingleBotOnRosterLoadRef.current
             ? fallbackSingle
-            : onlineCoord
-              ? TEAM_TARGET_ID
-              : fallbackSingle;
+            : TEAM_TARGET_ID;
           preferSingleBotOnRosterLoadRef.current = false;
           if (pick) onBotChangeRef.current?.(pick);
           return pick;
@@ -1189,8 +1308,29 @@ export function ChatPane({
   }, [botsEventVer, gatewaysEventVer, handleApiAuthError]);
 
   useEffect(() => {
+    const seq = ++fedOverviewSeqRef.current;
+    void fetchFederationOverview()
+      .then((res) => {
+        if (!mountedRef.current || fedOverviewSeqRef.current !== seq) return;
+        setFedAgents(res.agents || []);
+      })
+      .catch((err) => {
+        if (mountedRef.current && fedOverviewSeqRef.current === seq) {
+          handleApiAuthError(err);
+        }
+      });
+  }, [federationEventVer, botsEventVer, handleApiAuthError]);
+
+  useEffect(() => {
     const seq = ++modelsSeqRef.current;
-    const reqBot = effectiveBot && effectiveBot !== TEAM_TARGET_ID ? effectiveBot : "";
+    if (isFederationMode) {
+      prevLoadedBotRef.current = "";
+      botConfigPatchSeqRef.current += 1;
+      setSavingBotConfig(false);
+      setBotConfigCanEdit(false);
+      return;
+    }
+    const reqBot = effectiveBot && !isSpecialTarget(effectiveBot) ? effectiveBot : "";
     const botSwitched = prevLoadedBotRef.current !== reqBot;
     if (botSwitched) {
       prevLoadedBotRef.current = reqBot;
@@ -1203,7 +1343,12 @@ export function ChatPane({
     const configPromise = reqBot ? fetchBotConfig(reqBot) : Promise.resolve(null);
 
     void Promise.allSettled([modelsPromise, configPromise]).then(([modelsSettled, cfgSettled]) => {
-      if (!mountedRef.current || modelsSeqRef.current !== seq || effectiveBotRef.current !== reqBot) {
+      if (
+        !mountedRef.current ||
+        isFederationModeRef.current ||
+        modelsSeqRef.current !== seq ||
+        effectiveBotRef.current !== reqBot
+      ) {
         return;
       }
 
@@ -1299,7 +1444,7 @@ export function ChatPane({
         return candidate;
       });
     });
-  }, [effectiveBot, botsEventVer, gatewaysEventVer, isReadonly, handleApiAuthError]);
+  }, [isFederationMode, effectiveBot, botsEventVer, gatewaysEventVer, isReadonly, handleApiAuthError]);
 
   const parsedModels = useMemo<ParsedModelOption[]>(
     () => (meta?.models || []).map(parseModelOption),
@@ -1343,7 +1488,15 @@ export function ChatPane({
       patch: { model_mode?: "default" | "follow" | "custom"; model?: string; default_effort?: string },
       rollback: { model: string; effort: string; provider: string },
     ) => {
-      if (isReadonly || !targetBot || isTeamModeRef.current) return;
+      if (
+        isReadonly ||
+        !targetBot ||
+        isTeamModeRef.current ||
+        isFederationModeRef.current ||
+        isSpecialTarget(targetBot)
+      ) {
+        return;
+      }
       const patchSeq = ++botConfigPatchSeqRef.current;
       // Supersede any older in-flight GET so stale config snapshots cannot overwrite this user change
       modelsSeqRef.current += 1;
@@ -1412,9 +1565,9 @@ export function ChatPane({
 
   const handleModelChange = useCallback(
     (nextModel: string) => {
-      if (isReadonly) return;
+      if (isReadonly || isFederationModeRef.current) return;
       const targetBot = effectiveBotRef.current;
-      if (!targetBot || targetBot === TEAM_TARGET_ID) return;
+      if (!targetBot || isSpecialTarget(targetBot)) return;
       const rollback = {
         model: selectedModelRef.current,
         effort: selectedEffortRef.current,
@@ -1431,9 +1584,9 @@ export function ChatPane({
 
   const handleEffortChange = useCallback(
     (nextEffort: string) => {
-      if (isReadonly) return;
+      if (isReadonly || isFederationModeRef.current) return;
       const targetBot = effectiveBotRef.current;
-      if (!targetBot || targetBot === TEAM_TARGET_ID) return;
+      if (!targetBot || isSpecialTarget(targetBot)) return;
       const rollback = {
         model: selectedModelRef.current,
         effort: selectedEffortRef.current,
@@ -1446,7 +1599,7 @@ export function ChatPane({
   );
 
   const handleProviderChange = (nextProvider: string) => {
-    if (isReadonly) return;
+    if (isReadonly || isFederationModeRef.current) return;
     userChoseAllProvidersRef.current = nextProvider === ALL_PROVIDERS_ID;
     const prevProvider = selectedProviderRef.current;
     setSelectedProvider(nextProvider);
@@ -1455,7 +1608,7 @@ export function ChatPane({
     if (candidates.length === 0) return;
     if (!candidates.some((m) => m.id === selectedModel)) {
       const targetBot = effectiveBotRef.current;
-      if (!targetBot || targetBot === TEAM_TARGET_ID) return;
+      if (!targetBot || isSpecialTarget(targetBot)) return;
       const rollback = {
         model: selectedModelRef.current,
         effort: selectedEffortRef.current,
@@ -2289,14 +2442,19 @@ export function ChatPane({
   const attachStream = useCallback(
     (turnId: string, botHandle: string, streamGen: number, mode: "local" | "remote") => {
       closeEventSource();
-      if (isTeamModeRef.current) return;
-      const safeBotHandle = botHandle === TEAM_TARGET_ID ? "" : botHandle;
+      if (isTeamModeRef.current || isFederationModeRef.current) return;
+      const safeBotHandle = isSpecialTarget(botHandle) ? "" : botHandle;
 
       if (!acquireStreamSlot()) {
         setStreamDegraded(true);
         setStatusNotice("并发流已达上限（3/3），自动降级为全局事件与历史同步…");
         degradePollRef.current = window.setInterval(() => {
-          if (!mountedRef.current || isTeamModeRef.current || genRef.current !== streamGen) {
+          if (
+            !mountedRef.current ||
+            isTeamModeRef.current ||
+            isFederationModeRef.current ||
+            genRef.current !== streamGen
+          ) {
             stopDegradePoll();
             return;
           }
@@ -2304,7 +2462,12 @@ export function ChatPane({
           if (!cidNow) return;
           void fetchActiveSessionTurn(cidNow, safeBotHandle || undefined)
             .then((st) => {
-              if (!mountedRef.current || isTeamModeRef.current || genRef.current !== streamGen) {
+              if (
+                !mountedRef.current ||
+                isTeamModeRef.current ||
+                isFederationModeRef.current ||
+                genRef.current !== streamGen
+              ) {
                 return;
               }
               if (!st.active) {
@@ -2330,6 +2493,7 @@ export function ChatPane({
       const isStale = () =>
         !mountedRef.current ||
         isTeamModeRef.current ||
+        isFederationModeRef.current ||
         genRef.current !== streamGen ||
         esRef.current !== es;
 
@@ -2527,15 +2691,16 @@ export function ChatPane({
   const probeAndAttachActiveTurn = useCallback(
     async (cid: string, botHint?: string) => {
       if (isReadonly || !cid || streamingRef.current) return;
+      if (isFederationModeRef.current) return;
       if (isTeamModeRef.current) return;
       if (attachInFlightRef.current === cid) return;
       const reqGen = genRef.current;
       let expectedGen = reqGen;
       attachInFlightRef.current = cid;
       const safeBotHint =
-        botHint && botHint !== TEAM_TARGET_ID
+        botHint && !isSpecialTarget(botHint)
           ? botHint
-          : effectiveBot && effectiveBot !== TEAM_TARGET_ID
+          : effectiveBot && !isSpecialTarget(effectiveBot)
             ? effectiveBot
             : undefined;
       try {
@@ -2543,6 +2708,7 @@ export function ChatPane({
         if (
           !mountedRef.current ||
           isTeamModeRef.current ||
+          isFederationModeRef.current ||
           genRef.current !== reqGen ||
           activeCidRef.current !== cid ||
           streamingRef.current
@@ -2616,7 +2782,7 @@ export function ChatPane({
     lastSyncVerRef.current = sessionSyncEvent.ver;
     void loadSessions();
 
-    if (isTeamModeRef.current) return;
+    if (isTeamModeRef.current || isFederationModeRef.current) return;
 
     const curCid = activeCidRef.current;
     if (!curCid) return;
@@ -2629,6 +2795,7 @@ export function ChatPane({
             mountedRef.current &&
             !isReadonly &&
             !isTeamModeRef.current &&
+            !isFederationModeRef.current &&
             genRef.current === curGen &&
             activeCidRef.current === curCid &&
             !streamingRef.current
@@ -2685,9 +2852,10 @@ export function ChatPane({
         applySetSessionUnread(item.cid, false);
       }
       onFocusPane?.(paneId);
-      if (isTeamModeRef.current || !selectedBotRef.current) {
+      if (isTeamModeRef.current || isFederationModeRef.current || !selectedBotRef.current) {
         const nextBot = resolveSingleBotTarget(item.bot);
         isTeamModeRef.current = false;
+        isFederationModeRef.current = false;
         selectedBotRef.current = nextBot;
         if (!nextBot) {
           preferSingleBotOnRosterLoadRef.current = true;
@@ -2711,12 +2879,13 @@ export function ChatPane({
       setStatusNotice(null);
       setErrorBanner(null);
       const safeProbeBot =
-        item.bot && item.bot !== TEAM_TARGET_ID ? item.bot : undefined;
+        item.bot && !isSpecialTarget(item.bot) ? item.bot : undefined;
       void loadSessionHistory(item.cid, null, { expectedGen: nextGen }).then(() => {
         if (
           mountedRef.current &&
           !isReadonly &&
           !isTeamModeRef.current &&
+          !isFederationModeRef.current &&
           genRef.current === nextGen &&
           activeCidRef.current === item.cid &&
           !streamingRef.current
@@ -2753,7 +2922,15 @@ export function ChatPane({
   }, [pendingOpenSession, openSessionByItem, onOpenSessionConsumed]);
 
   useEffect(() => {
-    if (initialCidHydratedRef.current || !initialCid || pendingOpenSession || isTeamMode) return;
+    if (
+      initialCidHydratedRef.current ||
+      !initialCid ||
+      pendingOpenSession ||
+      isTeamMode ||
+      isFederationMode
+    ) {
+      return;
+    }
     initialCidHydratedRef.current = true;
     genRef.current += 1;
     const nextGen = genRef.current;
@@ -2763,6 +2940,7 @@ export function ChatPane({
         mountedRef.current &&
         !isReadonly &&
         !isTeamModeRef.current &&
+        !isFederationModeRef.current &&
         genRef.current === nextGen &&
         activeCidRef.current === initialCid &&
         !streamingRef.current
@@ -2774,6 +2952,7 @@ export function ChatPane({
     initialCid,
     pendingOpenSession,
     isTeamMode,
+    isFederationMode,
     isReadonly,
     setActiveCidSynced,
     loadSessionHistory,
@@ -2783,9 +2962,10 @@ export function ChatPane({
   const handleNewChat = (targetProjectId?: string, targetGroupId?: string) => {
     if (streamingRef.current && streamingSourceRef.current === "local") return;
     onFocusPane?.(paneId);
-    if (isTeamModeRef.current || !selectedBotRef.current) {
+    if (isTeamModeRef.current || isFederationModeRef.current || !selectedBotRef.current) {
       const nextBot = resolveSingleBotTarget();
       isTeamModeRef.current = false;
+      isFederationModeRef.current = false;
       selectedBotRef.current = nextBot;
       if (!nextBot) {
         preferSingleBotOnRosterLoadRef.current = true;
@@ -2983,7 +3163,12 @@ export function ChatPane({
     },
     mode: ExecutionMode = "queue",
   ) => {
-    if (isReadonly || isTeamModeRef.current || interruptingRef.current) {
+    if (
+      isReadonly ||
+      isTeamModeRef.current ||
+      isFederationModeRef.current ||
+      interruptingRef.current
+    ) {
       return;
     }
     const isInterrupt = mode === "interrupt";
@@ -3069,7 +3254,7 @@ export function ChatPane({
 
     const backendProjectParam = resolvedBackendProject;
     const safeBotParam =
-      effectiveBot && effectiveBot !== TEAM_TARGET_ID ? effectiveBot : undefined;
+      effectiveBot && !isSpecialTarget(effectiveBot) ? effectiveBot : undefined;
     try {
       const res = await sendChatTurn({
         bot: safeBotParam,
@@ -3084,7 +3269,12 @@ export function ChatPane({
         context_files: payload.contextFiles.length > 0 ? payload.contextFiles : undefined,
         execution_mode: mode,
       });
-      if (!mountedRef.current || genRef.current !== sendGen || isTeamModeRef.current) {
+      if (
+        !mountedRef.current ||
+        genRef.current !== sendGen ||
+        isTeamModeRef.current ||
+        isFederationModeRef.current
+      ) {
         resetStreamState();
         return;
       }
@@ -3133,6 +3323,7 @@ export function ChatPane({
       !mountedRef.current ||
       isReadonly ||
       isTeamModeRef.current ||
+      isFederationModeRef.current ||
       streamingRef.current ||
       interruptingRef.current
     ) {
@@ -3157,7 +3348,8 @@ export function ChatPane({
       composerAtts.isUploading ||
       interruptingRef.current ||
       isReadonly ||
-      isTeamModeRef.current
+      isTeamModeRef.current ||
+      isFederationModeRef.current
     ) {
       return;
     }
@@ -3220,7 +3412,7 @@ export function ChatPane({
   const handleAbort = async () => {
     if (!activeTurnId) return;
     const safeBotParam =
-      effectiveBot && effectiveBot !== TEAM_TARGET_ID ? effectiveBot : undefined;
+      effectiveBot && !isSpecialTarget(effectiveBot) ? effectiveBot : undefined;
     setStatusNotice("正在请求停止当前轮次…");
     try {
       await abortChatTurn(activeTurnId, safeBotParam);
@@ -3711,40 +3903,45 @@ export function ChatPane({
               value={selectedBot}
               onChange={(e) => {
                 const next = e.target.value;
-                const wasTeam = isTeamModeRef.current;
-                if (next === TEAM_TARGET_ID) {
-                  isTeamModeRef.current = true;
-                  genRef.current += 1;
-                  attachInFlightRef.current = null;
-                  resetStreamState();
-                } else {
-                  isTeamModeRef.current = false;
-                  if (wasTeam && activeCidRef.current) {
-                    const resumeCid = activeCidRef.current;
-                    genRef.current += 1;
-                    const nextGen = genRef.current;
-                    void loadSessionHistory(resumeCid, null, {
-                      expectedGen: nextGen,
-                      silent: true,
-                    }).then(() => {
-                      if (
-                        mountedRef.current &&
-                        !isReadonly &&
-                        !isTeamModeRef.current &&
-                        genRef.current === nextGen &&
-                        activeCidRef.current === resumeCid &&
-                        !streamingRef.current
-                      ) {
-                        void probeAndAttachActiveTurn(resumeCid, undefined);
-                      }
-                    });
-                  }
+                const wasSpecial = isTeamModeRef.current || isFederationModeRef.current;
+                const nextIsTeam = next === TEAM_TARGET_ID;
+                const nextIsFed = isFederationTarget(next);
+                isTeamModeRef.current = nextIsTeam;
+                isFederationModeRef.current = nextIsFed;
+                selectedBotRef.current = next;
+                genRef.current += 1;
+                modelsSeqRef.current += 1;
+                attachInFlightRef.current = null;
+                clearPendingQueue();
+                resetStreamState();
+                setDraft("");
+                setErrorBanner(null);
+                setStatusNotice(null);
+                if (!nextIsTeam && !nextIsFed && wasSpecial && activeCidRef.current) {
+                  const resumeCid = activeCidRef.current;
+                  const nextGen = genRef.current;
+                  void loadSessionHistory(resumeCid, null, {
+                    expectedGen: nextGen,
+                    silent: true,
+                  }).then(() => {
+                    if (
+                      mountedRef.current &&
+                      !isReadonly &&
+                      !isTeamModeRef.current &&
+                      !isFederationModeRef.current &&
+                      genRef.current === nextGen &&
+                      activeCidRef.current === resumeCid &&
+                      !streamingRef.current
+                    ) {
+                      void probeAndAttachActiveTurn(resumeCid, undefined);
+                    }
+                  });
                 }
                 setSelectedBot(next);
                 onBotChange?.(next);
               }}
               disabled={isLocalStreaming}
-              aria-label="选择工作台模式（Team 或单个 Bot）"
+              aria-label="选择工作台目标（Team / 联邦 / Bot）"
               title={
                 isTeamMode
                   ? teamRoomMeta.isMirrorMode
@@ -3753,34 +3950,85 @@ export function ChatPane({
                           ? `默认 @${teamRoomMeta.defaultBotHandle} 总指挥接单`
                           : "默认总指挥接单"
                       }）`
-                    : "Web 大厅（未绑定 TG 群）"
-                  : `单 Bot 直连模式：${selectedBotDisplayName || selectedBot || "默认 Bot"}`
+                    : "仅 Web 本地大厅 · 未绑定 TG 群（消息不会同步至 Telegram，请使用 @在线Bot 点名协作）"
+                  : isFedChatroomMode
+                    ? "联邦聊天室（独立 TG 联邦群双向镜像）"
+                    : selectedFedAgentId
+                      ? `外部联邦节点直连对话：${selectedFedAgentObj?.display_name || selectedFedAgentId}`
+                      : `本机单 Bot 直连模式：${selectedBotDisplayName || selectedBot || "默认 Bot"}`
               }
-              className={`h-7 rounded-md bg-slate-950 border px-2 text-xs focus:outline-none focus:border-sky-500 max-w-44 disabled:opacity-50 ${
+              className={`h-7 rounded-md bg-slate-950 border px-2 text-xs focus:outline-none max-w-52 disabled:opacity-50 ${
                 isTeamMode
-                  ? "border-sky-500/50 text-sky-200 font-medium"
-                  : "border-slate-800 text-slate-200"
+                  ? "border-sky-500/50 text-sky-200 font-medium focus:border-sky-400"
+                  : isFederationMode
+                    ? "border-violet-500/50 text-violet-200 font-medium focus:border-violet-400"
+                    : "border-cyan-500/35 text-slate-200 focus:border-sky-500"
               }`}
             >
-              <option value={TEAM_TARGET_ID} className="bg-slate-950 text-sky-200">
-                ✦ Team
-              </option>
+              <optgroup label="群组大厅" className="bg-slate-950 text-slate-400">
+                <option value={TEAM_TARGET_ID} className="bg-slate-950 text-sky-200">
+                  ✦ Team
+                </option>
+                <option value={FEDERATION_TARGET_ID} className="bg-slate-950 text-violet-200">
+                  ✦ 联邦
+                </option>
+              </optgroup>
               {selectedBot &&
                 !isTeamMode &&
+                !isFedChatroomMode &&
+                !selectedFedAgentId &&
                 !orderedBots.some((b) => b.handle === selectedBot) && (
                   <option value={selectedBot} className="bg-slate-950 text-slate-200">
-                    {selectedBot}
+                    [Team] {selectedBot}
                   </option>
                 )}
-              {orderedBots.map((b) => (
-                <option key={b.handle} value={b.handle} className="bg-slate-950 text-slate-200">
-                  {b.online ? "● " : "○ "}
-                  {b.display_name || b.handle}
-                </option>
-              ))}
+              {orderedBots.length > 0 && (
+                <optgroup label="Team · 本机 Bot" className="bg-slate-950 text-sky-300">
+                  {orderedBots.map((b) => (
+                    <option key={b.handle} value={b.handle} className="bg-slate-950 text-slate-200">
+                      [Team] {b.online ? "● " : "○ "}
+                      {b.display_name || b.handle}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {selectedFedAgentId &&
+                !fedAgents.some((ag) => ag.agent_id === selectedFedAgentId) && (
+                  <option value={selectedBot} className="bg-slate-950 text-violet-200">
+                    [联邦] {selectedFedAgentId}
+                  </option>
+                )}
+              {fedAgents.length > 0 && (
+                <optgroup label="联邦 · 外部节点" className="bg-slate-950 text-violet-300">
+                  {fedAgents.map((ag) => {
+                    const rt = fedRuntimeById[ag.agent_id];
+                    const glyph = rt
+                      ? federationRuntimeStatusMeta(rt.runtime_status).glyph
+                      : ag.revoked || !ag.enabled
+                        ? "○"
+                        : "●";
+                    const targetVal = `${FED_AGENT_PREFIX}${ag.agent_id}`;
+                    return (
+                      <option
+                        key={targetVal}
+                        value={targetVal}
+                        className="bg-slate-950 text-violet-200"
+                      >
+                        [联邦] {glyph} {ag.display_name || ag.agent_id}
+                      </option>
+                    );
+                  })}
+                </optgroup>
+              )}
             </select>
 
-            {!isTeamMode && activeWorktree?.active && activeWorktree.worktree_id && (
+            {!isTeamMode && !isFederationMode && (
+              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-[10px] font-medium text-cyan-300 shrink-0">
+                Team
+              </span>
+            )}
+
+            {!isTeamMode && !isFederationMode && activeWorktree?.active && activeWorktree.worktree_id && (
               <span
                 title={`当前会话已绑定隔离 Worktree：${activeWorktree.branch || activeWorktree.worktree_id}`}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-mono text-emerald-300 shrink-0 max-w-44 truncate"
@@ -3793,7 +4041,11 @@ export function ChatPane({
               <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                 {teamRoomMeta.isMirrorMode ? (
                   <>
-                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-medium text-emerald-300 shrink-0">
+                    <span
+                      title="已绑定 Telegram 工作群实时镜像"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-medium text-emerald-300 shrink-0"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                       TG 工作群镜像
                     </span>
                     <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-[10px] font-medium text-sky-300 truncate max-w-48">
@@ -3803,9 +4055,63 @@ export function ChatPane({
                     </span>
                   </>
                 ) : (
-                  <span className="px-1.5 py-0.5 rounded bg-slate-800/80 border border-slate-700/80 text-[10px] font-medium text-slate-300 shrink-0">
-                    Web 大厅（未绑定 TG 群）
+                  <span
+                    title="未绑定 Telegram 工作群镜像：直接发送不会同步至 TG，请使用 @在线Bot 点名协作"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[10px] font-medium text-amber-200 shrink-0"
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0 text-amber-300" />
+                    仅 Web 本地大厅 · 未绑定 TG 群
                   </span>
+                )}
+              </div>
+            ) : isFederationMode ? (
+              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/35 text-[10px] font-medium text-violet-200 shrink-0">
+                  联邦
+                </span>
+                {isFedChatroomMode ? (
+                  <span
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${
+                      fedMeta.chatroomBound
+                        ? fedMeta.chatroomMirrorStatus === "connected"
+                          ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                          : "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                        : "bg-slate-800 border-slate-700 text-slate-400"
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        fedMeta.chatroomBound
+                          ? fedMeta.chatroomMirrorStatus === "connected"
+                            ? "bg-emerald-400"
+                            : "bg-amber-400"
+                          : "bg-slate-500"
+                      }`}
+                    />
+                    {fedMeta.chatroomBound
+                      ? fedMeta.chatroomMirrorStatus === "connected"
+                        ? "联邦聊天室镜像"
+                        : "总指挥离线"
+                      : "未绑定联邦群"}
+                  </span>
+                ) : (
+                  <>
+                    {fedMeta.selectedAgent && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${
+                          federationRuntimeStatusMeta(fedMeta.selectedAgent.runtime_status).badge
+                        }`}
+                      >
+                        {federationRuntimeStatusMeta(fedMeta.selectedAgent.runtime_status).label}
+                      </span>
+                    )}
+                    {fedMeta.anyActive && (
+                      <span className="hidden xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-violet-500/15 text-violet-200 border border-violet-500/30 shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse" />
+                        执行中
+                      </span>
+                    )}
+                  </>
                 )}
               </div>
             ) : (
@@ -3879,16 +4185,22 @@ export function ChatPane({
             )}
           </div>
 
-          {isTeamMode && (
+          {(isTeamMode || isFederationMode) && (
             <button
               type="button"
-              onClick={() => setTeamRefreshSignal((v) => v + 1)}
-              title="刷新群聊镜像"
-              aria-label="刷新群聊镜像"
+              onClick={() =>
+                isTeamMode
+                  ? setTeamRefreshSignal((v) => v + 1)
+                  : setFedRefreshSignal((v) => v + 1)
+              }
+              title={isTeamMode ? "刷新群聊镜像" : "刷新联邦状态与对话"}
+              aria-label={isTeamMode ? "刷新群聊镜像" : "刷新联邦状态与对话"}
               className="h-7 w-7 rounded-md border border-slate-800 bg-slate-950/70 hover:bg-slate-800 inline-flex items-center justify-center text-slate-300 cursor-pointer shrink-0"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 ${teamRoomMeta.loading ? "animate-spin" : ""}`}
+                className={`w-3.5 h-3.5 ${
+                  (isTeamMode ? teamRoomMeta.loading : fedMeta.loading) ? "animate-spin" : ""
+                }`}
               />
             </button>
           )}
@@ -3909,6 +4221,20 @@ export function ChatPane({
             onQuoteConsumed={handleTeamQuoteConsumed}
             onFocusInput={() => onFocusPane?.(paneId)}
             onRoomMetaChange={handleTeamRoomMetaChange}
+            onSessionRevoked={onSessionRevoked}
+          />
+        ) : isFederationMode ? (
+          <FederationPane
+            session={session}
+            mode={isFedChatroomMode ? "chatroom" : "agent"}
+            agentId={selectedFedAgentId}
+            federationEventVer={federationEventVer}
+            jobsEventVer={jobsEventVer}
+            refreshSignal={fedRefreshSignal}
+            compactHeader={compactHeader}
+            onNavigate={onNavigate}
+            onAgentsLoaded={handleFedAgentsLoaded}
+            onMetaChange={handleFedMetaChange}
             onSessionRevoked={onSessionRevoked}
           />
         ) : (
@@ -5139,10 +5465,14 @@ export interface WorkspaceViewProps {
   roomEvent?: RoomLiveEvent | null;
   roomEvents?: RoomLiveEvent[];
   botsEventVer?: number;
+  federationEventVer?: number;
   gatewaysEventVer?: number;
   workbenchStateEventVer?: number;
   jobsEventVer: number;
   attentionEventVer: number;
+  initialWorkspaceTarget?: string;
+  workspaceTargetVer?: number;
+  onNavigate?: (tab: NavTab) => void;
   onClaimBrowserOwner: (next: BrowserOwner) => void;
   onToggleBrowserDrawer: () => void;
   onPendingAttentionCount?: (count: number) => void;
@@ -5159,10 +5489,14 @@ export function WorkspaceView({
   roomEvent,
   roomEvents,
   botsEventVer = 0,
+  federationEventVer = 0,
   gatewaysEventVer = 0,
   workbenchStateEventVer = 0,
   jobsEventVer,
   attentionEventVer,
+  initialWorkspaceTarget,
+  workspaceTargetVer = 0,
+  onNavigate,
   onClaimBrowserOwner,
   onToggleBrowserDrawer: _onToggleBrowserDrawer,
   onPendingAttentionCount,
@@ -5175,7 +5509,18 @@ export function WorkspaceView({
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth >= 768 : true,
   );
-  const [layout, setLayout] = useState<StoredWorkbenchPrefs>(() => loadWorkbenchPrefs());
+  const [layout, setLayout] = useState<StoredWorkbenchPrefs>(() => {
+    const prefs = loadWorkbenchPrefs();
+    if (workspaceTargetVer > 0 && initialWorkspaceTarget) {
+      return {
+        ...prefs,
+        panes: prefs.panes.map((p, idx) =>
+          idx === 0 ? { ...p, kind: "chat", bot: initialWorkspaceTarget } : p,
+        ),
+      };
+    }
+    return prefs;
+  });
   const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
   const [paneActiveCids, setPaneActiveCids] = useState<Record<string, string | null>>({});
   const [paneActiveWorktreeIds, setPaneActiveWorktreeIds] = useState<Record<string, string | null>>({});
@@ -5370,6 +5715,26 @@ export function WorkspaceView({
   useEffect(() => {
     saveWorkbenchPrefs(layout);
   }, [layout]);
+
+  const appliedWorkspaceTargetVerRef = useRef<number>(
+    workspaceTargetVer > 0 && initialWorkspaceTarget ? workspaceTargetVer : 0,
+  );
+  useEffect(() => {
+    if (
+      workspaceTargetVer <= 0 ||
+      !initialWorkspaceTarget ||
+      workspaceTargetVer === appliedWorkspaceTargetVerRef.current
+    ) {
+      return;
+    }
+    appliedWorkspaceTargetVerRef.current = workspaceTargetVer;
+    setLayout((prev) => ({
+      ...prev,
+      panes: prev.panes.map((p, idx) =>
+        idx === 0 ? { ...p, kind: "chat", bot: initialWorkspaceTarget } : p,
+      ),
+    }));
+  }, [initialWorkspaceTarget, workspaceTargetVer]);
 
   const multiPaneEnabled = !compactMode && isDesktopViewport;
   const effectivePaneCount: 1 | 2 | 3 | 4 = multiPaneEnabled ? layout.paneCount : 1;
@@ -5643,9 +6008,9 @@ export function WorkspaceView({
                 kind: "chat",
                 ...(item.project_id ? { project: item.project_id } : {}),
                 bot:
-                  item.bot && item.bot !== TEAM_TARGET_ID
+                  item.bot && !isSpecialTarget(item.bot)
                     ? item.bot
-                    : p.bot && p.bot !== TEAM_TARGET_ID
+                    : p.bot && !isSpecialTarget(p.bot)
                       ? p.bot
                       : undefined,
               }
@@ -5797,7 +6162,15 @@ export function WorkspaceView({
               roomEvent={roomEvent}
               roomEvents={roomEvents}
               botsEventVer={botsEventVer}
+              federationEventVer={federationEventVer}
+              jobsEventVer={jobsEventVer}
               gatewaysEventVer={gatewaysEventVer}
+              externalTargetReq={
+                workspaceTargetVer > 0 && initialWorkspaceTarget
+                  ? { target: initialWorkspaceTarget, ver: workspaceTargetVer }
+                  : null
+              }
+              onNavigate={onNavigate}
               pendingQuote={quoteMap[primaryPane.id] || null}
               onQuoteConsumed={(qid) => handleQuoteConsumed(primaryPane.id, qid)}
               pendingOpenSession={openSessionMap[primaryPane.id] || null}
@@ -5862,7 +6235,7 @@ export function WorkspaceView({
                     : undefined
                 }
                 selectedBot={
-                  primaryPane.bot && primaryPane.bot !== TEAM_TARGET_ID
+                  primaryPane.bot && !isSpecialTarget(primaryPane.bot)
                     ? primaryPane.bot
                     : undefined
                 }
@@ -5970,7 +6343,15 @@ export function WorkspaceView({
                       roomEvent={roomEvent}
                       roomEvents={roomEvents}
                       botsEventVer={botsEventVer}
+                      federationEventVer={federationEventVer}
+                      jobsEventVer={jobsEventVer}
                       gatewaysEventVer={gatewaysEventVer}
+                      externalTargetReq={
+                        idx === 0 && workspaceTargetVer > 0 && initialWorkspaceTarget
+                          ? { target: initialWorkspaceTarget, ver: workspaceTargetVer }
+                          : null
+                      }
+                      onNavigate={onNavigate}
                       pendingQuote={quoteMap[pane.id] || null}
                       onQuoteConsumed={(qid) => handleQuoteConsumed(pane.id, qid)}
                       pendingOpenSession={openSessionMap[pane.id] || null}
@@ -6047,7 +6428,7 @@ export function WorkspaceView({
                           : undefined
                       }
                       selectedBot={
-                        pane.bot && pane.bot !== TEAM_TARGET_ID ? pane.bot : undefined
+                        pane.bot && !isSpecialTarget(pane.bot) ? pane.bot : undefined
                       }
                       activeCid={paneActiveCids[lastFocusedChatPaneId] || null}
                       selectedWorktreeId={paneActiveWorktreeIds[lastFocusedChatPaneId] || null}

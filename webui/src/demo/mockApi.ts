@@ -2238,7 +2238,7 @@ export async function fetchCosts(
     const dd = String(dt.getDate()).padStart(2, "0");
     const yyyy = dt.getFullYear();
     const agg = makeCostAgg(scale * w, 260, 980, 95, 28, 1.65, 3.8);
-    // Keep 3-char prefix so `CostsView.tsx`'s `d.label.slice(3)` renders `MM-DD`
+    // Keep 3-char prefix so `OverviewView.tsx`'s `d.label.slice(3)` renders `MM-DD`
     const prefix = `D${String(idx + 1).padStart(2, "0")}`;
     return {
       ...agg,
@@ -4075,8 +4075,14 @@ export async function sendRoomMessage(
     });
   }, 450);
 
+  const isMirror = room.room_id === "lobby" || Boolean(room.mirror_bound);
   return {
     ok: true,
+    mode: isMirror ? "tg_mirror" : "web_room",
+    mirror_bound: isMirror,
+    routed: true,
+    warning: "",
+    failed_bots: [],
     execution_mode: payload.execution_mode || "queue",
     message: { ...userMsg },
     dispatched_bots: ["@example_main_bot"],
@@ -4527,21 +4533,29 @@ function demoAgentDefaults(kind: string): { driver: string; transport: string } 
 }
 
 function demoAnnotateTeam(team: FederationTeamItem): FederationTeamItem {
-  const leader = demoFederationAgents.find((a) => a.agent_id === team.leader_agent_id);
+  const normLeader = (team.leader_agent_id || "").trim().replace(/^@+/, "").toLowerCase();
+  const leader = demoFederationAgents.find((a) => a.agent_id === normLeader);
+  const localLeader = demoBots.find(
+    (b) => b.handle.trim().replace(/^@+/, "").toLowerCase() === normLeader,
+  );
   const warnings: string[] = [];
   let leaderCanDispatch: boolean | null = null;
-  if (team.leader_agent_id) {
-    if (!leader) {
-      leaderCanDispatch = false;
-      warnings.push(`负责人 ${team.leader_agent_id} 不在已注册 Agent 名册中或已被删除。`);
-    } else if (leader.revoked) {
-      leaderCanDispatch = false;
-      warnings.push(`负责人 ${team.leader_agent_id} 已被吊销。`);
-    } else {
-      leaderCanDispatch = Boolean(leader.capabilities.can_dispatch);
-      if (!leaderCanDispatch) {
-        warnings.push(`负责人 ${team.leader_agent_id} 当前 can_dispatch=false。`);
+  if (normLeader) {
+    if (leader) {
+      if (leader.revoked) {
+        leaderCanDispatch = false;
+        warnings.push(`负责人 ${normLeader} 已被吊销。`);
+      } else {
+        leaderCanDispatch = Boolean(leader.capabilities.can_dispatch);
+        if (!leaderCanDispatch) {
+          warnings.push(`负责人 ${normLeader} 当前 can_dispatch=false。`);
+        }
       }
+    } else if (localLeader) {
+      leaderCanDispatch = true;
+    } else {
+      leaderCanDispatch = false;
+      warnings.push(`负责人 ${normLeader} 不在已注册 Agent 名册中或已被删除。`);
     }
   }
   return {
@@ -4595,11 +4609,6 @@ export async function fetchFederationOverview(): Promise<FederationOverviewRespo
       loopback_mcp_url: "http://127.0.0.1:18799/hub/mcp",
       mcp_url: "https://hub.example.com/hub/mcp",
     },
-    hard_locks: [
-      { id: "lock1", title: "锁 1：禁止读取凭据与篡改运行时", detail: "阻断私钥、环境变量、Vault 与运行目录写入。" },
-      { id: "lock2", title: "锁 2：禁止自我提权", detail: "外部 Agent 不可修改联邦注册表或团队负责人。" },
-      { id: "lock3", title: "锁 3：单调信任降级", detail: "受污/不可信任务不可升级权限或执行主机命令。" },
-    ],
     updated_at: new Date().toISOString(),
   };
 }

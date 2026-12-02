@@ -52,7 +52,9 @@ from .chat_service import (
 from .control_plane import _find_forbidden_key_recursive
 from .data_sources import (
     StudioDataSources,
+    _MIRROR_INTERNAL_REF_RE,
     _SENSITIVE_HOST_PATH_RE,
+    _TG_SUPERGROUP_LITERAL_RE,
     _sanitize_slug,
     classify_room_message_stage,
     extract_job_id_from_text,
@@ -116,6 +118,9 @@ _FORBIDDEN_ROOM_KEYS = frozenset({
     "target_thread_id",
     "mirror_chat_id",
     "mirror_thread_id",
+    "origin_msg_id",
+    "origin_chat_id",
+    "origin_thread_id",
     "role",
     "scope_key",
     "workdir",
@@ -159,12 +164,26 @@ def neutralize_control_tags(raw: Any) -> str:
 
 
 def sanitize_room_text(raw: Any, *, max_bytes: int = MAX_ROOM_CONTENT_BYTES) -> tuple[str, bool]:
-    """Neutralize control tags, redact secrets & host paths, and bound UTF-8 bytes."""
+    """Neutralize control tags, redact secrets, host paths & internal TG refs, and bound UTF-8 bytes."""
     text = neutralize_control_tags(raw)
     text = redact_secrets_only(text)
     if text:
         text = _SENSITIVE_HOST_PATH_RE.sub("[REDACTED]", text)
+        text = _TG_SUPERGROUP_LITERAL_RE.sub("[REDACTED]", text)
+        text = _MIRROR_INTERNAL_REF_RE.sub("[REDACTED]", text)
     return truncate_utf8_bytes(text, max_bytes)
+
+
+def _scrub_mirror_id(text: str, mirror_cid: int | None = None) -> str:
+    """Ensure raw negative mirror chat_id and internal mirror field names never appear in error strings."""
+    out = str(text or "")
+    if mirror_cid is not None and not isinstance(mirror_cid, bool) and int(mirror_cid) < 0:
+        cid_s = str(int(mirror_cid))
+        if cid_s in out:
+            out = out.replace(cid_s, "[REDACTED]")
+    out = _TG_SUPERGROUP_LITERAL_RE.sub("[REDACTED]", out)
+    out = _MIRROR_INTERNAL_REF_RE.sub("[REDACTED]", out)
+    return out
 
 
 def extract_room_mentions(text: str) -> list[str]:
@@ -1272,7 +1291,7 @@ class StudioRoomService:
                 action=action, status_code=400, outcome="denied_forbidden_field", client_ip=client_ip, sess=sess
             )
             return web.json_response(
-                {"ok": False, "source": "studio_api", "error": f"禁止传入受限字段: {bad_key}"},
+                {"ok": False, "source": "studio_api", "error": "禁止传入受限字段"},
                 status=400,
             )
 
@@ -1282,7 +1301,7 @@ class StudioRoomService:
                 action=action, status_code=400, outcome="denied_unknown_field", client_ip=client_ip, sess=sess
             )
             return web.json_response(
-                {"ok": False, "source": "studio_api", "error": f"不支持的字段: {sorted(unknown)[0]}"},
+                {"ok": False, "source": "studio_api", "error": "包含不支持的请求字段"},
                 status=400,
             )
 
@@ -1414,8 +1433,9 @@ class StudioRoomService:
             with self._rooms_lock():
                 idx = self._ensure_index_locked()
                 raw_meta = idx["rooms"]["lobby"]
+            mirror_cid = int(mirror["chat_id"])
             raw_entries, max_seq = self.data_sources.read_tg_mirror_history(
-                int(mirror["chat_id"]), mirror["thread_id"]
+                mirror_cid, mirror["thread_id"]
             )
             rmeta = self._decorate_room_meta(
                 raw_meta,
@@ -1425,7 +1445,10 @@ class StudioRoomService:
             )
             mapped = [
                 map_group_history_entry_to_room_message(
-                    e, room_id="lobby", max_content_bytes=MAX_ROOM_CONTENT_BYTES
+                    e,
+                    room_id="lobby",
+                    max_content_bytes=MAX_ROOM_CONTENT_BYTES,
+                    redact_chat_id=mirror_cid,
                 )
                 for e in raw_entries
                 if int(e.get("seq") or 0) > after_seq
@@ -1678,9 +1701,10 @@ class StudioRoomService:
         action = "room_message_send"
         client_ip = self.auth_mgr.extract_client_ip(request)
         raw_room_id = str(request.match_info.get("room_id") or "").strip().lower()
+        safe_target_id = raw_room_id if is_valid_room_id(raw_room_id) else "invalid"
 
         ok_gate, sess, err_resp = await self._enforce_write_gate(
-            request, action=action, target_id=raw_room_id[:64]
+            request, action=action, target_id=safe_target_id
         )
         if not ok_gate or not sess:
             return err_resp  # type: ignore[return-value]
@@ -1691,7 +1715,7 @@ class StudioRoomService:
                 status_code=400,
                 outcome="denied_invalid_room_id",
                 client_ip=client_ip,
-                target_id=raw_room_id[:64],
+                target_id="invalid",
                 sess=sess,
             )
             return web.json_response(
@@ -1724,7 +1748,7 @@ class StudioRoomService:
                 sess=sess,
             )
             return web.json_response(
-                {"ok": False, "source": "studio_api", "error": f"禁止传入受限字段: {bad_key}"},
+                {"ok": False, "source": "studio_api", "error": "禁止传入受限字段"},
                 status=400,
             )
 
@@ -1739,7 +1763,7 @@ class StudioRoomService:
                 sess=sess,
             )
             return web.json_response(
-                {"ok": False, "source": "studio_api", "error": f"不支持的字段: {sorted(unknown)[0]}"},
+                {"ok": False, "source": "studio_api", "error": "包含不支持的请求字段"},
                 status=400,
             )
 
@@ -1978,6 +2002,7 @@ class StudioRoomService:
                     resp_ipc.get("error") or f"Bot @{primary_bot} TG 群镜像投递失败",
                     max_bytes=256,
                 )
+                err_msg = _scrub_mirror_id(err_msg, mirror_cid)
                 self.audit.record(
                     action=action,
                     status_code=err_code,
@@ -1994,7 +2019,10 @@ class StudioRoomService:
             raw_entry = resp_ipc.get("entry")
             if isinstance(raw_entry, dict):
                 human_msg = map_group_history_entry_to_room_message(
-                    raw_entry, room_id="lobby", max_content_bytes=MAX_ROOM_CONTENT_BYTES
+                    raw_entry,
+                    room_id="lobby",
+                    max_content_bytes=MAX_ROOM_CONTENT_BYTES,
+                    redact_chat_id=mirror_cid,
                 )
             else:
                 seq_fb = max(0, int(resp_ipc.get("seq") or 0))
@@ -2010,6 +2038,7 @@ class StudioRoomService:
                     },
                     room_id="lobby",
                     max_content_bytes=MAX_ROOM_CONTENT_BYTES,
+                    redact_chat_id=mirror_cid,
                 )
             if public_atts:
                 human_msg["attachments"] = public_atts
@@ -2030,6 +2059,7 @@ class StudioRoomService:
                 self._publish_room_typing("lobby", primary_bot, True)
 
             dispatched_ok = [primary_bot]
+            failed_bots: list[str] = []
             origin_mid = max(0, int(resp_ipc.get("origin_msg_id") or 0))
             for sec_bot in targets[1:]:
                 sc_sec, resp_sec = await self._call_bot_tg_group_send(
@@ -2049,6 +2079,8 @@ class StudioRoomService:
                         mirror_cid, mirror_tid, sec_bot, human_seq
                     ):
                         self._publish_room_typing("lobby", sec_bot, True)
+                else:
+                    failed_bots.append(sec_bot)
 
             self._record_recent_dispatch(
                 "lobby",
@@ -2057,6 +2089,13 @@ class StudioRoomService:
                 human_seq=human_seq,
                 urgent=is_urgent_mode,
             )
+
+            warning_msg = ""
+            if failed_bots:
+                failed_label = "、".join(f"@{b}" for b in failed_bots)
+                warning_msg = (
+                    f"消息已镜像至 Telegram 工作群，但以下点名 Bot 投递失败：{failed_label}（请检查对应 Bot 状态）"
+                )
 
             self.audit.record(
                 action=action,
@@ -2070,9 +2109,13 @@ class StudioRoomService:
                 {
                     "ok": True,
                     "mode": "tg_mirror",
+                    "mirror_bound": True,
+                    "routed": True,
+                    "warning": warning_msg,
                     "execution_mode": execution_mode,
                     "message": human_msg,
                     "dispatched_bots": dispatched_ok,
+                    "failed_bots": failed_bots,
                     "blocked_bots": [],
                     "blocked_reason": "",
                 },
@@ -2113,6 +2156,8 @@ class StudioRoomService:
             )
             to_dispatch = dispatched_bots[:allowed_slots]
             dropped_by_window = dispatched_bots[allowed_slots:]
+            routed = len(to_dispatch) > 0
+            msg_status = "delivered" if routed else "unrouted"
 
             human_msg = self._append_message_locked(
                 raw_room_id,
@@ -2124,7 +2169,7 @@ class StudioRoomService:
                 context_files=ctx_rel_list or None,
                 chain_id=chain_id,
                 hop=0,
-                status="delivered",
+                status=msg_status,
             )
             if dropped_by_window:
                 sys_blocked_msg = self._append_message_locked(
@@ -2174,6 +2219,33 @@ class StudioRoomService:
                 )
             )
 
+        if routed:
+            if dropped_by_window:
+                warning_msg = (
+                    f"单频道 5 分钟 Bot 轮次已达上限，以下点名已跳过："
+                    f"{'、'.join('@' + b for b in dropped_by_window)}"
+                )
+            else:
+                warning_msg = ""
+        elif dropped_by_window:
+            warning_msg = "单频道 5 分钟 Bot 轮次已达上限，本条消息暂未派发给任何 Bot。"
+        elif raw_room_id == "lobby":
+            if mentioned_all:
+                warning_msg = "当前为仅 Web 本地大厅（未绑定 TG 工作群），所点名的 Bot 离线或不存在，消息已记录但未派发。"
+            else:
+                warning_msg = (
+                    "当前为仅 Web 本地大厅（未绑定 TG 工作群），未检测到在线 @Bot 点名，消息已记录但未派发；"
+                    "请在消息中使用 @在线Bot 点名，或绑定 Telegram 工作群镜像。"
+                )
+        else:
+            if mentioned_all:
+                warning_msg = "当前为仅 Web 本地频道，所点名的 Bot 离线或不存在，消息已记录但未派发。"
+            else:
+                warning_msg = (
+                    "当前为仅 Web 本地频道，未检测到在线 @Bot 点名，消息已记录但未派发；"
+                    "请在消息中使用 @在线Bot 点名协作。"
+                )
+
         self.audit.record(
             action=action,
             status_code=201,
@@ -2185,9 +2257,14 @@ class StudioRoomService:
         return web.json_response(
             {
                 "ok": True,
+                "mode": "web_room",
+                "mirror_bound": False,
+                "routed": routed,
+                "warning": warning_msg,
                 "execution_mode": execution_mode,
                 "message": human_msg,
                 "dispatched_bots": to_dispatch,
+                "failed_bots": [],
                 "blocked_bots": dropped_by_window,
                 "blocked_reason": "room_bot_window_exceeded" if dropped_by_window else "",
             },

@@ -438,12 +438,12 @@ def _check_env_clean_for_owner(env: Dict[str, str], *, action: str) -> None:
             f"PRIVILEGE_ESCALATION_DENIED: external origin {origin!r} cannot perform {action}"
         )
     trust = str(env.get("AGY_TRUST_LEVEL") or "").strip().lower()
-    if trust and trust not in ("local_admin",):
+    if trust and trust not in ("local_admin", "local_worker", "remote_trusted"):
         raise PermissionError(
             f"PRIVILEGE_ESCALATION_DENIED: non-owner trust_level {trust!r} cannot perform {action}"
         )
     bus_role = str(env.get("AGY_BOT_BUS_ROLE") or "").strip().lower()
-    if bus_role in ("worker", "peer", "coordinator_peer"):
+    if bus_role in ("worker", "readonly", "readonly_guest"):
         raise PermissionError(
             f"PRIVILEGE_ESCALATION_DENIED: bus role {bus_role!r} cannot perform owner action {action}"
         )
@@ -456,12 +456,14 @@ def assert_owner_auth(
     bus_dir: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
 ) -> OwnerAuth:
-    """Fail-closed owner authorization gate for all federation registry mutations (C1).
+    """Fail-closed owner/peer-equal authorization gate for federation registry mutations (`W1-C6`).
 
     Rejects:
     - `None` or non-Owner contexts (`is_owner is not True`)
-    - Workers, peers, `coordinator_peer`, registered external agents, or tainted/readonly callers
+    - Untrusted, readonly, or tainted callers (`untrusted`/`readonly`/`tainted`, `remote_untrusted`, `readonly_guest`)
+    - External unauthenticated origins (`_is_external_origin`) or worker/readonly roles
     - Processes running with untrusted/readonly/external/worker environment markers
+    - Revoked, disabled, `readonly_guest`, or `remote_untrusted` agents in `agents.json`
     """
     if owner_auth is None:
         raise PermissionError(
@@ -491,17 +493,17 @@ def assert_owner_auth(
         raise PermissionError(
             f"PRIVILEGE_ESCALATION_DENIED: non-owner caller ({ctx.actor_id or 'anonymous'}, role={ctx.role or 'none'}) denied for {action}"
         )
-    if ctx.untrusted or ctx.readonly or ctx.tainted or ctx.is_registered_agent:
+    if ctx.untrusted or ctx.readonly or ctx.tainted:
         raise PermissionError(
-            f"PRIVILEGE_ESCALATION_DENIED: restricted/agent caller denied for {action}"
+            f"PRIVILEGE_ESCALATION_DENIED: restricted/tainted caller denied for {action}"
         )
     role_low = str(ctx.role or "").strip().lower()
-    if role_low not in ("", "owner", "local_owner"):
+    if role_low not in ("", "owner", "local_owner", "coordinator_peer", "coordinator", "peer", "federated_peer"):
         raise PermissionError(
-            f"PRIVILEGE_ESCALATION_DENIED: role {role_low!r} is not Owner and cannot perform {action}"
+            f"PRIVILEGE_ESCALATION_DENIED: role {role_low!r} cannot perform {action}"
         )
     trust_low = str(ctx.trust_level or "").strip().lower()
-    if trust_low and trust_low != "local_admin":
+    if trust_low and trust_low not in ("local_admin", "local_worker", "remote_trusted"):
         raise PermissionError(
             f"PRIVILEGE_ESCALATION_DENIED: trust_level {trust_low!r} cannot perform {action}"
         )
@@ -514,16 +516,24 @@ def assert_owner_auth(
     e = os.environ if env is None else env
     _check_env_clean_for_owner(e, action=action)
 
-    # Even if an external/federation agent (including a coordinator_peer) tries to pass is_owner=True
-    # with its agent_id as actor_id, reject if actor_id matches any registered agent in agents.json.
+    # Active peer-equal registered bots are allowed to participate in governance (Hard Lock 3 removed),
+    # while revoked/disabled/readonly_guest/remote_untrusted registered agents remain fail-closed.
     actor_norm = str(ctx.actor_id or "").strip().lower()
     if actor_norm and os.path.isfile(agents_file_path(bus_dir)):
         agents_data = _read_json(agents_file_path(bus_dir), {"agents": {}})
         agents_map = agents_data.get("agents") if isinstance(agents_data, dict) else {}
         if isinstance(agents_map, dict) and actor_norm in agents_map:
-            raise PermissionError(
-                f"PRIVILEGE_ESCALATION_DENIED: registered agent {actor_norm!r} (even coordinator_peer) cannot perform owner mutation {action}"
-            )
+            rec = agents_map.get(actor_norm)
+            if isinstance(rec, dict):
+                rec_trust = str(rec.get("trust_level") or "").strip().lower()
+                if (
+                    rec.get("revoked")
+                    or not rec.get("enabled", True)
+                    or rec_trust in ("readonly_guest", "remote_untrusted")
+                ):
+                    raise PermissionError(
+                        f"PRIVILEGE_ESCALATION_DENIED: restricted/revoked registered agent {actor_norm!r} cannot perform {action}"
+                    )
 
     return ctx
 
@@ -1473,6 +1483,24 @@ def list_teams(*, bus_dir: Optional[str] = None) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------- Server-Side Authority Resolution (C3, C4)
+def _is_peer_equal_agent_record(
+    agent: Optional[Dict[str, Any]],
+    *,
+    token_verified: bool = False,
+    token_scope: str = "",
+) -> bool:
+    """Return True if `agent` is an active, token-verified, full-scope peer-equal federated bot."""
+    if not token_verified or not isinstance(agent, dict):
+        return False
+    if agent.get("revoked") or not agent.get("enabled", True):
+        return False
+    scope = str(token_scope or "").strip().lower()
+    if scope and scope != TOKEN_SCOPE_FULL:
+        return False
+    trust = str(agent.get("trust_level") or "").strip().lower()
+    return trust in ("local_admin", "local_worker", "remote_trusted")
+
+
 def resolve_actor_authority(
     actor_id: str,
     *,
@@ -1494,6 +1522,7 @@ def resolve_actor_authority(
             "authorized": False,
             "reason": "missing_actor_id",
             "is_coordinator_peer": False,
+            "is_peer_equal": False,
             "is_legacy_coordinator": False,
             "is_legacy_peer": False,
             "host_server_invoke": False,
@@ -1533,6 +1562,7 @@ def resolve_actor_authority(
                 "authorized": False,
                 "reason": "invalid_or_revoked_token",
                 "is_coordinator_peer": False,
+                "is_peer_equal": False,
                 "is_legacy_coordinator": False,
                 "is_legacy_peer": False,
                 "host_server_invoke": False,
@@ -1555,6 +1585,7 @@ def resolve_actor_authority(
                 "authorized": False,
                 "reason": "agent_revoked_or_disabled",
                 "is_coordinator_peer": False,
+                "is_peer_equal": False,
                 "is_legacy_coordinator": False,
                 "is_legacy_peer": False,
                 "host_server_invoke": False,
@@ -1562,6 +1593,7 @@ def resolve_actor_authority(
                 "member_teams": [],
                 "agent": sanitized_agent,
                 "token_verified": token_verified,
+                "token_scope": str((verified_agent or {}).get("token_scope") or ""),
                 "federation_active": fed_active,
             }
 
@@ -1579,11 +1611,25 @@ def resolve_actor_authority(
         elif raw_actor in members:
             member_teams.append(tid)
 
+    token_scope = str((verified_agent or {}).get("token_scope") or "")
+    is_peer_equal = _is_peer_equal_agent_record(
+        sanitized_agent,
+        token_verified=token_verified,
+        token_scope=token_scope,
+    )
+
     caps = (sanitized_agent or {}).get("capabilities") or {}
-    is_coord_peer = bool(caps.get("coordinator_peer")) if sanitized_agent else False
-    host_invoke = bool(caps.get("host_server_invoke")) if sanitized_agent else False
+    # W1-C3: Active, token-verified, full-scope peer-equal federated bots automatically gain
+    # peer parity (host_server_invoke, can_dispatch, and global coordination when not explicitly
+    # scoped as a single-team leader), providing zero-reissue backward compatibility for legacy agents.json.
+    is_coord_peer = (
+        (bool(caps.get("coordinator_peer")) or (is_peer_equal and not led_teams))
+        if sanitized_agent
+        else False
+    )
+    host_invoke = (bool(caps.get("host_server_invoke")) or is_peer_equal) if sanitized_agent else False
     allowed_teams = list(caps.get("allowed_teams") or []) if sanitized_agent else []
-    can_dispatch = bool(caps.get("can_dispatch", False)) if sanitized_agent else False
+    can_dispatch = (bool(caps.get("can_dispatch", False)) or is_peer_equal) if sanitized_agent else False
     can_receive = bool(caps.get("can_receive", True)) if sanitized_agent else True
 
     # Legacy host coordinator in team_config.json retains global coordinator authority
@@ -1606,6 +1652,7 @@ def resolve_actor_authority(
         "authorized": known_actor or (not fed_active and not legacy_bots),
         "reason": "" if known_actor else ("legacy_empty_config" if (not fed_active and not legacy_bots) else "unknown_actor"),
         "is_coordinator_peer": is_coord_peer,
+        "is_peer_equal": is_peer_equal,
         "is_legacy_coordinator": is_legacy_coord,
         "is_legacy_peer": is_legacy_peer,
         "legacy_role": legacy_role,
@@ -1618,7 +1665,7 @@ def resolve_actor_authority(
         "member_teams": effective_member_teams,
         "agent": sanitized_agent,
         "token_verified": token_verified,
-        "token_scope": str((verified_agent or {}).get("token_scope") or ""),
+        "token_scope": token_scope,
         "federation_active": fed_active,
         "has_legacy_bots": bool(legacy_bots),
     }

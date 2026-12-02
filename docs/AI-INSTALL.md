@@ -270,6 +270,15 @@ python3 bridge/github_webhook.py --check-config --bao-ref REPLACE_WITH_BAO_SECRE
 
 > **Fail-Closed**: The webhook server refuses to start if `AGY_GH_WEBHOOK_SECRET`, `AGY_GH_WEBHOOK_SECRET_FILE`, and `AGY_GH_WEBHOOK_SECRET_BAO_REF` all resolve empty.
 
+### E. AGY Studio WebUI & Peer-Equal External Federation (`studio/`, `agy-federation-hub`)
+
+- **Consolidated 7-Item Main Navigation (+ Live Browser)**:
+  `工作台` (`/workspace`), `审批中心` (`/attention`), `定时任务` (`/schedules`), `Bot 团队` (`/bots`), `外部模型` (`/models`), `OpenBao` (`/openbao`), and `总览` (`/overview`), plus the independent `实时浏览器` drawer/fullscreen panel. Legacy paths (`/federation-workbench`, `/federation`, `/rooms`, `/jobs`, `/files`, `/costs`, `/security-card`) automatically redirect via `replaceState`.
+- **Unified `/workspace` Multi-Target Selector**:
+  Switch directly from the `/workspace` top bar between **`✦ Team`** (default, main Telegram group mirror), **`✦ 联邦`** (isolated federation chatroom mirror), **`[Team]`** local bots, and **`[联邦]`** external federated nodes.
+- **Peer-Equal External Federation Security Notice**:
+  The legacy three hard locks have been removed so authenticated external federated agents run as peer-equal collaborators alongside local host bots. **Treat every active external federation `Bearer agy_fed_*` token as equivalent to a host peer-equal bot credential**: issue tokens only to fully trusted self-owned nodes, keep `agy-federation-hub` loopback-bound or behind authenticated TLS, store tokens in OpenBao rather than plaintext files, and rotate or revoke tokens immediately in `/bots` when retiring a node.
+
 ---
 
 ## 8. Secret Hygiene & Pre-Commit Audit
