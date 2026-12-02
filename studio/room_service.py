@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import time
 from typing import Any, Callable, Iterator
 import uuid
@@ -736,12 +737,59 @@ class StudioRoomService:
                 handles.add(h)
         return handles
 
-    def _resolve_default_coordinator_handle(self, *, require_online_ipc: bool = False) -> str:
+    def _read_team_group_member_handles(self) -> set[str] | None:
+        """Read normalized handles from `BUS_DIR/team_config.json["bots"]` (anti-symlink/FIFO).
+
+        Returns:
+          - non-empty `set[str]` when `team_config["bots"]` is a non-empty dict (authoritative group membership);
+          - `None` when `team_config.json` is missing, unreadable, lacks `"bots"`, or has empty `{}` (backward compat).
+        """
+        cfg_path = self.data_sources.bus_dir / "team_config.json"
+        try:
+            st = os.lstat(cfg_path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 262144:
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(cfg_path, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    return None
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw = fh.read(262144)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+            doc = json.loads(raw.decode("utf-8", errors="replace"))
+        except (OSError, ValueError, TypeError):
+            return None
+
+        if not isinstance(doc, dict):
+            return None
+        bots_cfg = doc.get("bots")
+        if not isinstance(bots_cfg, dict) or not bots_cfg:
+            return None
+        members: set[str] = set()
+        for k in bots_cfg.keys():
+            clean = _sanitize_slug(str(k or "").lstrip("@").lower(), max_len=64)
+            if clean:
+                members.add(clean)
+        return members or None
+
+    def _resolve_default_coordinator_handle(
+        self,
+        *,
+        require_online_ipc: bool = False,
+        allowed_handles: set[str] | None = None,
+    ) -> str:
         bots_info = self.data_sources.get_bots()
         fallback = ""
         for b in bots_info.get("bots") or []:
             h = str(b.get("handle") or "").strip().lower()
             if not h or str(b.get("role") or "").strip().lower() != "coordinator":
+                continue
+            if allowed_handles is not None and h not in allowed_handles:
                 continue
             if b.get("online") and self._resolve_online_bot_ipc(h) is not None:
                 return h
@@ -749,31 +797,61 @@ class StudioRoomService:
                 fallback = h
         return "" if require_online_ipc else fallback
 
-    def _resolve_mirror_dispatch_targets(self, raw_content: str) -> tuple[list[str], str | None]:
-        """Resolve target bots for a `tg_mirror` lobby message (explicit at-mention or default online coordinator)."""
+    def _resolve_mirror_dispatch_targets_with_status(
+        self, raw_content: str
+    ) -> tuple[list[str], str | None, int]:
+        """Resolve target bots for a `tg_mirror` lobby message with HTTP status (`400` non-member vs `503` offline)."""
         bots_info = self.data_sources.get_bots()
+        group_members = self._read_team_group_member_handles()
+        online_roster_handles: set[str] = set()
         online_ipc_handles: set[str] = set()
         online_coordinators: list[str] = []
         for b in bots_info.get("bots") or []:
             h = str(b.get("handle") or "").strip().lower()
             if not h or not b.get("online"):
                 continue
+            online_roster_handles.add(h)
             if self._resolve_online_bot_ipc(h) is not None:
                 online_ipc_handles.add(h)
                 if str(b.get("role") or "").strip().lower() == "coordinator":
-                    online_coordinators.append(h)
+                    if group_members is None or h in group_members:
+                        online_coordinators.append(h)
 
         mentioned_all = extract_room_mentions(raw_content)
         if mentioned_all:
-            online_hits = [h for h in mentioned_all if h in online_ipc_handles][:MAX_ROOM_MENTIONS]
+            if group_members is not None:
+                # Online local bot NOT in non-empty team_config["bots"] -> fail-closed HTTP 400 (zero /ipc/tg_group/send)
+                non_member_online = [
+                    h
+                    for h in mentioned_all
+                    if (h in online_roster_handles or h in online_ipc_handles) and h not in group_members
+                ]
+                if non_member_online:
+                    bad_label = ", ".join(f"@{h}" for h in non_member_online[:4])
+                    return (
+                        [],
+                        f"该 Bot（{bad_label}）不在当前 Team 群成员中，请切换到「单 Bot 直连」对话",
+                        400,
+                    )
+                online_hits = [
+                    h for h in mentioned_all if h in online_ipc_handles and h in group_members
+                ][:MAX_ROOM_MENTIONS]
+            else:
+                online_hits = [h for h in mentioned_all if h in online_ipc_handles][:MAX_ROOM_MENTIONS]
+
             if not online_hits:
                 offline_label = ", ".join(f"@{h}" for h in mentioned_all[:4])
-                return [], f"所点名的 Bot 离线或 IPC 不可达：{offline_label}"
-            return online_hits, None
+                return [], f"所点名的 Bot 离线或 IPC 不可达：{offline_label}", 503
+            return online_hits, None, 200
 
         if online_coordinators:
-            return [online_coordinators[0]], None
-        return [], "当前无在线总指挥（coordinator）或 IPC 不可达，无法接单派活"
+            return [online_coordinators[0]], None, 200
+        return [], "当前无在线总指挥（coordinator）或 IPC 不可达，无法接单派活", 503
+
+    def _resolve_mirror_dispatch_targets(self, raw_content: str) -> tuple[list[str], str | None]:
+        """Resolve target bots for a `tg_mirror` lobby message (explicit at-mention or default online coordinator)."""
+        targets, err, _status = self._resolve_mirror_dispatch_targets_with_status(raw_content)
+        return targets, err
 
     def _decorate_room_meta(
         self,
@@ -789,14 +867,24 @@ class StudioRoomService:
         m = mirror if mirror is not None else self.data_sources.resolve_tg_mirror()
         is_bound = rid == "lobby" and bool(m.get("bound"))
         if is_bound:
+            group_members = self._read_team_group_member_handles()
             coord_h = (
                 default_bot
                 if default_bot is not None
-                else self._resolve_default_coordinator_handle(require_online_ipc=False)
+                else self._resolve_default_coordinator_handle(
+                    require_online_ipc=False,
+                    allowed_handles=group_members,
+                )
             )
             meta["mode"] = "tg_mirror"
             meta["mirror_bound"] = True
             meta["default_bot"] = _sanitize_slug(coord_h, max_len=64).lower() if coord_h else ""
+            if group_members is not None:
+                participants = sorted(group_members)
+            else:
+                participants = sorted(self._online_roster_handles())
+            meta["participants"] = participants
+            meta["mentionable_bots"] = list(participants)
             cur_topic = str(meta.get("topic") or "").strip()
             if not cur_topic or cur_topic == _DEFAULT_LOBBY_WEB_TOPIC or _is_legacy_isolated_lobby_text(cur_topic):
                 meta["topic"] = _DEFAULT_LOBBY_MIRROR_TOPIC
@@ -1949,19 +2037,25 @@ class StudioRoomService:
         mirror = self.data_sources.resolve_tg_mirror()
         if raw_room_id == "lobby" and mirror.get("bound"):
             # TG workgroup mirror mode: ZERO local studio_rooms/lobby.json writes & ZERO /ipc/room/turn relay
-            targets, target_err = self._resolve_mirror_dispatch_targets(raw_content)
+            targets, target_err, target_sc = self._resolve_mirror_dispatch_targets_with_status(raw_content)
             if target_err or not targets:
+                err_status = target_sc if target_sc in (400, 503) else 503
+                err_outcome = (
+                    "denied_non_group_member_mention"
+                    if err_status == 400
+                    else "denied_target_unavailable"
+                )
                 self.audit.record(
                     action=action,
-                    status_code=503,
-                    outcome="denied_target_unavailable",
+                    status_code=err_status,
+                    outcome=err_outcome,
                     client_ip=client_ip,
                     target_id=raw_room_id,
                     sess=sess,
                 )
                 return web.json_response(
                     {"ok": False, "source": "studio_api", "error": target_err or "无可用在线 Bot"},
-                    status=503,
+                    status=err_status,
                 )
 
             safe_to_send = neutralize_control_tags(cli_content).strip()

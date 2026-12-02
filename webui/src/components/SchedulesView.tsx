@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  Bot,
+  Clock,
   Edit3,
   Lock,
   Play,
@@ -59,6 +61,7 @@ export function SchedulesView({
   const [formType, setFormType] = useState<"prompt" | "reminder">("prompt");
   const [formExpr, setFormExpr] = useState("0 9 * * *");
   const [formProject, setFormProject] = useState("");
+  const [formBot, setFormBot] = useState("");
   const [formPrompt, setFormPrompt] = useState("");
   const [formSilent, setFormSilent] = useState(true);
   const [formEnabled, setFormEnabled] = useState(true);
@@ -114,6 +117,7 @@ export function SchedulesView({
     setFormType("prompt");
     setFormExpr("0 9 * * *");
     setFormProject("");
+    setFormBot("");
     setFormPrompt("");
     setFormSilent(true);
     setFormEnabled(true);
@@ -129,6 +133,7 @@ export function SchedulesView({
     setFormType(item.task_type === "reminder" ? "reminder" : "prompt");
     setFormExpr(item.schedule_expr);
     setFormProject(item.project || "");
+    setFormBot(item.bot_handle || item.bot || "");
     setFormPrompt(item.prompt || "");
     setFormSilent(item.silent_if_empty ?? true);
     setFormEnabled(item.enabled);
@@ -160,6 +165,7 @@ export function SchedulesView({
           task_type: formType,
           schedule_expr: formExpr.trim(),
           project: formProject,
+          bot: formBot,
           prompt: formPrompt.trim(),
           silent_if_empty: formSilent,
           enabled: formEnabled,
@@ -171,6 +177,7 @@ export function SchedulesView({
           task_type: formType,
           schedule_expr: formExpr.trim(),
           project: formProject || undefined,
+          bot: formBot || undefined,
           prompt: formPrompt.trim(),
           silent_if_empty: formSilent,
           enabled: formEnabled,
@@ -309,6 +316,7 @@ export function SchedulesView({
             <thead className="border-b border-slate-800 text-slate-400 bg-slate-950/40">
               <tr>
                 <th className="px-4 py-3 font-medium">任务名称</th>
+                <th className="px-4 py-3 font-medium">执行 Bot</th>
                 <th className="px-4 py-3 font-medium">状态</th>
                 <th className="px-4 py-3 font-medium">计划表达式</th>
                 <th className="px-4 py-3 font-medium">类型 / 项目</th>
@@ -334,6 +342,36 @@ export function SchedulesView({
                         )}
                       </div>
                       <div className="text-[11px] font-mono text-slate-500">{s.id}</div>
+                    </td>
+                    <td className="px-4 py-3">
+                      {s.bot_handle || s.bot_display_name || s.bot ? (
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <Bot className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                            <span className="font-medium text-slate-200 truncate max-w-[140px]">
+                              {s.bot_display_name || (s.bot_handle ? `@${s.bot_handle}` : s.bot)}
+                            </span>
+                            {s.bot_driver && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-mono uppercase ${
+                                  s.bot_driver === "pi" || s.bot_driver === "pi_local"
+                                    ? "bg-violet-500/15 text-violet-300 border border-violet-500/30"
+                                    : "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                                }`}
+                              >
+                                {s.bot_driver === "pi_local" ? "PI" : s.bot_driver}
+                              </span>
+                            )}
+                          </div>
+                          {s.bot_handle && (
+                            <div className="text-[11px] font-mono text-slate-500">
+                              @{s.bot_handle}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-slate-500">默认 Bot</span>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <span
@@ -437,6 +475,71 @@ export function SchedulesView({
         )}
       </div>
 
+      {/* Read-Only Host System Timers (`agy-*.timer` strictly whitelisted) */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-800 bg-slate-950/40 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-slate-400" />
+            <div>
+              <h3 className="text-xs font-semibold text-slate-200">
+                宿主机系统 Timer（只读）
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                仅展示宿主机受管 <span className="font-mono">agy-*.timer</span> 调度状态，无远程启停或修改入口
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
+            <Lock className="w-3 h-3" />
+            只读
+          </span>
+        </div>
+        {!data?.system_timers || data.system_timers.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500">
+            当前未检测到宿主机 <span className="font-mono">agy-*.timer</span> 定时单元
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-800 text-slate-400 bg-slate-950/30">
+                <tr>
+                  <th className="px-4 py-2.5 font-medium">Timer 单元</th>
+                  <th className="px-4 py-2.5 font-medium">状态</th>
+                  <th className="px-4 py-2.5 font-medium">下次触发</th>
+                  <th className="px-4 py-2.5 font-medium">上次运行</th>
+                  <th className="px-4 py-2.5 font-medium">说明</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {data.system_timers.map((t) => (
+                  <tr key={t.unit} className="hover:bg-slate-800/20">
+                    <td className="px-4 py-2.5 font-mono text-slate-200">{t.unit}</td>
+                    <td className="px-4 py-2.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          t.state === "active"
+                            ? "bg-emerald-500/15 text-emerald-300"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {t.state === "active" ? "活跃" : "非活跃"}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-slate-300">
+                      {t.next_run_local || t.next_run_iso || "—"}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-slate-400">
+                      {t.last_run_local || t.last_run_iso || "—"}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-400">{t.summary}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Create / Edit Safe Schedule Modal */}
       {modalOpen && isAdmin && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
@@ -517,22 +620,42 @@ export function SchedulesView({
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-300">
-                  白名单项目（可选）
-                </label>
-                <select
-                  value={formProject}
-                  onChange={(e) => setFormProject(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
-                >
-                  <option value="">默认项目</option>
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
-                    </option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-300">
+                    执行 Bot（可选）
+                  </label>
+                  <select
+                    value={formBot}
+                    onChange={(e) => setFormBot(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  >
+                    <option value="">默认 Bot（任意在线节点）</option>
+                    {(data?.available_bots || []).map((b) => (
+                      <option key={b.handle} value={b.handle}>
+                        {b.display_name} (@{b.handle} · {b.driver.toUpperCase()}
+                        {b.online ? "" : " · 离线"})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-300">
+                    白名单项目（可选）
+                  </label>
+                  <select
+                    value={formProject}
+                    onChange={(e) => setFormProject(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none"
+                  >
+                    <option value="">默认项目</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div className="space-y-1">

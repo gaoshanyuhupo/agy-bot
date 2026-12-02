@@ -131,6 +131,26 @@ export interface JobRetryResponse {
   job: JobItem;
 }
 
+export interface ScheduleAvailableBot {
+  handle: string;
+  display_name: string;
+  driver: string;
+  instance_id: string;
+  online: boolean;
+}
+
+export interface SystemTimerItem {
+  unit: string;
+  state: string;
+  next_run_at: number | null;
+  next_run_iso: string | null;
+  next_run_local?: string | null;
+  last_run_at: number | null;
+  last_run_iso: string | null;
+  last_run_local?: string | null;
+  summary: string;
+}
+
 export interface ScheduleItem {
   id: string;
   name: string;
@@ -142,6 +162,9 @@ export interface ScheduleItem {
   model: string;
   project: string;
   bot?: string;
+  bot_handle?: string;
+  bot_display_name?: string;
+  bot_driver?: string;
   silent_if_empty?: boolean;
   prompt?: string;
   next_run_at: string | null;
@@ -163,6 +186,8 @@ export interface SchedulesResponse {
   active: number;
   paused: number;
   schedules: ScheduleItem[];
+  available_bots?: ScheduleAvailableBot[];
+  system_timers?: SystemTimerItem[];
 }
 
 export interface ScheduleCreatePayload {
@@ -186,6 +211,7 @@ export interface SchedulePatchPayload {
   model?: string;
   enabled?: boolean;
   silent_if_empty?: boolean;
+  bot?: string;
 }
 
 export interface ScheduleMutationResponse {
@@ -1624,6 +1650,8 @@ export interface RoomSummary {
   mode?: "tg_mirror" | "web_room";
   mirror_bound?: boolean;
   default_bot?: string;
+  participants?: string[];
+  mentionable_bots?: string[];
   created_at: number;
   updated_at: number;
   last_seq: number;

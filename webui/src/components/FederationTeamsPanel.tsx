@@ -11,13 +11,44 @@ import {
   parseTeamAgentCsv,
 } from "./federationHelpers";
 
+const TEAM_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const TEAM_ID_FORMAT_HINT =
+  "格式规范：2–64 位小写字母、数字、连字符 (-) 或下划线 (_)，须以字母或数字开头，不可含空格（例如 n8n-team）";
+
+function validateTeamIdInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "请输入团队 ID（team_id）";
+  }
+  if (/\s/.test(trimmed)) {
+    return "team_id 不可包含空格，请使用 2–64 位小写字母、数字、连字符 (-) 或下划线 (_)";
+  }
+  const lowered = trimmed.toLowerCase();
+  if (!TEAM_ID_PATTERN.test(lowered)) {
+    return "team_id 格式无效：需为 2–64 位小写字母、数字、连字符或下划线，须以字母或数字开头（例如 n8n-team）";
+  }
+  return null;
+}
+
+function suggestTeamSlugFromName(displayName: string): string {
+  const slug = displayName
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+    .slice(0, 64);
+  if (slug.length >= 2 && TEAM_ID_PATTERN.test(slug)) {
+    return slug;
+  }
+  return "";
+}
+
 interface FederationTeamsPanelProps {
   teams: FederationTeamItem[];
   candidates: UnifiedTeamCandidate[];
   isAdmin: boolean;
   busyKey: string | null;
-  onCreateTeam: (payload: FederationTeamCreatePayload) => Promise<void>;
-  onUpdateTeam: (teamId: string, payload: FederationTeamPatchPayload) => Promise<void>;
+  onCreateTeam: (payload: FederationTeamCreatePayload) => Promise<boolean | void>;
+  onUpdateTeam: (teamId: string, payload: FederationTeamPatchPayload) => Promise<boolean | void>;
   onQuickLeaderChange: (team: FederationTeamItem, nextLeaderId: string) => Promise<void>;
   onDeleteTeam: (teamId: string) => Promise<void>;
 }
@@ -39,6 +70,13 @@ export function FederationTeamsPanel({
   const [teamLeaderInput, setTeamLeaderInput] = useState("");
   const [teamCoLeadersInput, setTeamCoLeadersInput] = useState("");
   const [teamMembersInput, setTeamMembersInput] = useState("");
+  const [teamIdTouched, setTeamIdTouched] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+
+  const liveTeamIdError = useMemo(() => {
+    if (editingTeamId || !teamIdTouched) return null;
+    return validateTeamIdInput(teamIdInput);
+  }, [editingTeamId, teamIdTouched, teamIdInput]);
 
   const candidateMap = useMemo(() => {
     const map = new Map<string, UnifiedTeamCandidate>();
@@ -55,6 +93,8 @@ export function FederationTeamsPanel({
     setTeamLeaderInput(candidates[0]?.id || "");
     setTeamCoLeadersInput("");
     setTeamMembersInput("");
+    setTeamIdTouched(false);
+    setModalError(null);
     setModalOpen(true);
   };
 
@@ -65,6 +105,8 @@ export function FederationTeamsPanel({
     setTeamLeaderInput(normalizeBotIdForTeam(team.leader_agent_id || ""));
     setTeamCoLeadersInput((team.co_leaders || []).map(normalizeBotIdForTeam).join(", "));
     setTeamMembersInput((team.members || []).map(normalizeBotIdForTeam).join(", "));
+    setTeamIdTouched(false);
+    setModalError(null);
     setModalOpen(true);
   };
 
@@ -78,27 +120,53 @@ export function FederationTeamsPanel({
 
   const handleSubmit = async () => {
     if (!isAdmin) return;
+    setModalError(null);
+
+    if (!editingTeamId) {
+      setTeamIdTouched(true);
+      const idErr = validateTeamIdInput(teamIdInput);
+      if (idErr) {
+        setModalError(idErr);
+        return;
+      }
+    }
+
     const normLeader = normalizeBotIdForTeam(teamLeaderInput);
     const coLeaders = parseTeamAgentCsv(teamCoLeadersInput);
     const members = parseTeamAgentCsv(teamMembersInput);
 
-    if (editingTeamId) {
-      await onUpdateTeam(editingTeamId, {
-        display_name: teamNameInput.trim() || editingTeamId,
-        leader_agent_id: normLeader,
-        co_leaders: coLeaders,
-        members,
-      });
-    } else {
-      await onCreateTeam({
-        team_id: teamIdInput.trim().toLowerCase(),
-        display_name: teamNameInput.trim() || undefined,
-        leader_agent_id: normLeader || undefined,
-        co_leaders: coLeaders,
-        members,
-      });
+    try {
+      let ok: boolean | void;
+      if (editingTeamId) {
+        ok = await onUpdateTeam(editingTeamId, {
+          display_name: teamNameInput.trim() || editingTeamId,
+          leader_agent_id: normLeader,
+          co_leaders: coLeaders,
+          members,
+        });
+      } else {
+        ok = await onCreateTeam({
+          team_id: teamIdInput.trim().toLowerCase(),
+          display_name: teamNameInput.trim() || undefined,
+          leader_agent_id: normLeader || undefined,
+          co_leaders: coLeaders,
+          members,
+        });
+      }
+      if (ok === false) {
+        setModalError(editingTeamId ? "更新团队失败，请检查参数后重试" : "创建团队失败，请检查参数后重试");
+        return;
+      }
+      setModalOpen(false);
+    } catch (err) {
+      setModalError(
+        err instanceof Error && err.message
+          ? err.message
+          : editingTeamId
+            ? "更新团队失败，请稍后重试"
+            : "创建团队失败，请检查 team_id 格式或稍后重试",
+      );
     }
-    setModalOpen(false);
   };
 
   const renderAgentBadge = (rawId: string) => {
@@ -268,16 +336,36 @@ export function FederationTeamsPanel({
             </div>
 
             <div className="space-y-3 text-xs">
+              {modalError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 leading-relaxed"
+                >
+                  {modalError}
+                </div>
+              )}
+
               <label className="block space-y-1">
                 <span className="text-slate-400">团队 ID (team_id)</span>
                 <input
                   type="text"
                   disabled={Boolean(editingTeamId)}
                   value={teamIdInput}
-                  onChange={(e) => setTeamIdInput(e.target.value)}
-                  placeholder="例如 team-ops"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100 disabled:opacity-60"
+                  onChange={(e) => {
+                    setTeamIdTouched(true);
+                    setTeamIdInput(e.target.value);
+                    if (modalError) setModalError(null);
+                  }}
+                  placeholder="例如 n8n-team"
+                  className={`w-full rounded-lg border bg-slate-950 px-2.5 py-1.5 text-slate-100 font-mono disabled:opacity-60 ${
+                    liveTeamIdError ? "border-rose-500/70" : "border-slate-700"
+                  }`}
                 />
+                {liveTeamIdError ? (
+                  <p className="text-[11px] text-rose-300">{liveTeamIdError}</p>
+                ) : (
+                  <p className="text-[11px] text-slate-500">{TEAM_ID_FORMAT_HINT}</p>
+                )}
               </label>
 
               <label className="block space-y-1">
@@ -285,7 +373,16 @@ export function FederationTeamsPanel({
                 <input
                   type="text"
                   value={teamNameInput}
-                  onChange={(e) => setTeamNameInput(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTeamNameInput(nextVal);
+                    if (!editingTeamId && !teamIdTouched) {
+                      const suggested = suggestTeamSlugFromName(nextVal);
+                      if (suggested) {
+                        setTeamIdInput(suggested);
+                      }
+                    }
+                  }}
                   placeholder="例如 运维自动化团队"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
                 />

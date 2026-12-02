@@ -98,6 +98,7 @@ _ALLOWED_SCHEDULE_PATCH_KEYS = frozenset({
     "model",
     "enabled",
     "silent_if_empty",
+    "bot",
 })
 _FORBIDDEN_SCHEDULE_RCE_KEYS = frozenset({
     "precheck_cmd",
@@ -1416,7 +1417,22 @@ class StudioControlPlane:
                 status=400,
             )
         raw_bot = (raw_bot_val or "").strip()
-        clean_bot = bot_bus.normalize_handle(raw_bot) if raw_bot else None
+        clean_bot: str | None = None
+        if raw_bot:
+            matched_bot = self.data_sources.resolve_registered_schedule_bot(raw_bot)
+            if matched_bot is None:
+                self.audit.record(
+                    action="schedules.create",
+                    status_code=400,
+                    outcome="denied_invalid_bot",
+                    client_ip=client_ip,
+                    sess=sess,
+                )
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "error": "指定的执行 Bot 无效或未在本机注册"},
+                    status=400,
+                )
+            clean_bot = matched_bot["instance_id"] or matched_bot["handle"]
 
         tm = self._task_manager()
         try:
@@ -1812,6 +1828,40 @@ class StudioControlPlane:
                 )
             parsed_updates["silent_if_empty"] = body["silent_if_empty"]
 
+        if "bot" in body:
+            rb = body["bot"]
+            if rb is None or (isinstance(rb, str) and rb.strip() == ""):
+                parsed_updates["bot_instance_id"] = None
+            elif not isinstance(rb, str):
+                self.audit.record(
+                    action="schedules.patch",
+                    status_code=400,
+                    outcome="denied_invalid_bot",
+                    client_ip=client_ip,
+                    target_id=schedule_id,
+                    sess=sess,
+                )
+                return web.json_response(
+                    {"ok": False, "source": "studio_api", "error": "bot 必须为字符串"},
+                    status=400,
+                )
+            else:
+                matched_bot = self.data_sources.resolve_registered_schedule_bot(rb)
+                if matched_bot is None:
+                    self.audit.record(
+                        action="schedules.patch",
+                        status_code=400,
+                        outcome="denied_invalid_bot",
+                        client_ip=client_ip,
+                        target_id=schedule_id,
+                        sess=sess,
+                    )
+                    return web.json_response(
+                        {"ok": False, "source": "studio_api", "error": "指定的执行 Bot 无效或未在本机注册"},
+                        status=400,
+                    )
+                parsed_updates["bot_instance_id"] = matched_bot["instance_id"] or matched_bot["handle"]
+
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         tz, _ = scheduler.get_scheduler_tz(self.data_sources.cost_tz_name)
 
@@ -1841,6 +1891,9 @@ class StudioControlPlane:
                 t.setdefault("execution", {})["model"] = parsed_updates["model"]
             if "silent_if_empty" in parsed_updates:
                 t.setdefault("delivery", {})["silent_if_empty"] = parsed_updates["silent_if_empty"]
+            if "bot_instance_id" in parsed_updates:
+                t["bot_instance_id"] = parsed_updates["bot_instance_id"]
+                t.pop("bot", None)
             if "enabled" in parsed_updates:
                 t["enabled"] = parsed_updates["enabled"]
                 if t["enabled"] and "next_run_at" not in parsed_updates:
@@ -2158,23 +2211,41 @@ class StudioControlPlane:
                 status=403,
             )
 
-        req_bot = (
+        explicit_bot_ref = (
             (raw_req_bot or "").strip()
             or str(existing.get("bot") or existing.get("bot_instance_id") or "").strip()
-        ) or None
-        resolved = self._resolve_ipc_endpoint(req_bot)
-        if resolved is None:
+        )
+        if explicit_bot_ref:
+            matched_bot = self.data_sources.resolve_registered_schedule_bot(explicit_bot_ref)
+            target_handle = matched_bot["handle"] if matched_bot else explicit_bot_ref.lstrip("@").lower()
+            resolved = self._resolve_ipc_endpoint(target_handle)
+            if resolved is None:
+                safe_label = _sanitize_slug(target_handle or explicit_bot_ref, max_len=64) or "target"
+                self.audit.record(
+                    action="schedules.run",
+                    status_code=503,
+                    outcome="upstream_target_bot_unavailable",
+                    client_ip=client_ip,
+                    target_id=schedule_id,
+                    sess=sess,
+                    bot_override=safe_label,
+                )
+                return upstream_error(
+                    f"目标执行 Bot (@{safe_label}) 当前离线或 IPC 未就绪",
+                    status=503,
+                )
+        else:
             resolved = self._resolve_ipc_endpoint(None)
-        if resolved is None:
-            self.audit.record(
-                action="schedules.run",
-                status_code=503,
-                outcome="upstream_unavailable",
-                client_ip=client_ip,
-                target_id=schedule_id,
-                sess=sess,
-            )
-            return upstream_error("Bridge IPC 服务未就绪或离线", status=503)
+            if resolved is None:
+                self.audit.record(
+                    action="schedules.run",
+                    status_code=503,
+                    outcome="upstream_unavailable",
+                    client_ip=client_ip,
+                    target_id=schedule_id,
+                    sess=sess,
+                )
+                return upstream_error("Bridge IPC 服务未就绪或离线", status=503)
 
         bot_handle, sock_path, ipc_token = resolved
         sc, resp_data = await self._ipc_request_json(

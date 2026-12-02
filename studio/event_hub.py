@@ -25,7 +25,6 @@ import logging
 import math
 import os
 from pathlib import Path
-import sqlite3
 import stat
 import time
 from typing import Any
@@ -274,7 +273,7 @@ class StudioEventHub:
         return snap
 
     def _is_excluded_sync_cid(self, cid: str) -> bool:
-        """Return True if `cid` is invalid, internal, observer-sandbox, pure-llm, scheduled, or delegation."""
+        """Return True if `cid` is invalid, internal, observer-sandbox, pure-llm, scheduled, canary, worker-only, or delegation."""
         ok_cid, _err, _sc = studio_ipc.validate_resume_cid(
             cid,
             summaries_db=self.data_sources.summaries_db,
@@ -282,41 +281,7 @@ class StudioEventHub:
         )
         if not ok_cid:
             return True
-
-        if self.data_sources.summaries_db.is_file():
-            try:
-                conn = sqlite3.connect(
-                    f"file:{self.data_sources.summaries_db}?mode=ro", uri=True, timeout=1.5
-                )
-                try:
-                    row = conn.execute(
-                        "SELECT preview FROM conversation_summaries WHERE conversation_id = ?",
-                        (cid,),
-                    ).fetchone()
-                finally:
-                    conn.close()
-                if row is not None:
-                    prev_s = str(row[0] or "")
-                    if "[ACB_SCHEDULED_TASK" in prev_s or "[ACB_TEAM_DELEGATION" in prev_s:
-                        return True
-            except Exception:
-                pass
-
-        if self.data_sources.meta_file.is_file():
-            try:
-                raw_meta = self.data_sources.meta_file.read_text(encoding="utf-8", errors="replace")
-                meta_doc = json.loads(raw_meta)
-                convs = meta_doc.get("conversations") if isinstance(meta_doc, dict) else {}
-                entry = convs.get(cid) if isinstance(convs, dict) else None
-                if isinstance(entry, dict):
-                    s = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
-                    prev_s = str(s.get("Preview") or "")
-                    if "[ACB_SCHEDULED_TASK" in prev_s or "[ACB_TEAM_DELEGATION" in prev_s:
-                        return True
-            except Exception:
-                pass
-
-        return False
+        return self.data_sources.is_session_excluded(cid)
 
     def _publish_chat_sync_doc(self, fname: str, raw_bytes: bytes) -> None:
         """Parse a `chat_sync/*.json` signal and emit a strictly allowlisted `session_updated` event."""

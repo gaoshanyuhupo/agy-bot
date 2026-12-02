@@ -813,8 +813,21 @@ export function RoomPanel({
       Boolean(activeRoomMeta?.mirror_bound) ||
       activityMirrorBound);
   isMirrorModeRef.current = isMirrorMode;
+  const mirrorMemberAllowSet = useMemo(() => {
+    if (!isMirrorMode) return null;
+    const list = activeRoomMeta?.mentionable_bots ?? activeRoomMeta?.participants;
+    if (!Array.isArray(list) || list.length === 0) return null;
+    return new Set(
+      list.map((h) => h.replace(/^@/, "").trim().toLowerCase()).filter(Boolean),
+    );
+  }, [isMirrorMode, activeRoomMeta?.mentionable_bots, activeRoomMeta?.participants]);
+  const quickMentionBots = useMemo(() => {
+    if (!mirrorMemberAllowSet) return onlineBots;
+    return onlineBots.filter((b) => mirrorMemberAllowSet.has(b.handle.toLowerCase()));
+  }, [onlineBots, mirrorMemberAllowSet]);
   const defaultBotHandle = isMirrorMode
     ? activeRoomMeta?.default_bot ||
+      quickMentionBots.find((b) => b.role === "coordinator")?.handle ||
       onlineBots.find((b) => b.role === "coordinator")?.handle ||
       ""
     : "";
@@ -1962,12 +1975,12 @@ export function RoomPanel({
           </div>
         )}
 
-        {!isReadonly && onlineBots.length > 0 && (
+        {!isReadonly && quickMentionBots.length > 0 && (
           <div className="flex items-center gap-1 flex-wrap">
             <span className="text-[10px] text-slate-500 mr-0.5">
               {isMirrorMode ? "指定点名：" : "点名："}
             </span>
-            {onlineBots.slice(0, 8).map((b) => {
+            {quickMentionBots.slice(0, 8).map((b) => {
               const isBusyNow =
                 b.busy ||
                 mergedActiveBots.some((ab) => ab.handle.toLowerCase() === b.handle.toLowerCase());

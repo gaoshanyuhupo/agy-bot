@@ -8,6 +8,7 @@ or exposing tokens, `.env` values, chat IDs, or private credentials.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import datetime
 import json
 import math
@@ -116,6 +117,242 @@ MAX_TRANSCRIPT_SCAN_BYTES = 8 * 1024 * 1024
 _TRANSCRIPT_CHUNK_BYTES = 64 * 1024
 MAX_MODEL_SLUG_LEN = 160
 
+# Wave 5A: Bounded session transcript inspection, wrapper stripping & LRU cache limits
+_SESSION_TRANSCRIPT_MAX_FILE_BYTES = 2 * 1024 * 1024
+_SESSION_TRANSCRIPT_MAX_LINE_BYTES = 256 * 1024
+_SESSION_TRANSCRIPT_MAX_LINES = 400
+_SESSION_TRANSCRIPT_MAX_USER_TURNS = 16
+_SESSION_INSPECT_CACHE_MAX_ENTRIES = 512
+_BUS_JOB_FILE_MAX_BYTES = 256 * 1024
+
+_CANARY_HOOK_MARKER = "This is an automated local PreToolUse hook regression test"
+_EXCLUDED_HARD_PREFIXES: tuple[str, ...] = (
+    "[ACB_TEAM_DELEGATION",
+    "[ACB_SCHEDULED_TASK",
+    "[ACB_SCHEDULED_HANDOFF",
+)
+_EXCLUDED_PREVIEW_MARKERS: tuple[str, ...] = (
+    "[ACB_TEAM_DELEGATION",
+    "[ACB_SCHEDULED_TASK",
+    "[ACB_SCHEDULED_HANDOFF",
+    "[REMOTE_AGENT_UNTRUSTED",
+    _CANARY_HOOK_MARKER,
+)
+_CONTROL_TURN_PREFIXES: tuple[str, ...] = (
+    "[ACB_TEAM_ASYNC_DONE",
+    "[ACB_GROUP_MENTION",
+)
+_WORKER_ROLE_PROFILE_RE = re.compile(
+    r"\[ACB_BOT_PROFILE\b[^\]]*\brole=worker\b",
+    re.IGNORECASE,
+)
+_REMOTE_UNTRUSTED_RE = re.compile(
+    r"^\[REMOTE_AGENT_UNTRUSTED\b([^\]]*)\]",
+    re.IGNORECASE,
+)
+_CONTROL_SLASH_CMD_RE = re.compile(
+    r"^/(?:compact|status|help|usage|cost|context|clear|reset|new|ping|version|whoami|"
+    r"stop|cancel|abort|sync|reload|models?|mode|effort|project|projects|bots|roster|jobs|schedules?)"
+    r"(?:\s+[^\n]*)?$",
+    re.IGNORECASE,
+)
+_PARAGRAPH_SYSTEM_PREFIXES: tuple[str, ...] = (
+    "[ACB_COORDINATOR_ROLE",
+    "[ACB_MD_DELIVERY_HINT",
+    "[ACB_FAST_GROUP_CHAT",
+    "[ACB_READONLY_GUEST",
+    "[群聊近期上下文",
+)
+_BRIDGE_NOTICE_LINE_RE = re.compile(r"^\[BRIDGE_NOTICE\][^\n]*(?:\n|$)")
+_TG_PREFIX_TAG_RE = re.compile(r"^\[TG(?:\s+[^\]]*)?\]\s*")
+_REPLY_QUOTE_BLOCK_RE = re.compile(r"^\[引用回复自\s+[^\]]+\]:[ \t]*(?:\n>[ \t]?[^\n]*)*\s*")
+_FAST_CHAT_MSG_LABEL_RE = re.compile(r"^当前群消息[：:]\s*")
+
+
+def _has_tg_source_marker(raw: str) -> bool:
+    if not raw:
+        return False
+    return ("[TG" in raw) or ("[群聊近期上下文" in raw)
+
+
+def _strip_leading_paragraph(text: str) -> str:
+    idx = text.find("\n\n")
+    if idx < 0:
+        return ""
+    return text[idx + 2 :]
+
+
+def _unwrap_user_request_tags(text: str) -> str:
+    s = text.strip()
+    if s.startswith("<USER_REQUEST>"):
+        s = s[len("<USER_REQUEST>") :]
+        end_idx = s.rfind("</USER_REQUEST>")
+        if end_idx >= 0:
+            s = s[:end_idx] + s[end_idx + len("</USER_REQUEST>") :]
+        return s.strip()
+    return s
+
+
+def _strip_profile_and_outer_wrappers(raw_text: str) -> str:
+    """Strip `<USER_REQUEST>` and outer profile/hint/coordinator headers without dropping control tags."""
+    s = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    for _ in range(12):
+        prev = s
+        s = _unwrap_user_request_tags(s).lstrip()
+        if s.startswith("[ACB_BOT_PROFILE"):
+            end_tag = "[/ACB_BOT_PROFILE]"
+            idx = s.find(end_tag)
+            if idx >= 0:
+                s = s[idx + len(end_tag) :].lstrip()
+                continue
+            return ""
+        if s.startswith("[ACB_MD_DELIVERY_HINT") or s.startswith("[ACB_COORDINATOR_ROLE"):
+            s = _strip_leading_paragraph(s).lstrip()
+            continue
+        if s == prev:
+            break
+    return s
+
+
+def _strip_attachment_and_context_blocks(text: str) -> str:
+    """Strip `[已附加文件]` and `[已引用工作区文件]` sections completely for session title extraction."""
+    if _ATT_BLOCK_HEADER not in text and _CTX_BLOCK_HEADER not in text:
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    skipping = False
+    for ln in lines:
+        stripped = ln.strip()
+        if stripped in (_ATT_BLOCK_HEADER, _CTX_BLOCK_HEADER):
+            skipping = True
+            continue
+        if skipping:
+            if not stripped:
+                skipping = False
+                continue
+            if stripped.startswith("-") or any(stripped.startswith(p) for p in _ATT_HINT_PREFIXES) or "文件位置:" in ln:
+                continue
+            skipping = False
+        out.append(ln)
+    return "\n".join(out).strip()
+
+
+def _extract_real_human_prompt_from_turn(raw_text: str) -> tuple[str, str]:
+    """Classify a single USER_INPUT turn and extract clean human prompt text.
+
+    Returns `(kind, extracted_text)` where `kind` is one of:
+      - `"canary"`: hooks_agy_canary automated test turn
+      - `"hard_excluded"`: delegation / scheduled task / scheduled handoff
+      - `"remote_batch_done"`: `[REMOTE_AGENT_UNTRUSTED source=batch_done ...]`
+      - `"remote_untrusted"`: other `[REMOTE_AGENT_UNTRUSTED ...]`
+      - `"control"`: `[ACB_TEAM_ASYNC_DONE]`, `[ACB_GROUP_MENTION]`, `/compact`, `/status`, or empty
+      - `"human"`: genuine human prompt text
+    """
+    raw = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if _CANARY_HOOK_MARKER in raw:
+        return "canary", ""
+
+    core = _strip_profile_and_outer_wrappers(raw)
+    if not core:
+        return "control", ""
+
+    for prefix in _EXCLUDED_HARD_PREFIXES:
+        if core.startswith(prefix):
+            return "hard_excluded", ""
+
+    m_remote = _REMOTE_UNTRUSTED_RE.match(core)
+    if m_remote:
+        attrs = m_remote.group(1) or ""
+        if re.search(r"\bsource=batch_done\b", attrs, re.IGNORECASE):
+            return "remote_batch_done", ""
+        return "remote_untrusted", ""
+
+    for prefix in _CONTROL_TURN_PREFIXES:
+        if core.startswith(prefix):
+            return "control", ""
+
+    s = core
+    for _ in range(24):
+        prev = s
+        s = _unwrap_user_request_tags(s).lstrip()
+        if not s:
+            break
+        if s.startswith("[ACB_BOT_PROFILE"):
+            end_tag = "[/ACB_BOT_PROFILE]"
+            idx = s.find(end_tag)
+            if idx >= 0:
+                s = s[idx + len(end_tag) :].lstrip()
+                continue
+            return "control", ""
+        matched_para = False
+        for pref in _PARAGRAPH_SYSTEM_PREFIXES:
+            if s.startswith(pref):
+                s = _strip_leading_paragraph(s).lstrip()
+                matched_para = True
+                break
+        if matched_para:
+            continue
+        m_bn = _BRIDGE_NOTICE_LINE_RE.match(s)
+        if m_bn:
+            s = s[m_bn.end() :].lstrip()
+            continue
+        m_tg = _TG_PREFIX_TAG_RE.match(s)
+        if m_tg:
+            s = s[m_tg.end() :].lstrip()
+            continue
+        m_rq = _REPLY_QUOTE_BLOCK_RE.match(s)
+        if m_rq:
+            s = s[m_rq.end() :].lstrip()
+            continue
+        m_fc = _FAST_CHAT_MSG_LABEL_RE.match(s)
+        if m_fc:
+            s = s[m_fc.end() :].lstrip()
+            continue
+        if s == prev:
+            break
+
+    if not s:
+        return "control", ""
+
+    # Re-check hard-excluded / remote / control tags in case they appeared after [群聊近期上下文] or [BRIDGE_NOTICE]
+    for prefix in _EXCLUDED_HARD_PREFIXES:
+        if s.startswith(prefix):
+            return "hard_excluded", ""
+    m_remote2 = _REMOTE_UNTRUSTED_RE.match(s)
+    if m_remote2:
+        attrs2 = m_remote2.group(1) or ""
+        if re.search(r"\bsource=batch_done\b", attrs2, re.IGNORECASE):
+            return "remote_batch_done", ""
+        return "remote_untrusted", ""
+    for prefix in _CONTROL_TURN_PREFIXES:
+        if s.startswith(prefix):
+            return "control", ""
+
+    stripped_att = _strip_attachment_and_context_blocks(s)
+    stripped_att, _atts, _ctx = extract_message_attachments(stripped_att)
+    cleaned = stripped_att.strip()
+    if not cleaned:
+        return "control", ""
+    if "\n" not in cleaned and _CONTROL_SLASH_CMD_RE.match(cleaned):
+        return "control", ""
+    return "human", cleaned
+
+
+def _sanitize_session_display_text(raw: Any, *, max_len: int) -> str:
+    """Redact secrets, TG supergroup IDs, mirror internal refs, and host paths; collapse to single line."""
+    txt = redact_secrets_only(raw)
+    if txt:
+        txt = _TG_SUPERGROUP_LITERAL_RE.sub("[REDACTED]", txt)
+        txt = _MIRROR_INTERNAL_REF_RE.sub("[REDACTED]", txt)
+        txt = _SENSITIVE_HOST_PATH_RE.sub("[REDACTED]", txt)
+        txt = re.sub(r"\s+", " ", txt).strip()
+    if len(txt) > max_len:
+        if max_len > 1:
+            txt = txt[: max_len - 1].rstrip() + "…"
+        else:
+            txt = txt[:max_len]
+    return txt
+
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
 _SLUG_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _EGRESS_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s\"'<>)\]},;]+@)")
@@ -126,6 +363,10 @@ _ALLOWED_BOT_ROLES = frozenset({"coordinator", "peer", "worker"})
 _ALLOWED_BROWSER_OWNER_KINDS = frozenset({"agy_bot", "external_harness", "human"})
 _ALLOWED_TAKEOVER_NOTIFY_CHANNELS = frozenset({"telegram", "webui", "none"})
 _ALLOWED_GOOGLE_POLICIES = frozenset({"dedicated_only", "persistent_open", "all_open"})
+_SCHEDULE_BOT_REF_RE = re.compile(r"\A@?[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_AGY_SYSTEM_TIMER_RE = re.compile(r"\Aagy-[a-z0-9._-]+\.timer\Z")
+_AGY_SYSTEM_SERVICE_RE = re.compile(r"\Aagy-[a-z0-9._-]+\.service\Z")
+_SYSTEM_TIMERS_TIMEOUT_S = 3.0
 _SENSITIVE_HOST_PATH_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s(\[\{\"'`=:;,+\-]))"
     r"(?:(?i:file):///(?:home|Users|root|etc|var|tmp|opt|srv|proc|run|mnt|media|data|private|secrets)/[^\s,'\"`<>)\]}]+"
@@ -1198,6 +1439,8 @@ class StudioDataSources:
         self.live_browser_config_dir = live_browser_config_dir or Path(
             os.environ.get("AGY_LIVE_BROWSER_CONFIG_DIR", str(home / ".config/agy-live-browser"))
         )
+        # Bounded LRU cache keyed by (cid, filename, mtime_ns, size) for transcript inspection
+        self._session_inspect_cache: OrderedDict[tuple[str, str, int, int], dict[str, Any]] = OrderedDict()
 
     def read_live_browser_token(self) -> str:
         tok_path = self.live_browser_config_dir / "local.token"
@@ -1918,17 +2161,171 @@ class StudioDataSources:
         }
 
     # ------------------------------------------------------------------ Schedules (Read-Only)
+    def _get_registered_bots_index(
+        self,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Build strictly sanitized local bot registry index from `roster.json` and `team_config.json`."""
+        roster_raw = _read_json_ro(self.bus_dir / "roster.json", {"bots": {}})
+        cfg_raw = _read_json_ro(self.bus_dir / "team_config.json", {"bots": {}})
+        r_bots = roster_raw.get("bots") if isinstance(roster_raw, dict) else {}
+        c_bots = cfg_raw.get("bots") if isinstance(cfg_raw, dict) else {}
+        if not isinstance(r_bots, dict):
+            r_bots = {}
+        if not isinstance(c_bots, dict):
+            c_bots = {}
+
+        now = time.time()
+        handles = sorted(set(r_bots.keys()) | set(c_bots.keys()))
+        available: list[dict[str, Any]] = []
+        by_handle: dict[str, dict[str, Any]] = {}
+        by_instance_id: dict[str, dict[str, Any]] = {}
+        role_order = {"coordinator": 0, "peer": 1, "worker": 2}
+        sortable: list[tuple[int, int, str, dict[str, Any]]] = []
+
+        for h in handles:
+            raw_r = r_bots.get(h) if isinstance(r_bots.get(h), dict) else {}
+            raw_c = c_bots.get(h) if isinstance(c_bots.get(h), dict) else {}
+            merged = bot_bus._merge_bot_view(h, raw_r, raw_c, now)
+            clean_handle = _sanitize_slug(merged.get("handle") or h, max_len=64).lstrip("@").lower()
+            if not clean_handle:
+                continue
+            role_val = str(merged.get("role") or "worker").lower()
+            if role_val not in _ALLOWED_BOT_ROLES:
+                role_val = "worker"
+            raw_inst = str(merged.get("instance_id") or raw_r.get("instance_id") or raw_c.get("instance_id") or "").strip()
+            clean_inst = _sanitize_slug(raw_inst, max_len=64) if raw_inst else ""
+            raw_driver = str(merged.get("driver") or raw_c.get("driver") or raw_r.get("driver") or "agy").strip().lower()
+            clean_driver = _sanitize_slug(raw_driver or "agy", max_len=32) or "agy"
+            clean_display = redact_sensitive_text(
+                merged.get("display_name") or f"@{clean_handle}",
+                max_len=64,
+            ) or f"@{clean_handle}"
+            item: dict[str, Any] = {
+                "handle": clean_handle,
+                "display_name": clean_display,
+                "driver": clean_driver,
+                "instance_id": clean_inst,
+                "online": bool(merged["online"]),
+            }
+            by_handle[clean_handle] = item
+            if clean_inst:
+                by_instance_id[clean_inst.lower()] = item
+            sortable.append((0 if item["online"] else 1, role_order.get(role_val, 9), clean_handle, item))
+
+        sortable.sort(key=lambda x: (x[0], x[1], x[2]))
+        available = [x[3] for x in sortable]
+        return available, by_handle, by_instance_id
+
+    def resolve_registered_schedule_bot(self, raw_bot: Any) -> dict[str, Any] | None:
+        """Validate & resolve a schedule `bot` reference (`@handle`, `handle`, or `instance_id`) against local roster/team_config."""
+        if not isinstance(raw_bot, str):
+            return None
+        stripped = raw_bot.strip()
+        if not stripped or not _SCHEDULE_BOT_REF_RE.match(stripped):
+            return None
+        key = stripped.lstrip("@").lower()
+        if not key:
+            return None
+        _avail, by_handle, by_inst = self._get_registered_bots_index()
+        if key in by_handle:
+            return by_handle[key]
+        if key in by_inst:
+            return by_inst[key]
+        return None
+
+    @staticmethod
+    def _systemd_ts_to_epoch(val: Any) -> float | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(num) or num <= 0:
+            return None
+        # systemd `--output=json` emits microseconds since epoch
+        if num > 1e12:
+            num = num / 1_000_000.0
+        if num < 946684800.0 or num > 4102444800.0:
+            return None
+        return round(num, 3)
+
+    def get_system_timers(self, *, tz: Any | None = None) -> list[dict[str, Any]]:
+        """Read-only whitelisted host `agy-*.timer` listing via `scheduler.list_agy_system_timers` (zero ExecStart/Env/paths/secrets)."""
+        if tz is None:
+            tz, _ = scheduler.get_scheduler_tz(self.cost_tz_name)
+
+        try:
+            raw_rows = scheduler.list_agy_system_timers(timeout_s=_SYSTEM_TIMERS_TIMEOUT_S)
+        except Exception:
+            return []
+
+        timers: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in raw_rows or []:
+            if not isinstance(row, dict):
+                continue
+            unit_name = str(row.get("unit") or "").strip()
+            if not _AGY_SYSTEM_TIMER_RE.match(unit_name) or unit_name in seen:
+                continue
+            seen.add(unit_name)
+
+            next_epoch = self._systemd_ts_to_epoch(row.get("next_run_at"))
+            last_epoch = self._systemd_ts_to_epoch(row.get("last_run_at"))
+
+            nxt_iso: str | None = None
+            nxt_local: str | None = None
+            if next_epoch is not None:
+                dt_n = datetime.datetime.fromtimestamp(next_epoch, tz=datetime.timezone.utc)
+                nxt_iso = dt_n.strftime("%Y-%m-%dT%H:%M:%SZ")
+                nxt_local = dt_n.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+
+            last_iso: str | None = None
+            last_local: str | None = None
+            if last_epoch is not None:
+                dt_l = datetime.datetime.fromtimestamp(last_epoch, tz=datetime.timezone.utc)
+                last_iso = dt_l.strftime("%Y-%m-%dT%H:%M:%SZ")
+                last_local = dt_l.astimezone(tz).strftime("%m-%d %H:%M")
+
+            safe_act = str(row.get("activates") or "").strip()
+            if _AGY_SYSTEM_SERVICE_RE.match(safe_act):
+                summary = f"触发 {safe_act}"
+            else:
+                summary = f"宿主机只读 Timer ({unit_name})"
+            summary = _SENSITIVE_HOST_PATH_RE.sub("[REDACTED]", redact_sensitive_text(summary, max_len=120))
+
+            timers.append(
+                {
+                    "unit": unit_name,
+                    "state": "active" if next_epoch is not None else "inactive",
+                    "next_run_at": next_epoch,
+                    "next_run_iso": nxt_iso,
+                    "next_run_local": nxt_local,
+                    "last_run_at": last_epoch,
+                    "last_run_iso": last_iso,
+                    "last_run_local": last_local,
+                    "summary": summary,
+                }
+            )
+        timers.sort(key=lambda x: (x["next_run_at"] is None, x["next_run_at"] or 0.0, x["unit"]))
+        return timers
+
     def format_schedule_item(
         self,
         t: dict[str, Any],
         *,
         now_utc: datetime.datetime | None = None,
         tz: Any | None = None,
+        bot_index: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """Strictly sanitize a single schedule record; NEVER exposes CLI script/precheck command text."""
         now_utc = now_utc or datetime.datetime.now(datetime.timezone.utc)
         if tz is None:
             tz, _ = scheduler.get_scheduler_tz(self.cost_tz_name)
+        if bot_index is None:
+            _avail, by_handle, by_inst = self._get_registered_bots_index()
+        else:
+            by_handle, by_inst = bot_index
         st = t.get("state") if isinstance(t.get("state"), dict) else {}
         ex = t.get("execution") if isinstance(t.get("execution"), dict) else {}
         deliv = t.get("delivery") if isinstance(t.get("delivery"), dict) else {}
@@ -1946,6 +2343,19 @@ class StudioDataSources:
                 max_bytes=16 * 1024,
             )
 
+        raw_bot_ref = str(t.get("bot") or t.get("bot_instance_id") or "").strip()
+        bot_slug = _sanitize_slug(raw_bot_ref, max_len=64)
+        bot_key = raw_bot_ref.lstrip("@").lower()
+        matched_bot = by_handle.get(bot_key) or by_inst.get(bot_key)
+        if matched_bot:
+            bot_handle = matched_bot["handle"]
+            bot_display_name = matched_bot["display_name"]
+            bot_driver = matched_bot["driver"]
+        else:
+            bot_handle = ""
+            bot_display_name = ""
+            bot_driver = ""
+
         return {
             "id": _sanitize_slug(t.get("id"), max_len=64),
             "name": redact_sensitive_text(t.get("name"), max_len=80),
@@ -1956,7 +2366,10 @@ class StudioDataSources:
             "task_type": ttype,
             "model": _sanitize_controlled_label(ex.get("model"), fallback="unknown") if ex.get("model") else "",
             "project": _sanitize_slug(ex.get("project"), max_len=64),
-            "bot": _sanitize_slug(t.get("bot") or t.get("bot_instance_id") or "", max_len=64),
+            "bot": bot_slug,
+            "bot_handle": bot_handle,
+            "bot_display_name": bot_display_name,
+            "bot_driver": bot_driver,
             "silent_if_empty": bool(deliv.get("silent_if_empty", True)),
             "prompt": safe_prompt,
             "next_run_at": nxt_iso,
@@ -1978,11 +2391,13 @@ class StudioDataSources:
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         tz, tz_lbl = scheduler.get_scheduler_tz(self.cost_tz_name)
+        available_bots, by_handle, by_inst = self._get_registered_bots_index()
+        bot_idx = (by_handle, by_inst)
         items: list[dict[str, Any]] = []
         for t in tasks_map.values():
             if not isinstance(t, dict):
                 continue
-            items.append(self.format_schedule_item(t, now_utc=now_utc, tz=tz))
+            items.append(self.format_schedule_item(t, now_utc=now_utc, tz=tz, bot_index=bot_idx))
 
         items.sort(key=lambda x: (not x["enabled"], x["next_run_at"] or "9999"))
         active = sum(1 for x in items if x["enabled"])
@@ -1994,6 +2409,8 @@ class StudioDataSources:
             "active": active,
             "paused": len(items) - active,
             "schedules": items,
+            "available_bots": available_bots,
+            "system_timers": self.get_system_timers(tz=tz),
         }
 
     # ------------------------------------------------------------------ Costs & Quota (Read-Only)
@@ -2462,6 +2879,308 @@ class StudioDataSources:
         }
 
     # ------------------------------------------------------------------ Sessions & Bounded Transcript Replay (Read-Only)
+    def _collect_local_bus_worker_cids(self) -> set[str]:
+        """Collect `worker_cid` values strictly from `self.bus_dir/jobs/*.json` (never global host bus)."""
+        worker_cids: set[str] = set()
+        jobs_dir = self.bus_dir / "jobs"
+        try:
+            st_dir = os.lstat(jobs_dir)
+            if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+                return worker_cids
+        except OSError:
+            return worker_cids
+        try:
+            with os.scandir(jobs_dir) as it:
+                for ent in it:
+                    name = ent.name
+                    if name.startswith(".") or not name.endswith(".json") or name.endswith(".tmp"):
+                        continue
+                    try:
+                        st = ent.stat(follow_symlinks=False)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _BUS_JOB_FILE_MAX_BYTES:
+                            continue
+                        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                        fd = os.open(ent.path, flags)
+                        try:
+                            fst = os.fstat(fd)
+                            if not stat.S_ISREG(fst.st_mode):
+                                continue
+                            with os.fdopen(fd, "rb") as fh:
+                                fd = -1
+                                raw = fh.read(_BUS_JOB_FILE_MAX_BYTES)
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
+                        doc = json.loads(raw.decode("utf-8", errors="replace"))
+                        if isinstance(doc, dict):
+                            wcid = str(doc.get("worker_cid") or "").strip()
+                            if wcid and studio_ipc.is_valid_cid(wcid):
+                                worker_cids.add(wcid)
+                    except (OSError, ValueError, TypeError):
+                        continue
+        except OSError:
+            pass
+        return worker_cids
+
+    def _resolve_safe_transcript_path(self, cid: str) -> tuple[Path, str, os.stat_result] | None:
+        """Step-by-step `lstat` + containment check for `<brain_root>/<cid>/.system_generated/logs/transcript[_full].jsonl`."""
+        if not studio_ipc.is_valid_cid(cid):
+            return None
+        try:
+            brain_real = self.brain_root.resolve()
+        except OSError:
+            return None
+        cur = self.brain_root
+        for part in (cid, ".system_generated", "logs"):
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                return None
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return None
+            try:
+                cur.resolve().relative_to(brain_real)
+            except (OSError, ValueError):
+                return None
+
+        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+            cand = cur / fname
+            try:
+                st = os.lstat(cand)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return None
+            try:
+                cand.resolve().relative_to(brain_real)
+            except (OSError, ValueError):
+                return None
+            return cand, fname, st
+        return None
+
+    def _inspect_session_transcript(self, cid: str) -> dict[str, Any] | None:
+        """Bounded, symlink/FIFO-safe transcript inspector with `(cid, filename, mtime_ns, size)` LRU cache."""
+        resolved = self._resolve_safe_transcript_path(cid)
+        if resolved is None:
+            return None
+        tpath, fname, st = resolved
+        cache_key = (cid, fname, st.st_mtime_ns, st.st_size)
+        cached = self._session_inspect_cache.get(cache_key)
+        if cached is not None:
+            self._session_inspect_cache.move_to_end(cache_key)
+            return cached
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(tpath, flags)
+        except OSError:
+            return None
+
+        user_turns: list[str] = []
+        lines_scanned = 0
+        bytes_read = 0
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return None
+            actual_key = (cid, fname, fst.st_mtime_ns, fst.st_size)
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                buf = bytearray()
+                oversized_line = False
+                eof = False
+                while (
+                    not eof
+                    and bytes_read < _SESSION_TRANSCRIPT_MAX_FILE_BYTES
+                    and lines_scanned < _SESSION_TRANSCRIPT_MAX_LINES
+                    and len(user_turns) < _SESSION_TRANSCRIPT_MAX_USER_TURNS
+                ):
+                    to_read = min(_TRANSCRIPT_CHUNK_BYTES, _SESSION_TRANSCRIPT_MAX_FILE_BYTES - bytes_read)
+                    chunk = fh.read(to_read)
+                    if not chunk:
+                        eof = True
+                    else:
+                        bytes_read += len(chunk)
+
+                    start = 0
+                    while start < len(chunk):
+                        nl = chunk.find(b"\n", start)
+                        if nl < 0:
+                            seg = chunk[start:]
+                            start = len(chunk)
+                            if not oversized_line:
+                                if len(buf) + len(seg) > _SESSION_TRANSCRIPT_MAX_LINE_BYTES:
+                                    oversized_line = True
+                                    buf.clear()
+                                else:
+                                    buf.extend(seg)
+                            break
+
+                        seg = chunk[start:nl]
+                        start = nl + 1
+                        lines_scanned += 1
+                        if oversized_line:
+                            oversized_line = False
+                            buf.clear()
+                        elif len(buf) + len(seg) <= _SESSION_TRANSCRIPT_MAX_LINE_BYTES:
+                            if buf:
+                                buf.extend(seg)
+                                raw_line = bytes(buf)
+                                buf.clear()
+                            else:
+                                raw_line = seg
+                            if raw_line.strip():
+                                try:
+                                    obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                                except Exception:
+                                    obj = None
+                                if isinstance(obj, dict) and str(obj.get("type") or "") == "USER_INPUT":
+                                    user_turns.append(str(obj.get("content") or ""))
+                        else:
+                            buf.clear()
+                        if (
+                            lines_scanned >= _SESSION_TRANSCRIPT_MAX_LINES
+                            or len(user_turns) >= _SESSION_TRANSCRIPT_MAX_USER_TURNS
+                        ):
+                            break
+
+                # Process trailing final line without newline
+                if (
+                    eof
+                    and buf
+                    and not oversized_line
+                    and lines_scanned < _SESSION_TRANSCRIPT_MAX_LINES
+                    and len(user_turns) < _SESSION_TRANSCRIPT_MAX_USER_TURNS
+                ):
+                    raw_line = bytes(buf)
+                    if raw_line.strip():
+                        try:
+                            obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                        except Exception:
+                            obj = None
+                        if isinstance(obj, dict) and str(obj.get("type") or "") == "USER_INPUT":
+                            user_turns.append(str(obj.get("content") or ""))
+        except OSError:
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        is_tg = any(_has_tg_source_marker(t) for t in user_turns)
+        has_worker_profile = any(bool(_WORKER_ROLE_PROFILE_RE.search(t)) for t in user_turns)
+        excluded = False
+        first_kind = ""
+        human_prompt = ""
+
+        for idx, raw_turn in enumerate(user_turns):
+            kind, extracted = _extract_real_human_prompt_from_turn(raw_turn)
+            if idx == 0:
+                first_kind = kind
+            if kind == "canary":
+                excluded = True
+                break
+            if idx == 0 and kind in ("hard_excluded", "remote_untrusted"):
+                excluded = True
+                break
+            if kind == "human" and not human_prompt:
+                human_prompt = extracted
+
+        if not excluded:
+            if first_kind == "remote_batch_done" and not human_prompt:
+                excluded = True
+            elif has_worker_profile and not human_prompt:
+                excluded = True
+
+        result = {
+            "filename": fname,
+            "user_turns_seen": len(user_turns),
+            "excluded": excluded,
+            "human_prompt": human_prompt,
+            "is_tg": is_tg,
+            "has_worker_profile": has_worker_profile,
+        }
+        self._session_inspect_cache[actual_key] = result
+        self._session_inspect_cache.move_to_end(actual_key)
+        while len(self._session_inspect_cache) > _SESSION_INSPECT_CACHE_MAX_ENTRIES:
+            self._session_inspect_cache.popitem(last=False)
+        return result
+
+    def _lookup_session_raw_meta(self, cid: str) -> tuple[bool, str, str]:
+        """Return `(meta_excluded, db_preview, meta_preview)` for a single `cid`."""
+        db_preview = ""
+        meta_preview = ""
+        if self.summaries_db.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{self.summaries_db}?mode=ro", uri=True, timeout=1.5)
+                try:
+                    row = conn.execute(
+                        "SELECT preview, workspace_uris, agent_name FROM conversation_summaries WHERE conversation_id = ?",
+                        (cid,),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                if row is not None:
+                    db_preview = str(row[0] or "")
+                    if studio_ipc.is_excluded_session_meta(
+                        {"workspace_uris": row[1], "agent_name": row[2]}
+                    ):
+                        return True, db_preview, meta_preview
+            except Exception:
+                pass
+        if self.meta_file.is_file():
+            meta_doc = _read_json_ro(self.meta_file, {})
+            convs = meta_doc.get("conversations") if isinstance(meta_doc, dict) else {}
+            entry = convs.get(cid) if isinstance(convs, dict) else None
+            if isinstance(entry, dict):
+                if studio_ipc.is_excluded_session_meta(entry):
+                    return True, db_preview, meta_preview
+                s = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
+                meta_preview = str(s.get("Preview") or "")
+        return False, db_preview, meta_preview
+
+    def is_session_excluded(
+        self,
+        cid: str,
+        *,
+        db_preview: str | None = None,
+        meta_preview: str | None = None,
+        worker_cids: set[str] | None = None,
+        transcript_info: dict[str, Any] | None = None,
+        transcript_inspected: bool = False,
+    ) -> bool:
+        """Single source of truth for excluding background/worker/scheduled/canary sessions."""
+        if not studio_ipc.is_valid_cid(cid):
+            return True
+
+        w_cids = self._collect_local_bus_worker_cids() if worker_cids is None else worker_cids
+        if cid in w_cids:
+            return True
+
+        if db_preview is None and meta_preview is None:
+            meta_excl, db_p, meta_p = self._lookup_session_raw_meta(cid)
+            if meta_excl:
+                return True
+        else:
+            db_p = str(db_preview or "")
+            meta_p = str(meta_preview or "")
+
+        info = transcript_info if transcript_inspected else self._inspect_session_transcript(cid)
+        if info is not None and info.get("user_turns_seen", 0) > 0:
+            if info.get("excluded"):
+                return True
+            return False
+
+        # Fallback when no transcript exists (or 0 USER_INPUT turns): check DB/meta previews
+        for raw_prev in (db_p, meta_p):
+            if not raw_prev:
+                continue
+            if any(m in raw_prev for m in _EXCLUDED_PREVIEW_MARKERS):
+                return True
+        return False
+
     def get_sessions(
         self,
         *,
@@ -2475,6 +3194,7 @@ class StudioDataSources:
         src_filter = (source or "all").strip().lower()
         bot_filter = bot_bus.normalize_handle(bot or "") if bot else ""
 
+        worker_cids = self._collect_local_bus_worker_cids()
         raw_rows: dict[str, dict[str, Any]] = {}
 
         if self.summaries_db.is_file():
@@ -2496,14 +3216,13 @@ class StudioDataSources:
                     ):
                         continue
                     prev_s = str(preview or "")
-                    if "[ACB_SCHEDULED_TASK" in prev_s or "[ACB_TEAM_DELEGATION" in prev_s:
-                        continue
                     raw_rows[cid_s] = {
                         "cid": cid_s,
                         "updated_at": str(upd or ""),
-                        "preview": prev_s,
+                        "db_preview": prev_s,
+                        "meta_preview": "",
                         "project_id": _sanitize_slug(pid or "", max_len=64),
-                        "source": "tg" if "[TG" in prev_s else "session",
+                        "source": "tg" if _has_tg_source_marker(prev_s) else "session",
                         "bot": "",
                     }
             except Exception:
@@ -2522,17 +3241,27 @@ class StudioDataSources:
                         continue
                     s = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
                     prev_s = str(s.get("Preview") or "")
-                    if "[ACB_SCHEDULED_TASK" in prev_s or "[ACB_TEAM_DELEGATION" in prev_s:
-                        continue
                     if cid_s not in raw_rows:
+                        raw_src = str(entry.get("source") or "").strip().lower()
+                        inferred_src = raw_src or ("tg" if _has_tg_source_marker(prev_s) else "session")
                         raw_rows[cid_s] = {
                             "cid": cid_s,
                             "updated_at": str(s.get("UpdatedAt") or ""),
-                            "preview": prev_s,
+                            "db_preview": "",
+                            "meta_preview": prev_s,
                             "project_id": _sanitize_slug(s.get("ProjectID") or "", max_len=64),
-                            "source": str(entry.get("source") or "session"),
+                            "source": inferred_src,
                             "bot": _sanitize_slug(entry.get("bot") or "", max_len=64),
                         }
+                    else:
+                        raw_rows[cid_s]["meta_preview"] = prev_s
+                        if not raw_rows[cid_s]["bot"] and entry.get("bot"):
+                            raw_rows[cid_s]["bot"] = _sanitize_slug(entry.get("bot") or "", max_len=64)
+                        if raw_rows[cid_s]["source"] != "tg" and (
+                            str(entry.get("source") or "").strip().lower() == "tg"
+                            or _has_tg_source_marker(prev_s)
+                        ):
+                            raw_rows[cid_s]["source"] = "tg"
 
         wt_by_cid: dict[str, dict[str, Any]] = {}
         try:
@@ -2557,27 +3286,63 @@ class StudioDataSources:
 
         items: list[dict[str, Any]] = []
         for row in raw_rows.values():
-            clean_preview = redact_secrets_only(row.get("preview") or "", max_len=160).strip()
-            title = clean_preview.splitlines()[0][:80] if clean_preview else row["cid"][:12]
+            cid_s = row["cid"]
+            db_prev = str(row.get("db_preview") or "")
+            meta_prev = str(row.get("meta_preview") or "")
+            t_info = self._inspect_session_transcript(cid_s)
+            if self.is_session_excluded(
+                cid_s,
+                db_preview=db_prev,
+                meta_preview=meta_prev,
+                worker_cids=worker_cids,
+                transcript_info=t_info,
+                transcript_inspected=True,
+            ):
+                continue
+
+            # Determine source BEFORE stripping system/TG wrappers
             item_src = str(row.get("source") or "session").lower()
+            if (t_info and t_info.get("is_tg")) or _has_tg_source_marker(db_prev) or _has_tg_source_marker(meta_prev):
+                item_src = "tg"
+
+            # Extract clean real human prompt (transcript preferred -> fallback to DB/meta preview)
+            raw_human = ""
+            if t_info and t_info.get("human_prompt"):
+                raw_human = str(t_info["human_prompt"])
+            else:
+                fallback_raw = db_prev or meta_prev
+                if fallback_raw:
+                    kind_fb, extracted_fb = _extract_real_human_prompt_from_turn(fallback_raw)
+                    if kind_fb == "human" and extracted_fb:
+                        raw_human = extracted_fb
+
+            clean_preview = _sanitize_session_display_text(raw_human, max_len=160)
+            title = _sanitize_session_display_text(raw_human, max_len=80) if clean_preview else cid_s[:12]
+
             item_bot = str(row.get("bot") or "")
             if src_filter not in ("", "all") and item_src != src_filter:
                 continue
             if bot_filter and item_bot and bot_bus.normalize_handle(item_bot) != bot_filter:
                 continue
-            if q_low and (q_low not in clean_preview.lower() and q_low not in row["cid"].lower() and q_low not in row["project_id"].lower()):
+            # Search strictly on sanitized & redacted display fields (zero raw/system-prompt side channel)
+            if q_low and (
+                q_low not in title.lower()
+                and q_low not in clean_preview.lower()
+                and q_low not in cid_s.lower()
+                and q_low not in row["project_id"].lower()
+            ):
                 continue
             sess_item: dict[str, Any] = {
-                "cid": row["cid"],
+                "cid": cid_s,
                 "title": title,
                 "preview": clean_preview,
                 "updated_at": str(row.get("updated_at") or ""),
                 "project_id": row["project_id"],
                 "source": item_src,
                 "bot": item_bot,
-                "busy": studio_ipc.is_conversation_locked(self.bus_dir, row["cid"]),
+                "busy": studio_ipc.is_conversation_locked(self.bus_dir, cid_s),
             }
-            bound_wt = wt_by_cid.get(row["cid"])
+            bound_wt = wt_by_cid.get(cid_s)
             if bound_wt is not None:
                 sess_item["worktree"] = bound_wt
                 if not sess_item["project_id"] and bound_wt.get("project_id"):

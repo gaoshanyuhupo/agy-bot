@@ -1180,8 +1180,8 @@ export function BotsView({
     }
   };
 
-  const handleCreateTeam = async (payload: FederationTeamCreatePayload) => {
-    if (!isAdmin) return;
+  const handleCreateTeam = async (payload: FederationTeamCreatePayload): Promise<boolean> => {
+    if (!isAdmin) return false;
     setFedBusyKey("team-submit");
     setFedError(null);
     setFedNotice(null);
@@ -1195,14 +1195,17 @@ export function BotsView({
         members: (payload.members || []).map(normalizeBotIdForTeam).filter(Boolean),
       };
       const res = await createFederationTeam(normalizedPayload);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return true;
       setFedNotice(`已创建团队：${res.team.team_id}`);
       await loadFedOverview();
+      return true;
     } catch (err) {
-      if (!mountedRef.current) return;
-      if (!handleAuthErr(err)) {
-        setFedError(err instanceof Error ? err.message : "创建团队失败");
+      if (mountedRef.current) {
+        if (!handleAuthErr(err)) {
+          setFedError(err instanceof Error ? err.message : "创建团队失败");
+        }
       }
+      throw err;
     } finally {
       if (mountedRef.current) {
         setFedBusyKey(null);
@@ -1210,8 +1213,11 @@ export function BotsView({
     }
   };
 
-  const handleUpdateTeam = async (teamId: string, payload: FederationTeamPatchPayload) => {
-    if (!isAdmin) return;
+  const handleUpdateTeam = async (
+    teamId: string,
+    payload: FederationTeamPatchPayload,
+  ): Promise<boolean> => {
+    if (!isAdmin) return false;
     setFedBusyKey("team-submit");
     setFedError(null);
     setFedNotice(null);
@@ -1230,14 +1236,17 @@ export function BotsView({
           : undefined,
       };
       const res = await updateFederationTeam(teamId, normalizedPayload);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return true;
       setFedNotice(`已更新团队：${res.team.team_id}`);
       await loadFedOverview();
+      return true;
     } catch (err) {
-      if (!mountedRef.current) return;
-      if (!handleAuthErr(err)) {
-        setFedError(err instanceof Error ? err.message : "更新团队失败");
+      if (mountedRef.current) {
+        if (!handleAuthErr(err)) {
+          setFedError(err instanceof Error ? err.message : "更新团队失败");
+        }
       }
+      throw err;
     } finally {
       if (mountedRef.current) {
         setFedBusyKey(null);

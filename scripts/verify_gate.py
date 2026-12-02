@@ -28,11 +28,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 VALID_SCOPES: Tuple[str, ...] = ("studio", "browser", "bridge", "security", "all")
 VALID_TIERS: Tuple[str, ...] = ("mvp", "prod")
@@ -648,6 +650,42 @@ unittest.main(module=None, argv=["unittest", *sys.argv[1:]])
 """
 
 
+DEFAULT_UNITTEST_WORKERS: int = max(1, min(4, os.cpu_count() or 1))
+DEFAULT_UNITTEST_TIMEOUT_S: float = 180.0
+
+
+def default_unittest_workers() -> int:
+    return max(1, min(4, os.cpu_count() or 1))
+
+
+def _terminate_child_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def step_unittest(
     root: Path,
     scope: str,
@@ -655,6 +693,9 @@ def step_unittest(
     system_py: str,
     camoufox_py: Optional[str],
     allow_protected: bool = False,
+    workers: Optional[int] = None,
+    fail_fast: bool = False,
+    test_timeout_s: Optional[float] = None,
 ) -> StepResult:
     t0 = time.monotonic()
     plan = collect_scope_unittest_plan(
@@ -672,8 +713,6 @@ def step_unittest(
             summary=f"No test files matched scope '{scope}'",
         )
 
-    runs: List[Dict[str, Any]] = []
-    failures: List[Dict[str, Any]] = []
     extra_env: Dict[str, str] = {"AGY_VERIFY_GATE_NESTED": "1"}
     if allow_protected:
         extra_env["AGY_VERIFY_GATE_ALLOW_PROTECTED"] = "1"
@@ -681,30 +720,145 @@ def step_unittest(
     if not allow_protected:
         run_env.pop("AGY_VERIFY_GATE_ALLOW_PROTECTED", None)
 
-    for py_exe, test_rel in plan:
+    eff_workers = max(1, int(workers)) if workers is not None else default_unittest_workers()
+    eff_workers = min(eff_workers, len(plan))
+    if test_timeout_s is not None:
+        timeout_s = max(0.1, float(test_timeout_s))
+    else:
+        raw_env_to = os.environ.get("AGY_VERIFY_GATE_TEST_TIMEOUT_S", "").strip()
+        try:
+            timeout_s = max(1.0, float(raw_env_to)) if raw_env_to else DEFAULT_UNITTEST_TIMEOUT_S
+        except ValueError:
+            timeout_s = DEFAULT_UNITTEST_TIMEOUT_S
+
+    cancel_event = threading.Event()
+    proc_lock = threading.Lock()
+    active_procs: Set[subprocess.Popen[str]] = set()
+    results_by_idx: Dict[int, Dict[str, Any]] = {}
+
+    def _run_item(idx: int, py_exe: str, test_rel: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+        if cancel_event.is_set():
+            return None
         item_t0 = time.monotonic()
-        proc = subprocess.run(
-            [py_exe, "-c", _UNITTEST_NO_REAL_BROWSER_RUNNER, test_rel],
-            cwd=str(root),
-            env=run_env,
-            capture_output=True,
-            text=True,
-        )
-        item_dur = round(time.monotonic() - item_t0, 3)
-        entry: Dict[str, Any] = {
-            "python": py_exe,
-            "test": test_rel,
-            "exit_code": proc.returncode,
-            "duration_s": item_dur,
-        }
-        if proc.returncode != 0:
-            entry["error"] = _tail_text(proc.stderr or proc.stdout)
-            failures.append(entry)
+        cmd = [py_exe, "-c", _UNITTEST_NO_REAL_BROWSER_RUNNER, test_rel]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(root),
+                env=run_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return idx, {
+                "python": py_exe,
+                "test": test_rel,
+                "exit_code": 127,
+                "duration_s": round(time.monotonic() - item_t0, 3),
+                "error": str(exc),
+            }
+
+        with proc_lock:
+            if cancel_event.is_set():
+                _terminate_child_group(proc)
+                return None
+            active_procs.add(proc)
+
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+            rc = proc.returncode if proc.returncode is not None else 1
+            entry: Dict[str, Any] = {
+                "python": py_exe,
+                "test": test_rel,
+                "exit_code": rc,
+                "duration_s": round(time.monotonic() - item_t0, 3),
+            }
+            if rc != 0:
+                entry["error"] = _tail_text(stderr or stdout)
+            return idx, entry
+        except subprocess.TimeoutExpired as exc:
+            _terminate_child_group(proc)
+            out_s = exc.stderr or exc.stdout or ""
+            if isinstance(out_s, bytes):
+                out_s = out_s.decode("utf-8", errors="replace")
+            return idx, {
+                "python": py_exe,
+                "test": test_rel,
+                "exit_code": 124,
+                "duration_s": round(time.monotonic() - item_t0, 3),
+                "error": f"Timed out after {timeout_s}s\n{_tail_text(out_s)}".strip(),
+            }
+        finally:
+            with proc_lock:
+                active_procs.discard(proc)
+            if proc.poll() is None:
+                _terminate_child_group(proc)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    def _cancel_remaining() -> None:
+        cancel_event.set()
+        with proc_lock:
+            procs = list(active_procs)
+        for p in procs:
+            _terminate_child_group(p)
+
+    if eff_workers == 1:
+        for idx, (py_exe, test_rel) in enumerate(plan):
+            outcome = _run_item(idx, py_exe, test_rel)
+            if outcome is not None:
+                _, entry = outcome
+                results_by_idx[idx] = entry
+                if entry["exit_code"] != 0 and fail_fast:
+                    break
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            future_map = {
+                pool.submit(_run_item, idx, py_exe, test_rel): idx
+                for idx, (py_exe, test_rel) in enumerate(plan)
+            }
+            try:
+                for fut in concurrent.futures.as_completed(future_map):
+                    outcome = fut.result()
+                    if outcome is None:
+                        continue
+                    idx, entry = outcome
+                    results_by_idx[idx] = entry
+                    if entry["exit_code"] != 0 and fail_fast:
+                        _cancel_remaining()
+                        for pending in future_map:
+                            pending.cancel()
+            except BaseException:
+                _cancel_remaining()
+                for pending in future_map:
+                    pending.cancel()
+                raise
+            finally:
+                with proc_lock:
+                    leftover = list(active_procs)
+                for p in leftover:
+                    _terminate_child_group(p)
+
+    runs: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+    for idx in range(len(plan)):
+        entry = results_by_idx.get(idx)
+        if entry is None:
+            continue
         runs.append(entry)
+        if entry["exit_code"] != 0:
+            failures.append(entry)
 
     dur = time.monotonic() - t0
     if failures:
         first = failures[0]
+        failed_names = ", ".join(f["test"] for f in failures)
         return StepResult(
             name="unittest",
             status="fail",
@@ -712,9 +866,20 @@ def step_unittest(
             exit_code=first["exit_code"] or 1,
             summary=(
                 f"{len(failures)}/{len(runs)} test run(s) failed "
-                f"(first: {first['test']} via {Path(first['python']).name})"
+                f"(workers={eff_workers}; failed: {failed_names}; "
+                f"first: {first['test']} via {Path(first['python']).name})"
             ),
-            details={"runs": runs, "failures": failures},
+            details={"runs": runs, "failures": failures, "workers": eff_workers, "fail_fast": fail_fast},
+        )
+
+    if len(runs) != len(plan):
+        return StepResult(
+            name="unittest",
+            status="fail",
+            duration_s=dur,
+            exit_code=1,
+            summary=f"Incomplete unittest run ({len(runs)}/{len(plan)} completed, workers={eff_workers})",
+            details={"runs": runs, "workers": eff_workers, "fail_fast": fail_fast},
         )
 
     return StepResult(
@@ -722,8 +887,8 @@ def step_unittest(
         status="pass",
         duration_s=dur,
         exit_code=0,
-        summary=f"All {len(runs)} scoped test run(s) passed with NoRealBrowser hook",
-        details={"runs": runs},
+        summary=f"All {len(runs)} scoped test run(s) passed with NoRealBrowser hook (workers={eff_workers})",
+        details={"runs": runs, "workers": eff_workers, "fail_fast": fail_fast},
     )
 
 
@@ -1859,6 +2024,8 @@ def run_gate(
     camoufox_py: Optional[str] = None,
     agy_bin: Optional[str] = None,
     with_hooks_canary: bool = False,
+    workers: Optional[int] = None,
+    fail_fast: bool = False,
 ) -> Dict[str, Any]:
     """Execute all atomic gate steps and return a structured report dict."""
     t0 = time.monotonic()
@@ -1876,6 +2043,8 @@ def run_gate(
             system_py=sys_py,
             camoufox_py=cf_py,
             allow_protected=allow_protected,
+            workers=workers,
+            fail_fast=fail_fast,
         ),
         step_hooks_agy_canary(
             resolved_root,
@@ -1996,6 +2165,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --hooks-canary-only --live-hooks, fail if taint-outbound-guard is disabled",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help=f"Parallel worker count for scoped unittest runs (default: min(4, cpu) = {DEFAULT_UNITTEST_WORKERS}; 1 for serial)",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Stop remaining unittest workers immediately on the first failing test file",
+    )
     return parser
 
 
@@ -2028,6 +2208,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         allow_protected=args.allow_protected,
         agy_bin=args.agy_bin,
         with_hooks_canary=bool(args.with_hooks_canary),
+        workers=args.workers,
+        fail_fast=bool(args.fail_fast),
     )
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))

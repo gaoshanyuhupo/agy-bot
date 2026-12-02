@@ -9285,7 +9285,10 @@ def scheduler_loop():
     log("Scheduler loop started (polling every 20s, bot_instance=%s)" % BOT_INSTANCE_ID)
     while not shutting_down:
         try:
-            due_tasks = scheduler.task_mgr.get_due_tasks(bot_instance_id=BOT_INSTANCE_ID)
+            due_tasks = scheduler.task_mgr.get_due_tasks(
+                bot_instance_id=BOT_INSTANCE_ID,
+                bot_handle=_current_bot_handle(),
+            )
             for task in due_tasks:
                 deliv = task.get("delivery", {})
                 target_chat = deliv.get("target_chat_id")

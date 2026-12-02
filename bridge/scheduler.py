@@ -7,6 +7,8 @@ Zero-dependency cron evaluator, atomic multi-bot task storage, and Telegram inte
 import os
 import re
 import json
+import math
+import subprocess
 import time
 import uuid
 import fcntl
@@ -463,20 +465,35 @@ class TaskManager:
             raise
 
     @staticmethod
-    def _matches_bot(task, bot_instance_id):
-        if not bot_instance_id:
-            return True
-        owner = task.get("bot_instance_id")
-        return (not owner) or (owner == bot_instance_id)
+    def _norm_bot_ref(value):
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        return raw.lstrip("@").lower()
 
-    def list_tasks(self, bot_instance_id=None):
+    @classmethod
+    def _matches_bot(cls, task, bot_instance_id, bot_handle=None):
+        norm_inst = cls._norm_bot_ref(bot_instance_id)
+        norm_handle = cls._norm_bot_ref(bot_handle)
+        if not norm_inst and not norm_handle:
+            return True
+        owner = cls._norm_bot_ref(task.get("bot_instance_id") or task.get("bot"))
+        if not owner:
+            return True
+        if norm_inst and owner == norm_inst:
+            return True
+        if norm_handle and owner == norm_handle:
+            return True
+        return False
+
+    def list_tasks(self, bot_instance_id=None, bot_handle=None):
         with open(self.lockpath, "a+", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
             try:
                 data = self._load_raw()
                 return [
                     t for t in data.get("tasks", {}).values()
-                    if self._matches_bot(t, bot_instance_id)
+                    if self._matches_bot(t, bot_instance_id, bot_handle=bot_handle)
                 ]
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -662,8 +679,8 @@ class TaskManager:
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-    def get_due_tasks(self, now_utc=None, bot_instance_id=None):
-        """Atomically find due tasks belonging to `bot_instance_id`, advance `next_run_at`, and return them."""
+    def get_due_tasks(self, now_utc=None, bot_instance_id=None, bot_handle=None):
+        """Atomically find due tasks belonging to `bot_instance_id`/`bot_handle`, advance `next_run_at`, and return them."""
         now_utc = now_utc or datetime.datetime.now(datetime.timezone.utc)
         tz, _ = get_scheduler_tz()
         due = []
@@ -676,7 +693,7 @@ class TaskManager:
                 for _tid, t in list(data.get("tasks", {}).items()):
                     if not t.get("enabled", True):
                         continue
-                    if not self._matches_bot(t, bot_instance_id):
+                    if not self._matches_bot(t, bot_instance_id, bot_handle=bot_handle):
                         continue
                     nxt_str = t.get("state", {}).get("next_run_at")
                     if not nxt_str:
@@ -707,6 +724,14 @@ class TaskManager:
 
         return due
 
+    def claim_due_tasks(self, now_utc=None, bot_instance_id=None, bot_handle=None):
+        """Alias for `get_due_tasks` with explicit `bot_handle` support."""
+        return self.get_due_tasks(
+            now_utc=now_utc,
+            bot_instance_id=bot_instance_id,
+            bot_handle=bot_handle,
+        )
+
     def record_completion(self, task_id, status, error=None, last_snippet=None):
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         with open(self.lockpath, "a+", encoding="utf-8") as lf:
@@ -730,6 +755,110 @@ class TaskManager:
 
 # Global task manager instance
 task_mgr = TaskManager()
+
+
+_AGY_SYSTEM_TIMER_RE = re.compile(r"\Aagy-[a-z0-9._-]+\.timer\Z")
+_AGY_SYSTEM_SERVICE_RE = re.compile(r"\Aagy-[a-z0-9._-]+\.service\Z")
+
+
+def _systemd_ts_to_epoch(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    if num > 1e12:
+        num = num / 1_000_000.0
+    if num < 946684800.0 or num > 4102444800.0:
+        return None
+    return round(num, 3)
+
+
+def list_agy_system_timers(timeout_s=3.0):
+    """Read-only host `agy-*.timer` query via `systemctl list-timers` (shell=False, fixed argv, strict whitelist).
+
+    Returns a list of dicts with ONLY `unit`, `activates`, `next_run_at`, `last_run_at`.
+    Gracefully degrades to `[]` if `systemctl` is unavailable, times out, or fails.
+    """
+    safe_timeout = min(3.0, max(0.2, float(timeout_s or 3.0)))
+    try:
+        proc = subprocess.run(
+            ["systemctl", "list-timers", "--all", "--no-pager", "--output=json"],
+            capture_output=True,
+            text=True,
+            timeout=safe_timeout,
+            shell=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                parsed = json.loads(proc.stdout)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                out = []
+                seen = set()
+                for row in parsed:
+                    if not isinstance(row, dict):
+                        continue
+                    unit = str(row.get("unit") or "").strip()
+                    if not _AGY_SYSTEM_TIMER_RE.match(unit) or unit in seen:
+                        continue
+                    seen.add(unit)
+                    act_raw = str(row.get("activates") or "").strip()
+                    act_safe = act_raw if _AGY_SYSTEM_SERVICE_RE.match(act_raw) else ""
+                    out.append(
+                        {
+                            "unit": unit,
+                            "activates": act_safe,
+                            "next_run_at": _systemd_ts_to_epoch(row.get("next")),
+                            "last_run_at": _systemd_ts_to_epoch(row.get("last")),
+                        }
+                    )
+                out.sort(key=lambda x: (x["next_run_at"] is None, x["next_run_at"] or 0.0, x["unit"]))
+                return out
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return []
+
+    # Plain-text fallback when `--output=json` is not supported
+    try:
+        proc_txt = subprocess.run(
+            ["systemctl", "list-timers", "--all", "--no-pager", "--no-legend"],
+            capture_output=True,
+            text=True,
+            timeout=safe_timeout,
+            shell=False,
+        )
+        if proc_txt.returncode != 0 or not proc_txt.stdout.strip():
+            return []
+        out_txt = []
+        seen_txt = set()
+        for line in proc_txt.stdout.splitlines():
+            parts = line.split()
+            unit_cand = ""
+            act_cand = ""
+            for tok in parts:
+                if not unit_cand and _AGY_SYSTEM_TIMER_RE.match(tok):
+                    unit_cand = tok
+                elif not act_cand and _AGY_SYSTEM_SERVICE_RE.match(tok):
+                    act_cand = tok
+            if not unit_cand or unit_cand in seen_txt:
+                continue
+            seen_txt.add(unit_cand)
+            out_txt.append(
+                {
+                    "unit": unit_cand,
+                    "activates": act_cand,
+                    "next_run_at": None,
+                    "last_run_at": None,
+                }
+            )
+        out_txt.sort(key=lambda x: x["unit"])
+        return out_txt
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return []
 
 
 # ---------------------------------------------------------------- Telegram Panel Formatter
