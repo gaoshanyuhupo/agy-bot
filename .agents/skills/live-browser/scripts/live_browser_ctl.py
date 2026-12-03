@@ -2296,6 +2296,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_click = sub.add_parser("click", help="Click CSS/Playwright selector or 'x,y' coordinates.")
     p_click.add_argument("target", help="Selector or 'x,y'.")
 
+    p_wheel = sub.add_parser(
+        "wheel", help="Human wheel scroll (dy in px; positive = down). Uses real X11 XTest wheel notches when available."
+    )
+    p_wheel.add_argument("dy", type=float, help="Vertical wheel delta in pixels (positive = down).")
+    p_wheel.add_argument("dx", type=float, nargs="?", default=0.0, help="Optional horizontal wheel delta.")
+    p_wheel.add_argument("--x", type=float, default=None, help="Optional viewport x to move the pointer to first.")
+    p_wheel.add_argument("--y", type=float, default=None, help="Optional viewport y to move the pointer to first.")
+
+    p_move = sub.add_parser("move", help="Move the real pointer to 'x,y' without clicking (human trajectory).")
+    p_move.add_argument("target", help="'x,y' in viewport coordinates.")
+
     p_fill = sub.add_parser("fill", help="Fill input selector with text.")
     p_fill.add_argument("selector")
     p_fill.add_argument("text")
@@ -2498,6 +2509,18 @@ def main(argv: list[str] | None = None) -> int:
                 out = cli.action("goto", url=args.url)
             elif args.cmd == "click":
                 out = cli.action("click", target=args.target)
+            elif args.cmd == "wheel":
+                wheel_kwargs: dict[str, Any] = {"dx": args.dx, "dy": args.dy}
+                if args.x is not None and args.y is not None:
+                    wheel_kwargs["x"] = args.x
+                    wheel_kwargs["y"] = args.y
+                out = cli.action("wheel", **wheel_kwargs)
+            elif args.cmd == "move":
+                try:
+                    mx, my = [float(p) for p in str(args.target).split(",", 1)]
+                except (TypeError, ValueError):
+                    raise SystemExit("move target must be 'x,y'")
+                out = cli.action("move", x=mx, y=my)
             elif args.cmd == "fill":
                 out = cli.action("fill", selector=args.selector, text=args.text, submit=args.submit)
             elif args.cmd == "type":

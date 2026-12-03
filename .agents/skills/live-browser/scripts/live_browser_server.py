@@ -100,7 +100,7 @@ _MUTATING_HUMAN_ACTIONS = frozenset(
         "close_tab",
     }
 )
-_MUTATING_AI_ACTIONS = frozenset({"goto", "click", "fill", "type", "press", "scroll"})
+_MUTATING_AI_ACTIONS = frozenset({"goto", "click", "fill", "type", "press", "scroll", "wheel"})
 _SENSITIVE_QUERY_KEYS = frozenset(
     {
         "token",
@@ -11998,6 +11998,43 @@ class LiveBrowserHub:
                             else:
                                 val = await page.evaluate(expr)
                             result_data["value"] = val
+
+                        elif action == "move":
+                            raw_x = payload.get("x")
+                            raw_y = payload.get("y")
+                            if isinstance(raw_x, bool) or isinstance(raw_y, bool):
+                                raise ValueError("move x/y must be finite numbers")
+                            try:
+                                mx, my = float(raw_x), float(raw_y)
+                            except (TypeError, ValueError):
+                                raise ValueError("move x/y must be finite numbers")
+                            if not (math.isfinite(mx) and math.isfinite(my)):
+                                raise ValueError("move x/y must be finite numbers")
+                            self.cursor = {"x": mx, "y": my, "actor": "ai", "ts": time.time()}
+                            await page.mouse.move(mx, my)
+                            self.ai_status = f"移动鼠标: {int(mx)},{int(my)}"
+
+                        elif action == "wheel":
+                            raw_dx = payload.get("dx", 0)
+                            raw_dy = payload.get("dy", 0)
+                            if isinstance(raw_dx, bool) or isinstance(raw_dy, bool):
+                                raise ValueError("wheel dx/dy must be finite numbers")
+                            dx, dy = float(raw_dx), float(raw_dy)
+                            if not (math.isfinite(dx) and math.isfinite(dy)):
+                                raise ValueError("wheel dx/dy must be finite numbers")
+                            vp = page.viewport_size or {"width": 1280, "height": 800}
+                            raw_cx = payload.get("x", vp.get("width", 1280) * 0.5)
+                            raw_cy = payload.get("y", vp.get("height", 800) * 0.5)
+                            if isinstance(raw_cx, bool) or isinstance(raw_cy, bool):
+                                raise ValueError("wheel x/y must be finite numbers")
+                            cx, cy = float(raw_cx), float(raw_cy)
+                            if not (math.isfinite(cx) and math.isfinite(cy)):
+                                raise ValueError("wheel x/y must be finite numbers")
+                            self.ai_status = f"滚轮: {int(dy)}px"
+                            await page.mouse.move(cx, cy)
+                            _reverify_tg_action_actor()
+                            await page.mouse.wheel(dx, dy)
+                            self.cursor = {"x": cx, "y": cy, "actor": "ai", "ts": time.time()}
 
                         elif action == "scroll":
                             raw_dx = payload.get("dx", 0)
