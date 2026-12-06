@@ -34,6 +34,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import sys
@@ -43,6 +44,7 @@ from typing import Any, Callable, Iterator
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 # ---------------------------------------------------------------------------
 # Constants & Strict Allowlists
@@ -629,6 +631,24 @@ def _normalized_identity_email(raw: Any) -> str:
     return email
 
 
+def _account_lifecycle_snapshot(account_record: Any) -> tuple[str, str, str, str | None] | None:
+    """Snapshot an available identity, excluding routine activity/token timestamps.
+
+    Missing/logged-out records have no usable snapshot. Random generations reject
+    same-second recreation and same-identity logout/relogin; legacy records start
+    at None until their next lifecycle mutation. Routine token renewal preserves
+    the generation. Callers capture and compare under the registry lock.
+    """
+    if not isinstance(account_record, dict) or not account_record or account_record.get("status") == "logged_out":
+        return None
+    return (
+        str(account_record.get("created_at") or ""),
+        _normalized_identity_email(account_record.get("email")),
+        str(account_record.get("credential_fingerprint") or ""),
+        account_record.get("lifecycle_generation"),
+    )
+
+
 def _matches_registered_identity(token_doc: dict[str, Any], account_record: Any) -> bool:
     """Match token identity to the registered email, never slot labels or token fingerprints."""
     if not isinstance(account_record, dict):
@@ -656,15 +676,151 @@ def is_token_expiring(token_doc: dict[str, Any], *, skew_sec: float = 60.0) -> b
 # Subprocess Helpers (Headless ACP Env & Process-Group Teardown)
 # ---------------------------------------------------------------------------
 
-def build_isolated_acp_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Build headless environment for `agy acp` bypassing OS keyring and auto-updater."""
-    env = dict(os.environ if base_env is None else base_env)
-    for k in _STRIPPED_SUBPROCESS_ENV_KEYS:
-        env.pop(k, None)
+def build_isolated_acp_env(
+    base_env: dict[str, str] | None = None, *, home: Path,
+) -> dict[str, str]:
+    """No inherited credential/config/daemon selectors; all state is below HOME.
+
+    Keep only OS/network transport settings, not ambient provider or bot secrets.
+    Explicit ACP flags alone do not isolate auxiliary CLI state.
+    """
+    source = os.environ if base_env is None else base_env
+    allowed = {"PATH", "LANG", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR",
+               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+               "http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+    env = {k: v for k, v in source.items() if k in allowed or k.startswith("LC_")}
+    env["HOME"] = str(home)
+    for key, subdir in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+                        ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "runtime")):
+        target = home / (".xdg-" + subdir)
+        _ensure_secure_dir(target, boundary=home)
+        env[key] = str(target)
+    env["TMPDIR"] = str(home / ".tmp")
+    _ensure_secure_dir(Path(env["TMPDIR"]), boundary=home)
     env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 0"
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     env["AGY_INTERNAL_OBSERVER"] = "1"
     return env
+
+
+@contextmanager
+def _probe_parent_fd(path: Path, boundary: Path):
+    """Resolve owned private credential directories without following symlinks."""
+    path, boundary = Path(os.path.abspath(path)), Path(os.path.abspath(boundary))
+    if not path.is_relative_to(boundary):
+        raise AccountError("Credential path escapes isolated root")
+    _assert_no_symlink_chain(path, stop_at=Path(path.anchor))
+    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        cur = Path(path.anchor)
+        for part in path.parts[1:-1]:
+            cur = cur / part
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            info = os.fstat(fd)
+            if cur == boundary or cur.is_relative_to(boundary):
+                if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.getuid():
+                    raise AccountError("Isolated credential directory must be owned and 0700")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _token_stat_version(info: Any) -> tuple[Any, ...]:
+    # Reads legitimately update atime on relatime filesystems.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_probe_token_at(fd: int, name: str) -> tuple[bytes, tuple[Any, ...]]:
+    token_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        info = os.fstat(token_fd)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.getuid() or info.st_nlink != 1):
+            raise AccountError("Isolated credential must be a private 0600 regular file")
+        with os.fdopen(token_fd, "rb", closefd=False) as fh:
+            raw = fh.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024 or _token_stat_version(info) != _token_stat_version(os.fstat(token_fd)):
+            raise AccountError("Credential changed during secure read")
+        return raw, (*_token_stat_version(info), hashlib.sha256(raw).digest())
+    finally:
+        os.close(token_fd)
+
+
+def _read_probe_token(path: Path, boundary: Path) -> tuple[bytes, tuple[Any, ...]]:
+    """Bounded private token snapshot, including inode and content version."""
+    with _probe_parent_fd(path, boundary) as fd:
+        return _read_probe_token_at(fd, path.name)
+
+
+def _commit_probe_token(path: Path, boundary: Path, raw: bytes, version: tuple[Any, ...]) -> bool:
+    """CAS under registry lock, with creation/replacement pinned to a safe dir FD.
+
+    Even a directory rename/symlink swap cannot redirect this write outside the
+    opened credential directory. All legitimate account writers share the lock.
+    """
+    with _probe_parent_fd(path, boundary) as fd:
+        if _read_probe_token_at(fd, path.name)[1] != version:
+            return False
+        name = ".probe-" + secrets.token_hex(16)
+        temp_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                          0o600, dir_fd=fd)
+        try:
+            with os.fdopen(temp_fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            # Re-resolve the live pathname to reject a changed parent chain.
+            with _probe_parent_fd(path, boundary) as current_fd:
+                old, current = os.fstat(fd), os.fstat(current_fd)
+                if (old.st_dev, old.st_ino) != (current.st_dev, current.st_ino):
+                    raise AccountError("Credential directory changed during probe")
+                if _read_probe_token_at(fd, path.name)[1] != version:
+                    return False
+                os.replace(name, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+                os.fsync(fd)
+            return True
+        finally:
+            try:
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
+
+def _acp_read_response(proc: Any, want: int, deadline: float) -> dict[str, Any]:
+    """Bound blocking pipe reads, including a silent/partial-line ACP server."""
+    result: list[dict[str, Any]] = []
+
+    def read() -> None:
+        try:
+            if proc.stdout is None:
+                return
+            total = 0
+            while True:
+                line = proc.stdout.readline(MAX_PROBE_RESPONSE_BYTES + 1)
+                if not line:
+                    return
+                total += len(line)
+                if total > MAX_PROBE_RESPONSE_BYTES:
+                    return
+                try:
+                    doc = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(doc, dict) and doc.get("id") == want:
+                    result.append(doc)
+                    return
+        except (OSError, ValueError):
+            return
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(timeout=max(0.01, deadline - time.monotonic()))
+    if not result or "error" in result[0] or not isinstance(result[0].get("result"), dict):
+        raise AccountError("ACP handshake failed or timed out")
+    return result[0]
 
 
 def _close_proc_pipes(proc: Any) -> None:
@@ -681,26 +837,11 @@ def terminate_process_group(proc: Any, *, grace_sec: float = 1.0) -> None:
     """Cleanly terminate a subprocess's entire process group (`SIGTERM` -> `SIGKILL`) and reap it."""
     if proc is None:
         return
-    try:
-        if proc.poll() is not None:
-            try:
-                proc.wait(timeout=0.5)
-            except Exception:
-                pass
-            _close_proc_pipes(proc)
-            return
-    except Exception:
-        pass
-
+    # Every caller launches a new session. Reap the group even when its leader
+    # has already exited: a daemon/grandchild may still own files or pipe FDs.
     pid = getattr(proc, "pid", None)
-    pgid = None
-    if isinstance(pid, int) and pid > 0:
-        try:
-            pgid = os.getpgid(pid)
-        except OSError:
-            pgid = pid
-
-    if pgid is not None and pgid > 0:
+    pgid = pid if isinstance(pid, int) and pid > 0 and pid != os.getpgrp() else None
+    if pgid is not None:
         try:
             os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
@@ -715,15 +856,11 @@ def terminate_process_group(proc: Any, *, grace_sec: float = 1.0) -> None:
             proc.terminate()
         except Exception:
             pass
-
     try:
         proc.wait(timeout=max(0.05, float(grace_sec)))
-        _close_proc_pipes(proc)
-        return
     except Exception:
         pass
-
-    if pgid is not None and pgid > 0:
+    if pgid is not None:
         try:
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
@@ -738,7 +875,6 @@ def terminate_process_group(proc: Any, *, grace_sec: float = 1.0) -> None:
             proc.kill()
         except Exception:
             pass
-
     try:
         proc.wait(timeout=2.0)
     except Exception:
@@ -1016,6 +1152,7 @@ class GoogleAccountManager:
                 "last_error": "",
                 "last_checked_at": "",
                 "created_at": now_iso,
+                "lifecycle_generation": uuid.uuid4().hex,
                 "updated_at": now_iso,
             }
             reg["active_account_id"] = primary_id
@@ -1133,6 +1270,7 @@ class GoogleAccountManager:
                 "last_error": "",
                 "last_checked_at": "",
                 "created_at": now_iso,
+                "lifecycle_generation": uuid.uuid4().hex,
                 "updated_at": now_iso,
             }
             self._save_registry_locked(reg)
@@ -1145,7 +1283,7 @@ class GoogleAccountManager:
         alias: str | None = None,
         token_doc: dict[str, Any],
     ) -> dict[str, Any]:
-        """Register or update an account after a verified OAuth token file is written."""
+        """Register a fresh login/import lifecycle, never a routine token renewal."""
         aid = validate_account_id(account_id)
         with self._exclusive_lock():
             reg = self._load_registry_locked()
@@ -1172,6 +1310,7 @@ class GoogleAccountManager:
                 "last_error": "",
                 "last_checked_at": str(existing.get("last_checked_at") or ""),
                 "created_at": str(existing.get("created_at") or now_iso),
+                "lifecycle_generation": uuid.uuid4().hex,
                 "updated_at": now_iso,
             }
             if not reg.get("active_account_id") and not self.host_token_path.exists():
@@ -1186,20 +1325,19 @@ class GoogleAccountManager:
             )
 
     def _sync_quota_and_cost_caches(self, account_id: str, rec: dict[str, Any]) -> None:
+        with self._exclusive_lock():
+            self._sync_quota_and_cost_caches_locked(account_id, rec)
+
+    def _sync_quota_and_cost_caches_locked(self, account_id: str, rec: dict[str, Any]) -> None:
         """Atomically mirror ACTIVE account quota & weekly reset into Bridge cache files if configured.
 
         Only the active account's quota may overwrite the shared cache; non-active
         accounts' quota refreshes never clobber it.
         """
+        if account_id != self._load_registry_locked().get("active_account_id"):
+            return
         quota = rec.get("quota")
         if self.quota_cache_file is not None and isinstance(quota, dict) and quota.get("groups"):
-            with self._thread_lock:
-                try:
-                    active_id = self._load_registry_locked().get("active_account_id")
-                except Exception:
-                    active_id = None
-            if account_id != active_id:
-                return
             snap = {
                 "fetched_at_epoch": float(quota.get("fetched_at_epoch") or time.time()),
                 "fetched_at_iso": str(quota.get("fetched_at_iso") or _iso_utc_now()),
@@ -1306,7 +1444,7 @@ class GoogleAccountManager:
             accounts[aid]["status"] = "ready"
             accounts[aid]["updated_at"] = _iso_utc_now()
             self._save_registry_locked(reg)
-            self._sync_quota_and_cost_caches(aid, accounts[aid])
+            self._sync_quota_and_cost_caches_locked(aid, accounts[aid])
 
             dup_map = self._compute_duplicates(reg)
             return {
@@ -1338,6 +1476,7 @@ class GoogleAccountManager:
             if was_active:
                 reg["active_account_id"] = None
             accounts[aid]["status"] = "logged_out"
+            accounts[aid]["lifecycle_generation"] = uuid.uuid4().hex
             accounts[aid]["quota"] = None
             accounts[aid]["updated_at"] = _iso_utc_now()
             self._save_registry_locked(reg)
@@ -1375,151 +1514,158 @@ class GoogleAccountManager:
 
     # -- Official Quota & Tier Collection (zero LLM tokens) ------------------
 
-    def _isolated_usage_env(self) -> dict[str, str]:
-        """Env for official `agy usage` against an isolated profile.
+    @contextmanager
+    def _isolated_probe_profile(self, account_id: str, *, usage: bool = False):
+        """Copy one credential into a disposable HOME; never link to a real profile.
 
-        Strips gateway credentials so the CLI authenticates via the profile's own
-        OAuth token instead of the host gateway (gateway auth has no quota summary).
+        Only successful probes can commit a refreshed credential. Process teardown
+        belongs inside this context and precedes removal of every private file.
         """
-        env = build_isolated_acp_env()
-        for k in list(env.keys()):
-            if (
-                "GATEWAY" in k
-                or "AGY_LLM" in k
-                or k == "AGY_BOT_SCOPE_KEY"
-                or "SOURCE_METADATA" in k
-            ):
-                env.pop(k, None)
-        return env
+        aid = validate_account_id(account_id)
+        source = self.token_path_for(aid)
+        # Check BEFORE the registry lock, whose setup repairs root permissions.
+        try:
+            raw, version = _read_probe_token(source, self.root_dir)
+            original = parse_oauth_token_bytes(raw)
+        except AccountError:
+            raise
+        except Exception:
+            raise AccountError("Target credential unavailable or unsafe") from None
+        with self._exclusive_lock():
+            rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
+            snapshot = _account_lifecycle_snapshot(rec)
+            if snapshot is None:
+                raise AccountError("Target account no longer exists or is logged out")
+            if _read_probe_token(source, self.root_dir)[1] != version:
+                raise AccountError("Target credential changed before probe")
+        with tempfile.TemporaryDirectory(prefix="agy-account-") as td:
+            home = Path(td)
+            _assert_no_symlink_chain(home, stop_at=Path(home.anchor))
+            home_info = home.lstat()
+            if stat.S_IMODE(home_info.st_mode) != 0o700:
+                raise AccountError("Probe HOME must be 0700")
+            gemini = home / ".gemini"
+            app = "antigravity-cli" if usage else "antigravity-acp"
+            token = gemini / app / "antigravity-oauth-token"
+            _write_bytes_atomic_0600(token, raw, boundary=home)
+            env = build_isolated_acp_env(home=home)
+            try:
+                yield home, gemini, token, env
+                if home.lstat() != home_info:
+                    # Directory mtime changes as the CLI writes auxiliary files;
+                    # compare identity/mode rather than timestamps.
+                    now = home.lstat()
+                    if ((now.st_dev, now.st_ino, stat.S_IMODE(now.st_mode)) !=
+                            (home_info.st_dev, home_info.st_ino, 0o700)):
+                        raise AccountError("Probe HOME changed during collection")
+                updated, _ = _read_probe_token(token, home)
+                refreshed = parse_oauth_token_bytes(updated)
+                if is_token_expiring(refreshed, skew_sec=0):
+                    raise AccountError("Probe left an expired credential")
+                if updated != raw:
+                    expected_identity = (_normalized_identity_email(original.get("id_token_email"))
+                                         or _normalized_identity_email(rec.get("email")))
+                    if (not expected_identity or expected_identity !=
+                            _normalized_identity_email(refreshed.get("id_token_email"))):
+                        raise AccountError("Probe changed the target OAuth identity")
+                    with self._exclusive_lock():
+                        current = (self._load_registry_locked().get("accounts") or {}).get(aid)
+                        if _account_lifecycle_snapshot(current) != snapshot:
+                            return
+                        try:
+                            _commit_probe_token(source, self.root_dir, updated, version)
+                        except FileNotFoundError:
+                            return
+            except (AccountError, GeneratorExit, KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as exc:
+                # Never interpolate CLI stdout/stderr/exception strings: an
+                # arbitrary credential need not match any known token regex.
+                raise AccountError("Isolated account probe failed") from exc
 
     def fetch_account_quota_isolated(
-        self,
-        account_id: str,
-        *,
-        timeout_sec: float = 120.0,
+        self, account_id: str, *, timeout_sec: float = 120.0,
     ) -> dict[str, Any]:
-        """Fetch official quota summary for an isolated profile via `agy usage --json`.
+        """Official zero-token usage, with a real per-invocation private HOME."""
+        with self._isolated_probe_profile(account_id, usage=True) as (home, _, token, env):
+            proc = None
+            try:
+                # Validate again immediately before launch; no symlinks or loose
+                # permissions created during environment preparation are accepted.
+                _read_probe_token(token, home)
+                proc = self._popen_fn(
+                    [self.agy_bin, "usage", "--json"], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True, env=env, cwd=str(home), text=True, umask=0o077,
+                )
+                out, _ = proc.communicate(timeout=max(0.05, min(120.0, float(timeout_sec))))
+                if proc.returncode != 0:
+                    raise AccountError("usage probe failed")
+                if len(out) > MAX_PROBE_RESPONSE_BYTES:
+                    raise AccountError("usage probe response exceeded size limit")
+                try:
+                    doc = json.loads(out)
+                    data = doc["command"]["data"]
+                    groups = data["groups"]
+                except (ValueError, TypeError, KeyError):
+                    raise AccountError("usage probe returned invalid JSON") from None
+                if not isinstance(groups, list) or not groups or not all(isinstance(g, dict) for g in groups):
+                    raise AccountError("no quota summary is available for this account")
+                result = {"groups": groups, "fetched_at_epoch": time.time(),
+                          "fetched_at_iso": _iso_utc_now(),
+                          "description": str(data.get("description") or "")}
+            except subprocess.TimeoutExpired:
+                raise AccountError("usage probe timed out") from None
+            except AccountError:
+                raise
+            except Exception:
+                raise AccountError("failed to run usage probe") from None
+            finally:
+                terminate_process_group(proc, grace_sec=0.5)
+        return result
 
-        Zero LLM tokens. Returns the parsed `command.data` payload (groups/buckets in
-        the same shape `_extract_quota_summary` consumes). Fail-soft: raises
-        AccountError on CLI failure without touching the registry.
-        """
-        aid = validate_account_id(account_id)
-        pdir = self.profile_dir_for(aid)
-        tpath = self.token_path_for(aid)
-        if not tpath.exists():
-            raise AccountError(f"Account '{aid}' has no OAuth token; please login first")
-        env = self._isolated_usage_env()
-        env["ANTIGRAVITY_GEMINI_DIR"] = str(pdir)
-        env["ANTIGRAVITY_APP_DATA_DIR"] = "antigravity-acp"
-        try:
-            proc = self._popen_fn(
-                [self.agy_bin, "usage", "--json"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-                env=env,
-                text=True,
-            )
-        except Exception as exc:
-            raise AccountError(f"failed to launch usage probe: {exc}") from exc
-        try:
-            out, err = proc.communicate(timeout=max(5.0, float(timeout_sec)))
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise AccountError("usage probe timed out")
-        if proc.returncode != 0:
-            detail = scrub_paths_for_public(str(err or "").strip())[:200]
-            raise AccountError(f"usage probe failed: {detail or 'unknown error'}")
-        try:
-            doc = json.loads(out)
-        except Exception as exc:
-            raise AccountError(f"usage probe returned invalid JSON: {exc}") from exc
-        data = (doc.get("command") or {}).get("data") or {}
-        groups = data.get("groups")
-        if not isinstance(groups, list) or not groups:
-            raise AccountError("no quota summary is available for this account")
-        return {
-            "groups": groups,
-            "fetched_at_epoch": time.time(),
-            "fetched_at_iso": _iso_utc_now(),
-            "description": str(data.get("description") or ""),
-        }
+    def _run_isolated_acp(self, account_id: str, *, tier: bool, timeout_sec: float) -> dict[str, Any]:
+        with self._isolated_probe_profile(account_id) as (home, gemini, token, env):
+            proc = None
+            try:
+                _read_probe_token(token, home)
+                proc = self._popen_fn(
+                    [self.agy_bin, "acp", "--gemini-dir", str(gemini),
+                     "--app-data-dir", "antigravity-acp"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    start_new_session=True, env=env, cwd=str(home), text=True, bufsize=1, umask=0o077,
+                )
+                deadline = time.monotonic() + max(0.05, min(60.0, float(timeout_sec)))
+                requests = [(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})]
+                if tier:
+                    requests.append((2, "session/new", {"cwd": str(home), "mcpServers": []}))
+                for rid, method, params in requests:
+                    if proc.stdin is None:
+                        raise AccountError("ACP stdin unavailable")
+                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                                 "method": method, "params": params}) + "\n")
+                    proc.stdin.flush()
+                    response = _acp_read_response(proc, rid, deadline)
+                if tier:
+                    meta = response["result"].get("_meta") or {}
+                    value = (meta.get("antigravity") or {}).get("tier") or {}
+                    tier_id, tier_name = str(value.get("id") or ""), str(value.get("name") or "")
+                    if not tier_id and not tier_name:
+                        raise AccountError("tier probe: no tier metadata in session response")
+                    result = {"tier_id": tier_id, "tier_name": tier_name}
+            finally:
+                terminate_process_group(proc, grace_sec=0.5)
+            if not tier:
+                result = parse_oauth_token_bytes(_read_probe_token(token, home)[0])
+                if is_token_expiring(result, skew_sec=0):
+                    raise AccountError("Isolated token refresh did not renew expired credential")
+        return result
 
     def fetch_account_tier_isolated(
-        self,
-        account_id: str,
-        *,
-        timeout_sec: float = 60.0,
+        self, account_id: str, *, timeout_sec: float = 60.0,
     ) -> dict[str, Any]:
-        """Probe subscription tier for an isolated profile via ACP session/new.
-
-        Zero LLM tokens: initialize + session/new handshake only, no prompt turn.
-        Returns `{"tier_id": str, "tier_name": str}` from `_meta.antigravity.tier`.
-        """
-        aid = validate_account_id(account_id)
-        pdir = self.profile_dir_for(aid)
-        tpath = self.token_path_for(aid)
-        if not tpath.exists():
-            raise AccountError(f"Account '{aid}' has no OAuth token; please login first")
-        env = self._isolated_usage_env()
-        proc = self._popen_fn(
-            [self.agy_bin, "acp", "--gemini-dir", str(pdir), "--app-data-dir", "antigravity-acp"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            env=env,
-            text=True,
-            bufsize=1,
-        )
-        deadline = time.monotonic() + max(10.0, float(timeout_sec))
-        try:
-            def _send(obj: dict[str, Any]) -> None:
-                if proc.stdin is not None:
-                    proc.stdin.write(json.dumps(obj, separators=(",", ":")) + "\n")
-                    proc.stdin.flush()
-
-            def _read_id(want: int) -> dict[str, Any] | None:
-                while time.monotonic() < deadline:
-                    line = proc.stdout.readline() if proc.stdout is not None else ""
-                    if not line:
-                        return None
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    if d.get("id") == want:
-                        return d
-                return None
-
-            _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                   "params": {"protocolVersion": 1, "clientCapabilities": {}}})
-            if _read_id(1) is None:
-                raise AccountError("tier probe: ACP initialize failed")
-            _send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
-                   "params": {"cwd": tempfile.gettempdir(), "mcpServers": []}})
-            resp = _read_id(2)
-            if resp is None:
-                raise AccountError("tier probe: session/new failed")
-            meta = ((resp.get("result") or {}).get("_meta") or {})
-            tier = ((meta.get("antigravity") or {}).get("tier") or {})
-            tier_id = str(tier.get("id") or "").strip()
-            tier_name = str(tier.get("name") or "").strip()
-            if not tier_id and not tier_name:
-                raise AccountError("tier probe: no tier metadata in session response")
-            return {"tier_id": tier_id, "tier_name": tier_name}
-        finally:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.communicate(timeout=2.0)
-            except Exception:
-                pass
+        """Initialize + session/new only; never send a prompt or inherit a daemon."""
+        return self._run_isolated_acp(account_id, tier=True, timeout_sec=timeout_sec)
 
     def refresh_account_quota_and_tier(self, account_id: str) -> dict[str, Any]:
         """Collect official quota + tier for one account and persist into its registry record.
@@ -1531,39 +1677,58 @@ class GoogleAccountManager:
         """
         aid = validate_account_id(account_id)
         result: dict[str, Any] = {"account_id": aid, "quota_ok": False, "tier_ok": False}
+        # Each section takes its own snapshot; neither holds the registry lock
+        # across external collection, nor reuses identity metadata from the other.
         # -- quota --
         try:
-            quota_doc = self.fetch_account_quota_isolated(aid)
             with self._exclusive_lock():
-                reg = self._load_registry_locked()
-                if aid in (reg.get("accounts") or {}):
-                    reg["accounts"][aid]["quota"] = quota_doc
-                    reg["accounts"][aid]["updated_at"] = _iso_utc_now()
-                    self._save_registry_locked(reg)
-                    self._sync_quota_and_cost_caches(aid, reg["accounts"][aid])
-            result["quota_ok"] = True
-        except Exception as exc:
-            result["quota_error"] = scrub_paths_for_public(str(exc))[:200]
+                rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
+                snapshot = _account_lifecycle_snapshot(rec)
+            if snapshot is None:
+                result["quota_error"] = "Account state changed during collection"
+            else:
+                quota_doc = self.fetch_account_quota_isolated(aid)
+                with self._exclusive_lock():
+                    reg = self._load_registry_locked()
+                    rec = (reg.get("accounts") or {}).get(aid)
+                    if _account_lifecycle_snapshot(rec) != snapshot:
+                        result["quota_error"] = "Account state changed during collection"
+                    else:
+                        rec["quota"] = quota_doc
+                        rec["updated_at"] = _iso_utc_now()
+                        self._save_registry_locked(reg)
+                        self._sync_quota_and_cost_caches_locked(aid, rec)
+                        result["quota_ok"] = True
+        except Exception:
+            result["quota_error"] = "Account quota collection failed"
         # -- tier --
         try:
-            tier_doc = self.fetch_account_tier_isolated(aid)
-            plan_tier, plan_label = classify_plan_tier(
-                tier_doc.get("tier_name"), tier_doc.get("tier_id")
-            )
             with self._exclusive_lock():
-                reg = self._load_registry_locked()
-                if aid in (reg.get("accounts") or {}):
-                    rec = reg["accounts"][aid]
-                    rec["plan_tier"] = plan_tier
-                    rec["plan_label"] = plan_label
-                    rec["current_tier_id"] = str(tier_doc.get("tier_id") or "")
-                    rec["updated_at"] = _iso_utc_now()
-                    self._save_registry_locked(reg)
-            result["tier_ok"] = True
-            result["plan_tier"] = plan_tier
-            result["plan_label"] = plan_label
-        except Exception as exc:
-            result["tier_error"] = scrub_paths_for_public(str(exc))[:200]
+                rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
+                snapshot = _account_lifecycle_snapshot(rec)
+            if snapshot is None:
+                result["tier_error"] = "Account state changed during collection"
+            else:
+                tier_doc = self.fetch_account_tier_isolated(aid)
+                plan_tier, plan_label = classify_plan_tier(
+                    tier_doc.get("tier_name"), tier_doc.get("tier_id")
+                )
+                with self._exclusive_lock():
+                    reg = self._load_registry_locked()
+                    rec = (reg.get("accounts") or {}).get(aid)
+                    if _account_lifecycle_snapshot(rec) != snapshot:
+                        result["tier_error"] = "Account state changed during collection"
+                    else:
+                        rec["plan_tier"] = plan_tier
+                        rec["plan_label"] = plan_label
+                        rec["current_tier_id"] = str(tier_doc.get("tier_id") or "")
+                        rec["updated_at"] = _iso_utc_now()
+                        self._save_registry_locked(reg)
+                        result["tier_ok"] = True
+                        result["plan_tier"] = plan_tier
+                        result["plan_label"] = plan_label
+        except Exception:
+            result["tier_error"] = "Account tier collection failed"
         return result
 
     def refresh_all_quotas_and_tiers(self) -> dict[str, Any]:
@@ -1684,72 +1849,7 @@ class GoogleAccountManager:
 
         Never touches host `~/.gemini/antigravity-cli/`.
         """
-        aid = validate_account_id(account_id)
-        pdir = self.profile_dir_for(aid)
-        tpath = self.token_path_for(aid)
-        _assert_no_symlink_chain(tpath, stop_at=self.root_dir)
-        _ensure_secure_dir(pdir / "antigravity-acp", boundary=self.root_dir, enforce_mode=True)
-
-        cmd = [
-            self.agy_bin,
-            "acp",
-            "--gemini-dir",
-            str(pdir),
-            "--app-data-dir",
-            "antigravity-acp",
-        ]
-        env = build_isolated_acp_env()
-        proc = self._popen_fn(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            env=env,
-            text=True,
-            bufsize=1,
-        )
-        init_req = json.dumps({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": 1, "clientCapabilities": {}},
-        }, separators=(",", ":")) + "\n"
-
-        deadline = time.monotonic() + min(max(0.5, float(timeout_sec)), 30.0)
-        try:
-            if proc.stdin is not None:
-                proc.stdin.write(init_req)
-                proc.stdin.flush()
-            # Read response line with bounded deadline in helper thread so blocking readline cannot hang
-            resp_box: list[str] = []
-
-            def _reader() -> None:
-                try:
-                    if proc.stdout is None:
-                        return
-                    for line in proc.stdout:
-                        s = line.strip()
-                        if not s:
-                            continue
-                        resp_box.append(s)
-                        if '"id":1' in s or '"id": 1' in s:
-                            break
-                except Exception:
-                    pass
-
-            rt = threading.Thread(target=_reader, daemon=True)
-            rt.start()
-            remaining = max(0.05, deadline - time.monotonic())
-            rt.join(timeout=remaining)
-        finally:
-            terminate_process_group(proc, grace_sec=0.5)
-
-        if not tpath.exists():
-            raise GoogleProbeError("Isolated token refresh did not leave a readable token file")
-        raw = _read_bytes_nofollow(tpath, boundary=self.root_dir)
-        os.chmod(tpath, 0o600)
-        return parse_oauth_token_bytes(raw)
+        return self._run_isolated_acp(account_id, tier=False, timeout_sec=timeout_sec)
 
     # -- Direct Google Identity Sync (Official Userinfo Only) ---------------
 
@@ -2286,7 +2386,7 @@ class GoogleLoginFlowManager:
             "antigravity-acp",
             "--login",
         ]
-        env = build_isolated_acp_env()
+        env = build_isolated_acp_env(home=pdir)
         proc = self._popen_fn(
             cmd,
             stdin=subprocess.PIPE,
@@ -2296,6 +2396,8 @@ class GoogleLoginFlowManager:
             env=env,
             text=True,
             bufsize=1,
+            cwd=str(pdir),
+            umask=0o077,
         )
 
         try:

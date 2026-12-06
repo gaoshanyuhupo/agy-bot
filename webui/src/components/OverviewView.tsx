@@ -639,37 +639,6 @@ export function OverviewView({
                 )}
               </div>
 
-              {/* Cached Plan Quota */}
-              {costsData.quota_groups.length > 0 && (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {costsData.quota_groups.map((grp) => (
-                    <div
-                      key={grp.name}
-                      className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
-                    >
-                      <div className="text-sm font-semibold text-slate-100">
-                        {grp.name}
-                      </div>
-                      {grp.buckets.map((b) => (
-                        <div key={`${grp.name}-${b.name}`} className="space-y-1">
-                          <div className="flex justify-between text-xs">
-                            <span className="text-slate-300">{b.name}</span>
-                            <span className="font-mono text-slate-400">
-                              余 {b.remaining_pct}% · {b.reset_countdown}
-                            </span>
-                          </div>
-                          <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-sky-500"
-                              style={{ width: `${Math.max(2, b.remaining_pct)}%` }}
-                            />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ))}
-                </div>
-              )}
             </>
           )}
         </div>

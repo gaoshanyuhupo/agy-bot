@@ -358,6 +358,17 @@ _SLUG_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _EGRESS_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s\"'<>)\]},;]+@)")
 _BROWSER_OWNER_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _CONTROLLED_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,47}$")
+# Exact, quota-only display labels containing spaces; never widen the global slug policy.
+_QUOTA_GROUP_DISPLAY_LABELS = {
+    "Gemini Models": "Gemini Models",
+    "Claude / GPT": "Claude / GPT",
+    "Claude and GPT models": "Claude and GPT models",
+}
+_QUOTA_BUCKET_DISPLAY_LABELS = {
+    "5 hours": "5 hours",
+    "Weekly Limit Remaining": "Weekly Limit Remaining",
+    "Five Hour Limit Remaining": "Five Hour Limit Remaining",
+}
 _ALLOWED_JOB_STATUSES = frozenset({"queued", "running", "done", "error", "failed", "cancelled", "unknown"})
 _ALLOWED_BOT_ROLES = frozenset({"coordinator", "peer", "worker"})
 _ALLOWED_BROWSER_OWNER_KINDS = frozenset({"agy_bot", "external_harness", "human"})
@@ -493,6 +504,16 @@ def _sanitize_controlled_label(raw: Any, *, fallback: str = "unknown") -> str:
     if red != text or "[REDACTED]" in red:
         return fallback
     return text
+
+
+def _sanitize_quota_label(raw: Any, *, bucket: bool = False) -> str:
+    """Allow only exact known quota display labels beyond the existing slug policy."""
+    known_labels = _QUOTA_BUCKET_DISPLAY_LABELS if bucket else _QUOTA_GROUP_DISPLAY_LABELS
+    if isinstance(raw, str):
+        label = known_labels.get(raw.strip())
+        if label is not None:
+            return label
+    return _sanitize_controlled_label(raw, fallback="unknown")
 
 
 def _normalize_iso_utc(raw: Any) -> tuple[datetime.datetime | None, str | None]:
@@ -2674,13 +2695,13 @@ class StudioDataSources:
                     rst_utc = cost_usage.parse_iso_z(b.get("reset_time"))
                     raw_bname = b.get("name") if b.get("name") is not None else b.get("window")
                     buckets_out.append({
-                        "name": _sanitize_controlled_label(raw_bname, fallback="unknown"),
+                        "name": _sanitize_quota_label(raw_bname, bucket=True),
                         "window": _sanitize_controlled_label(b.get("window"), fallback="unknown"),
                         "remaining_pct": round(rem_frac * 100.0, 1),
                         "reset_countdown": cost_usage.fmt_quota_countdown(rst_utc, now_utc),
                     })
                 quota_groups.append({
-                    "name": _sanitize_controlled_label(grp.get("name"), fallback="unknown"),
+                    "name": _sanitize_quota_label(grp.get("name")),
                     "buckets": buckets_out,
                 })
 

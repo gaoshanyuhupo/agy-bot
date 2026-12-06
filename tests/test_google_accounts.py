@@ -217,11 +217,14 @@ class TestGoogleAccountStorageSecurity(unittest.TestCase):
 
             # Verify registry.json has ZERO plaintext token fields or token substrings
             reg_text = mgr.registry_path.read_text(encoding="utf-8")
+            self.assertRegex(json.loads(reg_text)["accounts"]["primary"].get("lifecycle_generation", ""),
+                             r"^[a-f0-9]{32}$")
             for forbidden in ("access_token", "refresh_token", "id_token", "code_verifier", "oauth_state", "EXAMPLE_MOCK_ACCESS_HOST1"):
                 self.assertNotIn(forbidden, reg_text)
 
             # Verify public dicts expose zero paths or profile_dir
             pub_json = json.dumps(accts)
+            self.assertNotIn("lifecycle_generation", pub_json)
             self.assertNotIn("profile_dir", pub_json)
             self.assertNotIn(str(root), pub_json)
             self.assertNotIn("alice@example.com", pub_json)
@@ -1191,10 +1194,11 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
             )
             mgr.add_account("acct_new", alias="New Account")
             mgr.token_path_for("acct_new").write_bytes(_make_token_bytes("new.user@example.com", tag="STALE"))
+            mgr.token_path_for("acct_new").chmod(0o600)
 
             def fake_popen(cmd, **kwargs):
                 acp_spawns.append({"cmd": cmd, "kwargs": kwargs})
-                return _FakeAcpInitProc(mgr.token_path_for("acct_new"))
+                return _FakeAcpInitProc(Path(cmd[3]) / "antigravity-acp" / "antigravity-oauth-token")
 
             mgr._popen_fn = fake_popen
             with mock.patch("os.killpg"):
@@ -1205,7 +1209,8 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
             self.assertLessEqual({u for _, u, _ in calls}, {google_accounts.GOOGLE_USERINFO_URL})
             self.assertEqual(len(acp_spawns), 1)
             self.assertEqual(acp_spawns[0]["cmd"][1:3], ["acp", "--gemini-dir"])
-            self.assertEqual(acp_spawns[0]["cmd"][3], str(mgr.profile_dir_for("acct_new")))
+            self.assertEqual(Path(acp_spawns[0]["cmd"][3]), Path(acp_spawns[0]["kwargs"]["env"]["HOME"]) / ".gemini")
+            self.assertNotEqual(acp_spawns[0]["cmd"][3], str(mgr.profile_dir_for("acct_new")))
             self.assertEqual(acp_spawns[0]["kwargs"]["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "1")
 
             # New account defaults to unknown plan with zero fabricated quota (GA5)
@@ -2365,6 +2370,645 @@ class TestQuotaTierCollectionContract(unittest.TestCase):
             before = qcache.read_bytes()
             mgr._sync_quota_and_cost_caches("third", {"quota": quota_doc, "plan_tier": "free"})
             self.assertEqual(qcache.read_bytes(), before)
+
+
+class TestAccountLifecycleCollectionContract(unittest.TestCase):
+    """C4 persistence races: deterministic registry-only schedules, no real accounts."""
+
+    @staticmethod
+    def _record():
+        return {
+            "account_id": "test",
+            "created_at": "2026-12-06T00:00:00Z",
+            "email": "test@example.com",
+            "credential_fingerprint": "EXAMPLE_IDENTITY_ORIGINAL",
+            "status": "ready",
+            "quota": {"groups": [{"name": "Existing", "buckets": []}]},
+            "plan_tier": "free",
+            "plan_label": "Free",
+            "current_tier_id": "free",
+        }
+
+    def _memory_manager(self, reg):
+        mgr = object.__new__(google_accounts.GoogleAccountManager)
+        locked = False
+
+        @contextlib.contextmanager
+        def exclusive_lock():
+            nonlocal locked
+            self.assertFalse(locked, "collection must not hold the registry lock")
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+        def load_registry():
+            self.assertTrue(locked)
+            return reg
+
+        mgr._exclusive_lock = exclusive_lock
+        mgr._load_registry_locked = load_registry
+        mgr._save_registry_locked = mock.Mock()
+        mgr._sync_quota_and_cost_caches_locked = mock.Mock()
+        return mgr, lambda: locked
+
+    def _assert_collection_races_rejected(self, branch):
+        for change in ("logout", "recreate", "email", "fingerprint", "delete"):
+            with self.subTest(branch=branch, change=change):
+                reg = {"active_account_id": "test", "accounts": {"test": self._record()}}
+                mgr, is_locked = self._memory_manager(reg)
+                after_change = {}
+
+                def collect(_aid):
+                    self.assertFalse(is_locked())
+                    rec = reg["accounts"]["test"]
+                    if change == "delete":
+                        del reg["accounts"]["test"]
+                    elif change == "recreate":
+                        del reg["accounts"]["test"]
+                        reg["accounts"]["test"] = self._record()
+                        reg["accounts"]["test"]["created_at"] = "2026-12-06T00:00:01Z"
+                    elif change == "logout":
+                        rec["status"] = "logged_out"
+                        rec["quota"] = None
+                    elif change == "email":
+                        rec["email"] = "replacement@example.com"
+                    else:
+                        rec["credential_fingerprint"] = "EXAMPLE_IDENTITY_REPLACEMENT"
+                    after_change.update(json.loads(json.dumps(reg)))
+                    return ({"groups": [{"name": "Stale", "buckets": []}]} if branch == "quota"
+                            else {"tier_id": "g1-pro-tier", "tier_name": "Google AI Pro"})
+
+                with (
+                    mock.patch.object(mgr, f"fetch_account_{branch}_isolated", side_effect=collect) as fetch,
+                    mock.patch.object(mgr, "fetch_account_tier_isolated" if branch == "quota"
+                                      else "fetch_account_quota_isolated",
+                                      side_effect=google_accounts.AccountError("synthetic-private-error")),
+                ):
+                    result = mgr.refresh_account_quota_and_tier("test")
+                fetch.assert_called_once_with("test")
+                self.assertIs(result[f"{branch}_ok"], False)
+                self.assertEqual(result[f"{branch}_error"], "Account state changed during collection")
+                self.assertNotIn("plan_tier", result)
+                self.assertEqual(reg, after_change)
+                mgr._save_registry_locked.assert_not_called()
+                mgr._sync_quota_and_cost_caches_locked.assert_not_called()
+                self.assertNotIn("@", json.dumps(result))
+                self.assertNotIn("EXAMPLE_IDENTITY", json.dumps(result))
+                self.assertNotIn("private", json.dumps(result))
+
+    def test_c4_quota_rejects_all_lifecycle_races(self):
+        self._assert_collection_races_rejected("quota")
+
+    def test_c4_tier_rejects_all_lifecycle_races(self):
+        self._assert_collection_races_rejected("tier")
+
+    def test_c4_unavailable_account_never_starts_collection(self):
+        for status in ("missing", "logged_out"):
+            with self.subTest(status=status):
+                rec = self._record()
+                rec["status"] = status
+                reg = {"accounts": {} if status == "missing" else {"test": rec}}
+                mgr, _ = self._memory_manager(reg)
+                with (
+                    mock.patch.object(mgr, "fetch_account_quota_isolated") as quota,
+                    mock.patch.object(mgr, "fetch_account_tier_isolated") as tier,
+                ):
+                    result = mgr.refresh_account_quota_and_tier("test")
+                self.assertIs(result["quota_ok"], False)
+                self.assertIs(result["tier_ok"], False)
+                quota.assert_not_called()
+                tier.assert_not_called()
+                mgr._save_registry_locked.assert_not_called()
+                mgr._sync_quota_and_cost_caches_locked.assert_not_called()
+
+    def test_c4_activity_updates_and_fresh_tier_snapshot_are_allowed(self):
+        reg = {"active_account_id": "test", "accounts": {"test": self._record()}}
+        mgr, is_locked = self._memory_manager(reg)
+        quota_doc = {"groups": [{"name": "Fresh", "buckets": []}]}
+
+        def quota(_aid):
+            self.assertFalse(is_locked())
+            reg["accounts"]["test"]["updated_at"] = "normal activity update"
+            reg["accounts"]["test"]["last_used_at"] = "normal activity update"
+            return quota_doc
+
+        def sync(_aid, _rec):
+            self.assertTrue(is_locked())
+            # Identity metadata may be synchronized between the two collections.
+            reg["accounts"]["test"]["credential_fingerprint"] = "EXAMPLE_IDENTITY_LATEST"
+
+        def tier(_aid):
+            self.assertFalse(is_locked())
+            rec = reg["accounts"]["test"]
+            self.assertEqual(rec["credential_fingerprint"], "EXAMPLE_IDENTITY_LATEST")
+            rec["email"] = " TEST@EXAMPLE.COM "
+            rec["status"] = "error"  # Still available; not a logout.
+            rec["updated_at"] = "another normal activity update"
+            return {"tier_id": "g1-pro-tier", "tier_name": "Google AI Pro"}
+
+        mgr._sync_quota_and_cost_caches_locked.side_effect = sync
+        with (
+            mock.patch.object(mgr, "fetch_account_quota_isolated", side_effect=quota),
+            mock.patch.object(mgr, "fetch_account_tier_isolated", side_effect=tier),
+        ):
+            result = mgr.refresh_account_quota_and_tier("test")
+        self.assertIs(result["quota_ok"], True)
+        self.assertIs(result["tier_ok"], True)
+        self.assertEqual(reg["accounts"]["test"]["quota"], quota_doc)
+        self.assertEqual(reg["accounts"]["test"]["plan_tier"], "pro")
+        self.assertEqual(mgr._save_registry_locked.call_count, 2)
+        mgr._sync_quota_and_cost_caches_locked.assert_called_once()
+
+
+class TestQuotaHomeIsolationContract(unittest.TestCase):
+    """Quota C1-C7: synthetic credentials only; never invoke the real CLI."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ga_home_contract_")
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.host = self.base / "host" / "antigravity-oauth-token"
+        self.host.parent.mkdir(mode=0o700)
+        self.host.write_bytes(_make_token_bytes("host@example.com", "HOST"))
+        self.host.chmod(0o600)
+        self.host_before = self.host.read_bytes()
+        self.mgr = google_accounts.GoogleAccountManager(
+            root_dir=self.base / "accounts", host_token_path=self.host,
+            quota_cache_file=self.base / "quota.json", auto_adopt_host=False,
+        )
+        for aid in ("a", "b"):
+            self.mgr.add_account(aid)
+            raw = _make_token_bytes(f"{aid}@example.com", aid.upper())
+            self.mgr.token_path_for(aid).write_bytes(raw)
+            self.mgr.token_path_for(aid).chmod(0o600)
+            self.mgr.register_logged_in_account(aid, token_doc=json.loads(raw))
+        self.homes = []
+
+    def fake_usage(self, cmd, **kwargs):
+        env = kwargs["env"]
+        home = Path(env["HOME"])
+        self.homes.append(home)
+        self.assertNotEqual(home, Path.home())
+        self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700)
+        token = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        self.assertFalse(token.is_symlink())
+        self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+        doc = json.loads(token.read_bytes())
+        pct = 0.11 if doc["id_token_email"] == "a@example.com" else 0.77
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"):
+            self.assertTrue(Path(env[key]).is_relative_to(home))
+        return self.proc(json.dumps({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [{"id": "gemini-weekly", "remaining_fraction": pct}]}]}}}))
+
+    @staticmethod
+    def proc(out="", err="", rc=0):
+        p = mock.Mock()
+        p.pid = None
+        p.returncode = rc
+        p.poll.return_value = rc
+        p.wait.return_value = rc
+        p.communicate.return_value = (out, err)
+        return p
+
+    def test_c1_alternating_and_parallel_account_home_isolation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.mgr._popen_fn = self.fake_usage
+        def fetch(aid):
+            return self.mgr.fetch_account_quota_isolated(aid)["groups"][0]["buckets"][0]["remaining_fraction"]
+        self.assertEqual([fetch(aid) for aid in ("a", "b", "a", "b")], [0.11, 0.77] * 2)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(fetch, ("b", "a", "a", "b"))), [0.77, 0.11, 0.11, 0.77])
+        self.assertEqual(len(set(self.homes)), 8)
+        self.assertTrue(all(not home.exists() for home in self.homes))
+        self.assertEqual(self.host.read_bytes(), self.host_before)
+        self.assertEqual(self.mgr.get_active_account_context()[0], "unassigned")
+
+
+    def assert_clean_host(self):
+        self.assertEqual(self.host.read_bytes(), self.host_before)
+        self.assertTrue(all(not h.exists() for h in self.homes))
+
+    def write_source(self, aid, raw):
+        path = self.mgr.token_path_for(aid)
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    def quota_spawn(self, callback=None):
+        def spawn(cmd, **kwargs):
+            proc = self.fake_usage(cmd, **kwargs)
+            if callback:
+                callback(Path(kwargs["env"]["HOME"]) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+            return proc
+        return spawn
+
+    def test_c2_missing_corrupt_and_expired_never_fallback_or_replace_quota(self):
+        source = self.mgr.token_path_for("a")
+        good = source.read_bytes()
+        sentinel = {"groups": [{"name": "Existing", "buckets": []}]}
+        with self.mgr._exclusive_lock():
+            reg = self.mgr._load_registry_locked()
+            reg["accounts"]["a"]["quota"] = sentinel
+            self.mgr._save_registry_locked(reg)
+        for kind in ("missing", "corrupt", "expired", "expired_refresh_failed"):
+            with self.subTest(kind=kind):
+                self.write_source("a", good)
+                if kind == "missing":
+                    source.unlink()
+                elif kind == "corrupt":
+                    source.write_bytes(b"not json")
+                else:
+                    source.write_bytes(_make_token_bytes("a@example.com", "OLD", "2000-01-01T00:00:00Z"))
+                self.mgr._popen_fn = self.quota_spawn()
+                if kind == "expired_refresh_failed":
+                    self.mgr._popen_fn = lambda *a, **k: self.proc("", "synthetic-private-output", rc=1)
+                with mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("private error")):
+                    result = self.mgr.refresh_account_quota_and_tier("a")
+                self.assertFalse(result["quota_ok"])
+                with self.mgr._exclusive_lock():
+                    self.assertEqual(self.mgr._load_registry_locked()["accounts"]["a"]["quota"], sentinel)
+                self.assertNotIn("private", json.dumps(result))
+        self.assert_clean_host()
+
+    def test_c3_poisoned_env_isolated_for_usage_tier_refresh_and_login(self):
+        poisoned = {k: str(self.base / "poison") for k in (
+            "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+            "GEMINI_HOME", "ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_APP_DATA_DIR", "AGY_DAEMON_SOCKET",
+            "ANTIGRAVITY_DAEMON_SOCKET", "OPENAI_API_KEY", "AGY_TG_BOT_TOKEN", "AGY_SOURCE_METADATA")}
+        seen = []
+        def check_env(kwargs):
+            env = kwargs["env"]
+            home = Path(env["HOME"])
+            self.assertNotEqual(home, Path(poisoned["HOME"]))
+            self.assertEqual(kwargs["cwd"], str(home))
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["umask"], 0o077)
+            for key in poisoned:
+                if key.startswith("XDG_"):
+                    self.assertTrue(Path(env[key]).is_relative_to(home))
+                elif key != "HOME":
+                    self.assertNotIn(key, env)
+            return home
+        def usage(cmd, **kwargs):
+            check_env(kwargs)
+            return self.fake_usage(cmd, **kwargs)
+        def acp(cmd, **kwargs):
+            home = check_env(kwargs)
+            self.homes.append(home)
+            self.assertEqual(Path(cmd[3]), home / ".gemini")
+            p = self.proc()
+            p.stdin = io.StringIO()
+            p.stdout = io.StringIO(json.dumps({"id": 1, "result": {}}) + "\n" + json.dumps({
+                "id": 2, "result": {"_meta": {"antigravity": {"tier": {"id": "free", "name": "Free"}}}}}) + "\n")
+            p.stderr = None
+            p.wait.side_effect = lambda **k: seen.append(p.stdin.getvalue()) if not p.stdin.closed else None
+            return p
+        with mock.patch.dict(os.environ, poisoned):
+            self.mgr._popen_fn = usage
+            self.mgr.fetch_account_quota_isolated("a")
+            self.mgr._popen_fn = acp
+            self.assertEqual(self.mgr.fetch_account_tier_isolated("a")["tier_id"], "free")
+            self.mgr.refresh_token_isolated("a")
+            def login(cmd, **kwargs):
+                home = check_env(kwargs)
+                self.assertEqual(home, self.mgr.profile_dir_for("b"))
+                self.assertEqual(Path(cmd[3]), home)
+                return _FakeLoginProc("https://accounts.google.com/o/oauth2/auth?state=STATE_ENV_1234", self.mgr.token_path_for("b"))
+            flows = google_accounts.GoogleLoginFlowManager(self.mgr, popen_fn=login)
+            flow = flows.start_login("b", owner_session_id="owner")
+            flows.cancel_flow(flow["flow_id"], owner_session_id="owner")
+        messages = [json.loads(line)["method"] for value in seen for line in value.splitlines()]
+        self.assertIn("initialize", messages)
+        self.assertIn("session/new", messages)
+        self.assertNotIn("session/prompt", messages)
+        self.assert_clean_host()
+
+    def test_c4_valid_refresh_atomic_0600_and_atime_does_not_change_version(self):
+        source = self.mgr.token_path_for("a")
+        info = source.stat()
+        os.utime(source, ns=(1, info.st_mtime_ns))
+        google_accounts._read_probe_token(source, self.mgr.root_dir)
+        updated = _make_token_bytes("a@example.com", "NEW")
+        self.mgr._popen_fn = self.quota_spawn(lambda t: t.write_bytes(updated))
+        self.mgr.fetch_account_quota_isolated("a")
+        self.assertEqual(source.read_bytes(), updated)
+        self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o600)
+        self.assertFalse(list(source.parent.glob(".probe-*")))
+        self.assert_clean_host()
+
+    def test_c4_concurrent_rotation_logout_delete_and_recreate_not_overwritten(self):
+        for kind in ("replace", "identical_replace", "logout", "delete", "recreate"):
+            with self.subTest(kind=kind):
+                raw = _make_token_bytes("a@example.com", "BASE")
+                with self.mgr._exclusive_lock():
+                    reg = self.mgr._load_registry_locked()
+                    exists = "a" in reg["accounts"]
+                if not exists:
+                    self.mgr.add_account("a")
+                self.write_source("a", raw)
+                self.mgr.register_logged_in_account("a", token_doc=json.loads(raw))
+                concurrent = _make_token_bytes("a@example.com", "CONCURRENT")
+                source = self.mgr.token_path_for("a")
+                def mutate(t):
+                    t.write_bytes(_make_token_bytes("a@example.com", "PROBE"))
+                    if kind in ("replace", "identical_replace"):
+                        with self.mgr._exclusive_lock():
+                            google_accounts._write_bytes_atomic_0600(source, raw if kind == "identical_replace" else concurrent,
+                                                                     boundary=self.mgr.root_dir)
+                    else:
+                        with self.mgr._exclusive_lock():
+                            reg = self.mgr._load_registry_locked()
+                            if kind == "logout":
+                                reg["accounts"]["a"]["status"] = "logged_out"
+                            elif kind == "delete":
+                                del reg["accounts"]["a"]
+                            else:
+                                reg["accounts"]["a"]["created_at"] = "new-generation"
+                            self.mgr._save_registry_locked(reg)
+                self.mgr._popen_fn = self.quota_spawn(mutate)
+                self.mgr.fetch_account_quota_isolated("a")
+                self.assertEqual(source.read_bytes(), concurrent if kind == "replace" else raw)
+        self.assert_clean_host()
+
+    def test_c4_generation_rotates_on_add_registration_relogin_replacement_and_logout(self):
+        generations = set()
+
+        def remember(aid):
+            with self.mgr._exclusive_lock():
+                generation = self.mgr._load_registry_locked()["accounts"][aid].get("lifecycle_generation", "")
+            self.assertRegex(generation, r"^[a-f0-9]{32}$")
+            self.assertNotIn(generation, generations)
+            generations.add(generation)
+
+        self.mgr.add_account("new")
+        remember("new")
+        for email, tag in (("new@example.com", "FIRST"), ("new@example.com", "RELOGIN"),
+                           ("replacement@example.com", "REPLACED")):
+            raw = _make_token_bytes(email, tag)
+            self.write_source("new", raw)
+            self.mgr.register_logged_in_account("new", token_doc=json.loads(raw))
+            remember("new")
+        self.mgr.logout_account("new")
+        remember("new")
+        self.write_source("new", raw)
+        self.mgr.register_logged_in_account("new", token_doc=json.loads(raw))
+        remember("new")
+        self.mgr.delete_account("new")
+        # Direct registration/import can also create a record without add_account.
+        google_accounts._write_bytes_atomic_0600(self.mgr.token_path_for("new"), raw, boundary=self.mgr.root_dir)
+        self.mgr.register_logged_in_account("new", token_doc=json.loads(raw))
+        remember("new")
+        self.assert_clean_host()
+
+    def test_c4_real_logout_and_same_id_recreation_discard_collection(self):
+        self._assert_real_lifecycle_races_rejected(("logout", "delete", "recreate"))
+
+    def test_c4_same_second_same_identity_recreation_discards_collection(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self._assert_real_lifecycle_races_rejected(("same_second_recreate",), legacy=legacy)
+
+    def test_c4_later_same_identity_logout_relogin_discards_collection(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self._assert_real_lifecycle_races_rejected(("logout_relogin", "relogin"), legacy=legacy)
+
+    def _assert_real_lifecycle_races_rejected(self, changes, *, legacy=False):
+        for branch in ("quota", "tier"):
+            for change in changes:
+                with self.subTest(branch=branch, change=change):
+                    if self.mgr.get_account("a"):
+                        self.mgr.delete_account("a")
+                    with mock.patch.object(google_accounts, "_iso_utc_now", return_value="2026-12-06T00:00:00Z"):
+                        self.mgr.add_account("a")
+                        raw = _make_token_bytes("a@example.com", "BASE")
+                        self.write_source("a", raw)
+                        self.mgr.register_logged_in_account("a", token_doc=json.loads(raw))
+                    with self.mgr._exclusive_lock():
+                        reg = self.mgr._load_registry_locked()
+                        rec = reg["accounts"]["a"]
+                        rec["credential_fingerprint"] = "EXAMPLE_IDENTITY_ORIGINAL"
+                        if legacy:
+                            rec.pop("lifecycle_generation", None)
+                        self.mgr._save_registry_locked(reg)
+                        identity = (rec["created_at"], rec["email"], rec["credential_fingerprint"])
+                    after_change = []
+
+                    def collect(_aid):
+                        if change in ("logout", "logout_relogin"):
+                            self.mgr.logout_account("a")
+                        elif change != "relogin":
+                            self.mgr.delete_account("a")
+                        if change in ("recreate", "same_second_recreate", "logout_relogin", "relogin"):
+                            timestamp = ("2026-12-06T00:00:00Z" if change == "same_second_recreate"
+                                         else "2026-12-06T00:10:00Z")
+                            with mock.patch.object(google_accounts, "_iso_utc_now", return_value=timestamp):
+                                if change in ("recreate", "same_second_recreate"):
+                                    self.mgr.add_account("a")
+                                self.write_source("a", raw)
+                                self.mgr.register_logged_in_account("a", token_doc=json.loads(raw))
+                                with self.mgr._exclusive_lock():
+                                    reg = self.mgr._load_registry_locked()
+                                    rec = reg["accounts"]["a"]
+                                    rec["credential_fingerprint"] = identity[2]
+                                    self.mgr._save_registry_locked(reg)
+                                    if change != "recreate":
+                                        self.assertEqual((rec["created_at"], rec["email"],
+                                                          rec["credential_fingerprint"]), identity)
+                        after_change.append(self.mgr.registry_path.read_bytes())
+                        return ({"groups": [{"name": "Stale", "buckets": []}]} if branch == "quota"
+                                else {"tier_id": "g1-pro-tier", "tier_name": "Google AI Pro"})
+
+                    with (
+                        mock.patch.object(self.mgr, f"fetch_account_{branch}_isolated", side_effect=collect),
+                        mock.patch.object(self.mgr, "fetch_account_tier_isolated" if branch == "quota"
+                                          else "fetch_account_quota_isolated",
+                                          side_effect=google_accounts.AccountError("synthetic error")),
+                        mock.patch.object(self.mgr, "_sync_quota_and_cost_caches_locked") as sync,
+                    ):
+                        result = self.mgr.refresh_account_quota_and_tier("a")
+                    self.assertIs(result["quota_ok"], False)
+                    self.assertIs(result["tier_ok"], False)
+                    self.assertEqual(result[f"{branch}_error"], "Account state changed during collection")
+                    self.assertEqual(self.mgr.registry_path.read_bytes(), after_change[0])
+                    sync.assert_not_called()
+                    if change in ("logout", "delete"):
+                        self.assertFalse(self.mgr.token_path_for("a").exists())
+                    else:
+                        self.assertEqual(self.mgr.token_path_for("a").read_bytes(), raw)
+        self.assert_clean_host()
+
+    def test_c4_registry_identity_drift_blocks_probe_commit_before_source_cas(self):
+        source = self.mgr.token_path_for("a")
+        raw = source.read_bytes()
+        for usage in (True, False):
+            for field, replacement in (("email", "replacement@example.com"),
+                                       ("credential_fingerprint", "EXAMPLE_IDENTITY_REPLACEMENT"),
+                                       ("lifecycle_generation", "f" * 32),
+                                       ("status", "logged_out")):
+                with self.subTest(usage=usage, field=field):
+                    self.write_source("a", raw)
+                    with self.mgr._exclusive_lock():
+                        reg = self.mgr._load_registry_locked()
+                        reg["accounts"]["a"].update(email="a@example.com", credential_fingerprint="", status="ready",
+                                                     lifecycle_generation="e" * 32)
+                        self.mgr._save_registry_locked(reg)
+                    version = google_accounts._read_probe_token(source, self.mgr.root_dir)[1]
+                    with mock.patch.object(google_accounts, "_commit_probe_token",
+                                           wraps=google_accounts._commit_probe_token) as commit:
+                        with self.mgr._isolated_probe_profile("a", usage=usage) as (home, _, token, _):
+                            token.write_bytes(_make_token_bytes("a@example.com", "PROBE"))
+                            with self.mgr._exclusive_lock():
+                                reg = self.mgr._load_registry_locked()
+                                reg["accounts"]["a"][field] = replacement
+                                self.mgr._save_registry_locked(reg)
+                            after_change = self.mgr.registry_path.read_bytes()
+                            self.assertEqual(google_accounts._read_probe_token(source, self.mgr.root_dir)[1], version)
+                        commit.assert_not_called()
+                    self.assertEqual(source.read_bytes(), raw)
+                    self.assertEqual(self.mgr.registry_path.read_bytes(), after_change)
+                    self.assertFalse(home.exists())
+        self.assert_clean_host()
+
+    def test_c4_same_identity_registration_blocks_probe_commit_with_unchanged_source(self):
+        source = self.mgr.token_path_for("a")
+        raw = source.read_bytes()
+        for usage in (True, False):
+            for legacy in (False, True):
+                with self.subTest(usage=usage, legacy=legacy):
+                    self.write_source("a", raw)
+                    with self.mgr._exclusive_lock():
+                        reg = self.mgr._load_registry_locked()
+                        if legacy:
+                            reg["accounts"]["a"].pop("lifecycle_generation", None)
+                        self.mgr._save_registry_locked(reg)
+                    version = google_accounts._read_probe_token(source, self.mgr.root_dir)[1]
+                    with mock.patch.object(google_accounts, "_commit_probe_token",
+                                           wraps=google_accounts._commit_probe_token) as commit:
+                        with self.mgr._isolated_probe_profile("a", usage=usage) as (home, _, token, _):
+                            token.write_bytes(_make_token_bytes("a@example.com", "PROBE"))
+                            # Verified same-identity login/import changes only the registry,
+                            # so a source-file CAS alone cannot detect this lifecycle change.
+                            self.mgr.register_logged_in_account("a", token_doc=json.loads(raw))
+                            after_change = self.mgr.registry_path.read_bytes()
+                            self.assertEqual(google_accounts._read_probe_token(source, self.mgr.root_dir)[1], version)
+                        commit.assert_not_called()
+                    self.assertEqual(source.read_bytes(), raw)
+                    self.assertEqual(self.mgr.registry_path.read_bytes(), after_change)
+                    self.assertFalse(home.exists())
+        self.assert_clean_host()
+
+    def test_c4_same_identity_token_renewal_keeps_quota_and_tier_successful(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                with self.mgr._exclusive_lock():
+                    reg = self.mgr._load_registry_locked()
+                    if legacy:
+                        reg["accounts"]["a"].pop("lifecycle_generation", None)
+                    generation = reg["accounts"]["a"].get("lifecycle_generation")
+                    self.mgr._save_registry_locked(reg)
+                updated = _make_token_bytes("a@example.com", "RENEWED_LEGACY" if legacy else "RENEWED")
+                acp_updated = _make_token_bytes("a@example.com", "ACP_LEGACY" if legacy else "ACP")
+
+                def renew(token, raw=updated):
+                    token.write_bytes(raw)
+                    with self.mgr._exclusive_lock():
+                        reg = self.mgr._load_registry_locked()
+                        reg["accounts"]["a"].update(updated_at="normal activity", last_used_at="normal activity")
+                        self.mgr._save_registry_locked(reg)
+
+                self.mgr._popen_fn = self.quota_spawn(renew)
+
+                def tier(_aid):
+                    self.assertEqual(self.mgr.token_path_for("a").read_bytes(), updated)
+                    with self.mgr._isolated_probe_profile("a") as (home, _, token, _):
+                        renew(token, acp_updated)
+                    self.assertFalse(home.exists())
+                    self.assertEqual(self.mgr.token_path_for("a").read_bytes(), acp_updated)
+                    return {"tier_id": "g1-pro-tier", "tier_name": "Google AI Pro"}
+
+                with mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=tier):
+                    result = self.mgr.refresh_account_quota_and_tier("a")
+                self.assertIs(result["quota_ok"], True)
+                self.assertIs(result["tier_ok"], True)
+                self.assertEqual(self.mgr.get_account("a")["plan_tier"], "pro")
+                with self.mgr._exclusive_lock():
+                    self.assertEqual(self.mgr._load_registry_locked()["accounts"]["a"].get("lifecycle_generation"),
+                                     generation)
+                self.assertEqual(stat.S_IMODE(self.mgr.token_path_for("a").stat().st_mode), 0o600)
+        self.assert_clean_host()
+
+    def test_c4_failed_probe_and_invalid_refreshed_identity_never_writeback(self):
+        source = self.mgr.token_path_for("a")
+        before = source.read_bytes()
+        for kind in ("failed", "identity", "expired", "malformed"):
+            def mutate(t):
+                if kind == "malformed":
+                    t.write_bytes(b"broken")
+                else:
+                    t.write_bytes(_make_token_bytes("b@example.com" if kind == "identity" else "a@example.com", "NEW",
+                                                   "2000-01-01T00:00:00Z" if kind == "expired" else None))
+            spawn = self.quota_spawn(mutate)
+            def failed(*a, **k):
+                proc = spawn(*a, **k)
+                proc.returncode = 1
+                return proc
+            self.mgr._popen_fn = failed if kind == "failed" else spawn
+            with self.subTest(kind=kind), self.assertRaises(google_accounts.AccountError):
+                self.mgr.fetch_account_quota_isolated("a")
+            self.assertEqual(source.read_bytes(), before)
+        self.assert_clean_host()
+
+    def test_c5_source_symlinks_loose_permissions_and_nonregular_fail_closed(self):
+        source = self.mgr.token_path_for("a")
+        raw = source.read_bytes()
+        for kind in ("token_link", "parent_link", "root_link", "token_mode", "parent_mode", "root_mode", "hardlink", "fifo"):
+            with self.subTest(kind=kind):
+                with contextlib.ExitStack() as cleanup:
+                    if kind == "token_link":
+                        source.unlink()
+                        source.symlink_to(self.host)
+                        cleanup.callback(lambda: (source.unlink(), self.write_source("a", raw)))
+                    elif kind in ("parent_link", "root_link"):
+                        target = source.parent if kind == "parent_link" else self.mgr.root_dir
+                        moved = target.with_name(target.name + "_moved")
+                        target.rename(moved)
+                        target.symlink_to(moved, target_is_directory=True)
+                        cleanup.callback(lambda: (target.unlink(), moved.rename(target)))
+                    elif kind.endswith("mode"):
+                        target = source if kind == "token_mode" else source.parent if kind == "parent_mode" else self.mgr.root_dir
+                        mode = 0o600 if kind == "token_mode" else 0o700
+                        target.chmod(0o644 if kind == "token_mode" else 0o755)
+                        cleanup.callback(lambda: target.chmod(mode))
+                    elif kind == "hardlink":
+                        link = self.base / "extra-link"
+                        os.link(source, link)
+                        cleanup.callback(link.unlink)
+                    else:
+                        source.unlink()
+                        os.mkfifo(source, 0o600)
+                        cleanup.callback(lambda: (source.unlink(), self.write_source("a", raw)))
+                    with mock.patch.object(self.mgr, "_popen_fn") as popen:
+                        with self.assertRaises(google_accounts.AccountError):
+                            self.mgr.fetch_account_quota_isolated("a")
+                        popen.assert_not_called()
+        self.assert_clean_host()
+
+    def test_c5_temporary_token_or_home_replacement_fails_without_outside_write(self):
+        for kind in ("token_link", "token_mode", "home_mode"):
+            def mutate(t):
+                if kind == "token_link":
+                    t.unlink()
+                    t.symlink_to(self.host)
+                elif kind == "token_mode":
+                    t.chmod(0o644)
+                else:
+                    t.parents[2].chmod(0o755)
+            self.mgr._popen_fn = self.quota_spawn(mutate)
+            with self.subTest(kind=kind), self.assertRaises(google_accounts.AccountError):
+                self.mgr.fetch_account_quota_isolated("a")
+        self.assert_clean_host()
 
 
 if __name__ == "__main__":
