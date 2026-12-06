@@ -208,7 +208,7 @@ class TestModelDiscoveryRunnerContract(unittest.TestCase):
             mock.patch.object(verify_gate, "step_py_compile", return_value=passed("py_compile")),
             mock.patch.object(verify_gate, "step_ruff_lint", return_value=passed("ruff_lint")),
             mock.patch.object(verify_gate, "step_webui_build", return_value=passed("webui_build")),
-            mock.patch.object(verify_gate, "step_unittest", return_value=passed("unittest")),
+            mock.patch.object(verify_gate, "step_unittest", return_value=passed("unittest")) as unittest_step,
             mock.patch.object(verify_gate, "step_audit_secrets", return_value=passed("audit_secrets")),
             mock.patch.object(verify_gate, "step_git_hygiene_and_protected", return_value=passed("git_hygiene_and_protected")),
             mock.patch.object(verify_gate, "step_hooks_agy_canary", return_value=passed("hooks_agy_canary")) as canary,
@@ -216,6 +216,21 @@ class TestModelDiscoveryRunnerContract(unittest.TestCase):
             report = verify_gate.run_gate(root=ROOT, scope="security", tier="prod", system_py=sys.executable)
         self.assertTrue(report["ok"])
         self.assertTrue(canary.call_args.kwargs["require_execution"])
+        self.assertTrue(unittest_step.call_args.kwargs["require_real_agy_e2e"])
+
+        with (
+            mock.patch.object(verify_gate, "step_py_compile", return_value=passed("py_compile")),
+            mock.patch.object(verify_gate, "step_ruff_lint", return_value=passed("ruff_lint")),
+            mock.patch.object(verify_gate, "step_webui_build", return_value=passed("webui_build")),
+            mock.patch.object(verify_gate, "step_unittest", return_value=passed("unittest")) as mvp_unittest,
+            mock.patch.object(verify_gate, "step_audit_secrets", return_value=passed("audit_secrets")),
+            mock.patch.object(verify_gate, "step_git_hygiene_and_protected", return_value=passed("git_hygiene_and_protected")),
+            mock.patch.object(verify_gate, "step_hooks_agy_canary", return_value=passed("hooks_agy_canary")) as mvp_canary,
+        ):
+            report_mvp = verify_gate.run_gate(root=ROOT, scope="security", tier="mvp", system_py=sys.executable)
+        self.assertTrue(report_mvp["ok"])
+        self.assertFalse(mvp_canary.call_args.kwargs["require_execution"])
+        self.assertFalse(mvp_unittest.call_args.kwargs["require_real_agy_e2e"])
 
     def test_real_e2e_discovery_failure_is_assertion_not_skip(self):
         module = _load_e2e_module()
@@ -254,6 +269,70 @@ class TestModelDiscoveryRunnerContract(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGY_SKIP_REAL_AGY_E2E": "1"}, clear=False):
             with self.assertRaisesRegex(AssertionError, "Real agy E2E is required"):
                 module.TestRealAgyPreToolUseE2E()._require_agy_bin()
+
+    def test_real_e2e_missing_agy_skips_only_on_clean_runner_and_fails_when_required(self):
+        module = _load_e2e_module()
+        runner = module.TestRealAgyPreToolUseE2E()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AGY_REQUIRE_REAL_AGY_E2E", "AGY_SKIP_REAL_AGY_E2E", "AGY_TG_AGY_BIN", "AGY_BIN")
+        }
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(module, "_find_agy_bin", return_value=None),
+        ):
+            with self.assertRaisesRegex(unittest.SkipTest, "agy binary not installed"):
+                runner._require_agy_bin()
+
+        with (
+            mock.patch.dict(os.environ, {**clean_env, "AGY_REQUIRE_REAL_AGY_E2E": "1"}, clear=True),
+            mock.patch.object(module, "_find_agy_bin", return_value=None),
+        ):
+            with self.assertRaisesRegex(AssertionError, "Real agy E2E is required"):
+                runner._require_agy_bin()
+
+        for env_key in ("AGY_TG_AGY_BIN", "AGY_BIN"):
+            with (
+                self.subTest(env_key=env_key),
+                mock.patch.dict(os.environ, {**clean_env, env_key: "/nonexistent/agy"}, clear=True),
+                mock.patch.object(module, "_find_agy_bin", return_value=None),
+            ):
+                with self.assertRaisesRegex(AssertionError, "Real agy E2E is required"):
+                    runner._require_agy_bin()
+
+    def test_step_unittest_injects_require_real_agy_e2e_only_when_requested(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="vg_req_e2e_") as td:
+            root = Path(td)
+            tests_dir = root / "tests"
+            tests_dir.mkdir(parents=True)
+            (tests_dir / "test_verify_gate.py").write_text(
+                "import os, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_req(self):\n"
+                "        self.assertEqual(os.environ.get('AGY_REQUIRE_REAL_AGY_E2E'), '1')\n",
+                encoding="utf-8",
+            )
+            clean_env = {k: v for k, v in os.environ.items() if k != "AGY_REQUIRE_REAL_AGY_E2E"}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                res_prod = verify_gate.step_unittest(
+                    root,
+                    "security",
+                    system_py=sys.executable,
+                    camoufox_py=None,
+                    require_real_agy_e2e=True,
+                )
+                self.assertEqual("pass", res_prod.status, res_prod)
+                res_mvp = verify_gate.step_unittest(
+                    root,
+                    "security",
+                    system_py=sys.executable,
+                    camoufox_py=None,
+                    require_real_agy_e2e=False,
+                )
+                self.assertEqual("fail", res_mvp.status, res_mvp)
 
 
 if __name__ == "__main__":

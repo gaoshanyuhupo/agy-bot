@@ -1763,6 +1763,14 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                     return 0
 
             with (
+                mock.patch.object(
+                    bridge,
+                    "agy_native_models",
+                    return_value=[
+                        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                        ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                    ],
+                ),
                 mock.patch.object(bridge.subprocess, "Popen", side_effect=_FakePopen),
                 mock.patch.object(bridge, "send_rich", return_value=(56, "done")),
                 mock.patch.object(bridge, "send", return_value=1),

@@ -710,6 +710,7 @@ def step_unittest(
     system_py: str,
     camoufox_py: Optional[str],
     allow_protected: bool = False,
+    require_real_agy_e2e: bool = False,
     workers: Optional[int] = None,
     fail_fast: bool = False,
     test_timeout_s: Optional[float] = None,
@@ -733,6 +734,8 @@ def step_unittest(
     extra_env: Dict[str, str] = {"AGY_VERIFY_GATE_NESTED": "1"}
     if allow_protected:
         extra_env["AGY_VERIFY_GATE_ALLOW_PROTECTED"] = "1"
+    if require_real_agy_e2e:
+        extra_env["AGY_REQUIRE_REAL_AGY_E2E"] = "1"
     run_env = _child_env(extra_env)
     if not allow_protected:
         run_env.pop("AGY_VERIFY_GATE_ALLOW_PROTECTED", None)
@@ -2081,6 +2084,7 @@ def run_gate(
             system_py=sys_py,
             camoufox_py=cf_py,
             allow_protected=allow_protected,
+            require_real_agy_e2e=(tier == "prod"),
             workers=workers,
             fail_fast=fail_fast,
         ),
