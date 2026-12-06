@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import copy
 import importlib
 import json
+import shutil
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2568,6 +2571,544 @@ class TestWave18GatewayAdapterContract(unittest.TestCase):
             self.assertEqual([], models)
             self.assertEqual(0, m_key.call_count)
             self.assertEqual([], http_calls)
+
+
+class TestGatewayCacheUsageContract(unittest.TestCase):
+    """Prod-Release C1-C8: cache usage semantics and request allowlist regressions."""
+
+    @staticmethod
+    def _frames(translator, events):
+        frames = []
+        for event in events:
+            frame = translator.process_line("data: " + json.dumps(event))
+            if frame:
+                frames.append(frame)
+        tail = translator.finalize()
+        if tail:
+            frames.append(tail)
+        text = b"".join(frames).decode("utf-8")
+        objects = [json.loads(line[6:]) for line in text.splitlines()
+                   if line.startswith("data: {")]
+        return text, objects
+
+    @staticmethod
+    def _responses_usage():
+        return {
+            "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+            "input_tokens_details": {"cached_tokens": 80, "audio_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 5, "audio_tokens": 0},
+        }
+
+    @staticmethod
+    def _anthropic_usage():
+        return {
+            "input_tokens": 10, "cache_read_input_tokens": 80,
+            "cache_creation_input_tokens": 10, "output_tokens": 20,
+            "cache_creation": {"ephemeral_5m_input_tokens": 6, "ephemeral_1h_input_tokens": 4},
+        }
+
+    def test_c1_responses_json_usage_details_and_no_double_count(self):
+        response = {"usage": self._responses_usage()}
+        before = copy.deepcopy(response)
+        usage = gateway_adapter.responses_json_to_openai_chat(response)["usage"]
+        self.assertEqual(100, usage["prompt_tokens"])
+        self.assertEqual(20, usage["completion_tokens"])
+        self.assertEqual(120, usage["total_tokens"])
+        self.assertEqual({"cached_tokens": 80, "audio_tokens": 0}, usage["prompt_tokens_details"])
+        self.assertEqual({"reasoning_tokens": 5, "audio_tokens": 0}, usage["completion_tokens_details"])
+        usage["prompt_tokens_details"]["cached_tokens"] = 0
+        self.assertEqual(before, response, "usage details must not alias the upstream payload")
+
+    def test_c2_responses_sse_usage_before_done_once(self):
+        event = {"type": "response.completed", "response": {"usage": self._responses_usage()}}
+        text, objects = self._frames(gateway_adapter.ResponsesSSETranslator(), [event, event])
+        usages = [obj for obj in objects if "usage" in obj]
+        self.assertEqual(1, len(usages))
+        self.assertEqual([], usages[0]["choices"])
+        expected = gateway_adapter.responses_json_to_openai_chat(event["response"])["usage"]
+        self.assertEqual(expected, usages[0]["usage"])
+        self.assertEqual(1, text.count("data: [DONE]"))
+        self.assertLess(text.index('"usage"'), text.index("data: [DONE]"))
+
+    def test_c3_anthropic_json_read_write_and_creation_breakdown(self):
+        response = {"usage": self._anthropic_usage()}
+        before = copy.deepcopy(response)
+        usage = gateway_adapter.anthropic_json_to_openai_chat(response)["usage"]
+        self.assertEqual({"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                          "prompt_tokens_details": {"cached_tokens": 80}}, usage)
+        self.assertEqual(before, response)
+        response["usage"]["cache_read_input_tokens"] = 0
+        write_only = gateway_adapter.anthropic_json_to_openai_chat(response)["usage"]
+        self.assertEqual(20, write_only["prompt_tokens"])
+        self.assertEqual(0, write_only["prompt_tokens_details"]["cached_tokens"])
+
+    def test_c4_anthropic_sse_partial_cumulative_overwrite_and_zero(self):
+        initial = self._anthropic_usage()
+        initial["output_tokens"] = 2
+        events = [
+            {"type": "message_start", "message": {"usage": initial}},
+            {"type": "message_delta", "usage": {"output_tokens": 9}},
+            {"type": "message_delta", "usage": {"output_tokens": 20}},
+            {"type": "message_delta", "usage": {"input_tokens": 0, "cache_creation_input_tokens": 20}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}},
+            {"type": "message_stop"}, {"type": "message_stop"},
+        ]
+        text, objects = self._frames(gateway_adapter.AnthropicSSETranslator(), events)
+        usages = [obj for obj in objects if "usage" in obj]
+        self.assertEqual(1, len(usages))
+        self.assertEqual([], usages[0]["choices"])
+        self.assertEqual({"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                          "prompt_tokens_details": {"cached_tokens": 80}}, usages[0]["usage"])
+        self.assertEqual(1, text.count("data: [DONE]"))
+        self.assertLess(text.index('"usage"'), text.index("data: [DONE]"))
+        _, initial_only = self._frames(gateway_adapter.AnthropicSSETranslator(), [events[0], events[-1]])
+        self.assertEqual(2, next(o["usage"] for o in initial_only if "usage" in o)["completion_tokens"])
+        _, reset = self._frames(gateway_adapter.AnthropicSSETranslator(), [
+            events[0], {"type": "message_delta", "usage": {"output_tokens": 0, "cache_read_input_tokens": 0}},
+            events[-1],
+        ])
+        reset_usage = next(o["usage"] for o in reset if "usage" in o)
+        self.assertEqual(0, reset_usage["completion_tokens"])
+        self.assertEqual(0, reset_usage["prompt_tokens_details"]["cached_tokens"])
+
+    def test_c4_r2_anthropic_terminal_usage_once_for_stop_done_and_eof(self):
+        """R2 P1: every successful terminal path preserves usage before DONE once."""
+        for terminal in ("message_stop", "done", "eof"):
+            for stop_reason, expected_finish in ((None, "stop"), ("end_turn", "stop"),
+                                                 ("max_tokens", "length"), ("tool_use", "tool_calls")):
+                with self.subTest(terminal=terminal, stop_reason=stop_reason):
+                    translator = gateway_adapter.AnthropicSSETranslator()
+                    initial = self._anthropic_usage()
+                    initial["output_tokens"] = 2
+                    frames = [translator.process_line("data: " + json.dumps({
+                        "type": "message_start", "message": {"usage": initial},
+                    })) or b""]
+                    frames.append(translator.process_line("data: " + json.dumps({
+                        "type": "message_delta", "delta": {"stop_reason": stop_reason},
+                        "usage": {"output_tokens": 20},
+                    })) or b"")
+                    if terminal == "eof":
+                        tail = translator.finalize()
+                    else:
+                        line = "data: [DONE]" if terminal == "done" else 'data: {"type":"message_stop"}'
+                        tail = translator.process_line(line)
+                    frames.append(tail or b"")
+                    for line in ('data: {"type":"message_stop"}', "data: [DONE]",
+                                 'data: {"type":"message_delta","usage":{"output_tokens":999}}'):
+                        self.assertIsNone(translator.process_line(line))
+                        self.assertIsNone(translator.finalize())
+                    text = b"".join(frames).decode("utf-8")
+                    objects = [json.loads(line[6:]) for line in text.splitlines()
+                               if line.startswith("data: {")]
+                    usages = [obj for obj in objects if "usage" in obj]
+                    self.assertEqual(1, len(usages))
+                    self.assertEqual([], usages[0]["choices"])
+                    self.assertEqual({"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                                      "prompt_tokens_details": {"cached_tokens": 80}}, usages[0]["usage"])
+                    finishes = [choice["finish_reason"] for obj in objects for choice in obj["choices"]
+                                if choice.get("finish_reason") is not None]
+                    self.assertEqual([expected_finish], finishes)
+                    self.assertEqual(1, text.count("data: [DONE]"))
+                    self.assertLess(text.index(f'"finish_reason": "{expected_finish}"'), text.index('"usage"'))
+                    self.assertLess(text.index('"usage"'), text.index("data: [DONE]"))
+
+    def test_c4_r2_anthropic_error_never_flushes_usage_or_repeats_done(self):
+        for has_usage in (False, True):
+            for has_finish in (False, True):
+                with self.subTest(has_usage=has_usage, has_finish=has_finish):
+                    translator = gateway_adapter.AnthropicSSETranslator()
+                    message = {"usage": self._anthropic_usage()} if has_usage else {}
+                    frames = [translator.process_line("data: " + json.dumps({
+                        "type": "message_start", "message": message,
+                    })) or b""]
+                    if has_finish:
+                        frames.append(translator.process_line('data: {"type":"message_delta",'
+                                                              '"delta":{"stop_reason":"end_turn"}}') or b"")
+                    error_line = 'data: {"type":"error","error":{"type":"api_error","message":"fixture failure"}}'
+                    frames.append(translator.process_line(error_line) or b"")
+                    for line in (error_line, 'data: {"type":"message_stop"}', "data: [DONE]",
+                                 'data: {"type":"message_delta","usage":{"output_tokens":999}}'):
+                        self.assertIsNone(translator.finalize())
+                        self.assertIsNone(translator.process_line(line))
+                    self.assertIsNone(translator.finalize())
+                    text = b"".join(frames).decode("utf-8")
+                    self.assertNotIn('"usage"', text)
+                    self.assertEqual(1, text.count("data: UPSTREAM_ERROR"))
+                    self.assertEqual(1, text.count("data: [DONE]"))
+                    self.assertEqual(int(has_finish), text.count('"finish_reason": "stop"'))
+                    self.assertLess(text.index("data: UPSTREAM_ERROR"), text.index("data: [DONE]"))
+
+    def test_c4_r2_anthropic_terminal_without_usage_does_not_invent_counts(self):
+        for terminal in ("message_stop", "done", "eof"):
+            with self.subTest(terminal=terminal):
+                translator = gateway_adapter.AnthropicSSETranslator()
+                frames = [translator.process_line('data: {"type":"message_start","message":{}}') or b""]
+                if terminal == "eof":
+                    tail = translator.finalize()
+                else:
+                    line = "data: [DONE]" if terminal == "done" else 'data: {"type":"message_stop"}'
+                    tail = translator.process_line(line)
+                frames.append(tail or b"")
+                self.assertIsNone(translator.finalize())
+                self.assertIsNone(translator.process_line('data: {"type":"message_stop"}'))
+                self.assertIsNone(translator.process_line("data: [DONE]"))
+                self.assertIsNone(translator.finalize())
+                text = b"".join(frames).decode("utf-8")
+                self.assertNotIn('"usage"', text)
+                self.assertEqual(1, text.count('"finish_reason": "stop"'))
+                self.assertEqual(1, text.count("data: [DONE]"))
+
+    def test_c5_responses_zero_missing_aliases_and_malformed_usage(self):
+        zero = {"input_tokens": 0, "prompt_tokens": 100, "output_tokens": 0,
+                "completion_tokens": 20, "total_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 99}}
+        out = gateway_adapter.responses_json_to_openai_chat({"usage": zero})["usage"]
+        self.assertEqual(0, out["prompt_tokens"])
+        self.assertEqual(0, out["completion_tokens"])
+        self.assertEqual(0, out["total_tokens"])
+        self.assertEqual(0, out["prompt_tokens_details"]["cached_tokens"])
+        clamped = gateway_adapter.responses_json_to_openai_chat({"usage": {
+            "input_tokens": 100, "input_tokens_details": {"cached_tokens": 150, "audio_tokens": True,
+                                                         "bad": "not-a-count", "nested": {"cached_tokens": 1}},
+        }})["usage"]
+        self.assertEqual({"cached_tokens": 100}, clamped["prompt_tokens_details"])
+        self.assertEqual(100, clamped["total_tokens"])
+        alias = {"prompt_tokens": 100, "completion_tokens": 20,
+                 "prompt_tokens_details": {"cached_tokens": 80},
+                 "completion_tokens_details": {"reasoning_tokens": 5}}
+        out = gateway_adapter.responses_json_to_openai_chat({"usage": alias})["usage"]
+        self.assertEqual(80, out["prompt_tokens_details"]["cached_tokens"])
+        self.assertEqual(120, out["total_tokens"])
+        for bad in (True, False, -1, "n/a", "-2", 1.5, float("nan"), float("inf"), [], {}, None):
+            with self.subTest(bad=repr(bad)):
+                raw = {"input_tokens": bad, "output_tokens": bad, "total_tokens": bad,
+                       "input_tokens_details": {"cached_tokens": bad, "audio_tokens": bad},
+                       "output_tokens_details": {"reasoning_tokens": bad}}
+                before = copy.deepcopy(raw)
+                result = gateway_adapter.responses_json_to_openai_chat({"usage": raw})["usage"]
+                self.assertEqual(0, result["prompt_tokens"])
+                self.assertEqual(0, result["completion_tokens"])
+                self.assertEqual(0, result["total_tokens"])
+                self.assertEqual(0, result.get("prompt_tokens_details", {}).get("cached_tokens", 0))
+                _, objects = self._frames(gateway_adapter.ResponsesSSETranslator(), [
+                    {"type": "response.completed", "response": {"usage": raw}},
+                ])
+                self.assertEqual(result, next(o["usage"] for o in objects if "usage" in o))
+                self.assertEqual(repr(before), repr(raw))
+        _, zero_stream = self._frames(gateway_adapter.ResponsesSSETranslator(), [
+            {"type": "response.completed", "response": {"usage": zero}},
+        ])
+        self.assertEqual(gateway_adapter.responses_json_to_openai_chat({"usage": zero})["usage"],
+                         next(o["usage"] for o in zero_stream if "usage" in o))
+        self.assertEqual(0, next(o["usage"] for o in zero_stream if "usage" in o)["total_tokens"])
+        for bad_details in ([], "invalid", True, None):
+            result = gateway_adapter.responses_json_to_openai_chat({
+                "usage": {"input_tokens": 100, "output_tokens": 20, "input_tokens_details": bad_details},
+            })["usage"]
+            self.assertEqual(0, result.get("prompt_tokens_details", {}).get("cached_tokens", 0))
+        for absent_usage in (None, [], True, "invalid"):
+            self.assertNotIn("usage", gateway_adapter.responses_json_to_openai_chat({"usage": absent_usage}))
+        missing = gateway_adapter.responses_json_to_openai_chat({"usage": {}})["usage"]
+        self.assertEqual(0, missing.get("prompt_tokens_details", {}).get("cached_tokens", 0))
+
+    def test_c5_anthropic_malformed_counters_and_stream_updates(self):
+        for bad in (True, False, -8, "invalid", 2.3, float("nan"), float("inf"), [], {}, None):
+            with self.subTest(bad=repr(bad)):
+                raw = {k: bad for k in ("input_tokens", "cache_read_input_tokens",
+                                       "cache_creation_input_tokens", "output_tokens")}
+                result = gateway_adapter.anthropic_json_to_openai_chat({"usage": raw})["usage"]
+                self.assertEqual({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                                  "prompt_tokens_details": {"cached_tokens": 0}}, result)
+                _, objs = self._frames(gateway_adapter.AnthropicSSETranslator(), [
+                    {"type": "message_start", "message": {"usage": raw}},
+                    {"type": "message_delta", "usage": raw}, {"type": "message_stop"},
+                ])
+                self.assertEqual(result, next(o["usage"] for o in objs if "usage" in o))
+        _, objects = self._frames(gateway_adapter.AnthropicSSETranslator(), [
+            {"type": "message_start", "message": {"usage": self._anthropic_usage()}},
+            {"type": "message_delta", "usage": {}}, {"type": "message_stop"},
+        ])
+        self.assertEqual(80, next(o["usage"] for o in objects if "usage" in o)["prompt_tokens_details"]["cached_tokens"])
+        result = gateway_adapter.anthropic_json_to_openai_chat({"usage": {"input_tokens": 4}})["usage"]
+        self.assertEqual(4, result["prompt_tokens"])
+        self.assertEqual(0, result["prompt_tokens_details"]["cached_tokens"])
+
+    def test_c6_responses_cache_hint_allowlist_and_no_defaults(self):
+        gw = gateway_adapter.GatewayConfig(id="test", name="Test", base_url="https://api.example.invalid/v1")
+        raw = {"model": "test", "messages": [], "prompt_cache_key": "fixture-prefix",
+               "prompt_cache_retention": "24h", "store": True, "previous_response_id": "resp_private",
+               "Authorization": "MOCK_CLIENT_AUTH", "headers": {"X-Gateway-ID": "private"},
+               "metadata": {"test": "original"}}
+        before = copy.deepcopy(raw)
+        result = gateway_adapter.openai_chat_to_responses_request(raw, gw)
+        self.assertEqual("fixture-prefix", result["prompt_cache_key"])
+        self.assertEqual("24h", result["prompt_cache_retention"])
+        for key in ("store", "previous_response_id", "Authorization", "headers"):
+            self.assertNotIn(key, result)
+        result["metadata"]["test"] = "changed"
+        self.assertEqual(before, raw)
+        default = gateway_adapter.openai_chat_to_responses_request({"messages": []}, gw)
+        self.assertNotIn("prompt_cache_key", default)
+        self.assertNotIn("prompt_cache_retention", default)
+        for bad in (None, "", " ", False, 42, {}, []):
+            result = gateway_adapter.openai_chat_to_responses_request({
+                "prompt_cache_key": bad, "prompt_cache_retention": bad,
+            }, gw)
+            self.assertNotIn("prompt_cache_key", result)
+            self.assertNotIn("prompt_cache_retention", result)
+
+    def test_c7_chat_json_sse_and_json_to_sse_preserve_full_usage(self):
+        usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                 "prompt_tokens_details": {"cached_tokens": 80},
+                 "completion_tokens_details": {"reasoning_tokens": 5}}
+        completion = {"id": "chatcmpl-fixture", "model": "test", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"},
+        ], "usage": usage}
+        before = copy.deepcopy(completion)
+        normalized = gateway_adapter.normalize_completion_json(completion)
+        self.assertEqual(usage, normalized["usage"])
+        frames = gateway_adapter.json_completion_to_sse_chunks(completion)
+        _, objects = self._frames(gateway_adapter.SSEStreamNormalizer(), [
+            # _frames expects objects, not wire-format SSE.
+            {"id": "chatcmpl-fixture", "choices": [], "usage": usage},
+        ])
+        self.assertEqual(usage, next(o["usage"] for o in objects if "usage" in o))
+        parsed = [json.loads(line[6:]) for line in b"".join(frames).decode().splitlines()
+                  if line.startswith("data: {")]
+        self.assertEqual(usage, next(o["usage"] for o in parsed if "usage" in o))
+        self.assertEqual(before, completion)
+        payload = {"stream": True, "stream_options": {"include_usage": True}}
+        for dialect, quirks, expected in (("cpa", {}, True), ("openai_strict", {}, False),
+                                          ("cpa", {"strip_stream_options": True}, False)):
+            gw = gateway_adapter.parse_gateways_payload([
+                {"id": "test", "base_url": "https://api.example.invalid/v1", "dialect": dialect},
+            ])["test"]
+            out = gateway_adapter.transform_chat_request(payload, gw, quirks=quirks)
+            self.assertEqual(expected, "stream_options" in out)
+            if expected:
+                self.assertEqual({"include_usage": True}, out["stream_options"])
+
+
+class TestGatewayCacheUsageHTTPContract(unittest.TestCase):
+    """Offline loopback proof, plus opt-in real agy/transcript pairing (no live auth)."""
+
+    def setUp(self):
+        self.captured = []
+        captured = self.captured
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, body, content_type="application/json"):
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self.reply(200, {"object": "list", "data": [{"id": "c8-mock", "object": "model"}]})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                captured.append({"path": self.path, "body": body,
+                                 "headers": {k.lower(): v for k, v in self.headers.items()}})
+                model = body.get("model", "c8-mock")
+                for hint in ("prompt_cache_key", "prompt_cache_retention"):
+                    if model == "reject-" + hint:
+                        self.reply(400, {"error": {"message": "Unsupported parameter: " + hint,
+                                                  "param": hint, "type": "invalid_request_error"}})
+                        return
+                if self.path.endswith("/responses"):
+                    response = {"id": "resp_fixture", "model": model, "created_at": 1,
+                                "output": [{"type": "message", "role": "assistant", "content": [
+                                    {"type": "output_text", "text": "C8_OK"},
+                                ]}], "usage": TestGatewayCacheUsageContract._responses_usage()}
+                    events = [
+                        {"type": "response.created", "response": {"id": "resp_fixture", "model": model}},
+                        {"type": "response.output_text.delta", "delta": "C8_OK"},
+                        {"type": "response.completed", "response": response},
+                    ]
+                elif self.path.endswith("/messages"):
+                    response = {"id": "msg_fixture", "type": "message", "role": "assistant", "model": model,
+                                "content": [{"type": "text", "text": "C8_OK"}], "stop_reason": "end_turn",
+                                "usage": TestGatewayCacheUsageContract._anthropic_usage()}
+                    initial = dict(response["usage"], output_tokens=0)
+                    events = [
+                        {"type": "message_start", "message": {"id": "msg_fixture", "model": model, "usage": initial}},
+                        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "C8_OK"}},
+                        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 20}},
+                        {"type": "message_stop"},
+                    ]
+                else:
+                    usage = {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                             "prompt_tokens_details": {"cached_tokens": 80},
+                             "completion_tokens_details": {"reasoning_tokens": 5}}
+                    response = {"id": "chatcmpl-fixture", "model": model, "object": "chat.completion", "created": 1,
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": "C8_OK"},
+                                             "finish_reason": "stop"}], "usage": usage}
+                    frames = gateway_adapter.json_completion_to_sse_chunks(response)
+                    if body.get("stream") and model != "json-as-stream":
+                        self.reply(200, b"".join(frames), "text/event-stream")
+                        return
+                    self.reply(200, response)
+                    return
+                if body.get("stream") and model != "json-as-stream":
+                    data = "".join("data: " + json.dumps(e) + "\n\n" for e in events).encode()
+                    self.reply(200, data, "text/event-stream")
+                else:
+                    self.reply(200, response)
+
+        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.upstream.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._close_upstream)
+        gateways = gateway_adapter.parse_gateways_payload([
+            {"id": dialect, "base_url": f"http://127.0.0.1:{self.upstream.server_port}/v1",
+             "dialect": dialect, "api_key": "MOCK_CACHE_UPSTREAM", "static_models_only": True,
+             "models": ["c8-mock"]}
+            for dialect in ("openai_responses", "anthropic_messages", "cpa", "openai_strict")
+        ])
+        self.adapter = gateway_adapter.GatewayAdapterServer(gateways, port=0, preheader_keepalive_after_s=0)
+        self.adapter.start()
+        self.addCleanup(self.adapter.stop)
+
+    def _close_upstream(self):
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        self.thread.join(timeout=5)
+
+    def _post(self, dialect, stream=False, model="c8-mock", **extra):
+        route = self.adapter.register_route(dialect, model)
+        return requests.post(route.url + "/chat/completions", json={
+            "model": model, "messages": [{"role": "user", "content": "Reply C8_OK"}],
+            "stream": stream, "stream_options": {"include_usage": True}, **extra,
+        }, headers={"Authorization": "Bearer " + route.local_api_key,
+                    "X-Client-Private": "MOCK_CLIENT_ROUTING_HEADER"}, timeout=10)
+
+    def test_c6_cache_hint_field_400_is_explicit_and_single_attempt(self):
+        for hint in ("prompt_cache_key", "prompt_cache_retention"):
+            with self.subTest(hint=hint):
+                before = len(self.captured)
+                response = self._post("openai_responses", model="reject-" + hint,
+                                      prompt_cache_key="fixture-prefix", prompt_cache_retention="24h",
+                                      store=True, previous_response_id="resp_private")
+                self.assertEqual(400, response.status_code)
+                self.assertIn("Unsupported parameter: " + hint, response.text)
+                self.assertEqual(before + 1, len(self.captured), "no retry or parameter deletion")
+                request = self.captured[-1]
+                self.assertEqual("fixture-prefix", request["body"]["prompt_cache_key"])
+                self.assertEqual("24h", request["body"]["prompt_cache_retention"])
+                self.assertNotIn("store", request["body"])
+                self.assertNotIn("previous_response_id", request["body"])
+                self.assertNotIn("x-client-private", request["headers"])
+                self.assertEqual("Bearer MOCK_CACHE_UPSTREAM", request["headers"].get("authorization"))
+
+    def test_c7_c8_loopback_usage_all_wire_modes_and_bridge_accounting(self):
+        for dialect in ("openai_responses", "anthropic_messages", "cpa", "openai_strict"):
+            for stream, model in ((False, "c8-mock"), (True, "c8-mock"), (True, "json-as-stream")):
+                with self.subTest(dialect=dialect, stream=stream, model=model):
+                    response = self._post(dialect, stream=stream, model=model)
+                    self.assertEqual(200, response.status_code, response.text)
+                    if stream:
+                        objs = [json.loads(line[6:]) for line in response.text.splitlines()
+                                if line.startswith("data: {")]
+                        usages = [obj for obj in objs if "usage" in obj]
+                        self.assertEqual(1, len(usages))
+                        self.assertEqual([], usages[0]["choices"])
+                        usage = usages[0]["usage"]
+                        self.assertEqual(1, response.text.count("data: [DONE]"))
+                    else:
+                        usage = response.json()["usage"]
+                    self.assertEqual(100, usage["prompt_tokens"])
+                    self.assertEqual(80, usage["prompt_tokens_details"]["cached_tokens"])
+                    self.assertEqual(20, usage["completion_tokens"])
+                    self.assertEqual(120, usage["total_tokens"])
+                    if dialect != "anthropic_messages":
+                        self.assertEqual(5, usage["completion_tokens_details"]["reasoning_tokens"])
+                    wire_body = self.captured[-1]["body"]
+                    if dialect == "cpa":
+                        self.assertEqual({"include_usage": True}, wire_body["stream_options"])
+                    elif dialect == "openai_strict":
+                        self.assertNotIn("stream_options", wire_body)
+
+    def test_c8_real_agy_transcript_pair_and_bridge_cache_rate(self):
+        """AGY_GATEWAY_C8_CLI=1 reruns real CLI offline; no OAuth or production settings required."""
+        if os.environ.get("AGY_GATEWAY_C8_CLI") != "1":
+            self.skipTest("opt-in real agy CLI loopback pairing")
+        agy = shutil.which("agy")
+        if not agy:
+            self.skipTest("agy binary not installed")
+        evidence_root = os.environ.get("AGY_GATEWAY_C8_EVIDENCE_ROOT")
+        if evidence_root:
+            root = Path(evidence_root)
+            root.mkdir(parents=True, exist_ok=True)
+        else:
+            tmp = tempfile.TemporaryDirectory(prefix="agy-cache-c8-")
+            self.addCleanup(tmp.cleanup)
+            root = Path(tmp.name)
+        for dialect in ("openai_responses", "anthropic_messages"):
+            with self.subTest(dialect=dialect):
+                run = root / dialect
+                run.mkdir(mode=0o700)  # Never reuse another invocation's profile/state.
+                home = run / "home"
+                work = run / "workspace"
+                home.mkdir()
+                work.mkdir()
+                route = self.adapter.register_route(dialect, "c8-mock")
+                env = dict(os.environ)
+                env.update({
+                    "HOME": str(home), "ANTIGRAVITY_GEMINI_DIR": str(home / ".gemini"),
+                    "ANTIGRAVITY_APP_DATA_DIR": "antigravity-c8",
+                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local/share"),
+                    "XDG_CACHE_HOME": str(home / ".cache"), "XDG_RUNTIME_DIR": str(home / "runtime"),
+                    "SSH_CONNECTION": "127.0.0.1 0 127.0.0.1 0", "AGY_CLI_DISABLE_AUTO_UPDATE": "1",
+                    "AGY_INTERNAL_OBSERVER": "1", "AGY_LLM_GATEWAY_URL": route.url,
+                    "AGY_LLM_GATEWAY_API_KEY": route.local_api_key, "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "openai",
+                    "AGY_LLM_GATEWAY_MODELS": "c8-mock",
+                })
+                Path(env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
+                command = [agy, "--settings", json.dumps({"trustedWorkspaces": [str(work)]}),
+                           "--model", "c8-mock", "--mode", "plan", "--disable-slash-commands",
+                           "--output-format", "stream-json", "--print-timeout", "60s",
+                           "--log-file", str(run / "cli.log"), "--print", "Reply C8_OK only. Do not use tools."]
+                before_calls = len(self.captured)
+                result = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, timeout=90)
+                (run / "stdout.jsonl").write_text(result.stdout)
+                (run / "stderr.log").write_text(result.stderr)
+                self.assertEqual(0, result.returncode, result.stderr[-1000:])
+                self.assertEqual(before_calls + 1, len(self.captured), "one planner request reaches our own mock")
+                self.assertTrue(self.captured[-1]["path"].endswith(
+                    "/responses" if dialect == "openai_responses" else "/messages"))
+                transcripts = list(home.rglob("transcript.jsonl"))
+                self.assertTrue(transcripts, "real CLI must create an isolated transcript")
+                records = []
+                for transcript in transcripts:
+                    records.extend(json.loads(line) for line in transcript.read_text().splitlines() if line.strip())
+                usage_records = [r for r in records if r.get("type") == "PLANNER_RESPONSE" and r.get("output_tokens")]
+                self.assertEqual(1, len(usage_records), "one actual planner call per protocol")
+                record = usage_records[0]
+                self.assertEqual(20, record["input_tokens"], "CLI must subtract cached input once, not twice")
+                self.assertEqual(80, record["cache_read_tokens"])
+                self.assertEqual(20, record["output_tokens"])
+                transcript = next(t for t in transcripts if '"PLANNER_RESPONSE"' in t.read_text())
+                # Use the actual Bridge parser and cache summary, not a reimplemented formula.
+                bridge = _load_isolated_bridge(str(run / "bridge"))
+                cid = transcript.parents[2].name
+                with mock.patch.object(bridge, "BRAIN_ROOT", str(transcript.parents[3])):
+                    summary = bridge._summarize_conv_usage(cid, time.time())
+                self.assertEqual(80.0, summary["cache_hit_pct"])
+                self.assertEqual(20, summary["input_tokens"])
+                self.assertEqual(80, summary["cache_read_tokens"])
+                receipt = {"dialect": dialect, "transcript": str(transcript), "input_tokens": record["input_tokens"],
+                           "cache_read_tokens": record["cache_read_tokens"], "output_tokens": record["output_tokens"],
+                           "bridge_cache_hit_pct": summary["cache_hit_pct"]}
+                (run / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
 if __name__ == "__main__":

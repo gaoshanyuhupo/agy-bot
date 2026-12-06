@@ -1455,7 +1455,67 @@ def openai_chat_to_responses_request(
         if passthrough_k in src and src[passthrough_k] is not None:
             out[passthrough_k] = copy.deepcopy(src[passthrough_k])
 
+    # Only these client-supplied, non-empty string cache hints are supported.
+    # Do not forward response state (store/previous_response_id), headers, or defaults.
+    for cache_hint in ("prompt_cache_key", "prompt_cache_retention"):
+        value = src.get(cache_hint)
+        if isinstance(value, str) and value.strip():
+            out[cache_hint] = copy.deepcopy(value)
+
     return out
+
+
+def _safe_nonneg_int(value: Any, *, default: int = 0) -> int:
+    """Accept only non-negative JSON integers, never bools or lossy coercions."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+
+
+def _token_usage_details(value: Any) -> Dict[str, int]:
+    """Copy valid scalar token counters; omit malformed or nested detail values."""
+    if not isinstance(value, dict):
+        return {}
+    return {key: count for key, count in value.items()
+            if isinstance(key, str) and isinstance(count, int)
+            and not isinstance(count, bool) and count >= 0}
+
+
+def _translate_responses_usage(raw_usage: Dict[str, Any]) -> Dict[str, Any]:
+    # Responses input_tokens already INCLUDES cached tokens; never add them again.
+    raw_input = raw_usage.get("input_tokens")
+    raw_output = raw_usage.get("output_tokens")
+    prompt = _safe_nonneg_int(raw_input if raw_input is not None else raw_usage.get("prompt_tokens"))
+    completion = _safe_nonneg_int(raw_output if raw_output is not None else raw_usage.get("completion_tokens"))
+    usage: Dict[str, Any] = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": _safe_nonneg_int(raw_usage.get("total_tokens"), default=prompt + completion),
+    }
+    for source, target in (("input_tokens_details", "prompt_tokens_details"),
+                           ("output_tokens_details", "completion_tokens_details")):
+        raw_details = raw_usage.get(source)
+        if raw_details is None:
+            raw_details = raw_usage.get(target)
+        details = _token_usage_details(raw_details)
+        if target == "prompt_tokens_details" and "cached_tokens" in details:
+            details["cached_tokens"] = min(details["cached_tokens"], prompt)
+        if details:
+            usage[target] = details
+    return usage
+
+
+def _translate_anthropic_usage(raw_usage: Dict[str, Any]) -> Dict[str, Any]:
+    # Anthropic input_tokens EXCLUDES cache reads and writes. The creation TTL
+    # breakdown is already included in cache_creation_input_tokens, not additive.
+    cache_read = _safe_nonneg_int(raw_usage.get("cache_read_input_tokens"))
+    prompt = (_safe_nonneg_int(raw_usage.get("input_tokens")) + cache_read
+              + _safe_nonneg_int(raw_usage.get("cache_creation_input_tokens")))
+    completion = _safe_nonneg_int(raw_usage.get("output_tokens"))
+    return {
+        "prompt_tokens": prompt,
+        "prompt_tokens_details": {"cached_tokens": cache_read},
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
 
 
 def responses_json_to_openai_chat(
@@ -1548,14 +1608,7 @@ def responses_json_to_openai_chat(
     }
     raw_usage = obj.get("usage")
     if isinstance(raw_usage, dict):
-        p_tok = int(raw_usage.get("input_tokens") or raw_usage.get("prompt_tokens") or 0)
-        c_tok = int(raw_usage.get("output_tokens") or raw_usage.get("completion_tokens") or 0)
-        t_tok = int(raw_usage.get("total_tokens") or (p_tok + c_tok))
-        out["usage"] = {
-            "prompt_tokens": p_tok,
-            "completion_tokens": c_tok,
-            "total_tokens": t_tok,
-        }
+        out["usage"] = _translate_responses_usage(raw_usage)
     return out
 
 
@@ -1600,6 +1653,8 @@ class ResponsesSSETranslator:
             frames.append(self._chunk({"role": "assistant"}))
 
     def process_line(self, raw_line: str) -> Optional[bytes]:
+        if self.saw_done or self.saw_error:
+            return None
         line = raw_line.rstrip("\r\n")
         if not line:
             self._event_name = ""
@@ -1753,18 +1808,7 @@ class ResponsesSSETranslator:
                 frames.append(self._chunk({}, finish_reason=fr))
             raw_usage = resp_obj.get("usage")
             if isinstance(raw_usage, dict):
-                p_tok = int(raw_usage.get("input_tokens") or raw_usage.get("prompt_tokens") or 0)
-                c_tok = int(raw_usage.get("output_tokens") or raw_usage.get("completion_tokens") or 0)
-                t_tok = int(raw_usage.get("total_tokens") or (p_tok + c_tok))
-                frames.append(
-                    self._chunk(
-                        usage={
-                            "prompt_tokens": p_tok,
-                            "completion_tokens": c_tok,
-                            "total_tokens": t_tok,
-                        }
-                    )
-                )
+                frames.append(self._chunk(usage=_translate_responses_usage(raw_usage)))
             self.saw_done = True
             frames.append(b"data: [DONE]\n\n")
         elif etype in ("error", "response.failed"):
@@ -2071,13 +2115,7 @@ def anthropic_json_to_openai_chat(
     }
     raw_usage = obj.get("usage")
     if isinstance(raw_usage, dict):
-        in_tok = int(raw_usage.get("input_tokens") or 0)
-        out_tok = int(raw_usage.get("output_tokens") or 0)
-        out["usage"] = {
-            "prompt_tokens": in_tok,
-            "completion_tokens": out_tok,
-            "total_tokens": in_tok + out_tok,
-        }
+        out["usage"] = _translate_anthropic_usage(raw_usage)
     return out
 
 
@@ -2094,11 +2132,19 @@ class AnthropicSSETranslator:
         self._saw_tool_calls = False
         self._block_to_tc_idx: Dict[int, int] = {}
         self._next_tc_idx = 0
-        self._input_tokens = 0
-        self._output_tokens = 0
+        self._usage: Dict[str, int] = {}
         self._saw_usage = False
+        self._sent_usage = False
         self.saw_done = False
         self.saw_error = False
+
+    def _update_usage(self, raw_usage: Dict[str, Any]) -> None:
+        # Each event reports cumulative counts. Only present fields overwrite the
+        # previous snapshot (including explicit zero), never sum delta values.
+        for key in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"):
+            if key in raw_usage:
+                self._usage[key] = _safe_nonneg_int(raw_usage[key])
+        self._saw_usage = True
 
     def _chunk(
         self,
@@ -2125,6 +2171,8 @@ class AnthropicSSETranslator:
             frames.append(self._chunk({"role": "assistant"}))
 
     def process_line(self, raw_line: str) -> Optional[bytes]:
+        if self.saw_done or self.saw_error:
+            return None
         line = raw_line.rstrip("\r\n")
         if not line:
             self._event_name = ""
@@ -2162,8 +2210,7 @@ class AnthropicSSETranslator:
                 self._model = str(msg["model"])
             raw_u = msg.get("usage")
             if isinstance(raw_u, dict):
-                self._input_tokens = int(raw_u.get("input_tokens") or 0)
-                self._saw_usage = True
+                self._update_usage(raw_u)
             self._ensure_role(frames)
         elif etype == "content_block_start":
             idx = int(evt.get("index") or 0)
@@ -2230,8 +2277,7 @@ class AnthropicSSETranslator:
             delta = evt.get("delta") if isinstance(evt.get("delta"), dict) else {}
             raw_u = evt.get("usage")
             if isinstance(raw_u, dict):
-                self._output_tokens = int(raw_u.get("output_tokens") or self._output_tokens)
-                self._saw_usage = True
+                self._update_usage(raw_u)
             stop_reason = str(delta.get("stop_reason") or "").strip().lower()
             if stop_reason:
                 self._ensure_role(frames)
@@ -2245,22 +2291,7 @@ class AnthropicSSETranslator:
                     self._sent_finish = True
                     frames.append(self._chunk({}, finish_reason=fr))
         elif etype == "message_stop":
-            if not self._sent_finish:
-                self._ensure_role(frames)
-                self._sent_finish = True
-                frames.append(self._chunk({}, finish_reason="tool_calls" if self._saw_tool_calls else "stop"))
-            if self._saw_usage:
-                frames.append(
-                    self._chunk(
-                        usage={
-                            "prompt_tokens": self._input_tokens,
-                            "completion_tokens": self._output_tokens,
-                            "total_tokens": self._input_tokens + self._output_tokens,
-                        }
-                    )
-                )
-            self.saw_done = True
-            frames.append(b"data: [DONE]\n\n")
+            return self.finalize()
         elif etype == "error":
             self.saw_error = True
             err_payload = evt.get("error") if isinstance(evt.get("error"), dict) else {
@@ -2279,6 +2310,10 @@ class AnthropicSSETranslator:
             self._ensure_role(frames)
             self._sent_finish = True
             frames.append(self._chunk({}, finish_reason="tool_calls" if self._saw_tool_calls else "stop"))
+        # message_stop, upstream [DONE], and HTTP EOF share this one-shot tail.
+        if self._saw_usage and not self._sent_usage and not self.saw_error:
+            frames.append(self._chunk(usage=_translate_anthropic_usage(self._usage)))
+            self._sent_usage = True
         self.saw_done = True
         frames.append(b"data: [DONE]\n\n")
         return b"".join(frames)
