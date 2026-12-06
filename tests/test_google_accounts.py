@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Offline unit & integration tests for M1 multi-Google-account engine, cost ledger, Telegram Bridge, and IPC.
 
-Covers C2..C8 strictly offline inside `TemporaryDirectory` with zero network I/O, zero real `agy` OAuth calls,
+Covers C1..C8 activation identity and storage security offline inside `TemporaryDirectory` with zero network I/O, zero real `agy` OAuth calls,
 and zero touches to the host `~/.gemini/antigravity-cli/antigravity-oauth-token`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import gc
 import hashlib
@@ -14,6 +15,7 @@ import http.client
 import importlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -288,6 +290,7 @@ class TestGoogleAccountStorageSecurity(unittest.TestCase):
             # Valid target token -> writes back RENEWED1 to primary slot, then replaces host token with WORK2
             work_bytes = _make_token_bytes("work@example.com", tag="WORK2")
             mgr.token_path_for("work").write_bytes(work_bytes)
+            mgr.register_logged_in_account("work", token_doc=json.loads(work_bytes))
             res = mgr.switch_account("work")
             self.assertTrue(res["ok"])
             self.assertEqual(res["previous_account_id"], "primary")
@@ -321,6 +324,365 @@ class TestGoogleAccountStorageSecurity(unittest.TestCase):
             self.assertEqual(mgr.token_path_for("primary").read_bytes(), renewed_bytes)
             self.assertNotIn(b"OLD", host_tok.read_bytes())
             self.assertNotIn(b"OLD", mgr.token_path_for("primary").read_bytes())
+
+
+# ---------------------------------------------------------------------------
+# Account activation identity contract (C1-C8): real switches, isolated files only
+# ---------------------------------------------------------------------------
+
+class TestGoogleAccountSwitchIdentity(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="ga_switch_identity_")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.host = self.base / "host" / "antigravity-oauth-token"
+        self.host.parent.mkdir(mode=0o700)
+        self.original = {
+            aid: _make_token_bytes(f"{aid}@example.com", tag=f"SWITCH_{aid.upper()}")
+            for aid in ("primary", "blg", "third")
+        }
+        self.host.write_bytes(self.original["primary"])
+        self.host.chmod(0o600)
+        self.quota = self.base / "cache" / "quota.json"
+        self.cost = self.base / "cache" / "cost.json"
+        self.quota.parent.mkdir(mode=0o700)
+        for path in (self.quota, self.cost):
+            path.write_bytes(b'{"account_id":"primary","fixture":"before"}\n')
+            path.chmod(0o600)
+
+        self.output = io.StringIO()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(self.output))
+        stack.enter_context(contextlib.redirect_stderr(self.output))
+        stack.enter_context(mock.patch("socket.socket.connect", side_effect=AssertionError("Network forbidden")))
+        stack.enter_context(mock.patch("subprocess.Popen", side_effect=AssertionError("OAuth subprocess forbidden")))
+        handler = logging.StreamHandler(self.output)
+        logging.getLogger().addHandler(handler)
+        self.addCleanup(logging.getLogger().removeHandler, handler)
+        self.responses: list[str] = []
+        self.mgr = self._manager()
+        for aid in ("blg", "third"):
+            self.mgr.add_account(aid, alias=aid.upper())
+            self.mgr.token_path_for(aid).write_bytes(self.original[aid])
+            self.mgr.token_path_for(aid).chmod(0o600)
+            self.mgr.register_logged_in_account(aid, token_doc=json.loads(self.original[aid]))
+
+        reg = self._registry()
+        for idx, aid in enumerate(("primary", "blg", "third")):
+            reg["accounts"][aid]["quota"] = {
+                "fetched_at_epoch": 1700000000.0,
+                "fetched_at_iso": "2023-11-14T22:13:20Z",
+                "groups": [{"name": aid, "buckets": []}],
+                "weekly_reset_utc": {"weekday": idx, "hour": idx + 1, "minute": 0},
+            }
+        self._write_registry(reg)
+
+    def _manager(self) -> google_accounts.GoogleAccountManager:
+        return google_accounts.GoogleAccountManager(
+            root_dir=self.base / "accounts",
+            host_token_path=self.host,
+            quota_cache_file=self.quota,
+            cost_config_file=self.cost,
+            http_request_fn=mock.Mock(side_effect=AssertionError("HTTP forbidden")),
+            popen_fn=mock.Mock(side_effect=AssertionError("OAuth subprocess forbidden")),
+        )
+
+    def _registry(self) -> dict:
+        return json.loads(self.mgr.registry_path.read_bytes())
+
+    def _write_registry(self, reg: dict) -> None:
+        self.mgr.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+
+    def _set_active(self, aid: str) -> None:
+        reg = self._registry()
+        reg["active_account_id"] = aid
+        self._write_registry(reg)
+
+    def _snapshot(self) -> dict[str, bytes | None]:
+        paths = {"host": self.host, "registry": self.mgr.registry_path, "quota": self.quota, "cost": self.cost}
+        paths.update({aid: self.mgr.token_path_for(aid) for aid in self.original})
+        return {name: path.read_bytes() if path.exists() else None for name, path in paths.items()}
+
+    def _assert_bytes(self, actual: bytes, expected: bytes, label: str) -> None:
+        # Never include credential bytes (even synthetic ones) in a failure receipt.
+        self.assertTrue(actual == expected, msg=f"{label}: byte snapshot changed")
+
+    def _switch(self, aid: str) -> dict:
+        try:
+            result = self.mgr.switch_account(aid)
+        except Exception as exc:
+            self.responses.append(str(exc))
+            raise
+        self.responses.append(json.dumps(result))
+        return result
+
+    def tearDown(self) -> None:
+        public_text = self.output.getvalue() + "\n".join(self.responses) + self.mgr.registry_path.read_text(encoding="utf-8")
+        for marker in ("EXAMPLE_MOCK_ACCESS_", "EXAMPLE_MOCK_REFRESH_", "EXAMPLE_MOCK_ID_"):
+            self.assertNotIn(marker, public_text)
+
+    def _assert_rejected_without_writes(self, aid: str, error: type[Exception] = google_accounts.AccountError) -> str:
+        before = self._snapshot()
+        with self.assertRaises(error) as caught:
+            self._switch(aid)
+        self.assertTrue(self._snapshot() == before, msg="Rejected switch mutated host/slots/registry/caches")
+        return str(caught.exception)
+
+    def _assert_active(self, aid: str, expected_host: bytes) -> None:
+        reg = self._registry()
+        self.assertEqual(reg["active_account_id"], aid)
+        self._assert_bytes(self.host.read_bytes(), expected_host, "active host")
+        self.assertEqual(json.loads(self.quota.read_bytes())["account_id"], aid)
+        cost = json.loads(self.cost.read_bytes())
+        self.assertEqual(cost["account_weekly_resets"][aid]["weekly_reset_utc_weekday"],
+                         reg["accounts"][aid]["quota"]["weekly_reset_utc"]["weekday"])
+
+    def test_c1_mismatched_target_rejected_even_when_host_matches_target_account(self) -> None:
+        for active in ("primary", "blg"):
+            for host_id in ("primary", "blg"):
+                with self.subTest(active=active, host_id=host_id):
+                    self._set_active(active)
+                    self.host.write_bytes(self.original[host_id])
+                    self.mgr.token_path_for("blg").write_bytes(self.original["primary"])
+                    message = self._assert_rejected_without_writes("blg")
+                    self.assertRegex(message.lower(), r"identity.*log.?in|identity.*log in")
+
+    def test_c2_self_switch_repairs_registry_host_drift_without_overwriting_target(self) -> None:
+        self._set_active("blg")
+        before = self._snapshot()
+        result = self._switch("blg")
+        self.assertTrue(result["ok"])
+        host_restored = self.host.read_bytes() == self.original["blg"]
+        target_preserved = self.mgr.token_path_for("blg").read_bytes() == before["blg"]
+        self.assertTrue(host_restored and target_preserved,
+                        msg=f"host_restored={host_restored}, saved_target_preserved={target_preserved}")
+        for aid in self.original:
+            self._assert_bytes(self.mgr.token_path_for(aid).read_bytes(), before[aid], f"preserved {aid} slot")
+        self._assert_active("blg", self.original["blg"])
+
+    def test_c3_unrelated_host_never_contaminates_previous_or_third_slot(self) -> None:
+        self.host.write_bytes(_make_token_bytes("third@example.com", tag="THIRD_UNREGISTERED_REFRESH"))
+        before = self._snapshot()
+        self.assertTrue(self._switch("blg")["ok"])
+        for aid in self.original:
+            self._assert_bytes(self.mgr.token_path_for(aid).read_bytes(), before[aid], f"preserved {aid} slot")
+        self._assert_active("blg", self.original["blg"])
+
+    def test_c4_normal_cross_switch_updates_host_registry_and_caches(self) -> None:
+        result = self._switch("blg")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["switched"])
+        self.assertEqual(result["previous_account_id"], "primary")
+        self.assertEqual(result["active_account_id"], "blg")
+        self._assert_active("blg", self.original["blg"])
+        for aid, raw in self.original.items():
+            self._assert_bytes(self.mgr.token_path_for(aid).read_bytes(), raw, f"preserved {aid} slot")
+        self.assertNotIn(str(self.base), json.dumps(result))
+
+    def test_c5_same_identity_refreshed_host_preserved_on_cross_and_self_switch(self) -> None:
+        renewed = _make_token_bytes("primary@example.com", tag="SWITCH_RENEWED_PRIMARY")
+        for target in ("blg", "primary"):
+            with self.subTest(target=target):
+                self._set_active("primary")
+                self.host.write_bytes(renewed)
+                self.mgr.token_path_for("primary").write_bytes(self.original["primary"])
+                result = self._switch(target)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["switched"], target != "primary")
+                self._assert_bytes(self.mgr.token_path_for("primary").read_bytes(), renewed, "refreshed primary slot")
+                self._assert_active(target, renewed if target == "primary" else self.original["blg"])
+
+    def test_c6_invalid_or_unidentified_target_rejected_without_writes(self) -> None:
+        cases: list[tuple[str, bytes | None]] = [
+            ("missing", None), ("corrupt", b"{invalid JSON"),
+            ("non_object", b"[]"), ("missing_token", b'{}'),
+        ]
+        for label, email in (("missing_identity", None), ("empty_identity", ""),
+                             ("blank_identity", " \t\n"), ("non_string_identity", 7),
+                             ("invalid_email", "blg"), ("masked_email", "b***g@example.com")):
+            doc = json.loads(self.original["blg"])
+            if email is None:
+                doc.pop("id_token_email")
+            else:
+                doc["id_token_email"] = email
+            cases.append((label, json.dumps(doc).encode("utf-8")))
+        for label, raw in cases:
+            with self.subTest(case=label):
+                path = self.mgr.token_path_for("blg")
+                if raw is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(raw)
+                self._assert_rejected_without_writes("blg")
+
+    def test_c6_untrusted_registry_identity_has_no_alias_or_fingerprint_fallback(self) -> None:
+        for identity in (None, "", " \t", 7, "blg", "b***g@example.com", "third@example.com"):
+            with self.subTest(identity=identity):
+                reg = self._registry()
+                rec = reg["accounts"]["blg"]
+                rec["alias"] = "blg@example.com"
+                rec["google_user_id"] = "synthetic-blg-uid"
+                rec["credential_fingerprint"] = google_accounts.compute_credential_fingerprint("synthetic-blg-uid")
+                if identity is None:
+                    rec.pop("email", None)
+                else:
+                    rec["email"] = identity
+                self._write_registry(reg)
+                self._assert_rejected_without_writes("blg")
+
+    def test_c6_email_comparison_normalizes_case_and_outer_whitespace(self) -> None:
+        reg = self._registry()
+        reg["accounts"]["primary"]["email"] = " PRIMARY@example.COM \t"
+        reg["accounts"]["blg"]["email"] = " \tBLG@example.com\n"
+        self._write_registry(reg)
+        renewed = _make_token_bytes(" primary@EXAMPLE.com ", tag="NORMALIZED_REFRESH")
+        target = _make_token_bytes("  BlG@ExAmPlE.CoM \t", tag="NORMALIZED_TARGET")
+        self.host.write_bytes(renewed)
+        self.mgr.token_path_for("blg").write_bytes(target)
+        self.assertTrue(self._switch("blg")["ok"])
+        self._assert_bytes(self.mgr.token_path_for("primary").read_bytes(), renewed, "normalized previous identity")
+        self._assert_active("blg", target)
+
+    def test_c7_missing_corrupt_or_unidentified_host_restores_trusted_target(self) -> None:
+        variants: list[tuple[str, bytes | None]] = [("missing", None), ("corrupt", b"{invalid JSON")]
+        for label, identity in (("missing_identity", None), ("blank_identity", " \t"),
+                                ("non_string_identity", 7), ("invalid_email", "primary")):
+            doc = json.loads(self.original["primary"])
+            if identity is None:
+                doc.pop("id_token_email")
+            else:
+                doc["id_token_email"] = identity
+            variants.append((label, json.dumps(doc).encode("utf-8")))
+        for label, raw in variants:
+            with self.subTest(host=label):
+                self._set_active("primary")
+                if raw is None:
+                    self.host.unlink()
+                else:
+                    self.host.write_bytes(raw)
+                before = self._snapshot()
+                self.assertTrue(self._switch("blg")["ok"])
+                for aid in self.original:
+                    self._assert_bytes(self.mgr.token_path_for(aid).read_bytes(), before[aid], f"preserved {aid} slot")
+                self._assert_active("blg", self.original["blg"])
+
+    def test_c7_unknown_previous_identity_never_authorizes_host_writeback(self) -> None:
+        for identity in (None, "", " \t", 7, "primary", "p***y@example.com"):
+            with self.subTest(previous_identity=identity):
+                reg = self._registry()
+                reg["active_account_id"] = "primary"
+                if identity is None:
+                    reg["accounts"]["primary"].pop("email", None)
+                else:
+                    reg["accounts"]["primary"]["email"] = identity
+                self._write_registry(reg)
+                self.host.write_bytes(_make_token_bytes("primary@example.com", tag="UNTRUSTED_REFRESH"))
+                before = self._snapshot()
+                self.assertTrue(self._switch("blg")["ok"])
+                for aid in self.original:
+                    self._assert_bytes(self.mgr.token_path_for(aid).read_bytes(), before[aid], f"preserved {aid} slot")
+                self._assert_active("blg", self.original["blg"])
+
+    def test_c8_symlinked_paths_and_parents_rejected_without_touching_referents(self) -> None:
+        paths = {"target": self.mgr.token_path_for("blg"), "host": self.host,
+                 "registry": self.mgr.registry_path, "lock": self.mgr.lock_path}
+        for name, leaf in paths.items():
+            for parent in (False, True):
+                with self.subTest(path=name, parent=parent):
+                    path = leaf.parent if parent else leaf
+                    backing = self.base / "symlink_referent"
+                    path.rename(backing)
+                    path.symlink_to(backing, target_is_directory=parent)
+                    try:
+                        if parent:
+                            referent_before = {str(p.relative_to(backing)): p.read_bytes()
+                                               for p in backing.rglob("*") if p.is_file()}
+                        else:
+                            referent_before = backing.read_bytes()
+                        self._assert_rejected_without_writes("blg", google_accounts.SymlinkSecurityError)
+                        self.assertTrue(path.is_symlink())
+                        if parent:
+                            referent_after = {str(p.relative_to(backing)): p.read_bytes()
+                                              for p in backing.rglob("*") if p.is_file()}
+                        else:
+                            referent_after = backing.read_bytes()
+                        self.assertTrue(referent_before == referent_after, msg="Symlink referent changed")
+                    finally:
+                        path.unlink()
+                        backing.rename(path)
+
+    def test_c8_independent_managers_serialize_with_real_flock(self) -> None:
+        second = self._manager()
+        self.assertIsNot(self.mgr._thread_lock, second._thread_lock)
+        acquired_first = threading.Event()
+        attempted_second = threading.Event()
+        acquired_second = threading.Event()
+        release_first = threading.Event()
+        real_flock = google_accounts.fcntl.flock
+        order: list[str] = []
+        results: dict[str, dict] = {}
+        errors: list[str] = []
+
+        def observe_real_flock(fd, operation):
+            name = threading.current_thread().name
+            if operation == google_accounts.fcntl.LOCK_EX and name == "switch-second":
+                attempted_second.set()
+            real_flock(fd, operation)
+            if operation == google_accounts.fcntl.LOCK_EX:
+                order.append(name)
+                if name == "switch-first":
+                    acquired_first.set()
+                    if not release_first.wait(5):
+                        raise AssertionError("First switch was not released")
+                elif name == "switch-second":
+                    acquired_second.set()
+
+        def switch(mgr, target):
+            try:
+                result = mgr.switch_account(target)
+                results[target] = result
+                self.responses.append(json.dumps(result))
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                self.responses.append(str(exc))
+
+        first_thread = threading.Thread(target=switch, args=(self.mgr, "blg"), name="switch-first", daemon=True)
+        second_thread = threading.Thread(target=switch, args=(second, "third"), name="switch-second", daemon=True)
+        with mock.patch.object(google_accounts.fcntl, "flock", side_effect=observe_real_flock):
+            first_thread.start()
+            try:
+                self.assertTrue(acquired_first.wait(5), msg="First switch did not acquire flock")
+                second_thread.start()
+                self.assertTrue(attempted_second.wait(5), msg="Second manager did not contend")
+                # Independently confirm the kernel lock is held, not just a Python RLock.
+                fd = os.open(self.mgr.lock_path, os.O_RDWR | os.O_NOFOLLOW)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        real_flock(fd, google_accounts.fcntl.LOCK_EX | google_accounts.fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+                self.assertFalse(acquired_second.is_set())
+            finally:
+                release_first.set()
+                first_thread.join(5)
+                if second_thread.ident is not None:
+                    second_thread.join(5)
+        self.assertFalse(first_thread.is_alive() or second_thread.is_alive(), msg="Switch threads did not finish")
+        self.assertEqual(errors, [])
+        self.assertEqual(order, ["switch-first", "switch-second"])
+        self.assertEqual(results["blg"]["previous_account_id"], "primary")
+        self.assertEqual(results["third"]["previous_account_id"], "blg")
+        self.assertTrue(all(result["ok"] for result in results.values()))
+        self._assert_active("third", self.original["third"])
+        for aid, raw in self.original.items():
+            self._assert_bytes(self.mgr.token_path_for(aid).read_bytes(), raw, f"preserved {aid} slot")
+        for path in (self.host, self.mgr.registry_path, self.mgr.lock_path,
+                     *(self.mgr.token_path_for(aid) for aid in self.original)):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for path in (self.mgr.root_dir, *self.mgr.root_dir.rglob("*")):
+            if path.is_dir():
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700)
 
 
 # ---------------------------------------------------------------------------
@@ -1175,7 +1537,9 @@ class TestBridgeAccountsAndStudioIPC(unittest.TestCase):
 
             mgr = bridge._get_google_account_manager()
             mgr.add_account("work", alias="work.alias@example.org")
-            mgr.token_path_for("work").write_bytes(_make_token_bytes("work.person@example.org", tag="B2"))
+            work_token = _make_token_bytes("work.person@example.org", tag="B2")
+            mgr.token_path_for("work").write_bytes(work_token)
+            mgr.register_logged_in_account("work", token_doc=json.loads(work_token))
 
             sent: list[str] = []
             cb_answers: list[dict] = []
@@ -1673,6 +2037,334 @@ class TestBridgeAccountsAndStudioIPC(unittest.TestCase):
             self.assertIsNotNone(snap)
             self.assertFalse(is_fallback)
             self.assertEqual(err_str, "")
+
+
+class TestTokenKeepaliveContract(unittest.TestCase):
+    """C1-C6 contract tests for host->slot keepalive and periodic slot renewal."""
+
+    def _make_mgr(self, tmp: str) -> tuple:
+        root = Path(tmp) / "accounts"
+        host_tok = Path(tmp) / "host" / "antigravity-oauth-token"
+        host_tok.parent.mkdir(parents=True, exist_ok=True)
+        return root, host_tok
+
+    def _setup_accounts(self, mgr, host_tok: Path, active: str = "blg") -> None:
+        for aid in ("blg", "third"):
+            mgr.add_account(aid, alias=aid.upper())
+            tok = _make_token_bytes(f"{aid}@example.com", tag=f"SLOT_{aid.upper()}")
+            mgr.token_path_for(aid).write_bytes(tok)
+            mgr.token_path_for(aid).chmod(0o600)
+            mgr.register_logged_in_account(aid, token_doc=json.loads(tok))
+        reg = json.loads(mgr.registry_path.read_bytes())
+        reg["active_account_id"] = active
+        mgr.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+
+    def test_c1_host_identity_mismatch_never_pollutes_slot(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_keepalive_c1_") as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            mgr = google_accounts.GoogleAccountManager(root_dir=root, host_token_path=host_tok)
+            self._setup_accounts(mgr, host_tok, active="blg")
+            slot_before = mgr.token_path_for("blg").read_bytes()
+            # Host token carries a DIFFERENT identity than active account blg
+            host_tok.write_bytes(_make_token_bytes("stranger@example.com", tag="HOST_STRANGER"))
+            res = mgr.sync_host_to_active_slot()
+            self.assertEqual(res["status"], "skipped_identity_mismatch")
+            self.assertEqual(mgr.token_path_for("blg").read_bytes(), slot_before)
+
+    def test_c2_unreadable_host_token_aborts_sync(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_keepalive_c2_") as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            mgr = google_accounts.GoogleAccountManager(root_dir=root, host_token_path=host_tok)
+            self._setup_accounts(mgr, host_tok, active="blg")
+            slot_before = mgr.token_path_for("blg").read_bytes()
+            host_tok.write_bytes(b"{not-valid-json")
+            res = mgr.sync_host_to_active_slot()
+            self.assertEqual(res["status"], "skipped_host_unreadable")
+            self.assertEqual(mgr.token_path_for("blg").read_bytes(), slot_before)
+
+    def test_c3_matching_host_identity_syncs_idempotently(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_keepalive_c3_") as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            mgr = google_accounts.GoogleAccountManager(root_dir=root, host_token_path=host_tok)
+            self._setup_accounts(mgr, host_tok, active="blg")
+            # Host carries a RENEWED token for the SAME identity as active blg
+            renewed = _make_token_bytes("blg@example.com", tag="HOST_RENEWED")
+            host_tok.write_bytes(renewed)
+            res1 = mgr.sync_host_to_active_slot()
+            self.assertEqual(res1["status"], "synced")
+            self.assertEqual(mgr.token_path_for("blg").read_bytes(), renewed)
+            res2 = mgr.sync_host_to_active_slot()
+            self.assertEqual(res2["status"], "synced")
+            self.assertEqual(mgr.token_path_for("blg").read_bytes(), renewed)
+            self.assertEqual(stat.S_IMODE(os.stat(mgr.token_path_for("blg")).st_mode), 0o600)
+
+    def test_c4_c5_periodic_renewal_isolated_and_skips_missing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_keepalive_c45_") as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            mgr = google_accounts.GoogleAccountManager(root_dir=root, host_token_path=host_tok)
+            self._setup_accounts(mgr, host_tok, active="blg")
+            # third has no slot token file -> must be skipped, not crash
+            mgr.token_path_for("third").unlink()
+            renewed_tokens: list[str] = []
+
+            def _fake_renew(aid, **kwargs):
+                renewed_tokens.append(aid)
+                return json.loads(_make_token_bytes(f"{aid}@example.com", tag=f"RENEWED_{aid}"))
+
+            with mock.patch.object(mgr, "refresh_token_isolated", side_effect=_fake_renew):
+                res = mgr.refresh_all_slots_periodic()
+            self.assertEqual(res["ok"], True)
+            self.assertEqual(renewed_tokens, ["blg"])  # third skipped: no token file
+            reg = json.loads(mgr.registry_path.read_bytes())
+            self.assertEqual(reg["accounts"]["blg"]["last_error"], "")
+
+    def test_c4_failure_isolated_per_account(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_keepalive_c4b_") as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            mgr = google_accounts.GoogleAccountManager(root_dir=root, host_token_path=host_tok)
+            self._setup_accounts(mgr, host_tok, active="blg")
+
+            def _flaky_renew(aid, **kwargs):
+                if aid == "blg":
+                    raise RuntimeError("simulated refresh failure")
+                return json.loads(_make_token_bytes(f"{aid}@example.com", tag=f"RENEWED_{aid}"))
+
+            with mock.patch.object(mgr, "refresh_token_isolated", side_effect=_flaky_renew):
+                res = mgr.refresh_all_slots_periodic()
+            self.assertFalse(res["ok"])
+            self.assertIn("blg", res["errors"])
+            self.assertIn("third", res["renewed"])  # other account unaffected
+            reg = json.loads(mgr.registry_path.read_bytes())
+            self.assertIn("simulated refresh failure", reg["accounts"]["blg"]["last_error"])
+
+    def test_c6_keepalive_loop_survives_exceptions(self) -> None:
+        # Loop must catch every exception and keep iterating. Load bridge.py by path
+        # (bridge/ is not a package) under a throwaway module name.
+        calls = {"n": 0}
+
+        class _FakeMgr:
+            def sync_host_to_active_slot(self):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("boom")
+                return {"ok": True, "status": "synced"}
+
+            def refresh_all_slots_periodic(self):
+                return {"ok": True, "renewed": ["blg"], "errors": {}}
+
+        fake = _FakeMgr()
+        mod_name = "_bridge_keepalive_c6"
+        spec = importlib.util.spec_from_file_location(mod_name, str(BRIDGE_DIR / "bridge.py"))
+        bb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bb)
+        with mock.patch.dict(os.environ, {"AGY_TG_TOKEN_KEEPALIVE_INTERVAL_SEC": "1"}):
+            with mock.patch.object(bb.time, "sleep", side_effect=lambda s: None):
+                with mock.patch.object(bb, "_get_google_account_manager", return_value=fake):
+                    orig_shutting = bb.shutting_down
+                    bb.shutting_down = False
+                    try:
+                        t = threading.Thread(target=bb._token_keepalive_loop, daemon=True)
+                        t.start()
+                        # Busy-wait WITHOUT time.sleep (it is patched to no-op above);
+                        # loop thread runs synchronously fast, so spin until 3 iterations.
+                        deadline = time.monotonic() + 5.0
+                        while calls["n"] < 3 and time.monotonic() < deadline:
+                            pass
+                        bb.shutting_down = True
+                        t.join(timeout=3)
+                    finally:
+                        bb.shutting_down = orig_shutting
+                    self.assertGreaterEqual(calls["n"], 3)  # survived first-iteration exception
+
+    def test_c7_drift_self_heal_on_identity_mismatch(self) -> None:
+        # When host identity != active account, the loop must self-heal via switch_account.
+        calls = {"heal": 0, "renew": 0}
+
+        class _FakeMgr:
+            def sync_host_to_active_slot(self):
+                return {"ok": True, "status": "skipped_identity_mismatch", "account_id": "blg"}
+
+            def switch_account(self, aid):
+                calls["heal"] += 1
+                if aid != "blg":
+                    raise AssertionError("heal must target active account")
+                return {"ok": True, "switched": True, "active_account_id": aid}
+
+            def refresh_all_slots_periodic(self):
+                calls["renew"] += 1
+                return {"ok": True, "renewed": ["blg"], "errors": {}}
+
+        fake = _FakeMgr()
+        mod_name = "_bridge_keepalive_c7"
+        spec = importlib.util.spec_from_file_location(mod_name, str(BRIDGE_DIR / "bridge.py"))
+        bb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bb)
+        with mock.patch.dict(os.environ, {"AGY_TG_TOKEN_KEEPALIVE_INTERVAL_SEC": "1"}):
+            with mock.patch.object(bb.time, "sleep", side_effect=lambda s: None):
+                with mock.patch.object(bb, "_get_google_account_manager", return_value=fake):
+                    orig_shutting = bb.shutting_down
+                    bb.shutting_down = False
+                    try:
+                        t = threading.Thread(target=bb._token_keepalive_loop, daemon=True)
+                        t.start()
+                        deadline = time.monotonic() + 5.0
+                        while calls["heal"] < 2 and time.monotonic() < deadline:
+                            pass
+                        bb.shutting_down = True
+                        t.join(timeout=3)
+                    finally:
+                        bb.shutting_down = orig_shutting
+                    self.assertGreaterEqual(calls["heal"], 2)  # drift healed every cycle
+                    self.assertGreaterEqual(calls["renew"], 1)
+
+
+class TestQuotaTierCollectionContract(unittest.TestCase):
+    """C8 contract tests for official quota & tier collection (zero LLM tokens)."""
+
+    def _make_mgr(self, tmp: str) -> tuple:
+        root = Path(tmp) / "accounts"
+        host_tok = Path(tmp) / "host" / "antigravity-oauth-token"
+        host_tok.parent.mkdir(parents=True, exist_ok=True)
+        return root, host_tok
+
+    def _setup_one(self, mgr, aid: str = "blg") -> None:
+        mgr.add_account(aid, alias=aid.upper())
+        tok = _make_token_bytes(f"{aid}@example.com", tag=f"SLOT_{aid.upper()}")
+        mgr.token_path_for(aid).write_bytes(tok)
+        mgr.token_path_for(aid).chmod(0o600)
+        mgr.register_logged_in_account(aid, token_doc=json.loads(tok))
+        reg = json.loads(mgr.registry_path.read_bytes())
+        reg["active_account_id"] = aid
+        mgr.registry_path.write_text(json.dumps(reg), encoding="utf-8")
+
+    def test_c8_quota_groups_persist_and_summarize(self):
+        """fetch_account_quota_isolated output persists into `quota` and feeds
+        `_extract_quota_summary` with correct 5h/weekly percentages."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            mgr = google_accounts.GoogleAccountManager(
+                root_dir=root, host_token_path=host_tok, auto_adopt_host=False
+            )
+            self._setup_one(mgr)
+
+            usage_payload = {
+                "command": {
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {"id": "gemini-weekly", "name": "Weekly Limit Remaining",
+                                     "window": "weekly", "remaining_fraction": 0.99,
+                                     "reset_time": "2026-12-10T15:16:15Z"},
+                                    {"id": "gemini-5h", "name": "Five Hour Limit Remaining",
+                                     "window": "5h", "remaining_fraction": 0.5,
+                                     "reset_time": "2026-12-05T21:01:28Z"},
+                                ],
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {"id": "3p-weekly", "name": "Weekly Limit Remaining",
+                                     "window": "weekly", "remaining_fraction": 1,
+                                     "reset_time": "1970-01-01T00:00:00Z"},
+                                    {"id": "3p-5h", "name": "Five Hour Limit Remaining",
+                                     "window": "5h", "remaining_fraction": 1,
+                                     "reset_time": "1970-01-01T00:00:00Z"},
+                                ],
+                            },
+                        ]
+                    }
+                }
+            }
+
+            class _FakeProc:
+                returncode = 0
+                def communicate(self, timeout=None):
+                    return json.dumps(usage_payload), ""
+                def kill(self):
+                    pass
+
+            mgr._popen_fn = lambda *a, **k: _FakeProc()
+            res = mgr.refresh_account_quota_and_tier("blg")
+            self.assertTrue(res.get("quota_ok"), msg=str(res))
+
+            rec = mgr.get_account("blg")
+            qs = rec["quota_summary"]
+            self.assertTrue(qs["has_quota"])
+            self.assertEqual(qs["gemini_5h_pct"], 50.0)
+            self.assertEqual(qs["gemini_5h_reset_at"], "2026-12-05T21:01:28Z")
+            self.assertEqual(qs["gemini_weekly_pct"], 99.0)
+            self.assertEqual(qs["claude_gpt_5h_pct"], 100.0)
+            self.assertEqual(qs["claude_gpt_weekly_pct"], 100.0)
+
+    def test_c8_tier_metadata_classifies_plan(self):
+        """ACP `_meta.antigravity.tier` maps to plan_tier/plan_label via
+        classify_plan_tier and persists `current_tier_id`."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            mgr = google_accounts.GoogleAccountManager(
+                root_dir=root, host_token_path=host_tok, auto_adopt_host=False
+            )
+            self._setup_one(mgr)
+
+            tier_doc = {"tier_id": "g1-pro-tier", "tier_name": "Google AI Pro"}
+            plan_tier, plan_label = google_accounts.classify_plan_tier(
+                tier_doc.get("tier_name"), tier_doc.get("tier_id")
+            )
+            self.assertEqual(plan_tier, "pro")
+            self.assertEqual(plan_label, "Google AI Pro")
+
+            with mgr._exclusive_lock():
+                reg = mgr._load_registry_locked()
+                rec = reg["accounts"]["blg"]
+                rec["plan_tier"] = plan_tier
+                rec["plan_label"] = plan_label
+                rec["current_tier_id"] = tier_doc["tier_id"]
+                mgr._save_registry_locked(reg)
+
+            pub = mgr.get_account("blg")
+            self.assertEqual(pub["plan_tier"], "pro")
+            self.assertEqual(pub["plan_label"], "Google AI Pro")
+            self.assertEqual(pub["current_tier_id"], "g1-pro-tier")
+
+    def test_c8_quota_cache_only_mirrors_active_account(self):
+        """_sync_quota_and_cost_caches must never let a NON-active account's
+        quota overwrite the shared quota cache file."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root, host_tok = self._make_mgr(tmp)
+            qcache = Path(tmp) / "quota_usage.json"
+            mgr = google_accounts.GoogleAccountManager(
+                root_dir=root,
+                host_token_path=host_tok,
+                quota_cache_file=qcache,
+                auto_adopt_host=False,
+            )
+            self._setup_one(mgr, "blg")
+            # second account, NOT active
+            mgr.add_account("third", alias="THIRD")
+            tok = _make_token_bytes("third@example.com", tag="SLOT_THIRD")
+            mgr.token_path_for("third").write_bytes(tok)
+            mgr.token_path_for("third").chmod(0o600)
+            mgr.register_logged_in_account("third", token_doc=json.loads(tok))
+
+            quota_doc = {
+                "fetched_at_epoch": 1.0,
+                "fetched_at_iso": "2026-12-05T00:00:00Z",
+                "groups": [{"name": "Gemini Models", "buckets": [
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.1,
+                     "reset_time": "2026-12-05T21:01:28Z"}]}],
+            }
+            # active account: cache written
+            mgr._sync_quota_and_cost_caches("blg", {"quota": quota_doc, "plan_tier": "pro"})
+            self.assertTrue(qcache.exists())
+            # non-active account: cache must NOT be overwritten
+            before = qcache.read_bytes()
+            mgr._sync_quota_and_cost_caches("third", {"quota": quota_doc, "plan_tier": "free"})
+            self.assertEqual(qcache.read_bytes(), before)
 
 
 if __name__ == "__main__":

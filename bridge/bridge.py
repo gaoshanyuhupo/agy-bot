@@ -78,6 +78,11 @@ except ImportError:
     from bridge import model_failover
 
 try:
+    import provider_reply_gate
+except ImportError:
+    from bridge import provider_reply_gate
+
+try:
     import cost_usage
 except ImportError:
     from bridge import cost_usage
@@ -285,6 +290,10 @@ PREEMPT_WAITING_BG = access_control.parse_bool_flag(os.environ.get("AGY_PREEMPT_
 PREEMPT_BG_GRACE_SEC = _parse_nonneg_float_env("AGY_PREEMPT_BG_GRACE_SEC", 5.0)
 ALBUM_DEBOUNCE_SECONDS = float(os.environ.get("AGY_TG_ALBUM_DEBOUNCE", "1.25"))
 DEFAULT_AUTO_COMPACT_TOKENS = int(os.environ.get("AGY_TG_AUTO_COMPACT_TOKENS", "140000"))
+PROVIDER_REPLY_POLICY = provider_reply_gate.parse_policy(
+    os.environ.get("AGY_TG_PROVIDER_MAX_REPLIES", ""),
+    os.environ.get("AGY_TG_NATIVE_MODEL_PROVIDERS", ""),
+)
 AGY_HARD_COMPACT_CEILING = 254000
 META_FILE = os.path.join(HOME, ".gemini/antigravity-cli/cache/conversation_metadata.json")
 SUMMARIES_DB = os.path.join(HOME, ".gemini/antigravity-cli/conversation_summaries.db")
@@ -638,6 +647,7 @@ def _default_scope_state(prefs_source=None):
         "auto_compact": bool(src.get("auto_compact", True)),
         "auto_compact_tokens": int(src.get("auto_compact_tokens") or DEFAULT_AUTO_COMPACT_TOKENS),
         "auto_compact_v2_migrated": True,
+        "provider_reply_gate": None,
         "in_flight": None,
         "last_turn": None,
         "undo_stack": [],
@@ -663,6 +673,8 @@ state = {
     "groups_enabled": None,
     "extra_group_chats": [],
     "primary_scope": PRIMARY_SCOPE_KEY,
+    "provider_reply_gate_by_cid": {},
+    "provider_reply_gate_state_unreadable": False,
     "scopes": {PRIMARY_SCOPE_KEY: _default_scope_state()},
 }
 
@@ -1089,44 +1101,66 @@ def list_agy_projects():
             "repo_url": "",
         })
     return items
-if os.path.exists(STATE_FILE):
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            loaded = json.load(f)
-        if isinstance(loaded, dict):
-            if isinstance(loaded.get("scopes"), dict) and loaded["scopes"]:
-                migrated_scopes = {}
-                for sk, sdata in loaded["scopes"].items():
-                    if isinstance(sdata, dict):
-                        sc = _default_scope_state()
-                        for k in sc:
-                            if k in sdata:
-                                sc[k] = sdata[k]
-                        migrated_scopes[str(sk)] = sc
-                if migrated_scopes:
-                    state["scopes"] = migrated_scopes
-                if loaded.get("primary_scope"):
-                    state["primary_scope"] = str(loaded["primary_scope"])
-            else:
-                # Migrate legacy single-scope flat state cleanly into primary scope
-                sc = _default_scope_state(prefs_source=loaded)
-                for k in sc:
-                    if k in loaded:
-                        sc[k] = loaded[k]
-                if not loaded.get("auto_compact_v2_migrated"):
-                    if sc.get("auto_compact_tokens") == 180000:
-                        sc["auto_compact_tokens"] = DEFAULT_AUTO_COMPACT_TOKENS
-                    sc["auto_compact_v2_migrated"] = True
-                state["scopes"] = {PRIMARY_SCOPE_KEY: sc}
-            if isinstance(loaded.get("groups_enabled"), bool):
-                state["groups_enabled"] = loaded["groups_enabled"]
-            if isinstance(loaded.get("extra_group_chats"), list):
-                state["extra_group_chats"] = _sanitize_group_chat_ids(loaded["extra_group_chats"])
-            with state_lock:
-                _sync_top_level_mirrors_locked()
-            _recompute_allowed_chats()
-    except Exception:
-        pass
+try:
+    with open(STATE_FILE, encoding="utf-8") as f:
+        loaded = json.load(f)
+    if not isinstance(loaded, dict):
+        raise ValueError("invalid persisted Bridge state")
+    if isinstance(loaded, dict):
+        state["provider_reply_gate_state_unreadable"] = (
+            loaded.get("provider_reply_gate_state_unreadable", False) is not False
+        )
+        if "provider_reply_gate_by_cid" in loaded:
+            # Preserve invalid stored evidence too: the opt-in gate fails closed.
+            state["provider_reply_gate_by_cid"] = loaded["provider_reply_gate_by_cid"]
+        if isinstance(loaded.get("scopes"), dict) and loaded["scopes"]:
+            migrated_scopes = {}
+            for sk, sdata in loaded["scopes"].items():
+                if isinstance(sdata, dict):
+                    sc = _default_scope_state()
+                    for k in sc:
+                        if k in sdata:
+                            sc[k] = sdata[k]
+                    migrated_scopes[str(sk)] = sc
+            if migrated_scopes:
+                state["scopes"] = migrated_scopes
+            if loaded.get("primary_scope"):
+                state["primary_scope"] = str(loaded["primary_scope"])
+        else:
+            # Migrate legacy single-scope flat state cleanly into primary scope
+            sc = _default_scope_state(prefs_source=loaded)
+            for k in sc:
+                if k in loaded:
+                    sc[k] = loaded[k]
+            if not loaded.get("auto_compact_v2_migrated"):
+                if sc.get("auto_compact_tokens") == 180000:
+                    sc["auto_compact_tokens"] = DEFAULT_AUTO_COMPACT_TOKENS
+                sc["auto_compact_v2_migrated"] = True
+            state["scopes"] = {PRIMARY_SCOPE_KEY: sc}
+        by_cid = state.get("provider_reply_gate_by_cid")
+        if isinstance(by_cid, dict):
+            legacy_receipts = {}
+            for sc in state["scopes"].values():
+                receipt = sc.get("provider_reply_gate")
+                if isinstance(receipt, dict) and isinstance(receipt.get("cid"), str) and receipt["cid"]:
+                    legacy_receipts.setdefault(receipt["cid"], []).append(dict(receipt))
+            for cid, receipts in legacy_receipts.items():
+                # Retain EVERY legacy prefix/failure/pending receipt until
+                # verification, not just the first scope's successful view.
+                by_cid.setdefault(cid, receipts)
+        if isinstance(loaded.get("groups_enabled"), bool):
+            state["groups_enabled"] = loaded["groups_enabled"]
+        if isinstance(loaded.get("extra_group_chats"), list):
+            state["extra_group_chats"] = _sanitize_group_chat_ids(loaded["extra_group_chats"])
+        with state_lock:
+            _sync_top_level_mirrors_locked()
+        _recompute_allowed_chats()
+except FileNotFoundError:
+    # A broken state-file symlink is not a new installation.
+    state["provider_reply_gate_state_unreadable"] = os.path.lexists(STATE_FILE)
+except Exception:
+    # Persist this latch on unrelated saves; they cannot invent lost receipts.
+    state["provider_reply_gate_state_unreadable"] = True
 
 
 def save_state():
@@ -1136,10 +1170,16 @@ def save_state():
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(state, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, STATE_FILE)
-        except Exception:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False)
+        finally:
+            # Never truncate the only durable snapshot after an atomic-save
+            # failure (including ENOSPC). Propagate the original failure.
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def log(msg):
@@ -1568,7 +1608,6 @@ _BUILTIN_NATIVE_EFFORTS = {
     "gemini-4-hydrogen": frozenset(("low", "medium", "high", "xhigh")),
     "gemini-4-carbon": frozenset(("low", "medium", "high")),
     "gemini-4-argon": frozenset(("low", "medium", "high")),
-    "gemini-3.8-flash": frozenset(("low", "medium", "high")),
     "claude-opus-5-5": frozenset(("low", "medium", "high")),
     "claude-sonnet-5-5": frozenset(("low", "medium", "high")),
     "gpt-oss-120b": frozenset(("medium",)),
@@ -1588,19 +1627,67 @@ def _is_pi_driver_active(driver=None) -> bool:
     return _active_driver_name(driver) in ("pi", "pi_local")
 
 
-def _resolve_native_model_and_effort(model, effort, native_models=None):
+def _available_native_models(native_models=None):
+    """Use the runtime inventory, but never turn failed discovery into 'no models'."""
+    if native_models is None:
+        try:
+            native_models = agy_native_models()
+        except Exception:
+            native_models = _cached_native_models_only()
+    rows = []
+    for item in native_models or ():
+        if isinstance(item, (tuple, list)) and len(item) >= 2 and isinstance(item[0], str):
+            slug = item[0].strip()
+            if slug and not any(ch.isspace() for ch in slug):
+                rows.append((slug, item[1]))
+    return rows
+
+
+def _migrate_unavailable_native_model(model, effort, native_models):
+    """Map retired/missing *native* slugs only; preserve the closest effort tier.
+
+    Empty/unavailable discovery is not evidence that arbitrary custom models
+    disappeared: only the explicitly retired Flash family has a cold fallback.
+    """
+    if not model or "/" in model or model.startswith("gw:"):
+        return model
+    tiers = ("low", "medium", "high", "xhigh")
+    suffix = next((tier for tier in (*tiers, "max") if model.endswith("-" + tier)), None)
+    base = model[:-(len(suffix) + 1)] if suffix else model
+    retired = base == "gemini-3.8-flash"
+    slugs = [slug for slug, _ in native_models]
+    if not retired and (not slugs or model in slugs or (not suffix and any(base + "-" + t in slugs for t in tiers))):
+        return model
+    requested = effort or suffix or "low"
+    requested = "xhigh" if requested == "max" else requested
+    if not slugs:
+        return "gemini-4-hydrogen-" + (requested if requested in tiers else "low")
+    # Keep an available family when only the requested tier disappeared.
+    families = (() if retired else (base,)) + ("gemini-4-hydrogen", "gemini-4-carbon")
+    for family in dict.fromkeys(families):
+        choices = [t for t in tiers if family + "-" + t in slugs]
+        if choices:
+            rank = tiers.index(requested) if requested in tiers else 0
+            chosen = min(choices, key=lambda t: abs(tiers.index(t) - rank))
+            return family + "-" + chosen
+        if family in slugs:
+            return family
+    return slugs[0]
+
+
+def _resolve_native_model_and_effort(model, effort, native_models=None, driver=None):
     """Coordinate Google native model slug with `/effort` to avoid `agy` CLI RC=1 rejections."""
     eff = (effort or "").strip().lower() or None
     raw_model = (model or "").strip() or None
-    if _is_pi_driver_active():
+    if _active_driver_name(driver) != "agy" or (raw_model and ("/" in raw_model or raw_model.startswith("gw:"))):
         return raw_model, eff
-    nlist = list(native_models) if native_models is not None else _cached_native_models_only()
-
     if raw_model is None:
         if eff == "max":
             return None, None
         return None, eff
 
+    nlist = _available_native_models(native_models)
+    raw_model = _migrate_unavailable_native_model(raw_model, eff, nlist)
     matched_suffix = None
     for suf in ("xhigh", "medium", "high", "low", "max"):
         if raw_model.endswith("-" + suf):
@@ -1658,9 +1745,10 @@ def _describe_model_provider(model, driver=None):
     """Resolve whether `model` targets Google native or a configured gateway without starting servers."""
     if model == MODEL_FOLLOW_DM:
         model = _resolve_dm_effective_model()
-    if _is_pi_driver_active(driver):
+    driver_name = _active_driver_name(driver)
+    if driver_name != "agy":
         return gateway_adapter.ModelResolution(
-            kind="pi",
+            kind="pi" if driver_name in ("pi", "pi_local") else driver_name,
             raw_model=model,
             gateway_id=None,
             upstream_model=model,
@@ -1675,39 +1763,43 @@ def _describe_model_provider(model, driver=None):
     )
 
 
-def _compute_exec_signature(model, effort):
+def _compute_exec_signature(model, effort, driver=None):
     if model == MODEL_FOLLOW_DM:
         model = _resolve_dm_effective_model()
-    if _is_pi_driver_active():
-        cli_m, cli_e = _resolve_native_model_and_effort(model, effort)
-        return ("pi", cli_m or "", cli_e or "")
-    res = _describe_model_provider(model)
+    driver_name = _active_driver_name(driver)
+    if driver_name != "agy":
+        cli_m, cli_e = _resolve_native_model_and_effort(model, effort, driver=driver_name)
+        kind = "pi" if driver_name in ("pi", "pi_local") else driver_name
+        return (kind, cli_m or "", cli_e or "")
+    res = _describe_model_provider(model, driver=driver)
     if res.is_gateway:
         with _gateway_lock:
             port = _gateway_adapter_srv.port if (_gateway_adapter_srv and _gateway_adapter_srv.is_running()) else 0
         eff = (effort or "").strip().lower()
         return ("gateway", res.gateway_id, res.upstream_model, eff, res.gateway.fingerprint(), port)
-    cli_m, cli_e = _resolve_native_model_and_effort(res.upstream_model or model, effort)
+    cli_m, cli_e = _resolve_native_model_and_effort(res.upstream_model or model, effort, driver=driver)
     return ("native", cli_m or "", cli_e or "")
 
 
-def _resolve_exec_target(model, effort):
+def _resolve_exec_target(model, effort, driver=None):
     """Resolve effective CLI model/effort and subprocess gateway env for `model` + `effort`."""
     if model == MODEL_FOLLOW_DM:
         model = _resolve_dm_effective_model()
-    if _is_pi_driver_active():
-        cli_m, cli_e = _resolve_native_model_and_effort(model, effort)
+    driver_name = _active_driver_name(driver)
+    if driver_name != "agy":
+        cli_m, cli_e = _resolve_native_model_and_effort(model, effort, driver=driver_name)
+        kind = "pi" if driver_name in ("pi", "pi_local") else driver_name
         return {
-            "kind": "pi",
+            "kind": kind,
             "cli_model": cli_m,
             "cli_effort": cli_e,
             "env_set": {},
             "gateway_id": None,
             "upstream_model": cli_m,
             "effort": cli_e,
-            "signature": ("pi", cli_m or "", cli_e or ""),
+            "signature": (kind, cli_m or "", cli_e or ""),
         }
-    res = _describe_model_provider(model)
+    res = _describe_model_provider(model, driver=driver)
     if res.is_gateway:
         srv = _get_gateway_adapter()
         route = srv.register_route(res.gateway_id, res.upstream_model, effort=effort)
@@ -1728,7 +1820,7 @@ def _resolve_exec_target(model, effort):
             "signature": sig,
         }
 
-    cli_m, cli_e = _resolve_native_model_and_effort(res.upstream_model or model, effort)
+    cli_m, cli_e = _resolve_native_model_and_effort(res.upstream_model or model, effort, driver=driver)
     return {
         "kind": "native",
         "cli_model": cli_m,
@@ -5303,6 +5395,17 @@ def _attempt_empty_reply_continuation(
     """Send at most 1 continuation prompt to the same session when SUCCESS produced empty text."""
     if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
         return "", None
+    def continuation_error(reason):
+        if not strict_continuation:
+            return None
+        return {"status": "ERROR", "conversation_id": conv,
+                "provider_reply_gate_continuation_failed": True,
+                "error": "Provider 回复门禁路线自动续答失败：%s。未生成成功摘要；请重试。" % reason}
+
+    try:
+        strict_continuation = _reply_gate_limit(sess, active_model) is not None
+    except Exception:
+        return "", _reply_gate_result(conv, "续答路线或持久化围栏无法验证")
     target_sess = sess
     if target_sess is None or not target_sess.is_alive():
         if not conv:
@@ -5318,7 +5421,7 @@ def _attempt_empty_reply_continuation(
             )
         except Exception as exc:
             log("Empty-reply continuation re-acquire failed: %r" % exc)
-            return "", None
+            return "", continuation_error("无法获取续答会话")
 
     def _invalidate_cont_session(reason_label):
         try:
@@ -5331,6 +5434,17 @@ def _attempt_empty_reply_continuation(
             except Exception:
                 pass
 
+    conv = getattr(target_sess, "cid", None) or conv
+    target_sess, _cont_compacted, gate_error = _guard_provider_reply_task(
+        target_sess, conv=conv, scope_key=exec_skey, model=active_model,
+        readonly=readonly, my_turn_gen=my_turn_gen,
+    )
+    if gate_error:
+        return "", gate_error
+    # Reacquisition may select a different actual route; do not guess by model.
+    strict_continuation = _reply_gate_limit(target_sess, active_model) is not None
+    if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+        return "", _reply_gate_result(conv, "任务已取消或被取代")
     cont_supports_transcript = _session_supports_transcript_liveness(target_sess)
     cont_start_line = (
         get_transcript_line_count(conv or getattr(target_sess, "cid", None))
@@ -5342,7 +5456,7 @@ def _attempt_empty_reply_continuation(
     except Exception as exc:
         log("Empty-reply continuation send_user_prompt failed: %r" % exc)
         _invalidate_cont_session("empty_reply_continuation_send_error")
-        return "", None
+        return "", continuation_error("发送异常")
 
     cont_buffers = {}
     cont_result = None
@@ -5366,9 +5480,18 @@ def _attempt_empty_reply_continuation(
             log("Empty-reply continuation timed out after %.1fs" % cont_timeout)
             aborted_reason = "empty_reply_continuation_timeout"
             break
-        ev = target_sess.next_event(timeout=min(0.25, rem))
+        try:
+            ev = target_sess.next_event(timeout=min(0.25, rem))
+        except Exception:
+            if not strict_continuation:
+                raise
+            aborted_reason = "empty_reply_continuation_read_error"
+            break
         if ev is None:
             continue
+        if strict_continuation and not isinstance(ev, dict):
+            aborted_reason = "empty_reply_continuation_invalid_event"
+            break
         kind = ev.get("event")
         if kind == "__eof__":
             aborted_reason = "empty_reply_continuation_eof"
@@ -5386,6 +5509,18 @@ def _attempt_empty_reply_continuation(
 
     if aborted_reason is not None:
         _invalidate_cont_session(aborted_reason)
+        if strict_continuation:
+            reasons = {"empty_reply_continuation_timeout": "等待超时",
+                       "empty_reply_continuation_eof": "连接已结束",
+                       "empty_reply_continuation_read_error": "读取异常"}
+            return "", continuation_error(reasons.get(aborted_reason, "续答未完成"))
+    if strict_continuation and (
+        not isinstance(cont_result, dict)
+        or cont_result.get("status") not in (None, "SUCCESS")
+        or cont_result.get("error")
+    ):
+        _invalidate_cont_session("empty_reply_continuation_error_result")
+        return "", continuation_error("服务返回错误或无效结果")
 
     cont_resp = ""
     if isinstance(cont_result, dict):
@@ -5566,6 +5701,247 @@ def _sleep_interruptible(seconds, *, my_turn_gen=None):
     return not (cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen))
 
 
+def _reply_gate_limit(sess, model):
+    policy = PROVIDER_REPLY_POLICY
+    if not policy.enabled:
+        return None
+    if policy.error:
+        raise provider_reply_gate.GateError(policy.error)
+    kind = getattr(sess, "_route_kind", None) if sess is not None else None
+    if kind is not None:
+        limit = policy.limit_for(kind, getattr(sess, "_gateway_id", None),
+                                 getattr(sess, "_upstream_model", None))
+    else:
+        # Pure resolution only; never start the adapter just to identify a route.
+        route = _describe_model_provider(model)
+        limit = policy.limit_for(route.kind, route.gateway_id, route.upstream_model)
+    if limit is not None and state.get("provider_reply_gate_state_unreadable", False):
+        raise provider_reply_gate.GateError("既存状态文件损坏或不可读，不能验证持久化围栏")
+    return limit
+
+
+def _reply_gate_manages_model(model):
+    try:
+        return _reply_gate_limit(None, model) is not None
+    except Exception:
+        return True  # bad config/unknown route must not be masked by token compaction
+
+
+def _reply_gate_history(cid, evidence=None):
+    path, st = _safe_stat_under_brain_dir(
+        BRAIN_ROOT, cid, (".system_generated", "logs", "transcript.jsonl")
+    )
+    if path is None or st.st_size > provider_reply_gate.MAX_HISTORY_BYTES:
+        raise provider_reply_gate.GateError("history missing, unsafe or oversized")
+    try:
+        fd, opened = _open_verified_regular_readonly(path, st)
+        if fd is None:
+            raise provider_reply_gate.GateError("history changed while opening")
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(provider_reply_gate.MAX_HISTORY_BYTES + 1)
+            end_st = os.fstat(stream.fileno())
+        if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (
+            end_st.st_size, end_st.st_mtime_ns, end_st.st_ctime_ns
+        ) or len(data) != end_st.st_size:
+            raise provider_reply_gate.GateError("history changed while reading")
+        return provider_reply_gate.inspect_history(
+            data, cid=cid, prefix_size=evidence["size"] if evidence else None,
+            device=end_st.st_dev, inode=end_st.st_ino,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        raise provider_reply_gate.GateError("history cannot be verified") from None
+
+
+def _reply_gate_result(cid, reason):
+    return {"status": "ERROR", "conversation_id": cid, "provider_reply_gate_blocked": True,
+            "error": "Provider 回复门禁已阻止任务发送：%s。保留现有会话；请检查配置/历史，或手动 /compact 后重试。" % reason}
+
+
+def _reply_gate_shared_history(scope_key, cid):
+    """Read continuity/failure receipts for this CID across TG/Web/other scopes."""
+    with state_lock:
+        _ensure_scope_locked(scope_key)
+        by_cid = state.get("provider_reply_gate_by_cid")
+        if not isinstance(by_cid, dict):
+            raise provider_reply_gate.GateError("门禁历史凭据无效")
+        receipts = []
+        if cid in by_cid:
+            stored = by_cid[cid]
+            if isinstance(stored, dict):
+                stored = [stored]
+            if not isinstance(stored, list) or not stored:
+                raise provider_reply_gate.GateError("门禁历史凭据无效")
+            for receipt in stored:
+                if not isinstance(receipt, dict) or receipt.get("cid") != cid:
+                    raise provider_reply_gate.GateError("门禁历史凭据无效")
+                receipts.append(receipt)
+        for key, sc in (state.get("scopes") or {}).items():
+            if not isinstance(sc, dict):
+                continue
+            receipt = sc.get("provider_reply_gate")
+            if receipt is None:
+                continue
+            if not isinstance(receipt, dict) or not receipt.get("cid"):
+                if key == (scope_key or PRIMARY_SCOPE_KEY) or sc.get("conversation_id") == cid:
+                    raise provider_reply_gate.GateError("门禁历史凭据无效")
+                continue
+            history = receipt.get("history")
+            if receipt.get("cid") == cid or (isinstance(history, dict) and history.get("cid") == cid):
+                receipts.append(receipt)
+        for receipt in receipts:
+            history = receipt.get("history")
+            if (receipt.get("cid") != cid or not isinstance(history, dict) or history.get("cid") != cid
+                    or type(receipt.get("failure_line", 0)) is not int or receipt.get("failure_line", 0) < 0
+                    or type(receipt.get("pending", False)) is not bool):
+                raise provider_reply_gate.GateError("门禁历史凭据无效")
+        receipts = [{**receipt, "history": dict(receipt["history"])} for receipt in receipts]
+    before = None
+    checked = set()
+    for receipt in receipts:
+        previous = receipt["history"]
+        signature = json.dumps(previous, sort_keys=True)
+        if signature in checked:
+            continue
+        checked.add(signature)
+        before = _reply_gate_history(cid, previous)
+        if not provider_reply_gate.preserves_prefix(before, previous):
+            raise provider_reply_gate.GateError("历史被截断或替换，不能确认有效基线")
+    return before or _reply_gate_history(cid), receipts
+
+
+def _reply_gate_remember(scope_key, cid, history, failure_line=0, pending=False):
+    receipt = {"cid": cid, "history": history.evidence(cid), "failure_line": failure_line, "pending": pending}
+    with state_lock:
+        current = _ensure_scope_locked(scope_key)
+        by_cid = state.get("provider_reply_gate_by_cid")
+        if not isinstance(by_cid, dict):
+            raise provider_reply_gate.GateError("门禁历史凭据无效")
+        by_cid[cid] = dict(receipt)
+        for sc in (state.get("scopes") or {}).values():
+            if not isinstance(sc, dict):
+                continue
+            previous = sc.get("provider_reply_gate")
+            if (sc is current or sc.get("conversation_id") == cid
+                    or (isinstance(previous, dict) and previous.get("cid") == cid)):
+                sc["provider_reply_gate"] = dict(receipt)
+    save_state()  # shared CID evidence/latch survives reload; never edits transcript
+
+
+def _guard_provider_reply_task(sess, *, conv, scope_key, model, readonly=False,
+                               my_turn_gen=None, status_callback=None):
+    """Guard one Bridge-owned task send; returns (same_session, compacted, error).
+
+    Compaction uses the already acquired session, so trust/route/worktree/origin
+    cannot drift through reacquisition. One bare /compact, <=120 seconds, no
+    recursion/fallback or counter reset. CLI internal tool loops are out of scope.
+    """
+    compacted = False
+    try:
+        limit = _reply_gate_limit(sess, model)
+        if limit is None:
+            return sess, False, None
+        if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+            raise provider_reply_gate.GateError("任务已取消或被新任务取代")
+        caps = getattr(sess, "capabilities", None)
+        if caps is None or getattr(caps, "supports_transcript_liveness", None) is not True:
+            raise provider_reply_gate.GateError("当前驱动未声明可验证的 transcript 能力")
+        actual_cid = getattr(sess, "cid", None) or conv
+        if not actual_cid:
+            return sess, False, None  # genuinely new session: no original or actual CID
+        conv = actual_cid
+        before, receipts = _reply_gate_shared_history(scope_key, conv)
+        if any(receipt.get("pending") for receipt in receipts):
+            # No completed proof survived a crash/reload. Fence off EVERYTHING
+            # already appended by that operation in every scope sharing the CID.
+            _reply_gate_remember(scope_key, conv, before, failure_line=before.lines)
+            raise provider_reply_gate.GateError("上次压缩验证被中断，请手动 /compact 后重试")
+        failed_line = max((receipt.get("failure_line", 0) for receipt in receipts), default=0)
+        if failed_line and (before.checkpoint_line <= failed_line or
+                            before.last_error_line >= before.checkpoint_line):
+            raise provider_reply_gate.GateError("上次压缩未验证成功，需要新的有效原生 /compact")
+        _reply_gate_remember(scope_key, conv, before)
+        reply_trigger = before.replies >= limit
+        readonly_session = (readonly or getattr(sess, "readonly", False)
+                            or getattr(sess, "trust_level", None) == "readonly_guest")
+        auto_enabled = bool(get_scope_value(scope_key, "auto_compact", True))
+        token_trigger = False
+        if not reply_trigger and not readonly_session and auto_enabled and getattr(caps, "supports_compact", None) is True:
+            token_trigger, _token_stats = should_auto_compact(conv, scope_key=scope_key)
+        if not reply_trigger and not token_trigger:
+            return sess, False, None
+        if readonly_session:
+            raise provider_reply_gate.GateError("已达回复阈值，只读会话不自动压缩")
+        if not auto_enabled:
+            raise provider_reply_gate.GateError("已达回复阈值，但此会话关闭了自动压缩")
+        if getattr(caps, "supports_compact", None) is not True:
+            raise provider_reply_gate.GateError("已达回复阈值，当前驱动不支持原生 /compact")
+        if status_callback:
+            status_callback("🧹 <b>回复计量或上下文已达阈值，正在先压缩并验证 ({elapsed}s)...</b>")
+        # Persist an in-flight failure latch BEFORE sending; crash/reload cannot
+        # accept an unverified checkpoint from an interrupted compact operation.
+        _reply_gate_remember(scope_key, conv, before, failure_line=before.lines, pending=True)
+        try:
+            if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                raise provider_reply_gate.GateError("任务已取消或被新任务取代")
+            sess.send_user_prompt("/compact", raw_slash=True)
+            deadline = time.monotonic() + 120.0
+            result = None
+            while True:
+                if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                    raise provider_reply_gate.GateError("压缩期间任务已取消或被取代")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise provider_reply_gate.GateError("压缩验证超时")
+                event = sess.next_event(timeout=min(0.25, remaining))
+                if event is None:
+                    continue
+                if not isinstance(event, dict):
+                    raise provider_reply_gate.GateError("压缩返回无效事件")
+                event_cid = event.get("conversation_id")
+                if event_cid and event_cid != conv:
+                    raise provider_reply_gate.GateError("压缩返回了不同会话")
+                if event.get("event") == "__eof__":
+                    raise provider_reply_gate.GateError("压缩连接已结束")
+                if event.get("event") == "result":
+                    result = event.get("result") or event
+                    break
+            if not isinstance(result, dict) or result.get("status") not in (None, "SUCCESS") or result.get("error"):
+                raise provider_reply_gate.GateError("原生压缩返回错误，任务未发送")
+            if (result.get("conversation_id") and result["conversation_id"] != conv) or getattr(sess, "cid", conv) != conv:
+                raise provider_reply_gate.GateError("压缩会话身份发生变化")
+            after = _reply_gate_history(conv, before.evidence(conv))
+            provider_reply_gate.verify_compaction(before, after, limit=limit if reply_trigger else None)
+            if after.replies >= limit:
+                raise provider_reply_gate.GateError("压缩后回复计量仍达到阈值")
+            if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                raise provider_reply_gate.GateError("压缩后任务已取消或被取代")
+            if not sess.is_alive():
+                raise provider_reply_gate.GateError("压缩后会话不可用")
+            _reply_gate_remember(scope_key, conv, after)
+            _last_compacted_line[conv] = after.lines
+            update_scope_state(scope_key, profile_reinject_needed=True)
+            compacted = True
+        except Exception:
+            # Keep all native bytes, but prevent a failed/no-progress checkpoint
+            # from unblocking the NEXT attempt or a daemon reload.
+            try:
+                failed_history = _reply_gate_history(conv, before.evidence(conv))
+                if provider_reply_gate.preserves_prefix(failed_history, before.evidence(conv)):
+                    _reply_gate_remember(scope_key, conv, failed_history, failure_line=failed_history.lines)
+            finally:
+                invalidate_session("provider_reply_gate_compact_failed", force=True, scope_key=scope_key)
+            raise
+        finally:
+            if status_callback:
+                status_callback(None)
+        return sess, compacted, None
+    except provider_reply_gate.GateError as exc:
+        return sess, False, _reply_gate_result(conv, str(exc))
+    except Exception:
+        # Never leak transport errors, prompts, URLs, credential values or file contents.
+        return sess, False, _reply_gate_result(conv, "门禁配置、历史或压缩无法安全验证")
+
+
 def _check_compact_support(scope_key, conv=None):
     """Pre-check whether an alive warm session or the active driver supports `/compact`.
 
@@ -5660,6 +6036,76 @@ def _execute_compact_on_session(
         if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
             invalidate_session("compact_cancelled", force=True, scope_key=scope_key)
             return False, time.time() - t0, "cancelled"
+        # Configured routes never enter legacy retry/recovered-error handling.
+        # An independently requested manual/token compact may repair a failure
+        # latch, but only with proof from THIS same-session operation.
+        strict_before = None
+        try:
+            strict_limit = _reply_gate_limit(sess, model)
+            if strict_limit is not None:
+                if (sess_caps is None
+                        or getattr(sess_caps, "supports_compact", None) is not True
+                        or getattr(sess_caps, "supports_transcript_liveness", None) is not True):
+                    raise provider_reply_gate.GateError("driver compaction/history capability unavailable")
+                if (getattr(sess, "cid", None) or conv) != conv:
+                    raise provider_reply_gate.GateError("compaction conversation mismatch")
+                strict_before, _receipts = _reply_gate_shared_history(scope_key, conv)
+                _reply_gate_remember(scope_key, conv, strict_before,
+                                     failure_line=strict_before.lines, pending=True)
+        except Exception:
+            return False, time.time() - t0, "provider reply gate cannot verify compaction history/configuration"
+
+        if strict_before is not None:
+            try:
+                if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                    raise provider_reply_gate.GateError("compaction cancelled")
+                sess.send_user_prompt(slash_cmd, raw_slash=True)
+                deadline = time.monotonic() + 120.0
+                res = None
+                while True:
+                    if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                        raise provider_reply_gate.GateError("compaction cancelled")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise provider_reply_gate.GateError("compaction timed out")
+                    ev = sess.next_event(timeout=min(0.25, remaining))
+                    if ev is None:
+                        continue
+                    if not isinstance(ev, dict):
+                        raise provider_reply_gate.GateError("invalid compaction event")
+                    if ev.get("conversation_id") and ev["conversation_id"] != conv:
+                        raise provider_reply_gate.GateError("compaction event conversation mismatch")
+                    if ev.get("event") == "__eof__":
+                        raise provider_reply_gate.GateError("compaction stream ended")
+                    if ev.get("event") == "result":
+                        res = ev.get("result") or ev
+                        break
+                if (not isinstance(res, dict) or res.get("status") not in (None, "SUCCESS")
+                        or res.get("error") or res.get("conversation_id", conv) not in (None, conv)
+                        or getattr(sess, "cid", conv) != conv):
+                    raise provider_reply_gate.GateError("native compaction did not complete successfully")
+                after = _reply_gate_history(conv, strict_before.evidence(conv))
+                provider_reply_gate.verify_compaction(
+                    strict_before, after,
+                    limit=strict_limit if strict_before.replies >= strict_limit else None,
+                )
+                if (cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen)
+                        or not sess.is_alive()):
+                    raise provider_reply_gate.GateError("compaction cancelled or session ended")
+                _reply_gate_remember(scope_key, conv, after)
+                _last_compacted_line[conv] = after.lines
+                update_scope_state(scope_key, profile_reinject_needed=True)
+                return True, time.time() - t0, ""
+            except Exception:
+                try:
+                    failed = _reply_gate_history(conv, strict_before.evidence(conv))
+                    if provider_reply_gate.preserves_prefix(failed, strict_before.evidence(conv)):
+                        _reply_gate_remember(scope_key, conv, failed, failure_line=failed.lines)
+                except Exception:
+                    pass  # pending evidence still blocks on the next task
+                invalidate_session("provider_reply_gate_compact_failed", force=True, scope_key=scope_key)
+                return False, time.time() - t0, "provider reply gate could not verify native compaction/checkpoint"
+
         compact_start_line = get_transcript_line_count(conv)
         try:
             sess.send_user_prompt(slash_cmd, raw_slash=True)
@@ -6986,7 +7432,8 @@ def run_agy(
             streamer.start()
 
         # Pre-turn guard: if resuming a heavy session already >= auto_compact_tokens, compact cleanly first!
-        if conv and not session_readonly and turn_supports_transcript:
+        if (conv and not session_readonly and turn_supports_transcript
+                and not _reply_gate_manages_model(active_model)):
             pre_compact_ok, _pre_compact_eng = _check_compact_support(exec_skey, conv=conv)
             if pre_compact_ok:
                 pre_need, pre_stats = should_auto_compact(conv, scope_key=skey)
@@ -7052,6 +7499,8 @@ def run_agy(
                 _set_probe_fn(sess_supports_transcript)
             if sess.cid and sess.cid != conv:
                 conv = sess.cid
+                if PROVIDER_REPLY_POLICY.enabled:
+                    pre_turn_conv = conv
                 if sess_supports_transcript:
                     segment_start_line = get_transcript_line_count(conv)
                     turn_start_line = segment_start_line
@@ -7067,6 +7516,25 @@ def run_agy(
                     source=taint_source,
                     taint_file=MEMORY_TAINT_FILE,
                 )
+            sess, reply_compacted, reply_gate_error = _guard_provider_reply_task(
+                sess, conv=conv, scope_key=exec_skey, model=active_model,
+                readonly=session_readonly, my_turn_gen=my_turn_gen,
+                status_callback=streamer.set_status_override,
+            )
+            if reply_gate_error:
+                result = reply_gate_error
+                break  # typed gate errors never enter ordinary recovery/fallback
+            if reply_compacted:
+                segment_start_line = get_transcript_line_count(conv)
+                turn_start_line = segment_start_line
+                streamer.start_line = segment_start_line
+                # The profile was assembled before preflight. Reinject it into
+                # the SAME pending task, without asking for an extra model turn.
+                if _prof_block and not _should_inject_profile:
+                    effective_prompt = _prof_block + "\n\n" + effective_prompt
+                    profile_injected_rev = _cur_prof_rev
+            if cancel_requested or shutting_down or _is_my_turn_preempted():
+                break
             try:
                 sess.send_user_prompt(effective_prompt)
             except Exception as e:
@@ -7221,6 +7689,8 @@ def run_agy(
                     if cid:
                         sess.cid = cid
                         conv = cid
+                        if PROVIDER_REPLY_POLICY.enabled:
+                            pre_turn_conv = conv
                         if disk_liveness is not None:
                             disk_liveness.extended = False
                             if disk_liveness.cid != cid:
@@ -8004,7 +8474,7 @@ def run_agy(
         resp = (result.get("response") or "").strip()
         if not resp and step_buffers:
             resp = _latest_step_buffer_text(step_buffers)
-        if status == "ERROR":
+        if status == "ERROR" and not result.get("provider_reply_gate_blocked"):
             post_err = str(result.get("error") or resp or "")
             post_recovered, post_rec_text = (
                 _inspect_recovered_attempt_error(conv, turn_start_line, post_err)
@@ -8066,7 +8536,14 @@ def run_agy(
                         is_worktree=bool(active_wt_id),
                         my_turn_gen=my_turn_gen,
                     )
-                    if cont_resp:
+                    if isinstance(cont_res, dict) and (
+                        cont_res.get("provider_reply_gate_blocked")
+                        or cont_res.get("provider_reply_gate_continuation_failed")
+                    ):
+                        result = cont_res
+                        status = "ERROR"
+                        resp = str(cont_res.get("error") or "回复门禁已阻止自动续答")
+                    elif cont_resp:
                         resp = cont_resp
                     if isinstance(cont_res, dict) and cont_res.get("denied_actions") and not resp:
                         denied_actions = cont_res.get("denied_actions") or []
@@ -9059,7 +9536,7 @@ def execute_scheduled_task(task):
             prompt = (payload.get("prompt") or "").strip()
             if not prompt:
                 raise ValueError("No prompt provided for agent task")
-            model = exec_cfg.get("model") or "gemini-3.8-flash-low"
+            model = exec_cfg.get("model") or "gemini-4-hydrogen-low"
             sched_effort = exec_cfg.get("effort") or None
             project = exec_cfg.get("project") or current_project(task_scope) or "agy-cli-bot"
             timeout_s = int(exec_cfg.get("timeout_secs") or (300 if ttype == "browser" else 240))
@@ -11371,11 +11848,13 @@ def agy_native_models(use_cache=True):
     try:
         r = subprocess.run([AGY_BIN, "models"], capture_output=True, text=True,
                            timeout=60, env=env, cwd=WORKDIR)
+        if r.returncode != 0:
+            return _cached_native_models_only()
         models = []
         for line in (r.stdout or "").splitlines():
-            if "\t" in line:
-                slug, desc = line.split("\t", 1)
-                models.append((slug.strip(), desc.strip()))
+            parts = re.split(r"\t+| {2,}", line.strip(), maxsplit=1)
+            if len(parts) == 2 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*", parts[0]):
+                models.append((parts[0], parts[1].strip()))
         if models:
             with _native_models_lock:
                 _native_models_cache = (now, list(models))
@@ -13678,7 +14157,7 @@ def cmd_schedule(chat_id, raw_rest="", thread_id=None, scope_key=None):
             "<b>2. 四类任务创建语法</b>\n"
             "• <b>零Token账单/套餐配额报表</b>:\n"
             "  <code>/schedule cost 0 9 * * *</code>  或  <code>/schedule usage 0 9 * * *</code>\n"
-            "• <b>Agent智能任务</b> (如定时查收邮件，默认 <code>gemini-3.8-flash-low</code>):\n"
+            "• <b>Agent智能任务</b> (如定时查收邮件，默认 <code>gemini-4-hydrogen-low</code>):\n"
             "  <code>/schedule add 0 9 * * * 用 mail-ctl 检查未读重要邮件并总结</code>\n"
             "• <b>浏览器自动化任务</b> (如定时登录保活/巡检截图):\n"
             "  <code>/schedule browser 30 9 * * * 用 google-browser 检查登录状态</code>\n"
@@ -13689,7 +14168,7 @@ def cmd_schedule(chat_id, raw_rest="", thread_id=None, scope_key=None):
             "  <code>/schedule add in 1h 30m 检查后台构建结果</code>\n\n"
             "<b>3. 可选参数</b> (置于时间表达式前)\n"
             "• <code>--loud</code> (每次必通知) / <code>--silent</code> (无新内容静默)\n"
-            "• <code>--model gemini-3.8-flash-high</code> (覆盖默认轻量模型)\n"
+            "• <code>--model gemini-4-hydrogen-high</code> (覆盖默认轻量模型)\n"
             "• <code>--timeout 300</code> (自定义超时秒数)\n"
             "<i>注: 周期 Cron 时区为 UTC+8，安全最小间隔为 5 分钟；在群 Topic 内创建会自动把结果推回该 Topic。</i>"
         )
@@ -13837,7 +14316,7 @@ def cmd_schedule(chat_id, raw_rest="", thread_id=None, scope_key=None):
                 payload={"prompt": prompt},
                 target_chat_id=chat_id,
                 target_thread_id=norm_tid,
-                model=opts.get("model") or "gemini-3.8-flash-low",
+                model=opts.get("model") or "gemini-4-hydrogen-low",
                 session_mode="isolated",
                 project=current_project(skey) or "agy-cli-bot",
                 workdir=current_workdir(skey),
@@ -13863,7 +14342,7 @@ def cmd_schedule(chat_id, raw_rest="", thread_id=None, scope_key=None):
             payload={"prompt": prompt},
             target_chat_id=chat_id,
             target_thread_id=norm_tid,
-            model=opts.get("model") or "gemini-3.8-flash-low",
+            model=opts.get("model") or "gemini-4-hydrogen-low",
             session_mode="isolated",
             project=current_project(skey) or "agy-cli-bot",
             workdir=current_workdir(skey),
@@ -15116,7 +15595,7 @@ def cmd_team(chat_id, raw_rest="", thread_id=None, scope_key=None, edit_msg_id=N
             bot_bus.promote_sole_coordinator(_current_bot_handle())
             invalidate_session("cmd_team_sole")
             register_bot_commands_async(force=True)
-            send(chat_id, f"👑 已将 <code>@{html_mod.escape(_current_bot_handle())}</code> 设为唯一主控，其余 Bot 设为 Worker (<code>gemini-3.8-flash-low</code>)。", parse_mode="HTML", thread_id=norm_tid)
+            send(chat_id, f"👑 已将 <code>@{html_mod.escape(_current_bot_handle())}</code> 设为唯一主控，其余 Bot 设为 Worker (<code>gemini-4-hydrogen-low</code>)。", parse_mode="HTML", thread_id=norm_tid)
             return
         elif sub == "peer":
             bot_bus.set_all_peers()
@@ -18436,6 +18915,50 @@ def _run_poll_iteration(offset, first_poll, poll_err_streak):
         return offset, first_poll, poll_err_streak
 
 
+def _token_keepalive_loop() -> None:
+    """Periodically keep every Google account slot token fresh (daemon thread).
+
+    1. Sync the CLI-kept-fresh host token back into the active account's slot.
+    2. Headless-renew every logged-in account's slot token (zero LLM tokens).
+
+    Any exception is logged and the loop continues; never crashes the bridge.
+    """
+    interval = max(600, int(os.environ.get("AGY_TG_TOKEN_KEEPALIVE_INTERVAL_SEC") or 0) or 21600)
+    while not shutting_down:
+        time.sleep(interval)
+        if shutting_down:
+            return
+        try:
+            mgr = _get_google_account_manager()
+            sync_res = mgr.sync_host_to_active_slot()
+            log("token keepalive: host->slot sync status=%s" % sync_res.get("status"))
+            if sync_res.get("status") == "skipped_identity_mismatch":
+                # Host token drifted away from the active account (e.g. a stale
+                # pre-multi-account daemon holding old credentials overwrote it).
+                # Self-heal: restore the verified slot token of the ACTIVE account
+                # to the host file via the official identity-checked switch path.
+                heal = mgr.switch_account(str(sync_res.get("account_id") or ""))
+                log(
+                    "token keepalive: host drift self-healed to active account "
+                    "(switched=%s)" % bool(heal.get("switched"))
+                )
+            renew_res = mgr.refresh_all_slots_periodic()
+            if renew_res.get("errors"):
+                log("token keepalive: slot renewal errors for accounts: %s" % ",".join(sorted(renew_res["errors"].keys())))
+            else:
+                log("token keepalive: renewed %d slot token(s)" % len(renew_res.get("renewed") or []))
+            # Official quota & tier collection (zero LLM tokens) so the WebUI
+            # always shows fresh 5h/weekly remaining percentages per account.
+            try:
+                qt_res = mgr.refresh_all_quotas_and_tiers()
+                ok_n = sum(1 for r in (qt_res.get("results") or {}).values() if r.get("quota_ok") and r.get("tier_ok"))
+                log("token keepalive: quota+tier refreshed for %d account(s)" % ok_n)
+            except Exception as qe:
+                log("token keepalive: quota+tier refresh error: %r" % qe)
+        except Exception as e:
+            log("token keepalive error: %r" % e)
+
+
 def main():
     _acquire_instance_lock()
     signal.signal(signal.SIGTERM, sig_handler)
@@ -18473,6 +18996,7 @@ def main():
         threading.Thread(target=scheduler_loop, daemon=True).start()
         threading.Thread(target=_bot_bus_loop, daemon=True).start()
         threading.Thread(target=_warmup_models_cache, daemon=True).start()
+        threading.Thread(target=_token_keepalive_loop, daemon=True).start()
         _mark_reload_healthy()
     except Exception as startup_exc:
         active_crumb = _read_reload_breadcrumb()

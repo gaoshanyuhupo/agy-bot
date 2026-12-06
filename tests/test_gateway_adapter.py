@@ -819,13 +819,13 @@ class TestBridgeHybridRoutingAndCompanionModules(unittest.TestCase):
                 ("gpt-oss-120b-medium", None),
                 bridge._resolve_native_model_and_effort("gpt-oss-120b-medium", "high", native_models=native),
             )
-            # Cold-cache boundaries (native_models=[]): must never emit unsupported xhigh/max combos
+            # Retired Flash falls back to Hydrogen even when discovery is unavailable.
             self.assertEqual(
-                ("gemini-3.8-flash-high", None),
+                ("gemini-4-hydrogen", "xhigh"),
                 bridge._resolve_native_model_and_effort("gemini-3.8-flash-high", "xhigh", native_models=[]),
             )
             self.assertEqual(
-                ("gemini-3.8-flash", None),
+                ("gemini-4-hydrogen", "xhigh"),
                 bridge._resolve_native_model_and_effort("gemini-3.8-flash", "xhigh", native_models=[]),
             )
             self.assertEqual(

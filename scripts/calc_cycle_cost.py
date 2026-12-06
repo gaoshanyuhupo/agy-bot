@@ -30,6 +30,7 @@ _MODEL_SETTINGS_RE = re.compile(r"Model Selection` from .+? to (.+?)\. No need")
 _MODEL_LABELS = {
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-neon": "Gemini 4 Neon",
     "gemini-4-carbon": "Gemini 4 Carbon",
     "gemini-4-argon": "Gemini 4 Argon",
     "gemini-pro-orchestrator": "Orchestrator Pro",
@@ -43,6 +44,7 @@ _MODEL_LABELS = {
 _MODEL_RATES = {
     "gemini-3.8-flash": (0.75, 0.075, 3.75),        # 90% 缓存折扣
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),       # 95% 缓存折扣
+    "gemini-4-neon": (2.00, 0.10, 10.00),          # 历史价（2026-11-30 及以前）
     "gemini-4-carbon": (2.00, 0.10, 10.00),         # 95% 缓存折扣
     "gemini-4-argon": (2.00, 0.10, 10.00),          # 95% 缓存折扣
     "gemini-pro-orchestrator": (2.00, 0.10, 10.00), # 95% 缓存折扣
@@ -72,6 +74,8 @@ def canonical_model_family(raw_model: str) -> str:
         return "gemini-4-argon"
     if "carbon" in s:
         return "gemini-4-carbon"
+    if "gemini-4-neon" in s or "gemini 4 neon" in s:
+        return "gemini-4-neon"
     if "opus" in s:
         return "claude-opus-5-5"
     if "sonnet" in s:
@@ -85,6 +89,8 @@ def canonical_model_family(raw_model: str) -> str:
 
 def get_model_rates(family: str, ymd_utc: str = "") -> tuple:
     """获取指定模型单价 (入, 缓存读, 出) / 1M Tokens"""
+    if family == "gemini-4-neon" and ymd_utc > "2026-11-30":
+        return (4.00, 0.20, 20.00)
     return _MODEL_RATES.get(family, (2.00, 0.10, 10.00))
 
 

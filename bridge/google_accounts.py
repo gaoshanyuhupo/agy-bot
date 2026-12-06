@@ -35,6 +35,7 @@ import secrets
 import shutil
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -618,6 +619,24 @@ def parse_oauth_token_bytes(raw: bytes) -> dict[str, Any]:
     return doc
 
 
+def _normalized_identity_email(raw: Any) -> str:
+    """Normalize a full identity email; missing, malformed, or masked values are unknown."""
+    if not isinstance(raw, str):
+        return ""
+    email = raw.strip().lower()
+    if not re.fullmatch(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", email):
+        return ""
+    return email
+
+
+def _matches_registered_identity(token_doc: dict[str, Any], account_record: Any) -> bool:
+    """Match token identity to the registered email, never slot labels or token fingerprints."""
+    if not isinstance(account_record, dict):
+        return False
+    expected = _normalized_identity_email(account_record.get("email"))
+    return bool(expected and expected == _normalized_identity_email(token_doc.get("id_token_email")))
+
+
 def is_token_expiring(token_doc: dict[str, Any], *, skew_sec: float = 60.0) -> bool:
     """Return True if the CLI token has an `expiry` timestamp within `skew_sec` of now."""
     tok = token_doc.get("token") if isinstance(token_doc, dict) else None
@@ -1167,9 +1186,20 @@ class GoogleAccountManager:
             )
 
     def _sync_quota_and_cost_caches(self, account_id: str, rec: dict[str, Any]) -> None:
-        """Atomically mirror active account quota & weekly reset into Bridge cache files if configured."""
+        """Atomically mirror ACTIVE account quota & weekly reset into Bridge cache files if configured.
+
+        Only the active account's quota may overwrite the shared cache; non-active
+        accounts' quota refreshes never clobber it.
+        """
         quota = rec.get("quota")
         if self.quota_cache_file is not None and isinstance(quota, dict) and quota.get("groups"):
+            with self._thread_lock:
+                try:
+                    active_id = self._load_registry_locked().get("active_account_id")
+                except Exception:
+                    active_id = None
+            if account_id != active_id:
+                return
             snap = {
                 "fetched_at_epoch": float(quota.get("fetched_at_epoch") or time.time()),
                 "fetched_at_iso": str(quota.get("fetched_at_iso") or _iso_utc_now()),
@@ -1205,10 +1235,11 @@ class GoogleAccountManager:
     def switch_account(self, account_id: str) -> dict[str, Any]:
         """Atomically switch active Google account under `fcntl.flock`.
 
-        1. Validate target `account_id`, anti-symlink check, and verify target token JSON BEFORE any mutation.
-        2. Write back current host token atomically to the previously active slot (preserving CLI auto-refresh).
-        3. Atomically replace host token file (`0600`) with target account's token.
-        4. Persist updated `active_account_id` in `registry.json` and sync quota/cost caches.
+        1. Verify the saved target token and identity against the registered account before any mutation.
+        2. Persist a valid current host token only when its identity matches the previously active account.
+        3. Restore the verified saved target on drift (including self-switch), while preserving a matching
+           same-identity host refresh on self-switch.
+        4. Persist the new active ID and sync quota/cost caches.
         """
         aid = validate_account_id(account_id)
         with self._exclusive_lock():
@@ -1217,35 +1248,60 @@ class GoogleAccountManager:
             if aid not in accounts:
                 raise AccountError(f"Account '{aid}' not found")
 
+            # Fail closed on hostile paths before any mutation.
+            _assert_no_symlink_chain(self.host_token_path)
             target_tpath = self.token_path_for(aid)
             if target_tpath.is_symlink():
                 raise SymlinkSecurityError("Target account token path is a symlink")
             if not target_tpath.exists():
                 raise AccountError(f"Account '{aid}' has no OAuth token; please login first")
-            target_raw = _read_bytes_nofollow(target_tpath, boundary=self.root_dir)
-            parse_oauth_token_bytes(target_raw)
 
-            # Fail-closed if host token path or its direct parent is a symlink
-            _assert_no_symlink_chain(self.host_token_path)
+            target_raw = _read_bytes_nofollow(target_tpath, boundary=self.root_dir)
+            target_doc = parse_oauth_token_bytes(target_raw)
+            if not _matches_registered_identity(target_doc, accounts[aid]):
+                raise AccountError(
+                    f"Account '{aid}' saved OAuth identity does not match its registered identity; "
+                    "please log in again to that account"
+                )
 
             prev_id = reg.get("active_account_id")
-            if prev_id and prev_id in accounts and self.host_token_path.exists():
+            host_raw: bytes | None = None
+            host_doc: dict[str, Any] | None = None
+            if self.host_token_path.exists():
                 try:
-                    host_raw = _read_bytes_nofollow(self.host_token_path)
-                    parse_oauth_token_bytes(host_raw)
+                    candidate = _read_bytes_nofollow(self.host_token_path)
+                    candidate_doc = parse_oauth_token_bytes(candidate)
                 except SymlinkSecurityError:
                     raise
                 except Exception:
-                    host_raw = None
-                if host_raw is not None:
-                    prev_tpath = self.token_path_for(prev_id)
-                    _write_bytes_atomic_0600(prev_tpath, host_raw, boundary=self.root_dir, enforce_parent_0700=True)
-                    if prev_id == aid:
-                        target_raw = host_raw
+                    candidate = None
+                    candidate_doc = None
+                if candidate is not None and candidate_doc is not None:
+                    host_raw = candidate
+                    host_doc = candidate_doc
 
-            # Atomically replace host token file with target account's token
+            previous_record = accounts.get(prev_id) if isinstance(prev_id, str) else None
+            host_matches_previous = (
+                host_raw is not None
+                and host_doc is not None
+                and _matches_registered_identity(host_doc, previous_record)
+            )
+
+            # For a self-switch, preserve a legitimate refreshed host token only when it
+            # demonstrably matches both the registered account and verified target identity.
+            if prev_id == aid and host_matches_previous and host_doc is not None:
+                if not _matches_registered_identity(host_doc, accounts[aid]):
+                    host_matches_previous = False
+                else:
+                    target_raw = host_raw  # type: ignore[assignment]
+
+            # Do not overwrite any slot until the target has been fully identity-validated.
+            if prev_id and prev_id in accounts and host_matches_previous and host_raw is not None:
+                prev_tpath = self.token_path_for(prev_id)
+                _write_bytes_atomic_0600(prev_tpath, host_raw, boundary=self.root_dir, enforce_parent_0700=True)
+
+            # Replace host and active state only with the verified target (or its valid same-identity refresh).
             _write_bytes_atomic_0600(self.host_token_path, target_raw, enforce_parent_0700=False)
-
             reg["active_account_id"] = aid
             accounts[aid]["status"] = "ready"
             accounts[aid]["updated_at"] = _iso_utc_now()
@@ -1314,6 +1370,312 @@ class GoogleAccountManager:
                 "account_id": aid,
                 "was_active": was_active,
             }
+
+    # -- Host-to-Active-Slot Keepalive & Periodic Slot Renewal ----------------
+
+    # -- Official Quota & Tier Collection (zero LLM tokens) ------------------
+
+    def _isolated_usage_env(self) -> dict[str, str]:
+        """Env for official `agy usage` against an isolated profile.
+
+        Strips gateway credentials so the CLI authenticates via the profile's own
+        OAuth token instead of the host gateway (gateway auth has no quota summary).
+        """
+        env = build_isolated_acp_env()
+        for k in list(env.keys()):
+            if (
+                "GATEWAY" in k
+                or "AGY_LLM" in k
+                or k == "AGY_BOT_SCOPE_KEY"
+                or "SOURCE_METADATA" in k
+            ):
+                env.pop(k, None)
+        return env
+
+    def fetch_account_quota_isolated(
+        self,
+        account_id: str,
+        *,
+        timeout_sec: float = 120.0,
+    ) -> dict[str, Any]:
+        """Fetch official quota summary for an isolated profile via `agy usage --json`.
+
+        Zero LLM tokens. Returns the parsed `command.data` payload (groups/buckets in
+        the same shape `_extract_quota_summary` consumes). Fail-soft: raises
+        AccountError on CLI failure without touching the registry.
+        """
+        aid = validate_account_id(account_id)
+        pdir = self.profile_dir_for(aid)
+        tpath = self.token_path_for(aid)
+        if not tpath.exists():
+            raise AccountError(f"Account '{aid}' has no OAuth token; please login first")
+        env = self._isolated_usage_env()
+        env["ANTIGRAVITY_GEMINI_DIR"] = str(pdir)
+        env["ANTIGRAVITY_APP_DATA_DIR"] = "antigravity-acp"
+        try:
+            proc = self._popen_fn(
+                [self.agy_bin, "usage", "--json"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                env=env,
+                text=True,
+            )
+        except Exception as exc:
+            raise AccountError(f"failed to launch usage probe: {exc}") from exc
+        try:
+            out, err = proc.communicate(timeout=max(5.0, float(timeout_sec)))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise AccountError("usage probe timed out")
+        if proc.returncode != 0:
+            detail = scrub_paths_for_public(str(err or "").strip())[:200]
+            raise AccountError(f"usage probe failed: {detail or 'unknown error'}")
+        try:
+            doc = json.loads(out)
+        except Exception as exc:
+            raise AccountError(f"usage probe returned invalid JSON: {exc}") from exc
+        data = (doc.get("command") or {}).get("data") or {}
+        groups = data.get("groups")
+        if not isinstance(groups, list) or not groups:
+            raise AccountError("no quota summary is available for this account")
+        return {
+            "groups": groups,
+            "fetched_at_epoch": time.time(),
+            "fetched_at_iso": _iso_utc_now(),
+            "description": str(data.get("description") or ""),
+        }
+
+    def fetch_account_tier_isolated(
+        self,
+        account_id: str,
+        *,
+        timeout_sec: float = 60.0,
+    ) -> dict[str, Any]:
+        """Probe subscription tier for an isolated profile via ACP session/new.
+
+        Zero LLM tokens: initialize + session/new handshake only, no prompt turn.
+        Returns `{"tier_id": str, "tier_name": str}` from `_meta.antigravity.tier`.
+        """
+        aid = validate_account_id(account_id)
+        pdir = self.profile_dir_for(aid)
+        tpath = self.token_path_for(aid)
+        if not tpath.exists():
+            raise AccountError(f"Account '{aid}' has no OAuth token; please login first")
+        env = self._isolated_usage_env()
+        proc = self._popen_fn(
+            [self.agy_bin, "acp", "--gemini-dir", str(pdir), "--app-data-dir", "antigravity-acp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env=env,
+            text=True,
+            bufsize=1,
+        )
+        deadline = time.monotonic() + max(10.0, float(timeout_sec))
+        try:
+            def _send(obj: dict[str, Any]) -> None:
+                if proc.stdin is not None:
+                    proc.stdin.write(json.dumps(obj, separators=(",", ":")) + "\n")
+                    proc.stdin.flush()
+
+            def _read_id(want: int) -> dict[str, Any] | None:
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline() if proc.stdout is not None else ""
+                    if not line:
+                        return None
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if d.get("id") == want:
+                        return d
+                return None
+
+            _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+            if _read_id(1) is None:
+                raise AccountError("tier probe: ACP initialize failed")
+            _send({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+                   "params": {"cwd": tempfile.gettempdir(), "mcpServers": []}})
+            resp = _read_id(2)
+            if resp is None:
+                raise AccountError("tier probe: session/new failed")
+            meta = ((resp.get("result") or {}).get("_meta") or {})
+            tier = ((meta.get("antigravity") or {}).get("tier") or {})
+            tier_id = str(tier.get("id") or "").strip()
+            tier_name = str(tier.get("name") or "").strip()
+            if not tier_id and not tier_name:
+                raise AccountError("tier probe: no tier metadata in session response")
+            return {"tier_id": tier_id, "tier_name": tier_name}
+        finally:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=2.0)
+            except Exception:
+                pass
+
+    def refresh_account_quota_and_tier(self, account_id: str) -> dict[str, Any]:
+        """Collect official quota + tier for one account and persist into its registry record.
+
+        Updates `quota` (groups/buckets shape consumed by `_extract_quota_summary`),
+        `plan_tier`/`plan_label` via `classify_plan_tier`, and `current_tier_id`.
+        Fail-soft per section: quota failure keeps the old quota; tier failure keeps
+        the old tier. Returns a compact status dict.
+        """
+        aid = validate_account_id(account_id)
+        result: dict[str, Any] = {"account_id": aid, "quota_ok": False, "tier_ok": False}
+        # -- quota --
+        try:
+            quota_doc = self.fetch_account_quota_isolated(aid)
+            with self._exclusive_lock():
+                reg = self._load_registry_locked()
+                if aid in (reg.get("accounts") or {}):
+                    reg["accounts"][aid]["quota"] = quota_doc
+                    reg["accounts"][aid]["updated_at"] = _iso_utc_now()
+                    self._save_registry_locked(reg)
+                    self._sync_quota_and_cost_caches(aid, reg["accounts"][aid])
+            result["quota_ok"] = True
+        except Exception as exc:
+            result["quota_error"] = scrub_paths_for_public(str(exc))[:200]
+        # -- tier --
+        try:
+            tier_doc = self.fetch_account_tier_isolated(aid)
+            plan_tier, plan_label = classify_plan_tier(
+                tier_doc.get("tier_name"), tier_doc.get("tier_id")
+            )
+            with self._exclusive_lock():
+                reg = self._load_registry_locked()
+                if aid in (reg.get("accounts") or {}):
+                    rec = reg["accounts"][aid]
+                    rec["plan_tier"] = plan_tier
+                    rec["plan_label"] = plan_label
+                    rec["current_tier_id"] = str(tier_doc.get("tier_id") or "")
+                    rec["updated_at"] = _iso_utc_now()
+                    self._save_registry_locked(reg)
+            result["tier_ok"] = True
+            result["plan_tier"] = plan_tier
+            result["plan_label"] = plan_label
+        except Exception as exc:
+            result["tier_error"] = scrub_paths_for_public(str(exc))[:200]
+        return result
+
+    def refresh_all_quotas_and_tiers(self) -> dict[str, Any]:
+        """Collect official quota + tier for every logged-in account (zero LLM tokens).
+
+        Per-account failures never abort the loop; each result is returned in the
+        summary. Intended to be called from the token keepalive loop and the Studio
+        refresh-quota endpoint.
+        """
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            candidate_ids = [
+                aid
+                for aid, rec in (reg.get("accounts") or {}).items()
+                if rec.get("status") != "logged_out" and self.token_path_for(aid).exists()
+            ]
+        results: dict[str, dict[str, Any]] = {}
+        for aid in candidate_ids:
+            try:
+                results[aid] = self.refresh_account_quota_and_tier(aid)
+            except Exception as exc:
+                results[aid] = {
+                    "account_id": aid,
+                    "quota_ok": False,
+                    "tier_ok": False,
+                    "error": scrub_paths_for_public(str(exc))[:200],
+                }
+        return {
+            "ok": all(r.get("quota_ok") and r.get("tier_ok") for r in results.values()) if results else True,
+            "results": results,
+        }
+
+    def sync_host_to_active_slot(self) -> dict[str, Any]:
+        """Sync the CLI-kept-fresh host token back into the ACTIVE account's slot.
+
+        The native CLI continuously refreshes the host token file for whichever account is
+        active. The slot copy made at activation time goes stale, so Studio-side refreshes
+        eventually hit HTTP 401 and force a manual re-login. This method copies the host
+        token back into the active account's slot whenever its identity matches the
+        registered identity, keeping the slot permanently fresh at zero cost.
+
+        Fail-closed: any identity mismatch, unreadable host token, or hostile path aborts
+        the sync without touching the slot.
+        """
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            aid = reg.get("active_account_id")
+            if not aid or not isinstance(aid, str) or aid not in (reg.get("accounts") or {}):
+                return {"ok": True, "status": "skipped_no_active"}
+            rec = reg["accounts"][aid]
+            tpath = self.token_path_for(aid)
+            _assert_no_symlink_chain(tpath, stop_at=self.root_dir)
+            if not tpath.exists():
+                return {"ok": True, "status": "skipped_no_token", "account_id": aid}
+            _assert_no_symlink_chain(self.host_token_path)
+            if not self.host_token_path.exists():
+                return {"ok": True, "status": "skipped_host_missing", "account_id": aid}
+            try:
+                host_raw = _read_bytes_nofollow(self.host_token_path)
+                host_doc = parse_oauth_token_bytes(host_raw)
+            except Exception:
+                return {"ok": True, "status": "skipped_host_unreadable", "account_id": aid}
+            if not _matches_registered_identity(host_doc, rec):
+                return {"ok": True, "status": "skipped_identity_mismatch", "account_id": aid}
+            _write_bytes_atomic_0600(tpath, host_raw, boundary=self.root_dir, enforce_parent_0700=True)
+            return {"ok": True, "status": "synced", "account_id": aid}
+
+    def refresh_all_slots_periodic(self, *, timeout_sec: float = DEFAULT_REFRESH_SUBPROC_TIMEOUT_SEC) -> dict[str, Any]:
+        """Renew every logged-in account's isolated slot token (zero-LLM-token headless refresh).
+
+        Keeps non-active accounts' slots fresh so switching to them never requires a manual
+        re-login. Per-account failures are recorded in the registry as `last_error` and never
+        abort the loop.
+        """
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            candidate_ids = [
+                aid
+                for aid, rec in (reg.get("accounts") or {}).items()
+                if rec.get("status") != "logged_out" and self.token_path_for(aid).exists()
+            ]
+        renewed: list[str] = []
+        skipped: dict[str, str] = {}
+        errors: dict[str, str] = {}
+        for aid in candidate_ids:
+            try:
+                self.refresh_token_isolated(aid, timeout_sec=timeout_sec)
+                renewed.append(aid)
+                with self._exclusive_lock():
+                    reg = self._load_registry_locked()
+                    if aid in (reg.get("accounts") or {}):
+                        reg["accounts"][aid]["last_error"] = ""
+                        reg["accounts"][aid]["updated_at"] = _iso_utc_now()
+                        self._save_registry_locked(reg)
+            except Exception as exc:
+                msg = scrub_paths_for_public(str(exc))[:200]
+                errors[aid] = msg
+                try:
+                    with self._exclusive_lock():
+                        reg = self._load_registry_locked()
+                        if aid in (reg.get("accounts") or {}):
+                            reg["accounts"][aid]["last_error"] = msg
+                            reg["accounts"][aid]["updated_at"] = _iso_utc_now()
+                            self._save_registry_locked(reg)
+                except Exception:
+                    pass
+        return {
+            "ok": len(errors) == 0,
+            "renewed": renewed,
+            "skipped": skipped,
+            "errors": errors,
+        }
 
     # -- Isolated Zero-Token Token Renewal ----------------------------------
 

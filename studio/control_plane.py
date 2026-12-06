@@ -1400,7 +1400,7 @@ class StudioControlPlane:
         clean_model = (
             _sanitize_slug(raw_model, max_len=96)
             if raw_model
-            else ("gemini-3.8-flash-low" if raw_ttype == "prompt" else "")
+            else ("gemini-4-hydrogen-low" if raw_ttype == "prompt" else "")
         )
 
         raw_bot_val = body.get("bot")

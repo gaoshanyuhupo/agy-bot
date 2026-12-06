@@ -371,7 +371,7 @@ class TestBridgeAutoUpdateGuard(unittest.TestCase):
 
             def _fake_run(cmd, **kwargs):
                 captured_envs.append(dict(kwargs["env"]))
-                return subprocess.CompletedProcess(cmd, 0, stdout="gemini-3.8-flash-low\tFlash\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="gemini-4-hydrogen-low\tFlash\n", stderr="")
 
             with mock.patch.object(bridge.subprocess, "run", side_effect=_fake_run):
                 self._run_with_env(None, lambda: bridge.agy_native_models(use_cache=False))
@@ -443,7 +443,7 @@ class TestShimAutoUpdateGuard(unittest.TestCase):
                         os.environ.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)
                         pool = shim.AgyObserverPool()
                         pool.cid = None
-                        await pool.ensure_proc("gemini-3.8-flash-low")
+                        await pool.ensure_proc("gemini-4-hydrogen-low")
                     self.assertEqual("1", captured_envs[-1].get("AGY_CLI_DISABLE_AUTO_UPDATE"))
 
                     # Explicit falsy values -> popped completely
@@ -451,7 +451,7 @@ class TestShimAutoUpdateGuard(unittest.TestCase):
                         with mock.patch.dict(os.environ, {"AGY_CLI_DISABLE_AUTO_UPDATE": falsy}, clear=False):
                             pool = shim.AgyObserverPool()
                             pool.cid = None
-                            await pool.ensure_proc("gemini-3.8-flash-low")
+                            await pool.ensure_proc("gemini-4-hydrogen-low")
                         self.assertNotIn("AGY_CLI_DISABLE_AUTO_UPDATE", captured_envs[-1])
 
             asyncio.run(_run_cases())
@@ -1050,6 +1050,7 @@ class TestAgyCliUpgradeScript(unittest.TestCase):
                 f"        '#!{sys.executable}\\n'\n"
                 "        'import json, sys\\n'\n"
                 "        'if \"--version\" in sys.argv: print(\"1.5.99-broken\"); sys.exit(0)\\n'\n"
+                "        'if sys.argv[1:] == [\"models\"]: print(\"gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)\"); sys.exit(0)\\n'\n"
                 "        'print(json.dumps({\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"ERROR\",\"tool_name\":\"run_command\",\"tool_info\":{\"error\":{\"type\":\"TOOL_ERROR\",\"message\":\"tool call denied by pre-tool hook:\"}}}}))\\n'\n"
                 "        'print(json.dumps({\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"denied\"}}))\\n'\n"
                 "    , encoding='utf-8')\n"
@@ -1071,7 +1072,9 @@ class TestAgyCliUpgradeScript(unittest.TestCase):
                 "target_bin = sys.argv[sys.argv.index('--agy-bin') + 1]\n"
                 f"res = verify_gate.run_hooks_agy_canary(root=verify_gate.Path({str(REPO_ROOT)!r}), agy_bin=target_bin, live_mode=False, require_enabled=True)\n"
                 "if not res['ok']:\n"
-                "    sys.stderr.write(res['summary'] + '\\n')\n"
+                "    assert any('empty-reason PreToolUse denial' in c.get('error', '') for c in res['cases'])\n"
+                "    assert not any('Model discovery failed' in c.get('error', '') for c in res['cases'])\n"
+                "    sys.stderr.write(res['summary'] + '\\nbroken-pretool-confirmed:\\n')\n"
                 "    sys.exit(1)\n"
                 "sys.exit(0)\n",
                 encoding="utf-8",
@@ -1085,6 +1088,8 @@ class TestAgyCliUpgradeScript(unittest.TestCase):
             self.assertNotEqual(0, rc)
             self.assertEqual("verify_gate", res["stage"])
             self.assertEqual("1.5.99-broken", res["after_version"])
+            self.assertIn("broken-pretool-confirmed:", res["error"])
+            self.assertNotIn("Model discovery failed", res["error"])
             self.assertIn("--rollback", res["rollback_command"])
 
 

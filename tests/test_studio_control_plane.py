@@ -1213,6 +1213,9 @@ class TestPAC6JobsAndSchedulesControlPlane(_ControlPlaneBaseTest):
         created = (await r_create.json())["schedule"]
         safe_id = created["id"]
         self.assertFalse(created["read_only_cli"])
+        self.assertEqual("gemini-4-hydrogen-low", created["model"])
+        persisted = json.loads(self.schedules_file.read_text(encoding="utf-8"))["tasks"][safe_id]
+        self.assertEqual("gemini-4-hydrogen-low", persisted["execution"]["model"])
         self.assertEqual(stat.S_IMODE(self.schedules_file.stat().st_mode), 0o600)
 
         # Patch safe schedule -> 200; attempt injecting script/precheck_cmd via PATCH -> 403

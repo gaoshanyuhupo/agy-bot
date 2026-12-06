@@ -530,7 +530,7 @@ def set_bot_model_and_notify(
         return rec
 
 
-def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: str = "gemini-3.8-flash-low") -> List[str]:
+def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: str = "gemini-4-hydrogen-low") -> List[str]:
     """Set `coordinator_handle` as sole coordinator and demote all other known bots to worker."""
     coord = normalize_handle(coordinator_handle)
     changed = []

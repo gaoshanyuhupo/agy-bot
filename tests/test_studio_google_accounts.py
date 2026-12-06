@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -320,6 +321,15 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
             popen_fn=_fake_popen,
             auto_adopt_host=True,
         )
+        # This route suite tests identity/auth and quota-result aggregation, not
+        # native usage/ACP subprocesses. Keep those collectors explicitly offline.
+        self.quota_refresh_calls: list[str] = []
+
+        def _fake_quota_refresh(account_id: str):
+            self.quota_refresh_calls.append(account_id)
+            return {"account_id": account_id, "quota_ok": True, "tier_ok": True}
+
+        self.ga_mgr.refresh_account_quota_and_tier = mock.Mock(side_effect=_fake_quota_refresh)
         self.login_flows = ga.GoogleLoginFlowManager(
             self.ga_mgr,
             popen_fn=_fake_popen,
@@ -601,8 +611,9 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertNotIn(forbidden, list_txt, f"Leak detected in GET /api/google-accounts: {forbidden}")
             list_json = json.loads(list_txt)
-            self.assertTrue(list_json.get("quota_probe_disabled"))
-            self.assertIn("/usage", str(list_json.get("quota_probe_notice") or ""))
+            self.assertIs(list_json.get("quota_probe_disabled"), False)
+            self.assertIn("agy usage", str(list_json.get("quota_probe_notice") or ""))
+            self.assertIn("ACP", str(list_json.get("quota_probe_notice") or ""))
             masked_emails = {a["email_masked"] for a in list_json["accounts"]}
             self.assertIn("b***a@example.com", masked_emails)
 
@@ -694,7 +705,7 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
             hub = self.app[EVENT_HUB_KEY]
             seq_before = hub._next_seq
 
-            # Single-account refresh & refresh-all (offline mocked) emit strictly userinfo only (GA2)
+            # Identity HTTP stays userinfo-only; official quota collectors use offline stubs.
             self.http_calls.clear()
             r_ref_one = await admin_a.post(
                 "/api/google-accounts/primary/refresh-quota",
@@ -710,8 +721,10 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_ref_all.status, 200, await r_ref_all.text())
             ref_data = await r_ref_all.json()
             self.assertTrue(ref_data["all_succeeded"])
-            self.assertTrue(ref_data["snapshot"].get("quota_probe_disabled"))
-            self.assertIn("/usage", str(ref_data["snapshot"].get("quota_probe_notice") or ""))
+            self.assertIs(ref_data["snapshot"].get("quota_probe_disabled"), False)
+            self.assertCountEqual(self.quota_refresh_calls, ["primary", "primary", "pro_two"])
+            self.assertIn("agy usage", str(ref_data["snapshot"].get("quota_probe_notice") or ""))
+            self.assertIn("ACP", str(ref_data["snapshot"].get("quota_probe_notice") or ""))
             self.assertLessEqual(set(self.http_calls), {ga.GOOGLE_USERINFO_URL})
             self.assertEqual(len(self.http_calls), 3)
             tier_ids = [t["plan_tier"] for t in ref_data["snapshot"]["by_plan"]["tiers"]]
@@ -996,6 +1009,54 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ref_body["account"]["quota_summary"]["gemini_weekly_pct"], 72.0)
             self.assertLessEqual(set(self.http_calls), {ga.GOOGLE_USERINFO_URL})
             self.assertEqual(self.quota_cache_file.read_text(encoding="utf-8"), sentinel)
+        finally:
+            await admin_a.close()
+
+
+    async def test_refresh_all_merges_identity_and_quota_errors_without_500(self) -> None:
+        admin_a, csrf_a = await self._login_client("admin_a", PASS_ADMIN_A)
+        cases = (
+            ("success", {}, {"primary": {"quota_ok": True, "tier_ok": True}}, None, {}),
+            ("identity", {"primary": "identity failed"}, {}, None,
+             {"primary": "identity failed"}),
+            ("quota", {}, {"primary": {"quota_ok": False, "tier_ok": True,
+                                       "quota_error": "quota unavailable"}}, None,
+             {"primary": "quota unavailable"}),
+            ("preserve_and_merge", {"primary": "identity failed"},
+             {"primary": {"quota_ok": False, "quota_error": "must not overwrite"},
+              "secondary": {"quota_ok": True, "tier_ok": False, "tier_error": "tier unavailable"}},
+             None, {"primary": "identity failed", "secondary": "tier unavailable"}),
+            ("collector_exception", {}, {}, RuntimeError("collector unavailable"),
+             {"quota_tier": "collector unavailable"}),
+            ("sanitized_exception", {}, {}, RuntimeError("collector failed at /home/example-user/private for user@example.com"),
+             None),
+        )
+        try:
+            for name, identity_errors, quota_results, exc, expected in cases:
+                with self.subTest(name=name):
+                    identity = {"refreshed": ["primary"], "errors": dict(identity_errors)}
+                    with mock.patch.object(self.ga_mgr, "refresh_all_accounts", return_value=identity), \
+                         mock.patch.object(self.ga_mgr, "refresh_all_quotas_and_tiers",
+                                           return_value={"results": quota_results}, side_effect=exc):
+                        response = await admin_a.post(
+                            "/api/google-accounts/refresh-all",
+                            headers=self._write_headers(csrf_a), json={},
+                        )
+                        self.assertEqual(response.status, 200, await response.text())
+                        body = await response.json()
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["refreshed"], ["primary"])
+                    self.assertIn("accounts", body["snapshot"])
+                    if expected is not None:
+                        self.assertEqual(body["errors"], expected)
+                    else:
+                        self.assertTrue(body["errors"]["quota_tier"])
+                        self.assertNotIn("/home/example-user", json.dumps(body))
+                        self.assertNotIn("user@example.com", json.dumps(body))
+                    self.assertEqual(body["all_succeeded"], not body["errors"])
+                    audit = json.loads(self.audit_log_path.read_text().splitlines()[-1])
+                    self.assertEqual(audit["ok"], not body["errors"])
+                    self.assertEqual(identity["errors"], identity_errors)
         finally:
             await admin_a.close()
 

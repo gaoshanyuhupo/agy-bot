@@ -70,6 +70,8 @@ FAILOVER_QUOTA_OR_MODEL_MARKERS = (
     "does not exist",
     "unknown model",
     "unsupported model",
+    "invalid model selection",
+    "not recognized as a known model",
     "deadline exceeded",
     "timed out",
     "timeout",

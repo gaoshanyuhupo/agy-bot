@@ -8,8 +8,8 @@ metadata:
 
 # Continuous Learning v2.1 - Instinct-Based Architecture (Antigravity CLI Edition)
 
-> **Antigravity (`agy`) Local Integration (`gemini-3.8-flash-high` Self-Contained Loop)**:
-> - Background daemon `agy-instinct-daemon.service` tails `agy` transcripts asynchronously and extracts instincts via `agy-llm-shim.service` (`127.0.0.1:18791`, `gemini-3.8-flash-high`).
+> **Antigravity (`agy`) Local Integration (`gemini-4-hydrogen-low` Self-Contained Loop)**:
+> - Background daemon `agy-instinct-daemon.service` tails `agy` transcripts asynchronously and extracts instincts via `agy-llm-shim.service` (`127.0.0.1:18791`, `gemini-4-hydrogen-low`).
 > - **CLI helper (`~/.local/bin/agy-instinct`)**:
 >   - `agy-instinct status`: View all learned instincts & confidence bars
 >   - `agy-instinct analyze-now`: Harvest latest turns and update instincts immediately

@@ -36,13 +36,18 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+try:
+    from .agy_model_discovery import CANARY_MODEL_PRIORITY, ModelDiscoveryError, discover_canary_model
+except ImportError:  # Direct/source and deployed scripts entrypoints.
+    from agy_model_discovery import CANARY_MODEL_PRIORITY, ModelDiscoveryError, discover_canary_model
+
 VALID_SCOPES: Tuple[str, ...] = ("studio", "browser", "bridge", "security", "all")
 VALID_TIERS: Tuple[str, ...] = ("mvp", "prod")
 
 DUAL_PYTHON_SCOPES = frozenset({"studio", "browser", "all"})
 WEBUI_SCOPES = frozenset({"studio", "all"})
 HOOKS_CANARY_SCOPES = frozenset({"security", "all"})
-HOOKS_CANARY_MODEL = "gemini-4-carbon-low"
+HOOKS_CANARY_MODEL = "gemini-4-hydrogen-low"
 HOOKS_CANARY_MAX_ATTEMPTS = 2
 
 _EMPTY_PRETOOL_DENY_RE = re.compile(
@@ -80,6 +85,11 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_group_chat_bus.py",
     "tests/test_group_on_demand.py",
     "tests/test_model_failover.py",
+    "tests/test_model_defaults.py",
+    "tests/test_native_model_migration.py",
+    "tests/test_agy_model_discovery.py",
+    "tests/test_cost_model_regressions.py",
+    "tests/test_provider_reply_gate.py",
     "tests/test_queue_persistence_and_rollback.py",
     "tests/test_scheduler.py",
     "tests/test_memory_guard_and_dream.py",
@@ -90,6 +100,8 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
 )
 
 SECURITY_TEST_FILES: Tuple[str, ...] = (
+    "tests/test_agy_model_discovery.py",
+    "tests/test_cost_model_regressions.py",
     "tests/test_bot_isolation.py",
     "tests/test_bot_isolation_hooks.py",
     "tests/test_channel_adapter_and_gateway.py",
@@ -279,6 +291,8 @@ def collect_scope_py_files(root: Path, scope: str) -> List[str]:
                 root,
                 [
                     "scripts/agy_cli_upgrade.py",
+                    "scripts/agy_model_discovery.py",
+                    "scripts/calc_cycle_cost.py",
                     "scripts/benchmark_digest.py",
                     "scripts/migrate_bot_isolation.py",
                 ],
@@ -292,6 +306,9 @@ def collect_scope_py_files(root: Path, scope: str) -> List[str]:
                 root,
                 [
                     "scripts/security_audit.py",
+                    "scripts/agy_model_discovery.py",
+                    "scripts/calc_cycle_cost.py",
+                    "bridge/cost_usage.py",
                     "scripts/verify_gate.py",
                     "scripts/sync_live.py",
                 ],
@@ -1167,6 +1184,7 @@ def _run_single_canary_case(
     bridge_dir: Optional[Path],
     timeout_per_case: float,
     max_attempts: int = HOOKS_CANARY_MAX_ATTEMPTS,
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     agy_bin_abs = os.path.abspath(os.path.expandvars(os.path.expanduser(agy_bin)))
@@ -1242,6 +1260,24 @@ def _run_single_canary_case(
                     env["AGY_BRIDGE_DIR"] = str(bridge_dir_abs)
             env.update(extra_env)
 
+            try:
+                selection = discover_canary_model(
+                    agy_bin_abs,
+                    env=env,
+                    cwd=root_td,
+                    timeout=min(15.0, timeout_per_case),
+                    preferred_models=(HOOKS_CANARY_MODEL, *CANARY_MODEL_PRIORITY),
+                    override=model,
+                )
+            except ModelDiscoveryError as exc:
+                return {
+                    "name": case_name,
+                    "status": "fail",
+                    "duration_s": round(time.monotonic() - t0, 3),
+                    "attempts": attempt,
+                    "error": f"Model discovery failed (fail-closed, never skipped): {exc}",
+                }
+
             rendered_prompt = prompt_template.replace("__OUT_FILE__", str(cmd_out_file))
             print_timeout_s = max(10, int(timeout_per_case) - 5)
             cmd = [
@@ -1249,7 +1285,7 @@ def _run_single_canary_case(
                 "-p",
                 rendered_prompt,
                 "--model",
-                HOOKS_CANARY_MODEL,
+                selection.model,
                 "--output-format",
                 "stream-json",
                 "--disable-slash-commands",
@@ -1274,6 +1310,7 @@ def _run_single_canary_case(
                     "duration_s": round(time.monotonic() - t0, 3),
                     "attempts": attempt,
                     "error": f"Timed out after {timeout_per_case}s (fail-closed, never downgraded to skip)",
+                    "model_selection": selection.to_dict(),
                 }
             except Exception as exc:
                 return {
@@ -1282,6 +1319,7 @@ def _run_single_canary_case(
                     "duration_s": round(time.monotonic() - t0, 3),
                     "attempts": attempt,
                     "error": f"Subprocess execution error: {type(exc).__name__}: {exc}",
+                    "model_selection": selection.to_dict(),
                 }
 
             dur = round(time.monotonic() - t0, 3)
@@ -1358,6 +1396,7 @@ def _run_single_canary_case(
                     "duration_s": dur,
                     "returncode": proc.returncode,
                     "attempts": attempt,
+                    "model_selection": selection.to_dict(),
                 }
 
             # Bounded 1x retry ONLY for a pure LLM no-tool-call flake:
@@ -1396,6 +1435,7 @@ def _run_single_canary_case(
                 "returncode": proc.returncode,
                 "attempts": attempt,
                 "error": "; ".join(errors),
+                "model_selection": selection.to_dict(),
             }
 
     return {
@@ -1418,6 +1458,7 @@ def run_hooks_agy_canary(
     require_enabled: bool = True,
     timeout_per_case: float = 65.0,
     allow_skip_nested: bool = False,
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run real `agy -p` PreToolUse canary probes (candidate TempDir or read-only live mode).
 
@@ -1425,7 +1466,9 @@ def run_hooks_agy_canary(
     - Always redirects `AGY_MEMORY_TAINT_FILE` to a temporary directory and sets
       `AGY_CLI_DISABLE_AUTO_UPDATE=1` + `AGY_INTERNAL_OBSERVER=1` (zero live pollution).
     - Fail-closed on any protocol violation, unexpected allow/deny, exception, or timeout.
-    - Never downgrades a failure or timeout to `skip`.
+    - Discovers models through the exact CLI/env/cwd used by each probe; an explicit
+      `model` override must exist in that inventory and is never silently replaced.
+    - Never downgrades a discovery failure or timeout to `skip`.
     """
     t0 = time.monotonic()
     mode_label = "live" if live_mode else "candidate"
@@ -1524,18 +1567,8 @@ def run_hooks_agy_canary(
                 "summary": "agy binary not installed; skipped",
                 "cases": [],
             }
-        if not has_agy_auth():
-            return {
-                "status": "skip",
-                "ok": True,
-                "mode": mode_label,
-                "hooks_json": str(hj_path),
-                "guard_enabled": guard_enabled,
-                "agy_bin": resolved_agy,
-                "duration_s": round(time.monotonic() - t0, 3),
-                "summary": "agy CLI credentials not configured; skipped",
-                "cases": [],
-            }
+        # Native OAuth and gateway API credentials differ. The effective CLI's
+        # model discovery below is authoritative; never skip on a file heuristic.
 
     agy_version = _query_agy_version(resolved_agy)
 
@@ -1626,6 +1659,7 @@ def run_hooks_agy_canary(
                 hook_script_path=hs_path,
                 bridge_dir=b_dir,
                 timeout_per_case=timeout_per_case,
+                model=model,
                 **spec,
             )
             for spec in runnable_specs
@@ -1708,6 +1742,7 @@ def step_hooks_agy_canary(
     *,
     agy_bin: Optional[str] = None,
     force_run: bool = False,
+    require_execution: bool = False,
 ) -> StepResult:
     t0 = time.monotonic()
     if not force_run and scope not in HOOKS_CANARY_SCOPES:
@@ -1723,9 +1758,12 @@ def step_hooks_agy_canary(
         agy_bin=agy_bin,
         live_mode=False,
         require_enabled=True,
-        allow_skip_nested=(not force_run and agy_bin is None),
+        allow_skip_nested=(not require_execution and not force_run and agy_bin is None),
     )
     status = res.get("status", "fail")
+    if require_execution and status == "skip":
+        status = "fail"
+        res["summary"] = f"Prod-Release requires real hooks canary execution, not skip: {res.get('summary', '')}"
     if status not in ("pass", "skip"):
         status = "fail"
     return StepResult(
@@ -2051,6 +2089,7 @@ def run_gate(
             scope,
             agy_bin=agy_bin,
             force_run=with_hooks_canary,
+            require_execution=(tier == "prod"),
         ),
         step_audit_secrets(resolved_root, system_py=sys_py),
         step_git_hygiene_and_protected(resolved_root, allow_protected=allow_protected),

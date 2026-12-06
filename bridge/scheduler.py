@@ -509,7 +509,7 @@ class TaskManager:
 
     def create_task(self, name, schedule_expr, task_type, payload,
                     target_chat_id=None, target_thread_id=None, session_mode="isolated",
-                    model="gemini-3.8-flash-low", project=None, workdir=None,
+                    model="gemini-4-hydrogen-low", project=None, workdir=None,
                     timeout_secs=None, silent_if_empty=None, custom_id=None,
                     bot_instance_id=None, precheck_cmd=None, handoff_bot=None,
                     enabled=True):
@@ -566,7 +566,7 @@ class TaskManager:
             "payload": task_payload,
             "execution": {
                 "session_mode": session_mode or "isolated",
-                "model": model if model is not None else "gemini-3.8-flash-low",
+                "model": model if model is not None else "gemini-4-hydrogen-low",
                 "project": project if project is not None else "agy-cli-bot",
                 "workdir": workdir,
                 "timeout_secs": int(timeout_secs),

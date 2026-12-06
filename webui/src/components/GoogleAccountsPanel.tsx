@@ -534,7 +534,7 @@ export function GoogleAccountsPanel({
         </div>
       </div>
 
-      {/* Unofficial Quota Probe Disabled Notice */}
+      {/* Official Quota & Tier Collection Notice */}
       {snapshot?.quota_probe_disabled !== false && (
         <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100 flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />

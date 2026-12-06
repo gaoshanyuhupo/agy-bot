@@ -2,7 +2,7 @@
 """Local loopback OpenAI-compatible shim backed 100% by Antigravity CLI (`agy`).
 
 - Listens on 127.0.0.1:18791 (/v1/chat/completions, /v1/models, /health)
-- Uses `--agent pure-llm` (zero tools) + `--model gemini-3.8-flash-low` (stateless rotation)
+- Uses `--agent pure-llm` (zero tools) + `--model gemini-4-hydrogen-low` (stateless rotation)
 - Sets `AGY_INTERNAL_OBSERVER=1` and runs inside `$HOME/agy-mem-hub/observer-sandbox`
   to guarantee zero hook recursion
 - Reuses a single pinned conversation ID via `--input-format stream-json` for up to
@@ -30,7 +30,7 @@ from typing import Any, Optional
 
 HOST = os.environ.get("AGY_SHIM_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AGY_SHIM_PORT", "18791"))
-DEFAULT_MODEL = os.environ.get("AGY_SHIM_MODEL", "gemini-3.8-flash-low")
+DEFAULT_MODEL = os.environ.get("AGY_SHIM_MODEL", "gemini-4-hydrogen-low")
 ALLOW_CALLER_MODEL = os.environ.get("AGY_SHIM_ALLOW_CALLER_MODEL", "0") == "1"
 AGY_BIN = os.environ.get("AGY_BIN", str(Path.home() / ".local/bin/agy"))
 
@@ -591,12 +591,11 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
         if method == "GET" and raw_path in ("/v1/models", "/models"):
             now_int = int(time.time())
-            models = [
+            models = list(dict.fromkeys([
                 DEFAULT_MODEL,
-                "gemini-3.8-flash-medium",
-                "gemini-3.8-flash-low",
                 "gemini-4-hydrogen-low",
-            ]
+                "gemini-4-hydrogen-high",
+            ]))
             await send_json_response(
                 writer,
                 200,

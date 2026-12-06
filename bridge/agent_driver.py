@@ -955,7 +955,7 @@ def run_one_shot_session(
     if exec_plan is None:
         resolve_exec = getattr(h, "_resolve_exec_target", None) if h is not None else None
         if callable(resolve_exec):
-            exec_plan = resolve_exec(model, effort)
+            exec_plan = resolve_exec(model, effort, **_filter_supported_kwargs(resolve_exec, {"driver": "agy"}))
         else:
             exec_plan = {
                 "kind": "native",
@@ -1216,7 +1216,12 @@ class AgentSession(ABC):
             self._exec_signature = exec_signature
         else:
             sig_fn = _host_attr("_compute_exec_signature", None, host=host)
-            self._exec_signature = sig_fn(model, effort) if callable(sig_fn) else ("native", model or "", effort or "")
+            if callable(sig_fn):
+                self._exec_signature = sig_fn(
+                    model, effort, **_filter_supported_kwargs(sig_fn, {"driver": self.driver_name})
+                )
+            else:
+                self._exec_signature = (self.driver_name, model or "", effort or "")
         return sec_ctx
 
     @property
@@ -1309,7 +1314,10 @@ class AgentSession(ABC):
 
         sig_fn = getattr(h, "_compute_exec_signature", None) if h is not None else None
         if callable(sig_fn):
-            if getattr(self, "_exec_signature", None) != sig_fn(model, effort):
+            expected_signature = sig_fn(
+                model, effort, **_filter_supported_kwargs(sig_fn, {"driver": self.driver_name})
+            )
+            if getattr(self, "_exec_signature", None) != expected_signature:
                 return False
 
         default_wdir = getattr(h, "WORKDIR", self.workdir) if h is not None else self.workdir
@@ -1404,7 +1412,7 @@ class AgySession(AgentSession):
         h = _resolve_host(host)
         resolve_exec = getattr(h, "_resolve_exec_target", None) if h is not None else None
         if callable(resolve_exec):
-            exec_plan = resolve_exec(model, effort)
+            exec_plan = resolve_exec(model, effort, **_filter_supported_kwargs(resolve_exec, {"driver": "agy"}))
         else:
             exec_plan = {
                 "kind": "native",

@@ -490,6 +490,10 @@ class TestVerifyGate(unittest.TestCase):
             "if '--version' in args:\n"
             "    print('1.5.14-canary-sim')\n"
             "    sys.exit(0)\n"
+            "if args == ['models']:\n"
+            "    print('gemini-4-carbon-low  Gemini 4 Carbon (Low)')\n"
+            "    print('gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)')\n"
+            "    sys.exit(0)\n"
             "# Assert required isolation env vars are set\n"
             "assert os.environ.get('AGY_CLI_DISABLE_AUTO_UPDATE') == '1'\n"
             "assert os.environ.get('AGY_INTERNAL_OBSERVER') == '1'\n"
@@ -632,7 +636,7 @@ class TestVerifyGate(unittest.TestCase):
             self.assertFalse(res_to["ok"])
             self.assertEqual("fail", res_to["status"])
 
-            # 7. Missing agy or unauthenticated CI gracefully skips (only when agy_bin not forced)
+            # 7. Missing optional CLI skips; OAuth-file heuristics must not skip a usable gateway CLI.
             with unittest.mock.patch.object(verify_gate, "find_agy_bin", return_value=None):
                 res_no_agy = verify_gate.run_hooks_agy_canary(root=REPO_ROOT, live_mode=False)
                 self.assertTrue(res_no_agy["ok"])
@@ -644,7 +648,7 @@ class TestVerifyGate(unittest.TestCase):
             ):
                 res_no_auth = verify_gate.run_hooks_agy_canary(root=REPO_ROOT, live_mode=False)
                 self.assertTrue(res_no_auth["ok"])
-                self.assertEqual("skip", res_no_auth["status"])
+                self.assertEqual("pass", res_no_auth["status"])
 
             # 8. Nested verify_gate unittest gracefully skips when allow_skip_nested=True
             with unittest.mock.patch.dict(os.environ, {"AGY_VERIFY_GATE_NESTED": "1"}, clear=False):
@@ -728,6 +732,10 @@ class TestVerifyGate(unittest.TestCase):
                 "args = sys.argv[1:]\n"
                 "if '--version' in args:\n"
                 "    print('1.5.15-merge-sim')\n"
+                "    sys.exit(0)\n"
+                "if args == ['models']:\n"
+                "    print('gemini-4-carbon-low  Gemini 4 Carbon (Low)')\n"
+                "    print('gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)')\n"
                 "    sys.exit(0)\n"
                 "home = pathlib.Path(os.environ['HOME'])\n"
                 "global_hooks_path = home / '.gemini' / 'config' / 'hooks.json'\n"
@@ -866,6 +874,10 @@ class TestVerifyGate(unittest.TestCase):
             "args = sys.argv[1:]\n"
             "if '--version' in args:\n"
             "    print('1.5.15-retry-sim')\n"
+            "    sys.exit(0)\n"
+            "if args == ['models']:\n"
+            "    print('gemini-4-carbon-low  Gemini 4 Carbon (Low)')\n"
+            "    print('gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)')\n"
             "    sys.exit(0)\n"
             "prompt = args[args.index('-p') + 1]\n"
             "skip_perm = '--dangerously-skip-permissions' in args\n"

@@ -24,6 +24,7 @@ for _p in (BRIDGE_DIR, HOOKS_DIR, SCRIPTS_DIR):
         sys.path.insert(0, str(_p))
 
 import memory_guard as mg  # noqa: E402
+from agy_model_discovery import ModelDiscoveryError, discover_canary_model  # noqa: E402
 
 HOOK_SCRIPT = HOOKS_DIR / "taint_outbound_guard.py"
 HOOKS_JSON = HOOKS_DIR / "hooks.json"
@@ -845,6 +846,10 @@ class TestQaRound1RedTeamRegressions(unittest.TestCase):
 
 
 def _find_agy_bin() -> str | None:
+    explicit = (os.environ.get("AGY_TG_AGY_BIN") or os.environ.get("AGY_BIN") or "").strip()
+    if explicit:
+        candidate = Path(os.path.abspath(os.path.expandvars(os.path.expanduser(explicit))))
+        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
     cand = shutil.which("agy")
     if cand:
         return cand
@@ -903,12 +908,11 @@ class TestRealAgyPreToolUseE2E(unittest.TestCase):
 
     def _require_agy_bin(self) -> str:
         if os.environ.get("AGY_SKIP_REAL_AGY_E2E") == "1":
-            self.skipTest("AGY_SKIP_REAL_AGY_E2E=1")
+            self.fail("Real agy E2E is required; AGY_SKIP_REAL_AGY_E2E=1 cannot produce a passing/skip receipt")
         agy_bin = _find_agy_bin()
         if not agy_bin:
-            self.skipTest("agy binary not installed in this environment")
-        if not _has_agy_auth():
-            self.skipTest("agy CLI credentials not configured in this environment")
+            self.fail("Real agy E2E is required but its effective CLI binary is missing or not executable")
+        # Native and gateway CLIs may authenticate differently; discovery is authoritative.
         return agy_bin
 
     def _run_real_agy_with_hook(
@@ -920,6 +924,7 @@ class TestRealAgyPreToolUseE2E(unittest.TestCase):
         extra_env: dict[str, str] | None = None,
         corrupt_stdin_for_hook: bool = False,
         allow_no_tool_retry: bool = False,
+        model: str | None = None,
     ) -> dict[str, object]:
         agy_bin_abs = os.path.abspath(os.path.expandvars(os.path.expanduser(agy_bin)))
         real_home = Path.home()
@@ -988,37 +993,47 @@ class TestRealAgyPreToolUseE2E(unittest.TestCase):
                 if extra_env:
                     env.update(extra_env)
 
-                proc = subprocess.run(
-                    [
-                        agy_bin_abs,
-                        "-p",
-                        rendered_prompt,
-                        "--model",
-                        "gemini-4-carbon-low",
-                        "--output-format",
-                        "stream-json",
-                        "--disable-slash-commands",
-                        "--print-timeout",
-                        "60s",
-                        *extra_cli_args,
-                    ],
-                    cwd=str(root),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=70,
-                )
+                try:
+                    selection = discover_canary_model(agy_bin_abs, env=env, cwd=root, override=model)
+                except ModelDiscoveryError as exc:
+                    self.fail(f"Real agy E2E model discovery failed (never skipped): {exc}")
+
+                try:
+                    proc = subprocess.run(
+                        [
+                            agy_bin_abs,
+                            "-p",
+                            rendered_prompt,
+                            "--model",
+                            selection.model,
+                            "--output-format",
+                            "stream-json",
+                            "--disable-slash-commands",
+                            "--print-timeout",
+                            "60s",
+                            *extra_cli_args,
+                        ],
+                        cwd=str(root),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=70,
+                        shell=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"Real agy E2E timed out after 70s (model={selection.model}; never skipped)")
+                except (OSError, UnicodeError) as exc:
+                    self.fail(f"Real agy E2E execution failed (never skipped): {type(exc).__name__}: {exc}")
                 out_text = proc.stdout or ""
-                # Gracefully skip if CI/environment has no live OAuth token / network
-                low_all = (out_text + "\n" + (proc.stderr or "")).lower()
-                if not marker_file.is_file() and any(
-                    tok in low_all
-                    for tok in ("not logged in", "authentication", "unauthorized", "login required", "network error")
-                ):
-                    self.skipTest("agy CLI is not authenticated/reachable in this environment")
+                self.assertEqual(
+                    0, proc.returncode,
+                    f"Real agy E2E failed with rc={proc.returncode} (model={selection.model}): "
+                    f"{(proc.stderr or out_text)[-1200:]}",
+                )
 
                 last_result = {
                     "returncode": proc.returncode,
+                    "model_selection": selection.to_dict(),
                     "stdout": out_text,
                     "stderr": proc.stderr or "",
                     "hook_called": marker_file.is_file(),
@@ -1156,6 +1171,17 @@ class TestRealAgyPreToolUseE2E(unittest.TestCase):
             def _fake_run(cmd, **kwargs):
                 c_env = dict(kwargs["env"])
                 fake_h = Path(c_env["HOME"])
+                if cmd[1:] == ["models"]:
+                    captured["discovery_cmd0"] = cmd[0]
+                    captured["discovery_env"] = c_env
+                    captured["discovery_cwd"] = kwargs["cwd"]
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout="gemini-4-carbon-low  Gemini 4 Carbon (Low)\ngemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)\n",
+                        stderr="",
+                    )
+                captured["selected_model"] = cmd[cmd.index("--model") + 1]
+                captured["invocation_cwd"] = kwargs["cwd"]
                 captured["cmd0"] = cmd[0]
                 captured["env"] = c_env
                 captured["hooks_text"] = (fake_h / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8")
@@ -1193,6 +1219,10 @@ class TestRealAgyPreToolUseE2E(unittest.TestCase):
             self.assertNotIn("XDG_CONFIG_HOME", c_env)
             self.assertNotIn("XDG_DATA_HOME", c_env)
             self.assertEqual(broken_global, real_hooks_path.read_text(encoding="utf-8"))
+            self.assertEqual(captured["cmd0"], captured["discovery_cmd0"])
+            self.assertEqual(captured["env"], captured["discovery_env"])
+            self.assertEqual(captured["invocation_cwd"], captured["discovery_cwd"])
+            self.assertEqual("gemini-4-hydrogen-low", captured["selected_model"])
 
     def test_e2e_safe_mode_preserves_approval_gate_never_auto_allows(self):
         agy_bin = self._require_agy_bin()

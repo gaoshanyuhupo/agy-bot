@@ -408,10 +408,10 @@ class StudioGoogleAccountsService:
                 "claude_gpt": rec_cg,
                 "gemini": rec_gem,
             },
-            "quota_probe_disabled": True,
+            "quota_probe_disabled": False,
             "quota_probe_notice": (
-                "已停用非官方内部配额 API 探测以防 Google 账号风控；"
-                "刷新操作仅通过官方 Google userinfo 同步账号身份，查看当前激活账号配额请使用官方 agy /usage。"
+                "配额与订阅等级通过官方 agy usage / ACP 会话元数据采集（零 LLM token）；"
+                "每 6 小时随令牌保活自动刷新，也可在账号卡片手动刷新。"
             ),
             "can_edit": bool(can_edit),
             "updated_at": _utc_iso_now(),
@@ -1377,6 +1377,12 @@ class StudioGoogleAccountsService:
             )
 
         self.audit.record(action="refresh", ok=True, sess=sess, account_id=aid)
+        # Official quota & tier collection for this account (zero LLM tokens);
+        # failure never blocks the identity refresh result.
+        try:
+            await asyncio.to_thread(self.account_manager.refresh_account_quota_and_tier, aid)
+        except Exception:
+            pass
         self._publish_accounts_updated(action="refresh", account_id=aid)
         snap = await asyncio.to_thread(self.list_snapshot, can_edit=True)
         return web.json_response(
@@ -1415,7 +1421,22 @@ class StudioGoogleAccountsService:
                 status=500,
             )
 
-        errs = res.get("errors") if isinstance(res.get("errors"), dict) else {}
+        identity_errors = res.get("errors")
+        errs = dict(identity_errors) if isinstance(identity_errors, dict) else {}
+        # Official quota & tier collection for every logged-in account (zero LLM
+        # tokens); per-account failures never abort the snapshot response.
+        try:
+            qt_res = await asyncio.to_thread(self.account_manager.refresh_all_quotas_and_tiers)
+            qt_errors = {
+                aid: (r.get("quota_error") or r.get("tier_error") or r.get("error") or "")
+                for aid, r in (qt_res.get("results") or {}).items()
+                if not (r.get("quota_ok") and r.get("tier_ok"))
+            }
+            for k, v in qt_errors.items():
+                errs.setdefault(k, v)
+        except Exception as exc:
+            errs.setdefault("quota_tier", _sanitize_audit_error(exc) or "配额/订阅采集失败")
+
         self.audit.record(
             action="refresh_all",
             ok=(len(errs) == 0),

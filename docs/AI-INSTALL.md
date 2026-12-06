@@ -71,7 +71,7 @@ Initialize runtime files, `.env` (`0600`), and an optional systemd unit:
   --non-interactive \
   --allowed-chats "123456789" \
   --workdir "$HOME/agy-workspace" \
-  --fallback-models "gemini-3.8-flash-high,claude-sonnet-5-5" \
+  --fallback-models "gemini-4-hydrogen-high,claude-sonnet-5-5" \
   --systemd-out "$HOME/agy-tg-bridge/systemd-units"
 ```
 
@@ -107,7 +107,7 @@ Generate a Coordinator + Workers team sharing a single `AGY_BOT_BUS_DIR` and `AG
   --bus-dir "$HOME/.gemini/antigravity-cli/bot-bus" \
   --channels "telegram,discord,slack,feishu,email" \
   --channel-config "$HOME/.config/agy-tg-bridge/channels.json" \
-  --fallback-models "gemini-3.8-flash-high,claude-sonnet-5-5" \
+  --fallback-models "gemini-4-hydrogen-high,claude-sonnet-5-5" \
   --systemd-out "$HOME/agy-tg-bridge/systemd-units"
 ```
 
@@ -243,13 +243,13 @@ AGY_TG_ALLOW_GROUP_READONLY=0
 Configure globally in `.env*`:
 
 ```dotenv
-AGY_TG_FALLBACK_MODELS=gemini-3.8-flash-high,claude-sonnet-5-5
+AGY_TG_FALLBACK_MODELS=gemini-4-hydrogen-high,claude-sonnet-5-5
 ```
 
 Or per chat/topic live inside Telegram:
 
 ```text
-/model fallback gemini-3.8-flash-high,claude-sonnet-5-5
+/model fallback gemini-4-hydrogen-high,claude-sonnet-5-5
 /model fallback off
 ```
 

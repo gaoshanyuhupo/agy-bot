@@ -139,6 +139,24 @@ class TestBotBusTeamWorkflow(unittest.TestCase):
             self.assertEqual("worker", cfg2["role"])
             self.assertEqual("code and release", cfg2["specialty"])
 
+    def test_promote_coordinator_defaults_only_unconfigured_workers_to_hydrogen_low(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bot_bus, _ = self._load_isolated_bus(tmp)
+            bot_bus.update_bot_config("bot_one", role="worker")
+            bot_bus.update_bot_config("bot_new", role="coordinator")
+            bot_bus.update_bot_config(
+                "bot_custom", role="coordinator", default_model="gateway/example-model"
+            )
+
+            bot_bus.promote_sole_coordinator("bot_one")
+
+            self.assertEqual("coordinator", bot_bus.resolve_bot_config("bot_one")["role"])
+            worker = bot_bus.resolve_bot_config("bot_new")
+            self.assertEqual("worker", worker["role"])
+            self.assertEqual("gemini-4-hydrogen-low", worker["default_model"])
+            self.assertEqual(bot_bus.MODEL_MODE_CUSTOM, worker["model_mode"])
+            self.assertEqual("gateway/example-model", bot_bus.resolve_bot_config("bot_custom")["default_model"])
+
     def test_three_state_model_mode_resolution_and_legacy_compat(self):
         with tempfile.TemporaryDirectory() as tmp:
             bot_bus, _ = self._load_isolated_bus(tmp)

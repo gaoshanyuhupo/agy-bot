@@ -196,7 +196,7 @@ def summarize_tool_output(tool_info):
 def format_usage_suffix(dur, total_tokens, model=None, effort=None, fallback_from=None):
     """Format compact turn execution footer (model, effort, duration, tokens, optional failover tag)."""
     parts = []
-    eff_model = model or "gemini-3.8-flash-high"
+    eff_model = model or "gemini-4-hydrogen-high"
     if effort:
         eff_effort = effort
     else:

@@ -53,7 +53,7 @@ _MEMORY_GUARD = _load_bridge_module("memory_guard")
 _BOT_PROFILES = _load_bridge_module("bot_profiles")
 
 SHIM_URL = os.environ.get("AGY_SHIM_COMPLETIONS_URL", "http://127.0.0.1:18791/v1/chat/completions")
-SHIM_MODEL = os.environ.get("AGY_SHIM_MODEL", "gemini-3.8-flash-low")
+SHIM_MODEL = os.environ.get("AGY_SHIM_MODEL", "gemini-4-hydrogen-low")
 
 BRAIN_ROOT = Path(os.environ.get("AGY_BRAIN_ROOT", str(Path.home() / ".gemini" / "antigravity-cli" / "brain")))
 HOMUNCULUS_DIR = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "ecc-homunculus"

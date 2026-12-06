@@ -158,6 +158,7 @@ class TestTaskManagerAtomicCRUDAndDispatch(unittest.TestCase):
                 bot_instance_id="bot-b",
             )
             self.assertEqual("once", t_once["schedule_type"])
+            self.assertEqual("gemini-4-hydrogen-low", t_once["execution"]["model"])
             self.assertFalse(t_once["delivery"]["silent_if_empty"])
             self.assertEqual("cron", t_cron["schedule_type"])
             self.assertFalse(t_cron["delivery"]["silent_if_empty"])
@@ -204,6 +205,72 @@ class TestTaskManagerAtomicCRUDAndDispatch(unittest.TestCase):
             self.assertTrue(mgr.delete_task("task-once-1"))
             self.assertFalse(mgr.delete_task("task-once-1"))
             self.assertIsNone(mgr.get_task("task-once-1"))
+
+    def test_model_default_migration_preserves_task_fields_and_explicit_models(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = scheduler.TaskManager(
+                filepath=os.path.join(tmp, "scheduled_tasks.json"),
+                lockpath=os.path.join(tmp, "scheduled_tasks.lock"),
+            )
+            cases = (
+                ("omitted", {}, "gemini-4-hydrogen-low"),
+                ("none", {"model": None}, "gemini-4-hydrogen-low"),
+                ("empty", {"model": ""}, ""),
+                ("custom", {"model": "gateway/example-model"}, "gateway/example-model"),
+            )
+            for name, model_kwargs, expected_model in cases:
+                with self.subTest(case=name):
+                    task = mgr.create_task(
+                        name="  Migration Check  ",
+                        schedule_expr="in 10m",
+                        task_type="prompt",
+                        payload={"prompt": "Check status"},
+                        target_chat_id=-1001234567890,
+                        target_thread_id=42,
+                        session_mode="shared",
+                        project="custom-project",
+                        workdir="/workspace/example",
+                        timeout_secs=91,
+                        silent_if_empty=True,
+                        custom_id=f"model-{name}",
+                        bot_instance_id="bot-model-test",
+                        precheck_cmd="  echo ready  ",
+                        handoff_bot=" @Example_Bot ",
+                        enabled=False,
+                        **model_kwargs,
+                    )
+                    self.assertEqual(
+                        {
+                            "session_mode": "shared",
+                            "model": expected_model,
+                            "project": "custom-project",
+                            "workdir": "/workspace/example",
+                            "timeout_secs": 91,
+                        },
+                        task["execution"],
+                    )
+                    self.assertEqual({"prompt": "Check status", "precheck_cmd": "echo ready"}, task["payload"])
+                    self.assertEqual(
+                        {
+                            "target_chat_id": -1001234567890,
+                            "target_thread_id": 42,
+                            "silent_if_empty": True,
+                            "notify_on_failure": True,
+                            "header_prefix": "⏰",
+                            "handoff_bot": "example_bot",
+                        },
+                        task["delivery"],
+                    )
+                    self.assertEqual("Migration Check", task["name"])
+                    self.assertEqual("bot-model-test", task["bot_instance_id"])
+                    self.assertEqual("once", task["schedule_type"])
+                    self.assertEqual("in 10m", task["schedule_expr"])
+                    self.assertIsNone(task["cron_expr"])
+                    self.assertEqual("prompt", task["task_type"])
+                    self.assertFalse(task["enabled"])
+                    self.assertEqual("pending", task["state"]["last_status"])
+                    self.assertEqual(0, task["state"]["run_count"])
+                    self.assertEqual(task, mgr.get_task(task["id"]))
 
     def test_countdown_and_tz_formatting(self):
         base = datetime.datetime(2026, 5, 1, 10, 0, 0, tzinfo=datetime.timezone.utc)
