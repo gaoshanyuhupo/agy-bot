@@ -685,7 +685,11 @@ class TestWave6BackendContracts(_Wave6StudioBase):
             bot_msgs = [m for m in doc["messages"] if m.get("sender") == "ext_pull_ok"]
             if bot_msgs:
                 relayed_msg = bot_msgs[0]
-                break
+                if any(
+                    ev[1] == "room_message" and ev[2].get("sender") == "ext_pull_ok"
+                    for ev in list(hub._events)[ev_start:]
+                ):
+                    break
             await asyncio.sleep(0.04)
         self.assertIsNotNone(relayed_msg, "Federated relay reply was not written to team_fed-mix.json")
         assert relayed_msg is not None
