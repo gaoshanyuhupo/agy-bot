@@ -442,11 +442,20 @@ export interface GoogleAccountPatchPayload {
   weekly_reset_utc_minute?: number;
 }
 
+export interface AccountQuotaTierStatus {
+  quota_ok: boolean;
+  tier_ok: boolean;
+  eligibility_blocked: boolean;
+  quota_error?: string;
+  tier_error?: string;
+}
+
 export interface GoogleAccountMutationResponse {
   ok: boolean;
   account?: GoogleAccountItem;
   account_id?: string;
   was_active?: boolean;
+  quota_tier?: AccountQuotaTierStatus;
   snapshot: GoogleAccountsResponse;
 }
 
@@ -468,6 +477,7 @@ export interface GoogleAccountActivateResponse {
 
 export interface GoogleAccountRefreshAllResponse {
   ok: boolean;
+  quota_tier?: Record<string, AccountQuotaTierStatus>;
   all_succeeded: boolean;
   refreshed: GoogleAccountItem[];
   errors: Record<string, string>;
@@ -916,6 +926,7 @@ export type NavTab =
   | "models"
   | "openbao"
   | "overview"
+  | "settings"
   | "browser";
 
 export type OpenBaoSource = "host_auto" | "custom" | "unconfigured";

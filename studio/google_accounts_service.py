@@ -48,6 +48,7 @@ import cost_usage  # noqa: E402
 import google_accounts  # noqa: E402
 from google_accounts import (  # noqa: E402
     AccountError,
+    ELIGIBILITY_LOCATION_ERROR,
     FlowConflictError,
     FlowNotFoundError,
     GoogleAccountManager,
@@ -143,6 +144,32 @@ def _sanitize_audit_error(raw: Any, max_len: int = 240) -> str:
     s = _EMAIL_PLAIN_RE.sub("[email-redacted]", s)
     s = " ".join(s.split())
     return s[:max_len]
+
+
+def _public_quota_tier_status(raw: Any) -> dict[str, Any]:
+    """Allowlist keys, strict booleans and fixed messages; never stringify input."""
+    doc = raw if isinstance(raw, dict) else {}
+    quota_ok = doc.get("quota_ok") is True
+    tier_ok = doc.get("tier_ok") is True
+    blocked = not quota_ok and (
+        doc.get("eligibility_blocked") is True
+        or doc.get("quota_error") == ELIGIBILITY_LOCATION_ERROR
+    )
+    status: dict[str, Any] = {
+        "quota_ok": quota_ok, "tier_ok": tier_ok, "eligibility_blocked": blocked,
+    }
+    for section, succeeded in (("quota", quota_ok), ("tier", tier_ok)):
+        if succeeded:
+            continue
+        fallback = f"Account {section} collection failed"
+        error = doc.get(f"{section}_error")
+        status[f"{section}_error"] = (
+            "Account state changed during collection"
+            if error == "Account state changed during collection" else fallback
+        )
+    if blocked:
+        status["quota_error"] = ELIGIBILITY_LOCATION_ERROR
+    return status
 
 
 def _strip_forbidden_public_keys(obj: Any, *, depth: int = 0) -> Any:
@@ -1376,19 +1403,25 @@ class StudioGoogleAccountsService:
                 status=500,
             )
 
-        self.audit.record(action="refresh", ok=True, sess=sess, account_id=aid)
         # Official quota & tier collection for this account (zero LLM tokens);
-        # failure never blocks the identity refresh result.
+        # identity success and quota/tier partial failure are distinct outcomes.
         try:
-            await asyncio.to_thread(self.account_manager.refresh_account_quota_and_tier, aid)
+            qt_res = await asyncio.to_thread(self.account_manager.refresh_account_quota_and_tier, aid)
         except Exception:
-            pass
+            qt_res = None
+        quota_tier = _public_quota_tier_status(qt_res)
+        self.audit.record(
+            action="refresh", ok=quota_tier["quota_ok"] and quota_tier["tier_ok"],
+            sess=sess, account_id=aid,
+            error=quota_tier.get("quota_error") or quota_tier.get("tier_error") or "",
+        )
         self._publish_accounts_updated(action="refresh", account_id=aid)
         snap = await asyncio.to_thread(self.list_snapshot, can_edit=True)
         return web.json_response(
             _strip_forbidden_public_keys({
                 "ok": True,
                 "account": acct,
+                "quota_tier": quota_tier,
                 "snapshot": snap,
             })
         )
@@ -1425,17 +1458,21 @@ class StudioGoogleAccountsService:
         errs = dict(identity_errors) if isinstance(identity_errors, dict) else {}
         # Official quota & tier collection for every logged-in account (zero LLM
         # tokens); per-account failures never abort the snapshot response.
+        quota_tier: dict[str, dict[str, Any]] = {}
         try:
             qt_res = await asyncio.to_thread(self.account_manager.refresh_all_quotas_and_tiers)
-            qt_errors = {
-                aid: (r.get("quota_error") or r.get("tier_error") or r.get("error") or "")
-                for aid, r in (qt_res.get("results") or {}).items()
-                if not (r.get("quota_ok") and r.get("tier_ok"))
-            }
-            for k, v in qt_errors.items():
-                errs.setdefault(k, v)
-        except Exception as exc:
-            errs.setdefault("quota_tier", _sanitize_audit_error(exc) or "配额/订阅采集失败")
+            for raw_aid, raw_status in (qt_res.get("results") or {}).items():
+                try:
+                    aid = validate_account_id(raw_aid)
+                except (TypeError, ValueError):
+                    errs.setdefault("quota_tier", "配额/订阅采集失败")
+                    continue
+                status = _public_quota_tier_status(raw_status)
+                quota_tier[aid] = status
+                if not (status["quota_ok"] and status["tier_ok"]):
+                    errs.setdefault(aid, status.get("quota_error") or status["tier_error"])
+        except Exception:
+            errs.setdefault("quota_tier", "配额/订阅采集失败")
 
         self.audit.record(
             action="refresh_all",
@@ -1449,6 +1486,7 @@ class StudioGoogleAccountsService:
             _strip_forbidden_public_keys({
                 "ok": True,
                 "all_succeeded": len(errs) == 0,
+                "quota_tier": quota_tier,
                 "refreshed": res.get("refreshed") or [],
                 "errors": errs,
                 "snapshot": snap,

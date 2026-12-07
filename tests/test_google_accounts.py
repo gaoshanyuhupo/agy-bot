@@ -3011,5 +3011,238 @@ class TestQuotaHomeIsolationContract(unittest.TestCase):
         self.assert_clean_host()
 
 
+class TestEligibilityLocationContract(unittest.TestCase):
+    """Release C1-C4: synthetic profiles, fixed diagnostics and barrier races."""
+
+    setUp = TestQuotaHomeIsolationContract.setUp
+    proc = staticmethod(TestQuotaHomeIsolationContract.proc)
+    write_source = TestQuotaHomeIsolationContract.write_source
+    assert_clean_host = TestQuotaHomeIsolationContract.assert_clean_host
+
+    OFFICIAL_ERROR = ("Error: Eligibility check failed: Your current account is not eligible for Antigravity, "
+                      "because it is not currently available in your location.")
+    LOCATION_NEGATIVE_ERRORS = (
+        "Eligibility check failed: network connection timed out in your location.",
+        "Eligibility check failed: age restriction applies; support is available in your location.",
+        "not available in your location",
+        "not currently available in your location",
+        "Not eligible for Antigravity in your location",
+    )
+    QUOTA = {"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+        {"id": "gemini-weekly", "remaining_fraction": 0.72}]}]}}}
+
+    def _seed(self, last_error=""):
+        with self.mgr._exclusive_lock():
+            reg = self.mgr._load_registry_locked()
+            reg["accounts"]["a"].update(
+                last_error=last_error, quota={"groups": [{"name": "Existing", "buckets": []}]},
+                plan_tier="free", plan_label="Free", current_tier_id="free",
+            )
+            self.mgr._save_registry_locked(reg)
+        return self.mgr.registry_path.read_bytes()
+
+    def test_c1_official_nonzero_stderr_is_classified_and_never_echoed(self):
+        before = self._seed()
+        raw = self.mgr.token_path_for("a").read_bytes()
+        for stderr in (self.OFFICIAL_ERROR, self.OFFICIAL_ERROR.upper(),
+                       "Not eligible for Antigravity: not supported in your region",
+                       "Eligibility check failed: not available in your country",
+                       self.OFFICIAL_ERROR.replace(" ", "\n")):
+            with self.subTest(stderr=stderr):
+                self.assertTrue(google_accounts._is_location_eligibility_error(stderr))
+                self.mgr._popen_fn = lambda *a, **k: self.proc("", stderr, rc=1)
+                with self.assertRaises(google_accounts.AccountEligibilityError) as raised:
+                    self.mgr.fetch_account_quota_isolated("a")
+                self.assertEqual(str(raised.exception), google_accounts.ELIGIBILITY_LOCATION_ERROR)
+                self.assertEqual(self.mgr.registry_path.read_bytes(), before)
+                self.assertEqual(self.mgr.token_path_for("a").read_bytes(), raw)
+        self.assert_clean_host()
+
+    def test_c1_location_negatives_never_raise_eligibility_error(self):
+        before = self._seed()
+        for stderr in self.LOCATION_NEGATIVE_ERRORS:
+            with self.subTest(stderr=stderr):
+                self.assertFalse(google_accounts._is_location_eligibility_error(stderr))
+                self.mgr._popen_fn = lambda *a, **k: self.proc("", stderr, rc=1)
+                with self.assertRaises(google_accounts.AccountError) as raised:
+                    self.mgr.fetch_account_quota_isolated("a")
+                self.assertNotIsInstance(raised.exception, google_accounts.AccountEligibilityError)
+                self.assertEqual(str(raised.exception), "usage probe failed")
+                self.assertEqual(self.mgr.registry_path.read_bytes(), before)
+        self.assert_clean_host()
+
+    def test_c1_location_negatives_refresh_never_persist(self):
+        for last_error in ("", "Unrelated retained error", google_accounts.ELIGIBILITY_LOCATION_ERROR):
+            for stderr in self.LOCATION_NEGATIVE_ERRORS:
+                with self.subTest(stderr=stderr, last_error=last_error):
+                    before = self._seed(last_error)
+                    self.mgr._popen_fn = lambda *a, **k: self.proc("", stderr, rc=1)
+                    with (mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("offline")),
+                          mock.patch.object(self.mgr, "_save_registry_locked", wraps=self.mgr._save_registry_locked) as save,
+                          mock.patch.object(self.mgr, "_sync_quota_and_cost_caches_locked") as cache):
+                        result = self.mgr.refresh_account_quota_and_tier("a")
+                    self.assertIs(result["quota_ok"], False)
+                    self.assertIs(result["tier_ok"], False)
+                    self.assertIsNot(result.get("eligibility_blocked"), True)
+                    self.assertEqual(result["quota_error"], "Account quota collection failed")
+                    self.assertEqual(self.mgr.registry_path.read_bytes(), before)
+                    rec = json.loads(self.mgr.registry_path.read_bytes())["accounts"]["a"]
+                    self.assertEqual(rec["last_error"], last_error)
+                    save.assert_not_called()
+                    cache.assert_not_called()
+        self.assert_clean_host()
+
+    def test_c1_generic_network_location_json_and_zero_exit_never_misclassified(self):
+        cases = [
+            ("", "network failed in your location", 1, None, "usage probe failed"),
+            ("", "location unavailable", 1, None, "usage probe failed"),
+            ("", "Eligibility check failed: age restriction", 1, None, "usage probe failed"),
+            ("", "not currently available in your location", 1, None, "usage probe failed"),
+            (self.OFFICIAL_ERROR, "", 1, None, "usage probe failed"),
+            ("bad-json", self.OFFICIAL_ERROR, 0, None, "invalid JSON"),
+            ("", self.OFFICIAL_ERROR, 1, subprocess.TimeoutExpired("usage", 1), "timed out"),
+            ("", "x" * (google_accounts.MAX_PROBE_RESPONSE_BYTES + 1) + self.OFFICIAL_ERROR,
+             1, None, "usage probe failed"),
+        ]
+        for out, err, rc, failure, expected in cases:
+            with self.subTest(expected=expected, rc=rc, stderr=err[:80]):
+                proc = self.proc(out, err, rc)
+                if failure:
+                    proc.communicate.side_effect = failure
+                self.mgr._popen_fn = lambda *a, **k: proc
+                with self.assertRaises(google_accounts.AccountError) as raised:
+                    self.mgr.fetch_account_quota_isolated("a")
+                self.assertNotIsInstance(raised.exception, google_accounts.AccountEligibilityError)
+                self.assertIn(expected, str(raised.exception))
+        self.mgr._popen_fn = lambda *a, **k: self.proc(json.dumps(self.QUOTA), self.OFFICIAL_ERROR, 0)
+        self.assertTrue(self.mgr.fetch_account_quota_isolated("a")["groups"])
+        self.assert_clean_host()
+
+    def test_c2_eligibility_persists_constant_only_without_quota_tier_or_cache_mutation(self):
+        self._seed()
+        before = json.loads(self.mgr.registry_path.read_bytes())
+        injected = "UNTRUSTED_PRIVATE_VALUE /home/example-user/private user@example.com"
+        err = google_accounts.AccountEligibilityError(injected)
+        self.assertEqual(str(err), google_accounts.ELIGIBILITY_LOCATION_ERROR)
+        # Defense in depth even if a foreign implementation mutates .args later.
+        err.args = (injected,)
+        with (mock.patch.object(self.mgr, "fetch_account_quota_isolated", side_effect=err),
+              mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError(injected)),
+              mock.patch.object(self.mgr, "_sync_quota_and_cost_caches_locked") as cache):
+            result = self.mgr.refresh_account_quota_and_tier("a")
+        after = json.loads(self.mgr.registry_path.read_bytes())
+        self.assertIs(result["eligibility_blocked"], True)
+        self.assertEqual(result["quota_error"], google_accounts.ELIGIBILITY_LOCATION_ERROR)
+        changed = after["accounts"]["a"]
+        self.assertEqual(changed["last_error"], google_accounts.ELIGIBILITY_LOCATION_ERROR)
+        for key in ("quota", "plan_tier", "plan_label", "current_tier_id", "lifecycle_generation"):
+            self.assertEqual(changed[key], before["accounts"]["a"][key])
+        for key in ("last_error", "updated_at"):
+            changed[key] = before["accounts"]["a"].get(key)
+        self.assertEqual(after, before)
+        self.assertNotIn(injected, json.dumps(result) + self.mgr.registry_path.read_text())
+        cache.assert_not_called()
+        self.assert_clean_host()
+
+    def test_c3_barrier_eligibility_races_are_byte_identical_and_never_cache(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._seed()
+        baseline = json.loads(self.mgr.registry_path.read_bytes())
+        for change in ("logout", "delete", "recreate", "email", "fingerprint", "generation", "created_at"):
+            with self.subTest(change=change):
+                with self.mgr._exclusive_lock():
+                    self.mgr._save_registry_locked(json.loads(json.dumps(baseline)))
+                barrier = threading.Barrier(2)
+
+                def collect(_aid):
+                    barrier.wait(timeout=10)
+                    barrier.wait(timeout=10)
+                    err = google_accounts.AccountEligibilityError()
+                    err.args = ("UNTRUSTED_RACE_MESSAGE",)
+                    raise err
+
+                with (mock.patch.object(self.mgr, "fetch_account_quota_isolated", side_effect=collect),
+                      mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("offline")),
+                      mock.patch.object(self.mgr, "_sync_quota_and_cost_caches_locked") as cache,
+                      ThreadPoolExecutor(max_workers=1) as pool):
+                    future = pool.submit(self.mgr.refresh_account_quota_and_tier, "a")
+                    barrier.wait(timeout=10)
+                    with self.mgr._exclusive_lock():
+                        reg = self.mgr._load_registry_locked()
+                        rec = reg["accounts"]["a"]
+                        if change == "delete":
+                            del reg["accounts"]["a"]
+                        elif change == "recreate":
+                            reg["accounts"]["a"] = dict(rec, lifecycle_generation="f" * 32)
+                        elif change == "logout":
+                            rec["status"] = "logged_out"
+                        else:
+                            field = {"email": "email", "fingerprint": "credential_fingerprint",
+                                     "generation": "lifecycle_generation", "created_at": "created_at"}[change]
+                            rec[field] = "replacement@example.com" if change == "email" else "different-lifecycle"
+                        self.mgr._save_registry_locked(reg)
+                    after_mutation = self.mgr.registry_path.read_bytes()
+                    barrier.wait(timeout=10)
+                    result = future.result(timeout=10)
+                self.assertEqual(result["quota_error"], "Account state changed during collection")
+                self.assertNotIn("eligibility_blocked", result)
+                self.assertEqual(self.mgr.registry_path.read_bytes(), after_mutation)
+                cache.assert_not_called()
+        self.assert_clean_host()
+
+    def test_c4_generic_account_runtime_and_tier_failures_never_write(self):
+        for quota_error in (google_accounts.AccountError("private quota"), RuntimeError("private quota")):
+            before = self._seed(google_accounts.ELIGIBILITY_LOCATION_ERROR)
+            with (mock.patch.object(self.mgr, "fetch_account_quota_isolated", side_effect=quota_error),
+                  mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("private tier")),
+                  mock.patch.object(self.mgr, "_sync_quota_and_cost_caches_locked") as cache):
+                result = self.mgr.refresh_account_quota_and_tier("a")
+            self.assertEqual(self.mgr.registry_path.read_bytes(), before)
+            self.assertNotIn("private", json.dumps(result))
+            self.assertNotIn("eligibility_blocked", result)
+            cache.assert_not_called()
+
+    def test_c4_quota_success_clears_only_eligibility_and_only_same_lifecycle(self):
+        quota = self.QUOTA["command"]["data"]
+        for last_error in (google_accounts.ELIGIBILITY_LOCATION_ERROR, "Unrelated retained error"):
+            for stale in (False, True):
+                self._seed(last_error)
+                after_mutation = []
+
+                def collect(_aid):
+                    if stale:
+                        with self.mgr._exclusive_lock():
+                            reg = self.mgr._load_registry_locked()
+                            reg["accounts"]["a"]["lifecycle_generation"] = os.urandom(16).hex()
+                            self.mgr._save_registry_locked(reg)
+                        after_mutation.append(self.mgr.registry_path.read_bytes())
+                    return quota
+
+                with (mock.patch.object(self.mgr, "fetch_account_quota_isolated", side_effect=collect),
+                      mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("offline"))):
+                    result = self.mgr.refresh_account_quota_and_tier("a")
+                self.assertIs(result["quota_ok"], not stale)
+                rec = json.loads(self.mgr.registry_path.read_bytes())["accounts"]["a"]
+                expected = "" if not stale and last_error == google_accounts.ELIGIBILITY_LOCATION_ERROR else last_error
+                self.assertEqual(rec["last_error"], expected)
+                if stale:
+                    self.assertEqual(self.mgr.registry_path.read_bytes(), after_mutation[0])
+
+    def test_c4_identity_and_tier_success_do_not_clear_eligibility(self):
+        self._seed(google_accounts.ELIGIBILITY_LOCATION_ERROR)
+        self.mgr._http_request_fn = lambda *a, **k: {"id": "example-user", "email": "a@example.com"}
+        self.mgr.refresh_account("a")
+        rec = json.loads(self.mgr.registry_path.read_bytes())["accounts"]["a"]
+        self.assertEqual(rec["last_error"], google_accounts.ELIGIBILITY_LOCATION_ERROR)
+        with (mock.patch.object(self.mgr, "fetch_account_quota_isolated", side_effect=RuntimeError("offline")),
+              mock.patch.object(self.mgr, "fetch_account_tier_isolated", return_value={"tier_id": "free", "tier_name": "Free"})):
+            result = self.mgr.refresh_account_quota_and_tier("a")
+        self.assertIs(result["tier_ok"], True)
+        rec = json.loads(self.mgr.registry_path.read_bytes())["accounts"]["a"]
+        self.assertEqual(rec["last_error"], google_accounts.ELIGIBILITY_LOCATION_ERROR)
+
+
 if __name__ == "__main__":
     unittest.main()

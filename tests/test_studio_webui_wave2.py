@@ -407,9 +407,10 @@ console.log("ATTENTION_TAB_ALLOWLIST_OK");
                 "models",
                 "openbao",
                 "overview",
+                "settings",
             ],
         )
-        self.assertEqual(len(desk_ids), 7)
+        self.assertEqual(len(desk_ids), 8)
 
         m_mob = re.search(r"const MOBILE_PRIMARY_TABS[\s\S]*?\];", app_src)
         self.assertIsNotNone(m_mob)
@@ -420,8 +421,8 @@ console.log("ATTENTION_TAB_ALLOWLIST_OK");
         m_sheet = re.search(r"const SHEET_ITEMS[\s\S]*?\];", sheet_src)
         self.assertIsNotNone(m_sheet)
         sheet_ids = re.findall(r'id:\s*"([a-z-]+)"', m_sheet.group(0))
-        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview"])
-        self.assertEqual(len(sheet_ids), 4)
+        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview", "settings"])
+        self.assertEqual(len(sheet_ids), 5)
         for removed in ("files", "jobs", "security-card", "costs", "federation", "federation-workbench"):
             self.assertNotIn(removed, sheet_ids)
         for forbidden_copy in ("完全隔离", "大厅隔离", "必须 @", FORBIDDEN_HOME):
@@ -442,6 +443,7 @@ console.log("ATTENTION_TAB_ALLOWLIST_OK");
                 "models",
                 "openbao",
                 "overview",
+                "settings",
                 "browser",
             },
         )
@@ -510,7 +512,37 @@ console.log("ATTENTION_TAB_ALLOWLIST_OK");
             code = line_comment_re.sub("", block_comment_re.sub("", raw))
             self.assertIsNone(xss_re.search(code), f"Forbidden XSS/DOM API in {fp}")
             self.assertNotIn("sessionStorage", code, f"Forbidden sessionStorage in {fp}")
-            if fp.name != "WorkspaceView.tsx":
+            # Explicit non-secret preferences exception; every other source keeps
+            # its existing localStorage ban (workbench layout exception unchanged).
+            if fp == WEBUI_SRC / "workspaceSidebar.ts":
+                self.assertIn('export const PROJECT_SIDEBAR_WIDTH_STORAGE_KEY = "agy-studio-project-sidebar-width";', code)
+                self.assertEqual(len(re.findall(r"\bwindow\.localStorage\b", code)), 2)
+                self.assertEqual(len(re.findall(r"try\s*\{\s*const target = storage \?\? window\.localStorage;", code)), 2)
+                self.assertIn("Number.isFinite(width)", code)
+                allowed_sidebar_calls = re.compile(
+                    r"\btarget\.(?:getItem\(PROJECT_SIDEBAR_WIDTH_STORAGE_KEY\)"
+                    r"|setItem\(PROJECT_SIDEBAR_WIDTH_STORAGE_KEY,\s*String\(Math\.round\(width\)\)\))"
+                )
+                self.assertEqual(len(allowed_sidebar_calls.findall(code)), 2)
+                sidebar_scrubbed = allowed_sidebar_calls.sub("", code)
+                self.assertNotRegex(sidebar_scrubbed, r"\btarget\s*(?:\.|\[)")
+                self.assertNotRegex(sidebar_scrubbed, r"\blocalStorage\s*(?:\.|\[)")
+            elif fp == WEBUI_SRC / "theme.ts":
+                # Only the non-secret theme preference record may use this guarded alias.
+                self.assertIn('export const THEME_STORAGE_KEY = "agy.studio.theme.v1";', code)
+                self.assertRegex(code, r"try\s*\{\s*storage = win\.localStorage;\s*\}\s*catch")
+                self.assertEqual(len(re.findall(r"\bwin\.localStorage\b", code)), 1)
+                self.assertIn("storage.getItem(THEME_STORAGE_KEY)", code)
+                self.assertIn("storage.setItem(THEME_STORAGE_KEY, JSON.stringify(preferences))", code)
+                allowed_theme_calls = re.compile(
+                    r"\bstorage\.(?:getItem\(THEME_STORAGE_KEY\)"
+                    r"|setItem\(THEME_STORAGE_KEY,\s*JSON\.stringify\(preferences\)\))"
+                )
+                self.assertEqual(len(allowed_theme_calls.findall(code)), 2)
+                theme_scrubbed = allowed_theme_calls.sub("", code)
+                self.assertNotRegex(theme_scrubbed, r"\bstorage\s*(?:\.|\[)")
+                self.assertNotRegex(theme_scrubbed, r"\blocalStorage\s*(?:\.|\[)")
+            elif fp.name != "WorkspaceView.tsx":
                 self.assertIsNone(ls_re.search(code), f"Forbidden localStorage access in {fp}")
 
         pkg = json.loads((WEBUI_ROOT / "package.json").read_text(encoding="utf-8"))

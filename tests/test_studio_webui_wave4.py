@@ -248,7 +248,8 @@ console.log("W4_C1_BEHAVIOR_OK");
         self.assertLess(idx_me, idx_pw)
         self.assertLess(idx_pw, idx_sdk)
 
-        # Storage hygiene across entire webui/src/**
+        # Storage hygiene across webui/src/**: only non-secret workbench layout
+        # and the exact theme.ts preference key may persist; no auth/session data.
         ls_access_re = re.compile(r"\blocalStorage\s*(?:\.|\[)")
         allowed_ws_ls_re = re.compile(
             r"localStorage\.(?:getItem\(WORKBENCH_STORAGE_KEY\)"
@@ -260,6 +261,34 @@ console.log("W4_C1_BEHAVIOR_OK");
             if fp.name == "WorkspaceView.tsx":
                 scrubbed = allowed_ws_ls_re.sub("", txt)
                 self.assertIsNone(ls_access_re.search(scrubbed), str(fp))
+            elif fp == WEBUI_SRC / "workspaceSidebar.ts":
+                self.assertIn('export const PROJECT_SIDEBAR_WIDTH_STORAGE_KEY = "agy-studio-project-sidebar-width";', txt)
+                self.assertEqual(len(re.findall(r"\bwindow\.localStorage\b", txt)), 2)
+                self.assertEqual(len(re.findall(r"try\s*\{\s*const target = storage \?\? window\.localStorage;", txt)), 2)
+                self.assertIn("Number.isFinite(width)", txt)
+                allowed_sidebar_calls = re.compile(
+                    r"\btarget\.(?:getItem\(PROJECT_SIDEBAR_WIDTH_STORAGE_KEY\)"
+                    r"|setItem\(PROJECT_SIDEBAR_WIDTH_STORAGE_KEY,\s*String\(Math\.round\(width\)\)\))"
+                )
+                self.assertEqual(len(allowed_sidebar_calls.findall(txt)), 2)
+                sidebar_scrubbed = allowed_sidebar_calls.sub("", txt)
+                self.assertNotRegex(sidebar_scrubbed, r"\btarget\s*(?:\.|\[)")
+                self.assertNotRegex(sidebar_scrubbed, r"\blocalStorage\s*(?:\.|\[)")
+            elif fp == WEBUI_SRC / "theme.ts":
+                # Only the non-secret theme preference record may use this guarded alias.
+                self.assertIn('export const THEME_STORAGE_KEY = "agy.studio.theme.v1";', txt)
+                self.assertRegex(txt, r"try\s*\{\s*storage = win\.localStorage;\s*\}\s*catch")
+                self.assertEqual(len(re.findall(r"\bwin\.localStorage\b", txt)), 1)
+                self.assertIn("storage.getItem(THEME_STORAGE_KEY)", txt)
+                self.assertIn("storage.setItem(THEME_STORAGE_KEY, JSON.stringify(preferences))", txt)
+                allowed_theme_calls = re.compile(
+                    r"\bstorage\.(?:getItem\(THEME_STORAGE_KEY\)"
+                    r"|setItem\(THEME_STORAGE_KEY,\s*JSON\.stringify\(preferences\)\))"
+                )
+                self.assertEqual(len(allowed_theme_calls.findall(txt)), 2)
+                theme_scrubbed = allowed_theme_calls.sub("", txt)
+                self.assertNotRegex(theme_scrubbed, r"\bstorage\s*(?:\.|\[)")
+                self.assertNotRegex(theme_scrubbed, r"\blocalStorage\s*(?:\.|\[)")
             else:
                 self.assertIsNone(ls_access_re.search(txt), str(fp))
 
@@ -405,7 +434,7 @@ console.log("W4_C4_TARGET_RESET_OK");
         desk_ids = re.findall(r'id:\s*"([a-z-]+)"', m_desk.group(0))
         self.assertEqual(
             desk_ids,
-            ["workspace", "attention", "schedules", "bots", "models", "openbao", "overview"],
+            ["workspace", "attention", "schedules", "bots", "models", "openbao", "overview", "settings"],
         )
 
         m_mob = re.search(r"const MOBILE_PRIMARY_TABS[\s\S]*?\];", app_src)
@@ -417,7 +446,7 @@ console.log("W4_C4_TARGET_RESET_OK");
         m_sheet = re.search(r"const SHEET_ITEMS[\s\S]*?\];", sheet_src)
         self.assertIsNotNone(m_sheet)
         sheet_ids = re.findall(r'id:\s*"([a-z-]+)"', m_sheet.group(0))
-        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview"])
+        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview", "settings"])
 
         types_src = (WEBUI_SRC / "types.ts").read_text(encoding="utf-8")
         m_navtab = re.search(r"export type NavTab =[\s\S]*?;", types_src)
@@ -425,7 +454,7 @@ console.log("W4_C4_TARGET_RESET_OK");
         nav_vals = set(re.findall(r'"([a-z-]+)"', m_navtab.group(0)))
         self.assertEqual(
             nav_vals,
-            {"workspace", "attention", "schedules", "bots", "models", "openbao", "overview", "browser"},
+            {"workspace", "attention", "schedules", "bots", "models", "openbao", "overview", "settings", "browser"},
         )
 
         # BotsView & FederationAgentPanel route to unified /workspace

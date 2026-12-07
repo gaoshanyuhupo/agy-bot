@@ -2,6 +2,7 @@ import { type FormEvent, useState } from "react";
 import { AlertTriangle, KeyRound, Loader2, Lock, Send, ShieldCheck, User } from "lucide-react";
 import { StudioApiError, authLogin } from "../api";
 import type { AuthMode, StudioSession } from "../types";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 interface LoginViewProps {
   authMode: AuthMode;
@@ -54,8 +55,11 @@ export function LoginView({
   const displayError = formError || error;
 
   return (
-    <div className="min-h-screen w-full bg-slate-950 flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 backdrop-blur-xl p-6 shadow-2xl">
+    <div className="studio-login min-h-screen w-full bg-slate-950 flex flex-col items-center gap-6 p-4 sm:p-6">
+      <div className="w-56 max-w-full shrink-0 self-end">
+        <ThemeSwitcher compact />
+      </div>
+      <div className="studio-login-card my-auto w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/80 backdrop-blur-xl p-6 shadow-2xl">
         <div className="flex items-center gap-3 mb-5">
           <div className="h-10 w-10 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400">
             <ShieldCheck className="w-5 h-5" />

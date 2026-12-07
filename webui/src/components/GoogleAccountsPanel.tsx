@@ -39,6 +39,8 @@ import type {
   StudioSession,
 } from "../types";
 
+import { AccountDiagnostic, accountRefreshWarning, QuotaMiniBar } from "./GoogleAccountStatus";
+
 const WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
 const ACCOUNT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -58,62 +60,11 @@ function planBadgeStyle(tier: string): string {
   }
 }
 
-function quotaBarColor(pct: number | null): string {
-  if (pct === null) return "bg-slate-600";
-  if (pct <= 15) return "bg-rose-500";
-  if (pct <= 45) return "bg-amber-400";
-  return "bg-emerald-400";
-}
-
-function formatResetCountdown(iso: string | null): string {
-  if (!iso) return "";
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return "";
-  const diffMs = ts - Date.now();
-  if (diffMs <= 0) return "即将重置";
-  const totalMin = Math.floor(diffMs / 60_000);
-  const days = Math.floor(totalMin / (24 * 60));
-  const hours = Math.floor((totalMin % (24 * 60)) / 60);
-  const mins = totalMin % 60;
-  if (days > 0) return `${days}d ${hours}h 后重置`;
-  if (hours > 0) return `${hours}h ${mins}m 后重置`;
-  return `${mins}m 后重置`;
-}
-
 function formatCountdownSeconds(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   const mm = String(Math.floor(s / 60)).padStart(2, "0");
   const ss = String(s % 60).padStart(2, "0");
   return `${mm}:${ss}`;
-}
-
-interface QuotaMiniBarProps {
-  label: string;
-  pct: number | null;
-  resetAt: string | null;
-  poolHint?: string;
-}
-
-function QuotaMiniBar({ label, pct, resetAt, poolHint }: QuotaMiniBarProps) {
-  const countdown = formatResetCountdown(resetAt);
-  return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between gap-2 text-[11px]">
-        <span className="text-slate-300 truncate">{label}</span>
-        <span className="font-mono text-slate-400 shrink-0">
-          {pct !== null ? `${pct.toFixed(0)}%` : "仅身份同步"}
-          {poolHint ? ` · ${poolHint}` : ""}
-          {countdown ? ` · ${countdown}` : ""}
-        </span>
-      </div>
-      <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-        <div
-          className={`h-full rounded-full transition-all ${quotaBarColor(pct)}`}
-          style={{ width: `${pct !== null ? Math.max(2, Math.min(100, pct)) : 0}%` }}
-        />
-      </div>
-    </div>
-  );
 }
 
 interface GoogleAccountsPanelProps {
@@ -269,11 +220,13 @@ export function GoogleAccountsPanel({
       const res = await refreshAllGoogleAccountsQuota();
       applySnapshot(res.snapshot);
       const errCount = Object.keys(res.errors || {}).length;
-      setNotice(
-        errCount === 0
-          ? `已同步 ${res.refreshed.length} 个账号的 Google 身份信息（实时配额请通过官方 agy /usage 查看）。`
-          : `已同步 ${res.refreshed.length} 个账号身份，${errCount} 个账号同步异常。`,
-      );
+      if (errCount > 0) {
+        const blockedCount = Object.values(res.quota_tier || {}).filter((result) => result.eligibility_blocked).length;
+        setError(`已同步 ${res.refreshed.length} 个账号身份，${errCount} 项身份或套餐/额度采集异常。` +
+          (blockedCount > 0 ? `${blockedCount} 个账号绑定地区暂不支持 Antigravity，请查看账号提示。` : "请查看账号提示。"));
+      } else {
+        setNotice(`已同步 ${res.refreshed.length} 个账号的身份、套餐与额度。`);
+      }
     } catch (e) {
       setError(handleApiError(e, "批量同步账号身份失败"));
     } finally {
@@ -307,7 +260,9 @@ export function GoogleAccountsPanel({
     try {
       const res = await refreshGoogleAccountQuota(accountId);
       applySnapshot(res.snapshot);
-      setNotice(`已同步 ${accountId} 的 Google 账号身份信息（实时配额请使用官方 agy /usage）。`);
+      const warning = accountRefreshWarning(res.quota_tier);
+      if (warning) setError(warning);
+      else setNotice(`已同步 ${accountId} 的身份、套餐与额度。`);
     } catch (e) {
       setError(handleApiError(e, "同步单账号身份失败"));
     } finally {
@@ -546,12 +501,13 @@ export function GoogleAccountsPanel({
       )}
 
       {error && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 flex items-center justify-between gap-2">
+        <div className="account-diagnostic account-diagnostic-error flex-row items-center justify-between" role="status">
           <span>{error}</span>
           <button
             type="button"
+            aria-label="关闭同步提示"
             onClick={() => setError(null)}
-            className="text-rose-300 hover:text-rose-100 cursor-pointer"
+            className="shrink-0 cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -683,6 +639,7 @@ export function GoogleAccountsPanel({
               <div className="space-y-2">
                 <QuotaMiniBar
                   label="Gemini 5h"
+                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
                   pct={tier.pools.gemini_5h.avg_remaining_pct}
                   resetAt={tier.pools.gemini_5h.earliest_reset_at}
                   poolHint={
@@ -693,6 +650,7 @@ export function GoogleAccountsPanel({
                 />
                 <QuotaMiniBar
                   label="Gemini 周额度"
+                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
                   pct={tier.pools.gemini_weekly.avg_remaining_pct}
                   resetAt={tier.pools.gemini_weekly.earliest_reset_at}
                   poolHint={
@@ -703,6 +661,7 @@ export function GoogleAccountsPanel({
                 />
                 <QuotaMiniBar
                   label="Claude / GPT 5h"
+                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
                   pct={tier.pools.claude_gpt_5h.avg_remaining_pct}
                   resetAt={tier.pools.claude_gpt_5h.earliest_reset_at}
                   poolHint={
@@ -713,6 +672,7 @@ export function GoogleAccountsPanel({
                 />
                 <QuotaMiniBar
                   label="Claude / GPT 周额度"
+                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
                   pct={tier.pools.claude_gpt_weekly.avg_remaining_pct}
                   resetAt={tier.pools.claude_gpt_weekly.earliest_reset_at}
                   poolHint={
@@ -808,9 +768,7 @@ export function GoogleAccountsPanel({
                           </span>
                         )}
                       </div>
-                      {acct.last_error && (
-                        <div className="text-[11px] text-rose-300">{acct.last_error}</div>
-                      )}
+                      {acct.last_error && <AccountDiagnostic error={acct.last_error} />}
                     </div>
 
                     {/* Admin Controls */}
@@ -884,6 +842,7 @@ export function GoogleAccountsPanel({
                   </div>
 
                   {/* Per-Account Quota Bars */}
+                  {!qs.has_quota && <p className="text-xs text-slate-300">仅身份同步，尚未采集到套餐与额度。</p>}
                   {qs.has_quota && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
                       <QuotaMiniBar

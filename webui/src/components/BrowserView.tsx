@@ -2531,6 +2531,7 @@ export function BrowserView({
       {/* ==================== MAIN ZERO-DISTORTION VIRTUAL CAMERA STAGE ==================== */}
       <div
         ref={viewportRef}
+        data-theme-preserve="dark"
         className="relative flex-1 min-h-0 w-full bg-[#070a10] overflow-hidden"
       >
         <canvas

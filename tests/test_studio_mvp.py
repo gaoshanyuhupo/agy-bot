@@ -3101,8 +3101,9 @@ class TestStudioPasswordAuth(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Referer", all_logs)
 
         # Frontend storage hygiene & autoComplete attributes
-        # Zero sessionStorage everywhere; localStorage API calls are forbidden across all files
-        # EXCEPT the single non-secret UI layout/cache key (`WORKBENCH_STORAGE_KEY` in `WorkspaceView.tsx`).
+        # Zero sessionStorage everywhere. Only non-secret layout/cache preferences
+        # (WORKBENCH_STORAGE_KEY in WorkspaceView.tsx) and the strictly allowlisted
+        # theme preference key (THEME_STORAGE_KEY in theme.ts) may use localStorage.
         # `ExternalModelsView.tsx` is backed by `/api/gateways` + SecretStore with zero `localStorage` usage.
         webui_src = REPO_ROOT / "webui" / "src"
         ls_access_re = re.compile(r"\blocalStorage\s*(?:\.|\[)")
@@ -3117,6 +3118,34 @@ class TestStudioPasswordAuth(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('const WORKBENCH_STORAGE_KEY = "agy_studio_workbench_v1";', txt)
                 scrubbed = allowed_ws_ls_re.sub("", txt)
                 self.assertIsNone(ls_access_re.search(scrubbed), str(ts_file))
+            elif ts_file == webui_src / "workspaceSidebar.ts":
+                self.assertIn('export const PROJECT_SIDEBAR_WIDTH_STORAGE_KEY = "agy-studio-project-sidebar-width";', txt)
+                self.assertEqual(len(re.findall(r"\bwindow\.localStorage\b", txt)), 2)
+                self.assertEqual(len(re.findall(r"try\s*\{\s*const target = storage \?\? window\.localStorage;", txt)), 2)
+                self.assertIn("Number.isFinite(width)", txt)
+                allowed_sidebar_calls = re.compile(
+                    r"\btarget\.(?:getItem\(PROJECT_SIDEBAR_WIDTH_STORAGE_KEY\)"
+                    r"|setItem\(PROJECT_SIDEBAR_WIDTH_STORAGE_KEY,\s*String\(Math\.round\(width\)\)\))"
+                )
+                self.assertEqual(len(allowed_sidebar_calls.findall(txt)), 2)
+                sidebar_scrubbed = allowed_sidebar_calls.sub("", txt)
+                self.assertNotRegex(sidebar_scrubbed, r"\btarget\s*(?:\.|\[)")
+                self.assertNotRegex(sidebar_scrubbed, r"\blocalStorage\s*(?:\.|\[)")
+            elif ts_file == webui_src / "theme.ts":
+                # Only the non-secret theme preference record may use this guarded alias.
+                self.assertIn('export const THEME_STORAGE_KEY = "agy.studio.theme.v1";', txt)
+                self.assertRegex(txt, r"try\s*\{\s*storage = win\.localStorage;\s*\}\s*catch")
+                self.assertEqual(len(re.findall(r"\bwin\.localStorage\b", txt)), 1)
+                self.assertIn("storage.getItem(THEME_STORAGE_KEY)", txt)
+                self.assertIn("storage.setItem(THEME_STORAGE_KEY, JSON.stringify(preferences))", txt)
+                allowed_theme_calls = re.compile(
+                    r"\bstorage\.(?:getItem\(THEME_STORAGE_KEY\)"
+                    r"|setItem\(THEME_STORAGE_KEY,\s*JSON\.stringify\(preferences\)\))"
+                )
+                self.assertEqual(len(allowed_theme_calls.findall(txt)), 2)
+                theme_scrubbed = allowed_theme_calls.sub("", txt)
+                self.assertNotRegex(theme_scrubbed, r"\bstorage\s*(?:\.|\[)")
+                self.assertNotRegex(theme_scrubbed, r"\blocalStorage\s*(?:\.|\[)")
             else:
                 self.assertIsNone(ls_access_re.search(txt), str(ts_file))
         login_tsx = (webui_src / "components" / "LoginView.tsx").read_text(encoding="utf-8")

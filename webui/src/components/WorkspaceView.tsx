@@ -34,6 +34,7 @@ import {
   MessageSquare,
   MoreVertical,
   PanelLeft,
+  PanelLeftOpen,
   Pencil,
   Pin,
   Plus,
@@ -90,6 +91,9 @@ import type {
   WorkbenchPaneConfig,
   WorkbenchSidebarState,
 } from "../types";
+import { useProjectSidebarResize } from "../workspaceSidebar";
+import { minimumSplitRatio } from "../splitLayout";
+import { SplitHandle, useLayoutMeasure, useLayoutWidth, useSplitRatios } from "./SplitHandle";
 import { AttentionPanel } from "./AttentionPanel";
 import { BrowserView } from "./BrowserView";
 import {
@@ -915,6 +919,7 @@ export function ChatPane({
   customProjectsRef.current = customProjects;
 
   const [sidebarOpen, setSidebarOpen] = useState(defaultSidebarOpen);
+  const projectSidebar = useProjectSidebarResize(sidebarOpen);
   const [sessions, setSessions] = useState<SessionSummaryItem[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
 
@@ -3462,15 +3467,16 @@ export function ChatPane({
 
   return (
     <div
+      ref={projectSidebar.containerRef}
       className="flex-1 min-h-0 min-w-0 flex overflow-hidden bg-slate-950"
       onMouseDown={() => onFocusPane?.(paneId)}
     >
       {/* Left Collapsible Project + Sessions Tree Sidebar */}
       {sidebarOpen && (
         <aside
-          className={`${
-            compactHeader ? "w-52" : "w-64 lg:w-72"
-          } shrink-0 border-r border-slate-800/90 bg-slate-900/50 flex flex-col min-h-0 relative`}
+          id={`project-sidebar-${paneId}`}
+          style={{ width: projectSidebar.width }}
+          className="shrink-0 min-w-0 overflow-hidden bg-slate-900/50 flex flex-col min-h-0 relative"
         >
           <div className="shrink-0 h-10 px-3 border-b border-slate-800/90 bg-slate-900/75 flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-slate-400">项目</span>
@@ -3918,6 +3924,23 @@ export function ChatPane({
             </div>
           )}
         </aside>
+      )}
+
+      {sidebarOpen && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整项目栏宽度"
+          aria-controls={`project-sidebar-${paneId}`}
+          aria-valuemin={projectSidebar.minimum}
+          aria-valuemax={projectSidebar.maximum}
+          aria-valuenow={projectSidebar.width}
+          tabIndex={0}
+          title="拖动或用左右方向键调整宽度，双击恢复默认"
+          className="project-sidebar-separator"
+          data-dragging={projectSidebar.dragging}
+          {...projectSidebar.separatorProps}
+        />
       )}
 
       {/* Main Conversation Stage */}
@@ -5537,6 +5560,9 @@ export function ChatPane({
 }
 
 export interface WorkspaceViewProps {
+  navCollapsed?: boolean;
+  onExpandNav?: () => void;
+  navRestoreBar?: ReactNode;
   session: StudioSession;
   compactMode: boolean;
   browserOwner: BrowserOwner;
@@ -5561,6 +5587,9 @@ export interface WorkspaceViewProps {
 }
 
 export function WorkspaceView({
+  navCollapsed = false,
+  onExpandNav,
+  navRestoreBar,
   session,
   compactMode,
   browserOwner,
@@ -5602,6 +5631,13 @@ export function WorkspaceView({
     return prefs;
   });
   const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
+  const workspaceSize = useLayoutMeasure();
+  const gridSize = useLayoutMeasure();
+  const filesWidth = useLayoutWidth("files", workspaceSize.width);
+  const split2 = useSplitRatios("agy-studio-split-2", 2, gridSize.width);
+  const split3 = useSplitRatios("agy-studio-split-3", 3, gridSize.width);
+  const split4 = useSplitRatios("agy-studio-split-4-columns", 2, gridSize.width);
+  const splitRows = useSplitRatios("agy-studio-split-4-rows", 2, gridSize.height, "horizontal");
   const [paneActiveCids, setPaneActiveCids] = useState<Record<string, string | null>>({});
   const [paneActiveWorktreeIds, setPaneActiveWorktreeIds] = useState<Record<string, string | null>>({});
   const [jobsAttentionSubTab, setJobsAttentionSubTab] = useState<Record<string, "attention" | "jobs">>({});
@@ -6160,19 +6196,22 @@ export function WorkspaceView({
 
   const primaryPane = visiblePanes[0];
 
-  const gridClass =
-    effectivePaneCount === 1
-      ? "grid-cols-1 grid-rows-1"
-      : effectivePaneCount === 2
-        ? "grid-cols-2 grid-rows-1"
-        : effectivePaneCount === 3
-          ? "grid-cols-3 grid-rows-1"
-          : "grid-cols-2 grid-rows-2";
+  const columns = effectivePaneCount === 3 ? split3 : effectivePaneCount === 4 ? split4 : split2;
+  const columnMin = minimumSplitRatio(columns.ratios.length, gridSize.width);
+  const rowMin = minimumSplitRatio(2, gridSize.height, "horizontal");
+  const tracks = (parts: number[]) => parts.map((part) => `minmax(0, ${part}fr)`).join(" ");
 
   return (
-    <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden bg-slate-950">
+    <div ref={workspaceSize.ref} className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden bg-slate-950">
+      {!multiPaneEnabled && navRestoreBar}
       {multiPaneEnabled && (
         <div className="shrink-0 h-9 px-3 border-b border-slate-800/90 bg-slate-900/90 flex items-center gap-2 text-xs">
+          {navCollapsed && (
+            <button type="button" aria-label="展开导航栏" title="展开导航栏" onClick={onExpandNav}
+              className="shrink-0 p-1 rounded hover:bg-slate-800 text-slate-400">
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+          )}
           <span className="text-[11px] font-medium text-slate-400">工作台分屏</span>
           <div className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5 gap-0.5">
             {(
@@ -6305,7 +6344,12 @@ export function WorkspaceView({
           </div>
 
           {filesDrawerOpen && (
-            <aside className="w-full md:w-[400px] xl:w-[460px] shrink-0 border-l border-slate-800/90 bg-slate-950 flex flex-col min-h-0">
+            <aside style={isDesktopViewport ? { width: filesWidth.width } : undefined}
+              className="relative w-full shrink-0 min-w-0 border-l border-slate-800/90 bg-slate-950 flex flex-col min-h-0">
+              {isDesktopViewport && (
+                <SplitHandle label="调整文件抽屉宽度" value={filesWidth.width} min={filesWidth.min} max={filesWidth.max}
+                  onDelta={(delta) => filesWidth.move(-delta)} onReset={filesWidth.reset} className="studio-split-edge-left" />
+              )}
               <FilesDiffPanel
                 session={session}
                 selectedProject={
@@ -6335,7 +6379,9 @@ export function WorkspaceView({
           )}
         </div>
       ) : (
-        <div className={`flex-1 min-h-0 min-w-0 grid ${gridClass} gap-px bg-slate-800/90 overflow-hidden`}>
+        <div ref={gridSize.ref} className="relative flex-1 min-h-0 min-w-0 overflow-hidden">
+          <div className="h-full min-h-0 min-w-0 grid bg-slate-800/90 overflow-hidden"
+            style={{ gridTemplateColumns: tracks(columns.ratios), gridTemplateRows: effectivePaneCount === 4 ? tracks(splitRows.ratios) : "minmax(0, 1fr)" }}>
           {visiblePanes.map((pane, idx) => {
             const subTab = jobsAttentionSubTab[pane.id] || "attention";
             const ownsBrowser = browserOwner === `pane:${pane.id}`;
@@ -6345,6 +6391,7 @@ export function WorkspaceView({
             return (
               <div
                 key={pane.id}
+                style={{ gridColumn: idx % columns.ratios.length + 1, gridRow: Math.floor(idx / columns.ratios.length) + 1 }}
                 className="min-h-0 min-w-0 flex flex-col bg-slate-950 overflow-hidden"
               >
                 <div className="shrink-0 h-8 px-2 border-b border-slate-800/90 bg-slate-900/80 flex items-center gap-1.5 text-[11px]">
@@ -6566,6 +6613,18 @@ export function WorkspaceView({
               </div>
             );
           })}
+          </div>
+          {columns.ratios.slice(0, -1).map((_, index) => (
+            <SplitHandle key={`column-${index}`} label={`调整工作台第 ${index + 1}/${index + 2} 栏宽度`}
+              value={columns.ratios[index]} min={columnMin} max={100 - columnMin * (columns.ratios.length - 1)}
+              onDelta={(delta) => columns.move(index, delta)} onReset={columns.reset}
+              style={{ left: `${columns.ratios.slice(0, index + 1).reduce((sum, part) => sum + part, 0)}%`, top: 0, bottom: 0, transform: "translateX(-50%)" }} />
+          ))}
+          {effectivePaneCount === 4 && (
+            <SplitHandle label="调整工作台上下行高度" axis="horizontal" value={splitRows.ratios[0]} min={rowMin} max={100 - rowMin}
+              onDelta={(delta) => splitRows.move(0, delta)} onReset={splitRows.reset}
+              style={{ top: `${splitRows.ratios[0]}%`, left: 0, right: 0, transform: "translateY(-50%)" }} />
+          )}
         </div>
       )}
     </div>

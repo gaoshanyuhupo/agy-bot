@@ -1,5 +1,227 @@
 @import "tailwindcss";
 
+/* Role-specific Tailwind v4 namespaces keep backgrounds, borders and ink independent.
+   In particular, text-white / black scrims / dark ink on amber buttons are never inverted. */
+@theme inline {
+  --background-color-slate-950: var(--studio-surface-canvas);
+  --background-color-slate-900: var(--studio-panel);
+  --background-color-slate-800: var(--studio-surface);
+  --background-color-slate-700: var(--studio-surface-strong);
+  --border-color-slate-800: var(--studio-border);
+  --border-color-slate-700: var(--studio-border-strong);
+  --border-color-slate-600: var(--studio-border-heavy);
+  --text-color-slate-50: var(--studio-text-50);
+  --text-color-slate-100: var(--studio-text-100);
+  --text-color-slate-200: var(--studio-text-200);
+  --text-color-slate-300: var(--studio-text-300);
+  --text-color-slate-400: var(--studio-text-400);
+  --text-color-slate-500: var(--studio-text-500);
+  --text-color-slate-600: var(--studio-text-600);
+  --text-color-slate-700: var(--studio-text-700);
+  --text-color-sky-200: var(--studio-sky-text-200);
+  --text-color-sky-300: var(--studio-sky-text-300);
+  --text-color-sky-400: var(--studio-sky-text-400);
+  --text-color-emerald-200: var(--studio-emerald-text-200);
+  --text-color-emerald-300: var(--studio-emerald-text-300);
+  --text-color-emerald-400: var(--studio-emerald-text-400);
+  --text-color-amber-200: var(--studio-amber-text-200);
+  --text-color-amber-300: var(--studio-amber-text-300);
+  --text-color-amber-400: var(--studio-amber-text-400);
+  --text-color-rose-200: var(--studio-rose-text-200);
+  --text-color-rose-300: var(--studio-rose-text-300);
+  --text-color-rose-400: var(--studio-rose-text-400);
+  --text-color-violet-200: var(--studio-violet-text-200);
+  --text-color-violet-300: var(--studio-violet-text-300);
+  --text-color-violet-400: var(--studio-violet-text-400);
+  --text-color-indigo-200: var(--studio-indigo-text-200);
+  --text-color-indigo-300: var(--studio-indigo-text-300);
+  --text-color-indigo-400: var(--studio-indigo-text-400);
+  --text-color-cyan-200: var(--studio-cyan-text-200);
+  --text-color-cyan-300: var(--studio-cyan-text-300);
+  --text-color-cyan-400: var(--studio-cyan-text-400);
+  --text-color-red-200: var(--studio-red-text-200);
+  --text-color-red-300: var(--studio-red-text-300);
+  --text-color-red-400: var(--studio-red-text-400);
+  --text-color-teal-200: var(--studio-teal-text-200);
+  --text-color-teal-300: var(--studio-teal-text-300);
+  --text-color-teal-400: var(--studio-teal-text-400);
+  --text-color-orange-200: var(--studio-orange-text-200);
+  --text-color-orange-300: var(--studio-orange-text-300);
+  --text-color-orange-400: var(--studio-orange-text-400);
+  --text-color-purple-200: var(--studio-purple-text-200);
+  --text-color-purple-300: var(--studio-purple-text-300);
+  --text-color-purple-400: var(--studio-purple-text-400);
+  --text-color-blue-200: var(--studio-blue-text-200);
+  --text-color-blue-300: var(--studio-blue-text-300);
+  --text-color-blue-400: var(--studio-blue-text-400);
+  --text-color-yellow-200: var(--studio-yellow-text-200);
+  --text-color-yellow-300: var(--studio-yellow-text-300);
+  --text-color-yellow-400: var(--studio-yellow-text-400);
+}
+
+/* Original dark values also reset the isolated remote-canvas subtree in light mode. */
+:root,
+[data-theme-preserve="dark"] {
+  --studio-canvas: #020617;
+  --account-quota-surface: #0f172a;
+  --account-quota-text: #e2e8f0;
+  --account-quota-muted: #cbd5e1;
+  --account-quota-border: #94a3b8;
+  --account-quota-track: #334155;
+  --account-quota-critical: #fb7185;
+  --account-quota-low: #fbbf24;
+  --account-quota-available: #34d399;
+  --account-warning-bg: #291b12;
+  --account-warning-text: #fde68a;
+  --account-warning-border: #fbbf24;
+  --account-error-bg: #2b1322;
+  --account-error-text: #fecdd3;
+  --account-error-border: #fb7185;
+  --studio-surface-canvas: var(--color-slate-950);
+  --studio-panel: var(--color-slate-900);
+  --studio-surface: var(--color-slate-800);
+  --studio-surface-strong: var(--color-slate-700);
+  --studio-border: var(--color-slate-800);
+  --studio-border-strong: var(--color-slate-700);
+  --studio-border-heavy: var(--color-slate-600);
+  --studio-text-50: var(--color-slate-50);
+  --studio-text-100: var(--color-slate-100);
+  --studio-text-200: var(--color-slate-200);
+  --studio-text-300: var(--color-slate-300);
+  --studio-text-400: var(--color-slate-400);
+  --studio-text-500: var(--color-slate-500);
+  --studio-text-600: var(--color-slate-600);
+  --studio-text-700: var(--color-slate-700);
+  --studio-sky-text-200: var(--color-sky-200);
+  --studio-sky-text-300: var(--color-sky-300);
+  --studio-sky-text-400: var(--color-sky-400);
+  --studio-emerald-text-200: var(--color-emerald-200);
+  --studio-emerald-text-300: var(--color-emerald-300);
+  --studio-emerald-text-400: var(--color-emerald-400);
+  --studio-amber-text-200: var(--color-amber-200);
+  --studio-amber-text-300: var(--color-amber-300);
+  --studio-amber-text-400: var(--color-amber-400);
+  --studio-rose-text-200: var(--color-rose-200);
+  --studio-rose-text-300: var(--color-rose-300);
+  --studio-rose-text-400: var(--color-rose-400);
+  --studio-violet-text-200: var(--color-violet-200);
+  --studio-violet-text-300: var(--color-violet-300);
+  --studio-violet-text-400: var(--color-violet-400);
+  --studio-indigo-text-200: var(--color-indigo-200);
+  --studio-indigo-text-300: var(--color-indigo-300);
+  --studio-indigo-text-400: var(--color-indigo-400);
+  --studio-cyan-text-200: var(--color-cyan-200);
+  --studio-cyan-text-300: var(--color-cyan-300);
+  --studio-cyan-text-400: var(--color-cyan-400);
+  --studio-red-text-200: var(--color-red-200);
+  --studio-red-text-300: var(--color-red-300);
+  --studio-red-text-400: var(--color-red-400);
+  --studio-teal-text-200: var(--color-teal-200);
+  --studio-teal-text-300: var(--color-teal-300);
+  --studio-teal-text-400: var(--color-teal-400);
+  --studio-orange-text-200: var(--color-orange-200);
+  --studio-orange-text-300: var(--color-orange-300);
+  --studio-orange-text-400: var(--color-orange-400);
+  --studio-purple-text-200: var(--color-purple-200);
+  --studio-purple-text-300: var(--color-purple-300);
+  --studio-purple-text-400: var(--color-purple-400);
+  --studio-blue-text-200: var(--color-blue-200);
+  --studio-blue-text-300: var(--color-blue-300);
+  --studio-blue-text-400: var(--color-blue-400);
+  --studio-yellow-text-200: var(--color-yellow-200);
+  --studio-yellow-text-300: var(--color-yellow-300);
+  --studio-yellow-text-400: var(--color-yellow-400);
+  --studio-foreground: #f1f5f9;
+  --studio-scroll-track: rgba(15, 23, 42, 0.4);
+  --studio-scroll-thumb: rgba(100, 116, 139, 0.45);
+  --studio-scroll-hover: rgba(148, 163, 184, 0.65);
+  --studio-elevation: 0 20px 60px rgb(0 0 0 / 0.28);
+}
+
+html.dark,
+[data-theme-preserve="dark"] {
+  color-scheme: dark;
+}
+
+html.light {
+  color-scheme: light;
+  --studio-canvas: #f4f6fa;
+  --account-quota-surface: #ffffff;
+  --account-quota-text: #1e293b;
+  --account-quota-muted: #475569;
+  --account-quota-border: #64748b;
+  --account-quota-track: #e2e8f0;
+  --account-quota-critical: #be123c;
+  --account-quota-low: #92400e;
+  --account-quota-available: #047857;
+  --account-warning-bg: #fffbeb;
+  --account-warning-text: #78350f;
+  --account-warning-border: #92400e;
+  --account-error-bg: #fff1f2;
+  --account-error-text: #9f1239;
+  --account-error-border: #be123c;
+  --studio-surface-canvas: #f4f6fa;
+  --studio-panel: #ffffff;
+  --studio-surface: #eef2f7;
+  --studio-surface-strong: #e2e8f0;
+  --studio-border: #e2e8f0;
+  --studio-border-strong: #cbd5e1;
+  --studio-border-heavy: #94a3b8;
+  --studio-text-50: #0f172a;
+  --studio-text-100: #0f172a;
+  --studio-text-200: #1e293b;
+  --studio-text-300: #334155;
+  --studio-text-400: #475569;
+  --studio-text-500: #64748b;
+  --studio-text-600: #64748b;
+  --studio-text-700: #64748b;
+  --studio-foreground: #0f172a;
+  --studio-scroll-track: rgba(226, 232, 240, 0.45);
+  --studio-scroll-thumb: rgba(100, 116, 139, 0.35);
+  --studio-scroll-hover: rgba(71, 85, 105, 0.6);
+  --studio-elevation: 0 20px 60px rgb(15 23 42 / 0.07), 0 2px 6px rgb(15 23 42 / 0.03);
+  --studio-sky-text-200: #075985;
+  --studio-sky-text-300: #075985;
+  --studio-sky-text-400: #075985;
+  /* Existing 70–90% opacity accents remain AA-readable on the light surfaces. */
+  --studio-emerald-text-200: #065f46;
+  --studio-emerald-text-300: #064e3b;
+  --studio-emerald-text-400: #064e3b;
+  --studio-amber-text-200: #713f12;
+  --studio-amber-text-300: #422006;
+  --studio-amber-text-400: #713f12;
+  --studio-rose-text-200: #9f1239;
+  --studio-rose-text-300: #9f1239;
+  --studio-rose-text-400: #9f1239;
+  --studio-violet-text-200: #5b21b6;
+  --studio-violet-text-300: #5b21b6;
+  --studio-violet-text-400: #5b21b6;
+  --studio-indigo-text-200: #3730a3;
+  --studio-indigo-text-300: #3730a3;
+  --studio-indigo-text-400: #3730a3;
+  --studio-cyan-text-200: #155e75;
+  --studio-cyan-text-300: #155e75;
+  --studio-cyan-text-400: #155e75;
+  --studio-red-text-200: #991b1b;
+  --studio-red-text-300: #991b1b;
+  --studio-red-text-400: #991b1b;
+  --studio-teal-text-200: #115e59;
+  --studio-teal-text-300: #115e59;
+  --studio-teal-text-400: #115e59;
+  --studio-orange-text-200: #9a3412;
+  --studio-orange-text-300: #9a3412;
+  --studio-orange-text-400: #9a3412;
+  --studio-purple-text-200: #6b21a8;
+  --studio-purple-text-300: #6b21a8;
+  --studio-purple-text-400: #6b21a8;
+  --studio-blue-text-200: #1e40af;
+  --studio-blue-text-300: #1e40af;
+  --studio-blue-text-400: #1e40af;
+  --studio-yellow-text-200: #854d0e;
+  --studio-yellow-text-300: #854d0e;
+  --studio-yellow-text-400: #854d0e;
+}
+
 @layer base {
   html,
   body,
@@ -7,8 +229,14 @@
     height: 100%;
     margin: 0;
     padding: 0;
-    background-color: #020617;
-    color: #f1f5f9;
+    background-color: var(--studio-canvas);
+    color: var(--studio-foreground);
+  }
+
+  input,
+  textarea,
+  select {
+    color-scheme: inherit;
   }
 }
 
@@ -18,14 +246,213 @@
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.4);
+  background: var(--studio-scroll-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.45);
+  background: var(--studio-scroll-thumb);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.65);
+  background: var(--studio-scroll-hover);
+}
+
+.theme-switcher-compact {
+  border: 1px solid var(--studio-border);
+  border-radius: 1rem;
+  background: var(--studio-panel);
+  padding: 0.5rem;
+  box-shadow: var(--studio-elevation);
+}
+
+.theme-segments {
+  grid-template-columns: repeat(3, minmax(max-content, 1fr));
+}
+
+.theme-segment {
+  min-height: 30px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.project-sidebar-separator {
+  position: relative;
+  z-index: 10;
+  flex: 0 0 14px;
+  width: 14px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: linear-gradient(var(--studio-border), var(--studio-border)) center / 1px 100% no-repeat;
+}
+
+.project-sidebar-separator::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: calc(50% - 22px);
+  width: 4px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--studio-sky-text-400);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.project-sidebar-separator:hover::after,
+.project-sidebar-separator:focus-visible::after,
+.project-sidebar-separator[data-dragging="true"]::after {
+  opacity: 0.55;
+}
+
+.project-sidebar-separator:focus-visible {
+  outline: 2px solid var(--studio-sky-text-400);
+  outline-offset: -2px;
+}
+
+html.studio-sidebar-resizing,
+html.studio-sidebar-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+/* Elevation is light and architectural rather than the heavy black night-mode shadow. */
+html.light .studio-login-card {
+  background: #ffffff;
+  box-shadow: var(--studio-elevation);
+}
+
+html.light .theme-segments {
+  background: #eef2f7;
+}
+
+html.light .theme-segment[aria-pressed="true"] {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.08);
+}
+
+html.light .studio-login {
+  background-image: radial-gradient(ellipse at 50% 0%, rgb(14 165 233 / 0.05), transparent 65%);
+}
+
+/* Existing emphasis-only whites are NOT action-button labels. Keep real text-white
+   buttons and black media scrims untouched, including their hover/active states. */
+html.light .text-slate-100 > span.font-semibold.text-white {
+  color: var(--studio-text-100);
+}
+
+html.light button.text-emerald-300.hover\:text-white:hover {
+  color: #065f46;
+}
+
+html.light button.text-rose-300.hover\:text-white:hover {
+  color: #9f1239;
+}
+
+/* Markdown uses paired semantic surfaces and ink, never a global inversion filter. */
+html.light .markdown-code-block {
+  background: #eef2f7;
+  border-color: #e2e8f0;
+}
+
+html.light .markdown-code-header {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+html.light .markdown-code-block pre {
+  color: #1e293b;
+}
+
+/* Layout edges overlay only their 14px hit area; no pane-sized pointer interceptor. */
+.studio-split-handle {
+  position: absolute;
+  z-index: 30;
+  width: 14px;
+  touch-action: none;
+  user-select: none;
+  cursor: col-resize;
+  background: transparent;
+}
+.studio-split-handle::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--studio-sky-text-400);
+  opacity: 0.15;
+}
+.studio-split-handle[data-axis="horizontal"] { height: 14px; width: auto; cursor: row-resize; }
+.studio-split-handle[data-axis="horizontal"]::after { left: 0; right: 0; top: 6px; bottom: auto; width: auto; height: 2px; }
+.studio-split-edge-left { left: -7px; top: 0; bottom: 0; }
+.studio-split-edge-right { right: -7px; top: 0; bottom: 0; }
+.studio-split-handle:hover::after,
+.studio-split-handle:focus-visible::after,
+.studio-split-handle[data-dragging="true"]::after { opacity: 0.8; }
+.studio-split-handle:focus-visible { outline: 2px solid var(--studio-sky-text-400); outline-offset: -3px; }
+html.studio-split-resizing-x, html.studio-split-resizing-x * { cursor: col-resize !important; user-select: none !important; }
+html.studio-split-resizing-y, html.studio-split-resizing-y * { cursor: row-resize !important; user-select: none !important; }
+
+
+/* Account quota states are opaque, AA-readable in both palettes, and never
+   communicate a missing window or exhaustion by color alone. */
+.account-quota {
+  min-width: 0;
+  padding: 0.5rem;
+  border-radius: 0.5rem;
+  background: var(--account-quota-surface);
+  color: var(--account-quota-text);
+  font-size: 0.6875rem;
+  overflow-wrap: anywhere;
+}
+.account-quota-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 0.5rem;
+}
+.account-quota-value { color: var(--account-quota-muted); }
+.account-quota-missing {
+  border: 1px dashed var(--account-quota-border);
+  color: var(--account-quota-muted);
+}
+.account-quota-track {
+  height: 0.375rem;
+  margin-top: 0.375rem;
+  border-radius: 999px;
+  background: var(--account-quota-track);
+  overflow: hidden;
+}
+.account-quota-fill { height: 100%; border-radius: inherit; }
+.account-quota-fill-exhausted,
+.account-quota-fill-critical { background: var(--account-quota-critical); }
+.account-quota-fill-low { background: var(--account-quota-low); }
+.account-quota-fill-available { background: var(--account-quota-available); }
+.account-diagnostic {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.625rem 0.75rem;
+  border: 1px solid;
+  border-radius: 0.625rem;
+  font-size: 0.75rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.account-diagnostic-warning {
+  background: var(--account-warning-bg);
+  color: var(--account-warning-text);
+  border-color: var(--account-warning-border);
+}
+.account-diagnostic-error {
+  background: var(--account-error-bg);
+  color: var(--account-error-text);
+  border-color: var(--account-error-border);
 }

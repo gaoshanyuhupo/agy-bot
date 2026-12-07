@@ -540,7 +540,7 @@ export function ComposerAttachmentTray({
                       className="h-full w-full object-cover"
                     />
                     {item.status === "ready" && (
-                      <span className="absolute inset-0 bg-slate-950/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                      <span data-theme-preserve="dark" className="absolute inset-0 bg-slate-950/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                         <ZoomIn className="w-4 h-4 text-white" />
                       </span>
                     )}

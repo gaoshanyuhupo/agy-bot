@@ -25,6 +25,119 @@ import security_audit  # noqa: E402
 
 
 class TestSecurityAuditWebuiControls(unittest.TestCase):
+    def test_css_theme_declarations_in_webui_source_have_zero_findings(self) -> None:
+        theme = "@" + "theme"
+        self.assertNotIn(theme, security_audit.SAFE_AT_TOKENS)
+        declarations = [
+            f"{theme} {{ --color-demo: red; }}",
+            f"{theme} inline {{ --color-demo: red; }}",
+            f"\n\t{theme} reference {{ --color-demo: red; }}",
+            f"{theme} static {{ --color-demo: red; }}",
+            f"{theme} default {{ --color-demo: red; }}",
+            f"{theme} default inline {{ --color-demo: red; }}",
+            f"{theme}\tinline\nreference\r\n{{ --color-demo: red; }}",
+            f'@import "tailwindcss";{theme} inline {{ --color-demo: red; }}',
+            f".demo {{ color: red; }}{theme} {{ --color-demo: red; }}",
+            f"/* css heading */\n{theme} inline {{ --color-demo: red; }}",
+            f'@import "tailwindcss"; /* css heading */\n{theme} inline {{ --color-demo: red; }}',
+        ]
+        for rel in ("webui/src/index.css", "webui/src/styles/nested/theme.css"):
+            for content in declarations:
+                with self.subTest(path=rel, content=content):
+                    self.assertEqual(security_audit.scan_text(content, rel, strict=True), [])
+        actual_css = REPO_ROOT / "webui" / "src" / "index.css"
+        self.assertEqual(
+            security_audit.scan_text(actual_css.read_text(encoding="utf-8"), "webui/src/index.css", strict=True),
+            [],
+        )
+
+    def test_css_theme_in_block_comments_is_not_exempt(self) -> None:
+        theme = "@" + "theme"
+        cases = [
+            f"/* {theme} inline {{ */",
+            f"/*\n{theme} {{\n*/",
+            f'/* quoted " marker {theme} reference {{ */',
+            f"/* {theme} inline {{",
+        ]
+        for content in cases:
+            with self.subTest(content=content):
+                hits = security_audit.scan_text(content, "webui/src/index.css", strict=True)
+                self.assertTrue(any(hit.rule == "unallowlisted_handle" and hit.masked_match == theme for hit in hits))
+
+    def test_css_theme_in_quoted_strings_is_not_exempt(self) -> None:
+        theme = "@" + "theme"
+        for quote in ('"', "'"):
+            cases = [
+                f".demo::after {{ content: {quote}{theme} inline {{{quote}; }}",
+                f".demo::after {{ content: {quote}/* {theme} inline {{ */{quote}; }}",
+                f".demo::after {{ content: {quote}escaped \\{quote} {theme} static {{{quote}; }}",
+                f".demo::after {{ content: {quote}{theme} inline {{",
+            ]
+            for content in cases:
+                with self.subTest(quote=quote, content=content):
+                    hits = security_audit.scan_text(content, "webui/src/index.css", strict=True)
+                    self.assertTrue(any(hit.rule == "unallowlisted_handle" and hit.masked_match == theme for hit in hits))
+
+    def test_css_theme_outside_webui_source_css_is_not_exempt(self) -> None:
+        theme = "@" + "theme"
+        paths = (
+            "webui/src/theme.ts",
+            "webui/src/components/ThemeSwitcher.tsx",
+            "webui/src/theme.py",
+            "webui/src/theme.md",
+            "webui/src/index.css.ts",
+            "webui/src-copy/index.css",
+            "webui/src/../../theme.css",
+            "webui/index.css",
+            "webui/dist/assets/index-test.css",
+            "studio/theme.css",
+            "README.md",
+        )
+        for rel in paths:
+            with self.subTest(path=rel):
+                hits = security_audit.scan_text(f"{theme} inline {{ --color-demo: red; }}", rel, strict=True)
+                self.assertTrue(any(hit.rule == "unallowlisted_handle" and hit.masked_match == theme for hit in hits))
+
+    def test_css_theme_requires_valid_declaration_boundary_modifiers_and_brace(self) -> None:
+        theme = "@" + "theme"
+        cases = [
+            f"{theme} inline;",
+            f"{theme} inline",
+            f"{theme}{{ --color-demo: red; }}",
+            f"{theme} custom {{ --color-demo: red; }}",
+            f"{theme} inline-custom {{ --color-demo: red; }}",
+            f"{theme} inline reference_custom {{ --color-demo: red; }}",
+            f"{theme} inline /* comment */ {{ --color-demo: red; }}",
+            f"{theme} 'inline' {{ --color-demo: red; }}",
+            f":{theme} inline {{ --color-demo: red; }}",
+            f"{{{theme} inline {{ --color-demo: red; }}",
+            f"]{theme} inline {{ --color-demo: red; }}",
+            f".owner {theme} inline {{ color:red; }}",
+            f"color: {theme} inline {{ color:red; }}",
+            f".owner\n  {theme} inline {{ color:red; }}",
+            f"color:\n  {theme} inline {{ color:red; }}",
+            f".owner /* comment */ {theme} inline {{ color:red; }}",
+            f"color: /* comment */ {theme} inline {{ color:red; }}",
+        ]
+        for content in cases:
+            with self.subTest(content=content):
+                hits = security_audit.scan_text(content, "webui/src/index.css", strict=True)
+                self.assertTrue(any(hit.rule == "unallowlisted_handle" and hit.masked_match == theme for hit in hits))
+
+    def test_css_theme_exemption_preserves_other_handles_and_comment_findings(self) -> None:
+        theme = "@" + "theme"
+        real_handle = "@" + "real_operator_bot"
+        theme_bot = theme + "_bot"
+        content = (
+            f"{theme} inline {{ --owner: '{real_handle}'; }}\n"
+            f"{theme_bot} inline {{ --color-demo: red; }}\n"
+            f"/* {theme} inline {{ */\n"
+            f'.demo::after {{ content: "{theme} inline {{"; }}'
+        )
+        hits = security_audit.scan_text(content, "webui/src/index.css", strict=True)
+        handles = [hit.masked_match for hit in hits if hit.rule == "unallowlisted_handle"]
+        self.assertCountEqual(handles, [real_handle, theme_bot, theme, theme])
+
     def test_clean_webui_manifests_and_dist_zero_findings(self) -> None:
         manifests = [
             REPO_ROOT / "webui" / "package.json",

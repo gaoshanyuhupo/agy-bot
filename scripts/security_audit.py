@@ -671,6 +671,10 @@ _JS_REGEX_PREV_KEYWORDS = frozenset(
     {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "else", "do", "yield", "await"}
 )
 _JS_REGEX_PREV_PUNCT = frozenset("=(,:?!&|{;[~^+-*%<>")
+_CSS_THEME_AT_RULE_RE = re.compile(
+    r"(?:\A|(?<=[;}]))[ \t\r\n\f]*(@"
+    r"theme)(?:[ \t\r\n\f]+(?:inline|reference|static|default))*[ \t\r\n\f]+\{"
+)
 
 
 def _is_dist_js_path(rel_path: str) -> bool:
@@ -1175,6 +1179,11 @@ def _scan_strict_exposures(
     is_webui_ts = norm_rel in {"webui/vite.config.ts", "webui/vite.config.js"} or (
         norm_rel.startswith("webui/src/") and norm_rel.endswith((".ts", ".tsx"))
     )
+    is_webui_css = (
+        norm_rel.startswith("webui/src/")
+        and norm_rel.endswith(".css")
+        and ".." not in norm_rel.split("/")
+    )
     is_dist_js = _is_dist_js_path(norm_rel)
     is_dist_css = _is_dist_css_path(norm_rel)
 
@@ -1186,6 +1195,7 @@ def _scan_strict_exposures(
     js_line_comment_spans: List[Tuple[int, int]] = []
     css_string_spans: List[Tuple[int, int]] = []
     css_block_comment_spans: List[Tuple[int, int]] = []
+    css_theme_spans: List[Tuple[int, int]] = []
 
     if is_pkg_json:
         npm_scope_spans = _extract_package_json_dep_spans(text)
@@ -1195,8 +1205,18 @@ def _scan_strict_exposures(
         npm_scope_spans = _extract_ts_import_scope_spans(text, _load_declared_webui_scoped_packages())
     elif is_dist_js:
         js_string_spans, js_block_comment_spans, js_line_comment_spans = _lex_js_spans(text)
-    elif is_dist_css:
+    elif is_dist_css or is_webui_css:
         css_string_spans, css_block_comment_spans = _lex_css_spans(text)
+        if is_webui_css:
+            boundary_text = list(text)
+            for start, end in css_block_comment_spans:
+                boundary_text[start:end] = " " * (end - start)
+            css_theme_spans = [
+                (m.start(1), m.end(1))
+                for m in _CSS_THEME_AT_RULE_RE.finditer("".join(boundary_text))
+                if not _span_overlaps(css_string_spans, m.start(1), m.end())
+                and not _span_overlaps(css_block_comment_spans, m.start(1), m.end())
+            ]
 
     for m in MASKED_KEY_RE.finditer(text):
         val = m.group(0)
@@ -1303,6 +1323,9 @@ def _scan_strict_exposures(
             continue
         # Verified npm scoped package ONLY in exact JSON dep keys or static TS/Vite `import` specifiers
         if npm_scope_spans and _span_contains(npm_scope_spans, pos, end_pos):
+            continue
+        # Tailwind v4 theme declarations ONLY in source CSS, never comments or strings.
+        if css_theme_spans and _span_contains(css_theme_spans, pos, end_pos):
             continue
         # License tag permitted ONLY inside actual block comments in built dist JS/CSS
         if (is_dist_js or is_dist_css) and handle == ("@" + "license"):

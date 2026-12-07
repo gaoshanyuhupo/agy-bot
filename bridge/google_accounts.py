@@ -133,8 +133,32 @@ _ABS_HOME_PATH_RE = re.compile(r"(?:/home/[A-Za-z0-9._-]+(?:/[^\s\"'<>]*)?|/User
 # Exceptions
 # ---------------------------------------------------------------------------
 
+ELIGIBILITY_LOCATION_ERROR = "Account is not eligible for Antigravity in its current location"
+
+
 class AccountError(ValueError):
     """Base error for Google account storage/validation failures."""
+
+
+class AccountEligibilityError(AccountError):
+    """Official location eligibility failure; arbitrary upstream text never escapes."""
+
+    def __init__(self, message: str = ELIGIBILITY_LOCATION_ERROR) -> None:
+        super().__init__(ELIGIBILITY_LOCATION_ERROR)
+
+
+def _is_location_eligibility_error(stderr: Any) -> bool:
+    """Require eligibility failure and explicit regional unavailability."""
+    if not isinstance(stderr, str) or len(stderr) > MAX_PROBE_RESPONSE_BYTES:
+        return False
+    message = " ".join(stderr.lower().split())
+    return bool(
+        re.search(r"\b(?:eligibility check failed|not eligible for antigravity)\b", message)
+        and re.search(
+            r"\bnot\s+(?:currently\s+)?(?:available|supported)\s+in\s+your\s+"
+            r"(?:location|region|country)\b", message,
+        )
+    )
 
 
 class SymlinkSecurityError(AccountError):
@@ -1598,8 +1622,10 @@ class GoogleAccountManager:
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     start_new_session=True, env=env, cwd=str(home), text=True, umask=0o077,
                 )
-                out, _ = proc.communicate(timeout=max(0.05, min(120.0, float(timeout_sec))))
+                out, err = proc.communicate(timeout=max(0.05, min(120.0, float(timeout_sec))))
                 if proc.returncode != 0:
+                    if _is_location_eligibility_error(err):
+                        raise AccountEligibilityError(ELIGIBILITY_LOCATION_ERROR)
                     raise AccountError("usage probe failed")
                 if len(out) > MAX_PROBE_RESPONSE_BYTES:
                     raise AccountError("usage probe response exceeded size limit")
@@ -1687,18 +1713,36 @@ class GoogleAccountManager:
             if snapshot is None:
                 result["quota_error"] = "Account state changed during collection"
             else:
-                quota_doc = self.fetch_account_quota_isolated(aid)
-                with self._exclusive_lock():
-                    reg = self._load_registry_locked()
-                    rec = (reg.get("accounts") or {}).get(aid)
-                    if _account_lifecycle_snapshot(rec) != snapshot:
-                        result["quota_error"] = "Account state changed during collection"
-                    else:
-                        rec["quota"] = quota_doc
-                        rec["updated_at"] = _iso_utc_now()
-                        self._save_registry_locked(reg)
-                        self._sync_quota_and_cost_caches_locked(aid, rec)
-                        result["quota_ok"] = True
+                try:
+                    quota_doc = self.fetch_account_quota_isolated(aid)
+                except AccountEligibilityError:
+                    # Only a fixed diagnostic may persist, and only for the full
+                    # lifecycle collected outside the lock (including generation).
+                    with self._exclusive_lock():
+                        reg = self._load_registry_locked()
+                        rec = (reg.get("accounts") or {}).get(aid)
+                        if _account_lifecycle_snapshot(rec) != snapshot:
+                            result["quota_error"] = "Account state changed during collection"
+                        else:
+                            result["quota_error"] = ELIGIBILITY_LOCATION_ERROR
+                            result["eligibility_blocked"] = True
+                            rec["last_error"] = ELIGIBILITY_LOCATION_ERROR
+                            rec["updated_at"] = _iso_utc_now()
+                            self._save_registry_locked(reg)
+                else:
+                    with self._exclusive_lock():
+                        reg = self._load_registry_locked()
+                        rec = (reg.get("accounts") or {}).get(aid)
+                        if _account_lifecycle_snapshot(rec) != snapshot:
+                            result["quota_error"] = "Account state changed during collection"
+                        else:
+                            rec["quota"] = quota_doc
+                            if rec.get("last_error") == ELIGIBILITY_LOCATION_ERROR:
+                                rec["last_error"] = ""
+                            rec["updated_at"] = _iso_utc_now()
+                            self._save_registry_locked(reg)
+                            self._sync_quota_and_cost_caches_locked(aid, rec)
+                            result["quota_ok"] = True
         except Exception:
             result["quota_error"] = "Account quota collection failed"
         # -- tier --
@@ -1948,7 +1992,10 @@ class GoogleAccountManager:
             elif not str(rec.get("plan_label") or "").strip():
                 rec["plan_label"] = PLAN_TIER_LABELS[existing_tier]
             rec["status"] = "ready"
-            rec["last_error"] = ""
+            # Userinfo success does not establish Antigravity eligibility. Only
+            # successful quota collection may clear this lifecycle's diagnostic.
+            if rec.get("last_error") != ELIGIBILITY_LOCATION_ERROR:
+                rec["last_error"] = ""
             rec["last_checked_at"] = now_iso
             rec["updated_at"] = now_iso
             self._save_registry_locked(reg)

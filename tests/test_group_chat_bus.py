@@ -1725,6 +1725,16 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
             fast_cmds = []
             bridge._fast_chat_sem.acquire()
             with (
+                # Keep the follow-model assertion independent of host inventory,
+                # just as the normal run_agy path below does.
+                mock.patch.object(
+                    bridge,
+                    "agy_native_models",
+                    return_value=[
+                        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                        ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                    ],
+                ),
                 mock.patch.object(
                     bridge,
                     "_run_subprocess_group",

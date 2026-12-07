@@ -1,23 +1,18 @@
 import {
   Clock,
-  KeyRound,
   Layers,
   LayoutDashboard,
-  LogOut,
+  Settings,
   ShieldCheck,
   X,
 } from "lucide-react";
-import type { NavTab, StudioSession } from "../types";
+import type { NavTab } from "../types";
 
 interface MobileMoreSheetProps {
   open: boolean;
   activeTab: NavTab;
-  session: StudioSession;
-  isPasswordTrack: boolean;
   onClose: () => void;
   onNavigate: (tab: NavTab) => void;
-  onOpenPasswordModal: () => void;
-  onLogout: () => void;
 }
 
 const SHEET_ITEMS: {
@@ -30,23 +25,16 @@ const SHEET_ITEMS: {
   { id: "models", label: "外部模型", desc: "中转站接入、方言适配与模型过滤", icon: Layers },
   { id: "openbao", label: "OpenBao", desc: "中央密码库自动载入、连通性测试与凭据托管状态", icon: ShieldCheck },
   { id: "overview", label: "总览", desc: "系统健康指标、账号配额与用量账单", icon: LayoutDashboard },
+  { id: "settings", label: "设置", desc: "账号设置与外观颜色", icon: Settings },
 ];
 
 export function MobileMoreSheet({
   open,
   activeTab,
-  session,
-  isPasswordTrack,
   onClose,
   onNavigate,
-  onOpenPasswordModal,
-  onLogout,
 }: MobileMoreSheetProps) {
   if (!open) return null;
-
-  const accountLabel = session.username
-    ? session.username
-    : `${session.bot} · #${session.user_id}`;
 
   return (
     <div
@@ -54,22 +42,11 @@ export function MobileMoreSheet({
       onClick={onClose}
     >
       <div
-        className="rounded-t-2xl border-t border-slate-800 bg-slate-900 px-4 pt-3 pb-6 space-y-4 shadow-2xl"
+        className="max-h-[90dvh] overflow-y-auto rounded-t-2xl border-t border-slate-800 bg-slate-900 px-4 pt-3 pb-6 space-y-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="text-sm font-semibold text-slate-100 truncate">{accountLabel}</span>
-            <span
-              className={`shrink-0 px-1.5 py-0.5 rounded font-semibold uppercase text-[10px] ${
-                session.role === "admin"
-                  ? "bg-emerald-500/15 text-emerald-300"
-                  : "bg-amber-500/15 text-amber-300"
-              }`}
-            >
-              {session.role}
-            </span>
-          </div>
+          <span className="text-sm font-semibold text-slate-100">更多</span>
           <button
             type="button"
             onClick={onClose}
@@ -110,34 +87,6 @@ export function MobileMoreSheet({
           })}
         </div>
 
-        <div className="pt-2 border-t border-slate-800 grid grid-cols-2 gap-2">
-          {isPasswordTrack && (
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenPasswordModal();
-              }}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/60 hover:bg-slate-800 py-2.5 text-xs text-slate-200 cursor-pointer"
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              修改密码
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onLogout();
-            }}
-            className={`inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 py-2.5 text-xs text-rose-200 cursor-pointer ${
-              isPasswordTrack ? "" : "col-span-2"
-            }`}
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            退出登录
-          </button>
-        </div>
       </div>
     </div>
   );

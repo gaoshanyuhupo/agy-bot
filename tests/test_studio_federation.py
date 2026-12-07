@@ -2748,7 +2748,7 @@ class TestWorkbenchW7NavigationSpaShellDemoAndRedlines(_FederationTestBase):
         desktop_ids = re.findall(r'id:\s*"([^"]+)"', nav_match.group(1))
         self.assertEqual(
             desktop_ids,
-            ["workspace", "attention", "schedules", "bots", "models", "openbao", "overview"],
+            ["workspace", "attention", "schedules", "bots", "models", "openbao", "overview", "settings"],
         )
         self.assertNotIn("federation", desktop_ids)
         self.assertNotIn("federation-workbench", desktop_ids)
@@ -2758,14 +2758,14 @@ class TestWorkbenchW7NavigationSpaShellDemoAndRedlines(_FederationTestBase):
         self.assertIn('redirectUrl: "/bots"', app_tsx)
         self.assertNotIn("FederationWorkbenchView", app_tsx)
 
-        # MobileMoreSheet final 4-item order (Wave 4)
+        # MobileMoreSheet current 5-item order (Wave 4)
         sheet_tsx = (REPO_ROOT / "webui" / "src" / "components" / "MobileMoreSheet.tsx").read_text(
             encoding="utf-8"
         )
         sheet_match = re.search(r"const SHEET_ITEMS[^=]*=\s*\[(.*?)\];", sheet_tsx, re.DOTALL)
         self.assertIsNotNone(sheet_match)
         sheet_ids = re.findall(r'id:\s*"([^"]+)"', sheet_match.group(1))
-        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview"])
+        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview", "settings"])
         self.assertNotIn("federation", sheet_ids)
         self.assertNotIn("federation-workbench", sheet_ids)
 

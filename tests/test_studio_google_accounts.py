@@ -1021,13 +1021,13 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
              {"primary": "identity failed"}),
             ("quota", {}, {"primary": {"quota_ok": False, "tier_ok": True,
                                        "quota_error": "quota unavailable"}}, None,
-             {"primary": "quota unavailable"}),
+             {"primary": "Account quota collection failed"}),
             ("preserve_and_merge", {"primary": "identity failed"},
              {"primary": {"quota_ok": False, "quota_error": "must not overwrite"},
               "secondary": {"quota_ok": True, "tier_ok": False, "tier_error": "tier unavailable"}},
-             None, {"primary": "identity failed", "secondary": "tier unavailable"}),
+             None, {"primary": "identity failed", "secondary": "Account tier collection failed"}),
             ("collector_exception", {}, {}, RuntimeError("collector unavailable"),
-             {"quota_tier": "collector unavailable"}),
+             {"quota_tier": "配额/订阅采集失败"}),
             ("sanitized_exception", {}, {}, RuntimeError("collector failed at /home/example-user/private for user@example.com"),
              None),
         )
@@ -1059,6 +1059,98 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(identity["errors"], identity_errors)
         finally:
             await admin_a.close()
+
+
+    async def test_c5_refresh_account_quota_tier_allowlist_partial_and_exception(self) -> None:
+        admin, csrf = await self._login_client("admin_a", PASS_ADMIN_A)
+        private = "UNTRUSTED_PRIVATE_VALUE user@example.com /home/example-user/private"
+        cases = (
+            ({"quota_ok": True, "tier_ok": True, "private_debug": private}, None,
+             {"quota_ok": True, "tier_ok": True, "eligibility_blocked": False}),
+            ({"quota_ok": False, "tier_ok": False, "eligibility_blocked": True,
+              "quota_error": private, "tier_error": private, "access_token": private}, None,
+             {"quota_ok": False, "tier_ok": False, "eligibility_blocked": True,
+              "quota_error": ga.ELIGIBILITY_LOCATION_ERROR, "tier_error": "Account tier collection failed"}),
+            ({"quota_ok": True, "tier_ok": False, "tier_error": private}, None,
+             {"quota_ok": True, "tier_ok": False, "eligibility_blocked": False,
+              "tier_error": "Account tier collection failed"}),
+            ({"quota_ok": "true", "tier_ok": 1, "eligibility_blocked": "true", "error": private}, None,
+             {"quota_ok": False, "tier_ok": False, "eligibility_blocked": False,
+              "quota_error": "Account quota collection failed", "tier_error": "Account tier collection failed"}),
+            (None, RuntimeError(private),
+             {"quota_ok": False, "tier_ok": False, "eligibility_blocked": False,
+              "quota_error": "Account quota collection failed", "tier_error": "Account tier collection failed"}),
+            ({"quota_ok": False, "tier_ok": False,
+              "quota_error": "Account state changed during collection"}, None,
+             {"quota_ok": False, "tier_ok": False, "eligibility_blocked": False,
+              "quota_error": "Account state changed during collection", "tier_error": "Account tier collection failed"}),
+        )
+        try:
+            for raw_status, exc, expected in cases:
+                with self.subTest(expected=expected):
+                    with mock.patch.object(self.ga_mgr, "refresh_account_quota_and_tier", return_value=raw_status, side_effect=exc):
+                        response = await admin.post("/api/google-accounts/primary/refresh-quota",
+                                                    headers=self._write_headers(csrf), json={})
+                    self.assertEqual(response.status, 200, await response.text())
+                    body = await response.json()
+                    self.assertTrue(body["ok"], "Identity success must survive collection failures")
+                    self.assertEqual(body["quota_tier"], expected)
+                    self.assertEqual(body["account"]["status"], "ready")
+                    self.assertNotIn(private, json.dumps(body) + self.audit_log_path.read_text())
+                    audit = json.loads(self.audit_log_path.read_text().splitlines()[-1])
+                    self.assertEqual(audit["ok"], expected["quota_ok"] and expected["tier_ok"])
+        finally:
+            await admin.close()
+
+    async def test_c5_refresh_all_uses_identical_safe_quota_tier_contract(self) -> None:
+        admin, csrf = await self._login_client("admin_a", PASS_ADMIN_A)
+        private = "UNTRUSTED_PRIVATE_VALUE user@example.com /home/example-user/private"
+        raw_results = {"primary": {"quota_ok": False, "tier_ok": False, "eligibility_blocked": True,
+                                   "quota_error": private, "tier_error": private, "debug": private},
+                       "secondary": {"quota_ok": True, "tier_ok": False, "tier_error": private},
+                       "bad/id": {"error": private}}
+        try:
+            with (mock.patch.object(self.ga_mgr, "refresh_all_accounts", return_value={"refreshed": [], "errors": {}}),
+                  mock.patch.object(self.ga_mgr, "refresh_all_quotas_and_tiers", return_value={"results": raw_results})):
+                response = await admin.post("/api/google-accounts/refresh-all",
+                                            headers=self._write_headers(csrf), json={})
+            self.assertEqual(response.status, 200, await response.text())
+            body = await response.json()
+            self.assertFalse(body["all_succeeded"])
+            self.assertEqual(body["quota_tier"]["primary"], {
+                "quota_ok": False, "tier_ok": False, "eligibility_blocked": True,
+                "quota_error": ga.ELIGIBILITY_LOCATION_ERROR, "tier_error": "Account tier collection failed",
+            })
+            self.assertEqual(body["errors"]["primary"], ga.ELIGIBILITY_LOCATION_ERROR)
+            self.assertEqual(body["errors"]["secondary"], "Account tier collection failed")
+            self.assertNotIn("bad/id", body["quota_tier"])
+            self.assertNotIn(private, json.dumps(body) + self.audit_log_path.read_text())
+            self.assertNotIn("bad/id", json.dumps(body))
+        finally:
+            await admin.close()
+
+    async def test_c5_refresh_routes_keep_rbac_csrf_origin_and_json_gates(self) -> None:
+        readonly, ro_csrf = await self._login_client("ro_user", PASS_RO)
+        admin, csrf = await self._login_client("admin_a", PASS_ADMIN_A)
+        try:
+            for route in ("/api/google-accounts/primary/refresh-quota", "/api/google-accounts/refresh-all"):
+                for client, headers, kwargs, expected in (
+                    (readonly, self._write_headers(ro_csrf), {"json": {}}, 403),
+                    (admin, self._write_headers(csrf, Origin="https://untrusted.example"), {"json": {}}, 403),
+                    (admin, self._write_headers("wrong-csrf"), {"json": {}}, 403),
+                    (admin, self._write_headers(csrf, **{"Content-Type": "text/plain"}), {"data": "{}"}, 415),
+                ):
+                    with mock.patch.object(self.ga_mgr, "refresh_account") as identity, \
+                         mock.patch.object(self.ga_mgr, "refresh_all_accounts") as all_identity, \
+                         mock.patch.object(self.ga_mgr, "refresh_all_quotas_and_tiers") as all_quota:
+                        response = await client.post(route, headers=headers, **kwargs)
+                        self.assertEqual(response.status, expected, await response.text())
+                        identity.assert_not_called()
+                        all_identity.assert_not_called()
+                        all_quota.assert_not_called()
+        finally:
+            await readonly.close()
+            await admin.close()
 
 
 if __name__ == "__main__":

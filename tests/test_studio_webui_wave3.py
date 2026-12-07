@@ -318,13 +318,14 @@ class TestWave3WebuiContracts(unittest.TestCase):
                 "models",
                 "openbao",
                 "overview",
+                "settings",
             ],
         )
-        self.assertEqual(len(desk_ids), 7)
+        self.assertEqual(len(desk_ids), 8)
         self.assertNotIn("federation", desk_ids)
         self.assertNotIn("federation-workbench", desk_ids)
 
-        # Mobile primary tabs unchanged & MobileMoreSheet final 4 items
+        # Mobile primary tabs unchanged & MobileMoreSheet current 5 items
         m_mob = re.search(r"const MOBILE_PRIMARY_TABS[\s\S]*?\];", app_src)
         self.assertIsNotNone(m_mob)
         mob_ids = re.findall(r'id:\s*"([a-z-]+)"', m_mob.group(0))
@@ -334,7 +335,7 @@ class TestWave3WebuiContracts(unittest.TestCase):
         m_sheet = re.search(r"const SHEET_ITEMS[\s\S]*?\];", sheet_src)
         self.assertIsNotNone(m_sheet)
         sheet_ids = re.findall(r'id:\s*"([a-z-]+)"', m_sheet.group(0))
-        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview"])
+        self.assertEqual(sheet_ids, ["schedules", "models", "openbao", "overview", "settings"])
 
         # Narrowed NavTab type removes "federation" and "federation-workbench"
         types_src = (WEBUI_SRC / "types.ts").read_text(encoding="utf-8")
@@ -353,6 +354,7 @@ class TestWave3WebuiContracts(unittest.TestCase):
                 "models",
                 "openbao",
                 "overview",
+                "settings",
                 "browser",
             },
         )

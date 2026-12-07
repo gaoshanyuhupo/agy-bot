@@ -860,6 +860,7 @@ def create_app(
         "/workspace",
         "/federation-workbench",
         "/overview",
+        "/settings",
         "/bots",
         "/models",
         "/openbao",

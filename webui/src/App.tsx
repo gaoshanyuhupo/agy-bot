@@ -4,12 +4,13 @@ import {
   Bot,
   Clock,
   Globe,
-  KeyRound,
   Layers,
   LayoutDashboard,
-  LogOut,
   MessageSquare,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Settings,
   Shield,
   ShieldCheck,
 } from "lucide-react";
@@ -35,6 +36,10 @@ import { ChangePasswordModal } from "./components/ChangePasswordModal";
 import { ExternalModelsView } from "./components/ExternalModelsView";
 import { LoginView } from "./components/LoginView";
 import { MobileMoreSheet } from "./components/MobileMoreSheet";
+import { SettingsView } from "./components/SettingsView";
+import { useTheme } from "./theme";
+import { NAV_COLLAPSED_KEY, readNavCollapsed, writeLayoutPreference } from "./splitLayout";
+import { SplitHandle, useLayoutMeasure, useLayoutWidth } from "./components/SplitHandle";
 import { OpenBaoConfigView } from "./components/OpenBaoConfigView";
 import { OverviewView, type OverviewNavigateOptions } from "./components/OverviewView";
 import { SchedulesView } from "./components/SchedulesView";
@@ -63,6 +68,7 @@ const DESKTOP_NAV_ITEMS: {
   { id: "models", label: "外部模型", icon: Layers },
   { id: "openbao", label: "OpenBao", icon: ShieldCheck },
   { id: "overview", label: "总览", icon: LayoutDashboard },
+  { id: "settings", label: "设置", icon: Settings },
 ];
 
 const MOBILE_PRIMARY_TABS: { id: NavTab; label: string; icon: typeof MessageSquare }[] = [
@@ -98,6 +104,7 @@ function resolveRouteFromLocation(pathname: string, hash: string): ResolvedRoute
     "models",
     "openbao",
     "schedules",
+    "settings",
   ]);
   if (!knownPaths.has(path) && hash.startsWith("#/")) {
     path = hash.slice(2).split(/[?#]/, 1)[0].replace(/^\/+|\/+$/g, "");
@@ -135,7 +142,8 @@ function resolveRouteFromLocation(pathname: string, hash: string): ResolvedRoute
     path === "bots" ||
     path === "models" ||
     path === "openbao" ||
-    path === "schedules"
+    path === "schedules" ||
+    path === "settings"
   ) {
     return {
       tab: path,
@@ -178,6 +186,17 @@ function redeemMagicOnce(token: string): Promise<StudioSession> {
 }
 
 export function App() {
+  // Keep automatic scheduling alive even while entrances are hidden or auth views change.
+  useTheme();
+  const [navCollapsed, setNavCollapsed] = useState(readNavCollapsed);
+  const shellSize = useLayoutMeasure();
+  const centerSize = useLayoutMeasure();
+  const navWidth = useLayoutWidth("nav", shellSize.width);
+  const browserWidth = useLayoutWidth("browser", centerSize.width);
+  const changeNavCollapsed = (collapsed: boolean) => {
+    setNavCollapsed(collapsed);
+    writeLayoutPreference(NAV_COLLAPSED_KEY, collapsed);
+  };
   const [authMode, setAuthMode] = useState<AuthMode>("password");
   const [session, setSession] = useState<StudioSession | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -785,18 +804,31 @@ export function App() {
     activeTab === "schedules" ||
     activeTab === "models" ||
     activeTab === "openbao" ||
-    activeTab === "overview";
+    activeTab === "overview" ||
+    activeTab === "settings";
   const showDesktopBrowserDrawer =
     !compactMode && browserOwner === "drawer" && activeTab !== "browser";
 
+  const navRestoreBar = navCollapsed && !compactMode ? (
+    <div className="hidden md:flex shrink-0 h-8 px-2 items-center gap-2 border-b border-slate-800/90 bg-slate-900/80">
+      <button type="button" aria-label="展开导航栏" title="展开导航栏"
+        onClick={() => changeNavCollapsed(false)} className="p-1 rounded hover:bg-slate-800 text-slate-400 shrink-0">
+        <PanelLeftOpen className="w-4 h-4" />
+      </button>
+      <span className="text-xs font-medium">AGY Studio</span>
+      <span aria-label={eventStatus === "connected" ? "LIVE" : eventStatus === "connecting" || eventStatus === "reconnecting" ? "SYNC" : "OFF"}
+        className={`w-1.5 h-1.5 rounded-full ${eventStatus === "connected" ? "bg-emerald-400" : eventStatus === "connecting" || eventStatus === "reconnecting" ? "bg-amber-400 animate-pulse" : "bg-slate-500"}`} />
+    </div>
+  ) : null;
+
   return (
-    <div className="h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col md:flex-row">
+    <div ref={shellSize.ref} className="h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 flex flex-col md:flex-row">
       {/* Desktop Left Sidebar (hidden on mobile & TG Mini App compact mode) */}
-      {!compactMode && (
-        <aside className="hidden md:flex w-52 shrink-0 flex-col border-r border-slate-800/90 bg-slate-900/80">
-          <div className="h-11 px-3.5 border-b border-slate-800/90 flex items-center gap-2">
-            <Shield className="w-4 h-4 text-sky-400" />
-            <span className="font-semibold text-sm tracking-tight">AGY Studio</span>
+      {!compactMode && !navCollapsed && (
+        <aside style={{ width: navWidth.width }} className="relative hidden md:flex shrink-0 min-w-0 flex-col border-r border-slate-800/90 bg-slate-900/80">
+          <div className="h-11 shrink-0 px-2 border-b border-slate-800/90 flex items-center gap-1">
+            <Shield className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <span className="font-semibold text-xs tracking-tight min-w-0 truncate">AGY Studio</span>
             <span
               title={
                 eventStatus === "connected"
@@ -805,7 +837,7 @@ export function App() {
                     ? "实时事件流重连中"
                     : "实时事件流未连接"
               }
-              className={`ml-auto inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
+              className={`ml-auto shrink-0 inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded ${
                 eventStatus === "connected"
                   ? "bg-emerald-500/15 text-emerald-300"
                   : eventStatus === "reconnecting" || eventStatus === "connecting"
@@ -828,6 +860,10 @@ export function App() {
                   ? "SYNC"
                   : "OFF"}
             </span>
+            <button type="button" aria-label="折叠导航栏" title="折叠导航栏"
+              onClick={() => changeNavCollapsed(true)} className="shrink-0 p-1 rounded hover:bg-slate-800 text-slate-400">
+              <PanelLeftClose className="w-4 h-4" />
+            </button>
           </div>
 
           <nav className="flex-1 p-2 space-y-0.5 overflow-y-auto">
@@ -883,48 +919,20 @@ export function App() {
             </div>
           </nav>
 
-          <div className="p-3 border-t border-slate-800/90 space-y-2">
-            <div className="flex items-center justify-between text-[11px] gap-1.5">
-              <span className="font-mono text-slate-300 truncate" title={accountLabel}>
-                {accountLabel}
-              </span>
-              <span
-                className={`shrink-0 px-1.5 py-0.5 rounded font-semibold uppercase text-[10px] ${
-                  session.role === "admin"
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
-                }`}
-              >
-                {session.role}
-              </span>
-            </div>
-            {isPasswordTrack && (
-              <button
-                type="button"
-                onClick={() => setPasswordModalOpen(true)}
-                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 hover:bg-slate-800 py-1.5 text-xs text-slate-300 hover:text-slate-100 cursor-pointer"
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                修改密码
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 hover:bg-slate-800 py-1.5 text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              退出登录
-            </button>
-          </div>
+          <SplitHandle label="调整导航栏宽度" value={navWidth.width} min={navWidth.min} max={navWidth.max}
+            onDelta={navWidth.move} onReset={navWidth.reset} className="studio-split-edge-right" />
         </aside>
       )}
 
       {/* Center Stage + Desktop Right Collapsible Browser Drawer */}
-      <div className="flex-1 min-w-0 min-h-0 flex overflow-hidden">
+      <div ref={centerSize.ref} className="flex-1 min-w-0 min-h-0 flex overflow-hidden">
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col">
+          {activeTab !== "workspace" && navRestoreBar}
           {activeTab === "workspace" ? (
             <WorkspaceView
+              navCollapsed={navCollapsed && !compactMode}
+              onExpandNav={() => changeNavCollapsed(false)}
+              navRestoreBar={navRestoreBar}
               session={session}
               compactMode={compactMode}
               browserOwner={browserOwner}
@@ -970,6 +978,15 @@ export function App() {
             />
           ) : (
             <div className="flex-1 min-h-0 overflow-y-auto">
+              {activeTab === "settings" && (
+                <SettingsView
+                  session={session}
+                  accountLabel={accountLabel}
+                  isPasswordTrack={isPasswordTrack}
+                  onOpenPasswordModal={() => setPasswordModalOpen(true)}
+                  onLogout={() => void handleLogout()}
+                />
+              )}
               {activeTab === "overview" && (
                 <OverviewView
                   session={session}
@@ -1017,7 +1034,9 @@ export function App() {
 
         {/* Desktop Right Collapsible Live-Browser Companion Drawer (unmounted when collapsed) */}
         {showDesktopBrowserDrawer && (
-          <aside className="hidden md:flex w-[440px] xl:w-[540px] shrink-0 border-l border-slate-800/90 bg-slate-950 flex-col min-h-0">
+          <aside style={{ width: browserWidth.width }} className="relative hidden md:flex shrink-0 min-w-0 border-l border-slate-800/90 bg-slate-950 flex-col min-h-0">
+            <SplitHandle label="调整实时浏览器宽度" value={browserWidth.width} min={browserWidth.min} max={browserWidth.max}
+              onDelta={(delta) => browserWidth.move(-delta)} onReset={browserWidth.reset} className="studio-split-edge-left" />
             <BrowserView
               key={`drawer-${wsSessionEpoch}`}
               session={session}
@@ -1078,12 +1097,8 @@ export function App() {
       <MobileMoreSheet
         open={moreSheetOpen}
         activeTab={activeTab}
-        session={session}
-        isPasswordTrack={isPasswordTrack}
         onClose={() => setMoreSheetOpen(false)}
         onNavigate={handleNavigate}
-        onOpenPasswordModal={() => setPasswordModalOpen(true)}
-        onLogout={() => void handleLogout()}
       />
 
       {passwordModalOpen && isPasswordTrack && (

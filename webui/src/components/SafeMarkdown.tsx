@@ -51,8 +51,8 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   };
 
   return (
-    <div className="my-2 rounded-lg border border-slate-800 bg-slate-950/90 overflow-hidden">
-      <div className="flex items-center justify-between px-3 py-1 border-b border-slate-800/80 bg-slate-900/70 text-[11px] text-slate-400">
+    <div className="markdown-code-block my-2 rounded-lg border border-slate-800 bg-slate-950/90 overflow-hidden">
+      <div className="markdown-code-header flex items-center justify-between px-3 py-1 border-b border-slate-800/80 bg-slate-900/70 text-[11px] text-slate-400">
         <span className="font-mono">{lang || "text"}</span>
         <button
           type="button"
