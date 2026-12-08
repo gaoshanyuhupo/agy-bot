@@ -3057,8 +3057,16 @@ class TestQuotaHomeIsolationContract(unittest.TestCase):
                 self.assertIs(result["tier_ok"], True)
                 self.assertEqual(self.mgr.get_account("a")["plan_tier"], "pro")
                 with self.mgr._exclusive_lock():
-                    self.assertEqual(self.mgr._load_registry_locked()["accounts"]["a"].get("lifecycle_generation"),
-                                     generation)
+                    # Legacy registries without a generation get one backfilled by
+                    # the load-time migration, so compare against the normalized
+                    # value (None means "absent before migration").
+                    current_generation = self.mgr._load_registry_locked()["accounts"]["a"].get(
+                        "lifecycle_generation")
+                    if generation is None:
+                        self.assertIsInstance(current_generation, str)
+                        self.assertTrue(current_generation)
+                    else:
+                        self.assertEqual(current_generation, generation)
                 self.assertEqual(stat.S_IMODE(self.mgr.token_path_for("a").stat().st_mode), 0o600)
         self.assert_clean_host()
 

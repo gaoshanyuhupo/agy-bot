@@ -1364,7 +1364,33 @@ class GoogleAccountManager:
             raise AccountError("Corrupt accounts registry.json") from exc
         if not isinstance(doc, dict) or not isinstance(doc.get("accounts"), dict):
             raise AccountError("Malformed accounts registry.json")
-        return doc
+        return self._migrate_registry_locked(doc)
+
+    def _migrate_registry_locked(self, reg: dict[str, Any]) -> dict[str, Any]:
+        """Normalize legacy on-disk records so ownership fences stay enforceable.
+
+        Records written before the owner-bound cache batch lack lifecycle_generation
+        (and the registry lacks activation_epoch); without a generation the owner
+        lookup returns None, degrading every consumer to quota_owner_unknown.
+        Backfill non-empty random generations for ready accounts and default the
+        epoch, then persist once so all managers agree on the same fence values.
+        """
+        changed = False
+        for rec in reg.get("accounts", {}).values():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("status") == "ready" and (
+                    not isinstance(rec.get("lifecycle_generation"), str)
+                    or not rec["lifecycle_generation"]):
+                rec["lifecycle_generation"] = uuid.uuid4().hex
+                changed = True
+        epoch = reg.get("activation_epoch", 0)
+        if type(epoch) is not int or epoch < 0:
+            reg["activation_epoch"] = 0
+            changed = True
+        if changed:
+            self._save_registry_locked(reg)
+        return reg
 
     def _save_registry_locked(self, reg: dict[str, Any]) -> None:
         reg["version"] = 1
