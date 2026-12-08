@@ -437,9 +437,12 @@ class TestGoogleAccountSwitchIdentity(unittest.TestCase):
         self.assertEqual(reg["active_account_id"], aid)
         self._assert_bytes(self.host.read_bytes(), expected_host, "active host")
         self.assertEqual(json.loads(self.quota.read_bytes())["account_id"], aid)
+        cached = json.loads(self.quota.read_bytes())
+        self.assertEqual(cached["freshness"], "stale")
+        self.assertEqual(cached["fetched_at_iso"], reg["accounts"][aid]["quota"]["fetched_at_iso"])
+        # Legacy quota may be republished as history, but cannot set a current reset.
         cost = json.loads(self.cost.read_bytes())
-        self.assertEqual(cost["account_weekly_resets"][aid]["weekly_reset_utc_weekday"],
-                         reg["accounts"][aid]["quota"]["weekly_reset_utc"]["weekday"])
+        self.assertNotIn(aid, cost.get("account_weekly_resets", {}))
 
     def test_c1_mismatched_target_rejected_even_when_host_matches_target_account(self) -> None:
         for active in ("primary", "blg"):
@@ -1135,7 +1138,7 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
         self.assertNotIn(fake_jwt, redacted)
         self.assertIn("[REDACTED", redacted)
 
-    def test_401_triggers_isolated_acp_initialize_and_userinfo_only_without_touching_host_token(self) -> None:
+    def test_expired_token_renews_isolated_acp_before_userinfo_without_touching_host_token(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ga_probe_") as tmp:
             root = Path(tmp) / "accounts"
             host_tok = Path(tmp) / "host" / "antigravity-oauth-token"
@@ -1193,7 +1196,8 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
                 auto_adopt_host=False,
             )
             mgr.add_account("acct_new", alias="New Account")
-            mgr.token_path_for("acct_new").write_bytes(_make_token_bytes("new.user@example.com", tag="STALE"))
+            mgr.token_path_for("acct_new").write_bytes(_make_token_bytes(
+                "new.user@example.com", tag="STALE", expiry="2000-01-01T00:00:00Z"))
             mgr.token_path_for("acct_new").chmod(0o600)
 
             def fake_popen(cmd, **kwargs):
@@ -1205,7 +1209,8 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
                 refreshed = mgr.refresh_account("acct_new")
 
             # Strictly userinfo-only outbound calls (GA2)
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 1)  # Expired credentials never reach HTTP.
+            self.assertEqual(calls[0][2], _mock_access_token("FRESH"))
             self.assertLessEqual({u for _, u, _ in calls}, {google_accounts.GOOGLE_USERINFO_URL})
             self.assertEqual(len(acp_spawns), 1)
             self.assertEqual(acp_spawns[0]["cmd"][1:3], ["acp", "--gemini-dir"])
@@ -1224,6 +1229,42 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
             self.assertEqual(host_tok.read_bytes(), host_original)
             self.assertEqual(quota_cache.read_text(encoding="utf-8"), quota_sentinel)
 
+    def test_valid_token_401_blocks_without_renewal_or_other_source_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_valid_401_") as tmp:
+            root = Path(tmp) / "accounts"
+            host = Path(tmp) / "host-token"
+            host.write_bytes(_make_token_bytes("host@example.com", tag="HOST401"))
+            before_host = host.read_bytes()
+            mgr = google_accounts.GoogleAccountManager(
+                root_dir=root, host_token_path=host, auto_adopt_host=False,
+                http_request_fn=mock.Mock(side_effect=google_accounts.GoogleProbeError(
+                    "private refused token", status_code=401)),
+            )
+            mgr.add_account("a")
+            raw = _make_token_bytes("a@example.com", tag="VALID401")
+            mgr.token_path_for("a").write_bytes(raw)
+            mgr.token_path_for("a").chmod(0o600)
+            mgr.register_logged_in_account("a", token_doc=json.loads(raw))
+            with (
+                mock.patch.object(mgr, "refresh_token_isolated") as renew,
+                mock.patch.object(mgr, "fetch_account_quota_isolated") as quota,
+                mock.patch.object(mgr, "fetch_account_tier_isolated") as tier,
+            ):
+                with self.assertRaises(google_accounts.GoogleProbeError):
+                    mgr.refresh_account("a")
+                deferred = mgr.refresh_account("a")
+                blocked = mgr.refresh_account_quota_and_tier("a")
+            renew.assert_not_called()
+            quota.assert_not_called()
+            tier.assert_not_called()
+            self.assertFalse(blocked["quota_ok"])
+            self.assertFalse(blocked["tier_ok"])
+            self.assertEqual(deferred["refresh_receipt"]["status"], "blocked")
+            self.assertEqual(mgr._http_request_fn.call_count, 1)
+            self.assertEqual(host.read_bytes(), before_host)
+            self.assertEqual(mgr.token_path_for("a").read_bytes(), raw)
+            self.assertNotIn("private refused token", mgr.registry_path.read_text())
+
     def test_ga2_login_auto_probe_and_refresh_all_emit_userinfo_only(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ga_ga2_") as tmp:
             root = Path(tmp) / "accounts"
@@ -1232,7 +1273,7 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
             def fake_http(method, url, *, access_token, json_body=None, timeout_sec=10.0):
                 called_urls.append(url)
                 google_accounts.assert_allowed_google_url(url)
-                return {"id": "uid-login-auto-1", "email": "auto.user@example.com"}
+                return {"id": "uid-login-auto-1", "email": "oauth_user@example.com"}
 
             mgr = google_accounts.GoogleAccountManager(
                 root_dir=root,
@@ -1264,12 +1305,13 @@ class TestGoogleProbeAndIsolatedRenewal(unittest.TestCase):
             self.assertLessEqual(set(called_urls), {google_accounts.GOOGLE_USERINFO_URL})
             self.assertEqual(len(called_urls), 1)
 
-            # refresh_all_accounts also emits strictly userinfo only
+            # A repeated bulk identity refresh uses the shared success TTL.
             res_all = mgr.refresh_all_accounts()
             self.assertTrue(res_all["ok"])
             self.assertEqual(len(res_all["refreshed"]), 1)
             self.assertLessEqual(set(called_urls), {google_accounts.GOOGLE_USERINFO_URL})
-            self.assertEqual(len(called_urls), 2)
+            self.assertEqual(len(called_urls), 1)
+            self.assertEqual(res_all["refreshed"][0]["refresh_receipt"]["status"], "cached")
 
 
 # ---------------------------------------------------------------------------
@@ -1349,6 +1391,7 @@ class TestMultiPlanDedupAndCostLedgerCompat(unittest.TestCase):
             ):
                 mgr.add_account(aid, alias=aid)
                 mgr.token_path_for(aid).write_bytes(_make_token_bytes(em, tag=tag))
+                mgr.token_path_for(aid).chmod(0o600)
 
             with mgr._exclusive_lock():
                 reg = mgr._load_registry_locked()
@@ -1405,12 +1448,30 @@ class TestMultiPlanDedupAndCostLedgerCompat(unittest.TestCase):
             self.assertEqual(mgr.get_active_account_context(), ("ultra_main", "ultra"))
 
             expected_fp = hashlib.sha256(b"google-account\x00uid-shared-001").hexdigest()
-            self.assertEqual(accts["ultra_main"]["credential_fingerprint"], expected_fp)
-            self.assertEqual(accts["ultra_dup"]["credential_fingerprint"], expected_fp)
+            with mgr._exclusive_lock():
+                internal = mgr._load_registry_locked()
+            self.assertEqual(internal["accounts"]["ultra_main"]["credential_fingerprint"], expected_fp)
+            self.assertEqual(internal["accounts"]["ultra_dup"]["credential_fingerprint"], expected_fp)
+            self.assertNotIn("credential_fingerprint", json.dumps(accts))
+            self.assertNotIn(expected_fp, json.dumps(accts))
             # Exactly one of the two shared-UID slots is marked duplicate
             dup_flags = [accts["ultra_main"]["is_duplicate"], accts["ultra_dup"]["is_duplicate"]]
             self.assertEqual(sorted(dup_flags), [False, True])
 
+            # Identity refresh cannot bless timeless historical quota as current.
+            historical = mgr.summarize_plan_quotas()
+            for tier in historical["tiers"]:
+                for pool in tier["pools"].values():
+                    self.assertEqual(pool["accounts_with_data"], 0)
+            self.assertIsNone(mgr.recommend_account("gemini")["recommended"])
+            self.assertEqual(accts["ultra_main"]["sources"]["quota"]["freshness"], "stale")
+
+            # Seed explicitly observed source receipts to exercise current dedup pools.
+            with mgr._exclusive_lock():
+                fresh = mgr._load_registry_locked()
+                for aid in ("ultra_main", "ultra_dup", "pro_work"):
+                    google_accounts._set_source_outcome(fresh["accounts"][aid], "quota", "success", now=time.time())
+                mgr._save_registry_locked(fresh)
             summary = mgr.summarize_plan_quotas()
             self.assertEqual(summary["total_slots"], 5)
             self.assertEqual(summary["total_unique_accounts"], 4)
@@ -1945,7 +2006,7 @@ class TestBridgeAccountsAndStudioIPC(unittest.TestCase):
             self.assertIn("账号操作失败", sent[0])
             _assert_zero_leak(sent[0], "cmd_accounts(group)")
 
-    def test_ga2_ga3_ga7_telegram_dm_accounts_refresh_honest_copy_and_official_usage_cli(self) -> None:
+    def test_ga2_ga3_ga7_telegram_dm_honest_copy_and_shared_usage_scheduler(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ga_tg_honest_") as tmp:
             bridge = _load_isolated_bridge(tmp)
             bridge.BOT_META.update({"bot_id": 100, "handle": "example_bot", "resolved": True})
@@ -2006,7 +2067,7 @@ class TestBridgeAccountsAndStudioIPC(unittest.TestCase):
                     "data": "accounts:refresh:all",
                 })
                 self.assertLessEqual(set(called_urls), {google_accounts.GOOGLE_USERINFO_URL})
-                self.assertEqual(len(called_urls), 2)
+                self.assertEqual(len(called_urls), 1)  # Shared identity TTL, not a second HTTP probe.
                 self.assertTrue(
                     any("同步账号身份" in str(c.get("text", "")) for c in tg_calls if c.get("method") == "answerCallbackQuery")
                 )
@@ -2015,33 +2076,31 @@ class TestBridgeAccountsAndStudioIPC(unittest.TestCase):
                 self.assertIn("已停用非官方内部配额探测", edited[0])
                 self.assertNotIn("待刷新配额", edited[0])
 
-            # 4. GA3: bridge.fetch_plan_quota_data still invokes official `agy -p /usage --output-format json`
-            recorded_cmds: list[list[str]] = []
-
-            def _fake_run_group(cmd, **kwargs):
-                recorded_cmds.append(list(cmd))
-                out = json.dumps({
-                    "command": {
-                        "data": {
-                            "description": "Official CLI",
-                            "groups": [
-                                {
-                                    "name": "Gemini Models",
-                                    "buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9}],
-                                }
-                            ],
-                        }
-                    }
-                })
-                return 0, out, ""
-
-            with mock.patch.object(bridge, "_run_subprocess_group", side_effect=_fake_run_group):
+            # 4. GA3: /usage uses the account scheduler and owner-bound cache;
+            # it cannot bypass policy with an ambient host subprocess.
+            quota_doc = {"groups": [{"name": "Gemini Models", "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9}]}],
+                "fetched_at_iso": google_accounts._iso_at(time.time())}
+            with (
+                mock.patch.object(bridge, "_run_subprocess_group", side_effect=AssertionError("Ambient collector forbidden")) as ambient,
+                mock.patch.object(mgr, "fetch_account_quota_isolated", return_value=quota_doc) as quota,
+                mock.patch.object(mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("offline tier")),
+                mock.patch.object(mgr, "refresh_account_quota_and_tier", wraps=mgr.refresh_account_quota_and_tier) as refresh,
+            ):
                 snap, is_fallback, err_str = bridge.fetch_plan_quota_data(force_live=True)
-            self.assertEqual(len(recorded_cmds), 1)
-            self.assertEqual(recorded_cmds[0][1:5], ["-p", "/usage", "--output-format", "json"])
+                cached, cached_fallback, cached_error = bridge.fetch_plan_quota_data(force_live=True)
+            self.assertEqual(refresh.call_args_list, [mock.call("primary"), mock.call("primary")])
+            quota.assert_called_once_with("primary")
+            ambient.assert_not_called()
             self.assertIsNotNone(snap)
+            self.assertEqual(snap["account_id"], "primary")
+            self.assertEqual(snap["freshness"], "fresh")
+            for key, value in mgr.active_cache_owner().items():
+                self.assertEqual(snap[key], value)
+                self.assertEqual(cached[key], value)
             self.assertFalse(is_fallback)
-            self.assertEqual(err_str, "")
+            self.assertFalse(cached_fallback)
+            self.assertEqual((err_str, cached_error), ("", ""))
 
 
 class TestTokenKeepaliveContract(unittest.TestCase):
@@ -2103,7 +2162,7 @@ class TestTokenKeepaliveContract(unittest.TestCase):
             self.assertEqual(mgr.token_path_for("blg").read_bytes(), renewed)
             self.assertEqual(stat.S_IMODE(os.stat(mgr.token_path_for("blg")).st_mode), 0o600)
 
-    def test_c4_c5_periodic_renewal_isolated_and_skips_missing(self) -> None:
+    def test_c4_c5_periodic_skips_valid_and_missing_then_renews_expired(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ga_keepalive_c45_") as tmp:
             root, host_tok = self._make_mgr(tmp)
             mgr = google_accounts.GoogleAccountManager(root_dir=root, host_token_path=host_tok)
@@ -2119,15 +2178,28 @@ class TestTokenKeepaliveContract(unittest.TestCase):
             with mock.patch.object(mgr, "refresh_token_isolated", side_effect=_fake_renew):
                 res = mgr.refresh_all_slots_periodic()
             self.assertEqual(res["ok"], True)
-            self.assertEqual(renewed_tokens, ["blg"])  # third skipped: no token file
+            self.assertEqual(renewed_tokens, [])  # Valid blg skipped; third has no token file.
+            self.assertEqual(res["skipped"], {"blg": "valid"})
             reg = json.loads(mgr.registry_path.read_bytes())
             self.assertEqual(reg["accounts"]["blg"]["last_error"], "")
+            # Renewal is necessary only after a genuine expiry, still isolated per slot.
+            mgr.token_path_for("blg").write_bytes(_make_token_bytes(
+                "blg@example.com", tag="EXPIRED_BLG", expiry="2000-01-01T00:00:00Z"))
+            with mock.patch.object(mgr, "refresh_token_isolated", side_effect=_fake_renew):
+                expired = mgr.refresh_all_slots_periodic()
+            self.assertTrue(expired["ok"])
+            self.assertEqual(renewed_tokens, ["blg"])
+            self.assertEqual(expired["renewed"], ["blg"])
+            self.assertFalse(host_tok.exists())
 
     def test_c4_failure_isolated_per_account(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ga_keepalive_c4b_") as tmp:
             root, host_tok = self._make_mgr(tmp)
             mgr = google_accounts.GoogleAccountManager(root_dir=root, host_token_path=host_tok)
             self._setup_accounts(mgr, host_tok, active="blg")
+            for aid in ("blg", "third"):
+                mgr.token_path_for(aid).write_bytes(_make_token_bytes(
+                    f"{aid}@example.com", tag=f"EXPIRED_{aid}", expiry="2000-01-01T00:00:00Z"))
 
             def _flaky_renew(aid, **kwargs):
                 if aid == "blg":
@@ -2140,7 +2212,9 @@ class TestTokenKeepaliveContract(unittest.TestCase):
             self.assertIn("blg", res["errors"])
             self.assertIn("third", res["renewed"])  # other account unaffected
             reg = json.loads(mgr.registry_path.read_bytes())
-            self.assertIn("simulated refresh failure", reg["accounts"]["blg"]["last_error"])
+            self.assertEqual(reg["accounts"]["blg"]["sources"]["token"]["safe_error_code"], "token_collection_failed")
+            self.assertNotIn("simulated refresh failure", json.dumps(reg) + json.dumps(res))
+            self.assertEqual(reg["accounts"]["third"]["sources"]["token"]["outcome"], "success")
 
     def test_c6_keepalive_loop_survives_exceptions(self) -> None:
         # Loop must catch every exception and keep iterating. Load bridge.py by path
@@ -2390,7 +2464,12 @@ class TestAccountLifecycleCollectionContract(unittest.TestCase):
         }
 
     def _memory_manager(self, reg):
-        mgr = object.__new__(google_accounts.GoogleAccountManager)
+        tmp = tempfile.TemporaryDirectory(prefix="ga_memory_scheduler_")
+        self.addCleanup(tmp.cleanup)
+        mgr = google_accounts.GoogleAccountManager(
+            root_dir=Path(tmp.name) / "accounts", host_token_path=Path(tmp.name) / "host",
+            auto_adopt_host=False,
+        )
         locked = False
 
         @contextlib.contextmanager
@@ -2437,6 +2516,8 @@ class TestAccountLifecycleCollectionContract(unittest.TestCase):
                     else:
                         rec["credential_fingerprint"] = "EXAMPLE_IDENTITY_REPLACEMENT"
                     after_change.update(json.loads(json.dumps(reg)))
+                    mgr._save_registry_locked.reset_mock()
+                    mgr._sync_quota_and_cost_caches_locked.reset_mock()
                     return ({"groups": [{"name": "Stale", "buckets": []}]} if branch == "quota"
                             else {"tier_id": "g1-pro-tier", "tier_name": "Google AI Pro"})
 
@@ -2483,7 +2564,7 @@ class TestAccountLifecycleCollectionContract(unittest.TestCase):
                 mgr._save_registry_locked.assert_not_called()
                 mgr._sync_quota_and_cost_caches_locked.assert_not_called()
 
-    def test_c4_activity_updates_and_fresh_tier_snapshot_are_allowed(self):
+    def test_c4_activity_updates_and_normalized_identity_are_allowed(self):
         reg = {"active_account_id": "test", "accounts": {"test": self._record()}}
         mgr, is_locked = self._memory_manager(reg)
         quota_doc = {"groups": [{"name": "Fresh", "buckets": []}]}
@@ -2496,13 +2577,13 @@ class TestAccountLifecycleCollectionContract(unittest.TestCase):
 
         def sync(_aid, _rec):
             self.assertTrue(is_locked())
-            # Identity metadata may be synchronized between the two collections.
-            reg["accounts"]["test"]["credential_fingerprint"] = "EXAMPLE_IDENTITY_LATEST"
+            # Activity updates do not change the captured lifecycle/credential identity.
+            reg["accounts"]["test"]["last_used_at"] = "normal activity update"
 
         def tier(_aid):
             self.assertFalse(is_locked())
             rec = reg["accounts"]["test"]
-            self.assertEqual(rec["credential_fingerprint"], "EXAMPLE_IDENTITY_LATEST")
+            self.assertEqual(rec["credential_fingerprint"], "EXAMPLE_IDENTITY_ORIGINAL")
             rec["email"] = " TEST@EXAMPLE.COM "
             rec["status"] = "error"  # Still available; not a logout.
             rec["updated_at"] = "another normal activity update"
@@ -2516,10 +2597,40 @@ class TestAccountLifecycleCollectionContract(unittest.TestCase):
             result = mgr.refresh_account_quota_and_tier("test")
         self.assertIs(result["quota_ok"], True)
         self.assertIs(result["tier_ok"], True)
-        self.assertEqual(reg["accounts"]["test"]["quota"], quota_doc)
+        saved = reg["accounts"]["test"]["quota"]
+        self.assertEqual(saved["groups"][0]["name"], "Fresh")
+        self.assertEqual(saved["groups"][0]["buckets"], [])
+        self.assertEqual(reg["accounts"]["test"]["sources"]["quota"]["outcome"], "success")
         self.assertEqual(reg["accounts"]["test"]["plan_tier"], "pro")
         self.assertEqual(mgr._save_registry_locked.call_count, 2)
         mgr._sync_quota_and_cost_caches_locked.assert_called_once()
+
+
+    def test_c4_identity_drift_between_sources_blocks_later_work(self):
+        reg = {"active_account_id": "test", "accounts": {"test": self._record()}}
+        mgr, is_locked = self._memory_manager(reg)
+        after_change = []
+
+        def sync(_aid, _rec):
+            self.assertTrue(is_locked())
+            reg["accounts"]["test"]["credential_fingerprint"] = "EXAMPLE_IDENTITY_LATEST"
+            after_change.append(json.loads(json.dumps(reg)))
+            mgr._save_registry_locked.reset_mock()
+            mgr._sync_quota_and_cost_caches_locked.reset_mock()
+
+        mgr._sync_quota_and_cost_caches_locked.side_effect = sync
+        with (
+            mock.patch.object(mgr, "fetch_account_quota_isolated", return_value={"groups": []}),
+            mock.patch.object(mgr, "fetch_account_tier_isolated") as tier,
+        ):
+            result = mgr.refresh_account_quota_and_tier("test")
+        self.assertTrue(result["quota_ok"])
+        self.assertFalse(result["tier_ok"])
+        self.assertEqual(result["tier_error"], "Account state changed during collection")
+        tier.assert_not_called()
+        self.assertEqual(reg, after_change[0])
+        mgr._save_registry_locked.assert_not_called()
+        mgr._sync_quota_and_cost_caches_locked.assert_not_called()
 
 
 class TestQuotaHomeIsolationContract(unittest.TestCase):
@@ -2614,6 +2725,11 @@ class TestQuotaHomeIsolationContract(unittest.TestCase):
         for kind in ("missing", "corrupt", "expired", "expired_refresh_failed"):
             with self.subTest(kind=kind):
                 self.write_source("a", good)
+                # Each input must reach its collector, rather than reuse a prior cooldown.
+                with self.mgr._exclusive_lock():
+                    reg = self.mgr._load_registry_locked()
+                    reg["accounts"]["a"]["sources"] = {}
+                    self.mgr._save_registry_locked(reg)
                 if kind == "missing":
                     source.unlink()
                 elif kind == "corrupt":
@@ -2623,8 +2739,13 @@ class TestQuotaHomeIsolationContract(unittest.TestCase):
                 self.mgr._popen_fn = self.quota_spawn()
                 if kind == "expired_refresh_failed":
                     self.mgr._popen_fn = lambda *a, **k: self.proc("", "synthetic-private-output", rc=1)
-                with mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("private error")):
+                with (
+                    mock.patch.object(self.mgr, "fetch_account_quota_isolated", wraps=self.mgr.fetch_account_quota_isolated) as fetch,
+                    mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("private error")),
+                ):
                     result = self.mgr.refresh_account_quota_and_tier("a")
+                fetch.assert_called_once_with("a")
+                self.assertEqual(result["receipt"]["sources"]["quota"]["status"], "started")
                 self.assertFalse(result["quota_ok"])
                 with self.mgr._exclusive_lock():
                     self.assertEqual(self.mgr._load_registry_locked()["accounts"]["a"]["quota"], sentinel)
@@ -2817,6 +2938,8 @@ class TestQuotaHomeIsolationContract(unittest.TestCase):
                                         self.assertEqual((rec["created_at"], rec["email"],
                                                           rec["credential_fingerprint"]), identity)
                         after_change.append(self.mgr.registry_path.read_bytes())
+                        # Earlier source receipts may persist; no stale later cache write is allowed.
+                        sync.reset_mock()
                         return ({"groups": [{"name": "Stale", "buckets": []}]} if branch == "quota"
                                 else {"tier_id": "g1-pro-tier", "tier_name": "Google AI Pro"})
 
@@ -3035,11 +3158,28 @@ class TestEligibilityLocationContract(unittest.TestCase):
         with self.mgr._exclusive_lock():
             reg = self.mgr._load_registry_locked()
             reg["accounts"]["a"].update(
-                last_error=last_error, quota={"groups": [{"name": "Existing", "buckets": []}]},
+                last_error=last_error, sources={}, quota={"groups": [{"name": "Existing", "buckets": []}]},
                 plan_tier="free", plan_label="Free", current_tier_id="free",
             )
             self.mgr._save_registry_locked(reg)
         return self.mgr.registry_path.read_bytes()
+
+    def _assert_retained_history(self, before, *, last_error=None):
+        before = json.loads(before) if isinstance(before, bytes) else json.loads(json.dumps(before))
+        after = json.loads(self.mgr.registry_path.read_bytes())
+        rec = after["accounts"]["a"]
+        if last_error is not None:
+            self.assertEqual(rec["last_error"], last_error)
+        # Only durable source receipts and their write timestamps may change.
+        normalized = json.loads(json.dumps(after))
+        normalized["updated_at"] = before.get("updated_at")
+        for key in ("sources", "updated_at", "last_error"):
+            if key in before["accounts"]["a"]:
+                normalized["accounts"]["a"][key] = before["accounts"]["a"][key]
+            else:
+                normalized["accounts"]["a"].pop(key, None)
+        self.assertEqual(normalized, before)
+        return rec
 
     def test_c1_official_nonzero_stderr_is_classified_and_never_echoed(self):
         before = self._seed()
@@ -3071,7 +3211,7 @@ class TestEligibilityLocationContract(unittest.TestCase):
                 self.assertEqual(self.mgr.registry_path.read_bytes(), before)
         self.assert_clean_host()
 
-    def test_c1_location_negatives_refresh_never_persist(self):
+    def test_c1_location_negatives_persist_safe_failure_receipts_only(self):
         for last_error in ("", "Unrelated retained error", google_accounts.ELIGIBILITY_LOCATION_ERROR):
             for stderr in self.LOCATION_NEGATIVE_ERRORS:
                 with self.subTest(stderr=stderr, last_error=last_error):
@@ -3085,11 +3225,15 @@ class TestEligibilityLocationContract(unittest.TestCase):
                     self.assertIs(result["tier_ok"], False)
                     self.assertIsNot(result.get("eligibility_blocked"), True)
                     self.assertEqual(result["quota_error"], "Account quota collection failed")
-                    self.assertEqual(self.mgr.registry_path.read_bytes(), before)
-                    rec = json.loads(self.mgr.registry_path.read_bytes())["accounts"]["a"]
-                    self.assertEqual(rec["last_error"], last_error)
-                    save.assert_not_called()
-                    cache.assert_not_called()
+                    rec = self._assert_retained_history(before, last_error=last_error)
+                    for source in ("quota", "tier"):
+                        self.assertEqual(rec["sources"][source]["outcome"], "transient_error")
+                        self.assertEqual(rec["sources"][source]["safe_error_code"], source + "_collection_failed")
+                        self.assertTrue(rec["sources"][source]["next_attempt_at"])
+                    self.assertEqual(result["sources"]["quota"]["freshness"], "stale")
+                    self.assertNotIn(stderr, json.dumps(result) + json.dumps(rec))
+                    self.assertEqual(save.call_count, 2)
+                    cache.assert_called_once()
         self.assert_clean_host()
 
     def test_c1_generic_network_location_json_and_zero_exit_never_misclassified(self):
@@ -3118,7 +3262,7 @@ class TestEligibilityLocationContract(unittest.TestCase):
         self.assertTrue(self.mgr.fetch_account_quota_isolated("a")["groups"])
         self.assert_clean_host()
 
-    def test_c2_eligibility_persists_constant_only_without_quota_tier_or_cache_mutation(self):
+    def test_c2_eligibility_persists_safe_receipt_and_blocks_tier_fallback(self):
         self._seed()
         before = json.loads(self.mgr.registry_path.read_bytes())
         injected = "UNTRUSTED_PRIVATE_VALUE /home/example-user/private user@example.com"
@@ -3127,7 +3271,7 @@ class TestEligibilityLocationContract(unittest.TestCase):
         # Defense in depth even if a foreign implementation mutates .args later.
         err.args = (injected,)
         with (mock.patch.object(self.mgr, "fetch_account_quota_isolated", side_effect=err),
-              mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError(injected)),
+              mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError(injected)) as tier,
               mock.patch.object(self.mgr, "_sync_quota_and_cost_caches_locked") as cache):
             result = self.mgr.refresh_account_quota_and_tier("a")
         after = json.loads(self.mgr.registry_path.read_bytes())
@@ -3137,11 +3281,14 @@ class TestEligibilityLocationContract(unittest.TestCase):
         self.assertEqual(changed["last_error"], google_accounts.ELIGIBILITY_LOCATION_ERROR)
         for key in ("quota", "plan_tier", "plan_label", "current_tier_id", "lifecycle_generation"):
             self.assertEqual(changed[key], before["accounts"]["a"][key])
-        for key in ("last_error", "updated_at"):
-            changed[key] = before["accounts"]["a"].get(key)
-        self.assertEqual(after, before)
+        self._assert_retained_history(before, last_error=google_accounts.ELIGIBILITY_LOCATION_ERROR)
+        self.assertEqual(changed["sources"]["quota"]["outcome"], "eligibility_blocked")
+        self.assertEqual(changed["sources"]["quota"]["safe_error_code"], "eligibility_location_restricted")
+        self.assertEqual(result["sources"]["quota"]["freshness"], "stale")
+        self.assertNotIn("tier", changed["sources"])
         self.assertNotIn(injected, json.dumps(result) + self.mgr.registry_path.read_text())
-        cache.assert_not_called()
+        tier.assert_not_called()
+        cache.assert_called_once()
         self.assert_clean_host()
 
     def test_c3_barrier_eligibility_races_are_byte_identical_and_never_cache(self):
@@ -3192,17 +3339,20 @@ class TestEligibilityLocationContract(unittest.TestCase):
                 cache.assert_not_called()
         self.assert_clean_host()
 
-    def test_c4_generic_account_runtime_and_tier_failures_never_write(self):
+    def test_c4_generic_failures_persist_safe_receipts_without_replacing_history(self):
         for quota_error in (google_accounts.AccountError("private quota"), RuntimeError("private quota")):
             before = self._seed(google_accounts.ELIGIBILITY_LOCATION_ERROR)
             with (mock.patch.object(self.mgr, "fetch_account_quota_isolated", side_effect=quota_error),
                   mock.patch.object(self.mgr, "fetch_account_tier_isolated", side_effect=RuntimeError("private tier")),
                   mock.patch.object(self.mgr, "_sync_quota_and_cost_caches_locked") as cache):
                 result = self.mgr.refresh_account_quota_and_tier("a")
-            self.assertEqual(self.mgr.registry_path.read_bytes(), before)
-            self.assertNotIn("private", json.dumps(result))
+            rec = self._assert_retained_history(before, last_error=google_accounts.ELIGIBILITY_LOCATION_ERROR)
+            for source in ("quota", "tier"):
+                self.assertEqual(rec["sources"][source]["outcome"], "transient_error")
+                self.assertEqual(rec["sources"][source]["safe_error_code"], source + "_collection_failed")
+            self.assertNotIn("private", json.dumps(result) + json.dumps(rec))
             self.assertNotIn("eligibility_blocked", result)
-            cache.assert_not_called()
+            cache.assert_called_once()
 
     def test_c4_quota_success_clears_only_eligibility_and_only_same_lifecycle(self):
         quota = self.QUOTA["command"]["data"]

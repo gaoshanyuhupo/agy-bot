@@ -176,9 +176,12 @@ class FlowConflictError(RuntimeError):
 class GoogleProbeError(RuntimeError):
     """Raised when a direct Google HTTPS probe fails or is blocked fail-closed."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(self, message: str, *, status_code: int | None = None,
+                 error_code: str = "", retry_after_sec: float | None = None) -> None:
         super().__init__(redact_secrets(str(message)))
         self.status_code = status_code
+        self.error_code = error_code
+        self.retry_after_sec = retry_after_sec
 
 
 # ---------------------------------------------------------------------------
@@ -272,33 +275,21 @@ def _scrub_group_label(text: Any, fallback: str = "") -> str:
 
 
 def classify_plan_tier(paid_tier: Any = None, current_tier: Any = None) -> tuple[str, str]:
-    """Classify Google Antigravity tier metadata into canonical `(plan_tier, plan_label)`."""
-    def _extract_tokens(val: Any) -> list[str]:
-        toks: list[str] = []
-        if isinstance(val, dict):
-            for k in ("id", "name", "tierId", "displayName", "slug"):
-                v = val.get(k)
-                if isinstance(v, str) and v.strip():
-                    toks.append(v.strip().lower())
-        elif isinstance(val, str) and val.strip():
-            toks.append(val.strip().lower())
-        return toks
-
-    paid_toks = _extract_tokens(paid_tier)
-    cur_toks = _extract_tokens(current_tier)
-
-    for group in (paid_toks, cur_toks):
-        joined = " ".join(group)
-        if not joined:
-            continue
-        if "ultra" in joined:
-            return "ultra", PLAN_TIER_LABELS["ultra"]
-        if "pro" in joined:
-            return "pro", PLAN_TIER_LABELS["pro"]
-        if any(k in joined for k in ("enterprise", "business", "standard-tier", "workspace", "gcp")):
-            return "enterprise", PLAN_TIER_LABELS["enterprise"]
-        if "free" in joined:
-            return "free", PLAN_TIER_LABELS["free"]
+    """Classify explicit tier tokens; substrings (e.g. provisioned) are not Pro."""
+    aliases = {
+        "ultra": {"ultra", "ultra-tier", "g1-ultra-tier", "google ai ultra"},
+        "pro": {"pro", "pro-tier", "g1-pro-tier", "google ai pro"},
+        "enterprise": {"enterprise", "enterprise-tier", "enterprise-provisioned", "business",
+                       "business-tier", "standard-tier", "workspace", "gcp"},
+        "free": {"free", "free-tier", "google ai free"},
+    }
+    for value in (paid_tier, current_tier):
+        vals = [value] if isinstance(value, str) else [value.get(k) for k in
+                ("id", "name", "tierId", "displayName", "slug")] if isinstance(value, dict) else []
+        tokens = {v.strip().lower() for v in vals if isinstance(v, str)}
+        for tier in ("enterprise", "ultra", "pro", "free"):
+            if tokens & aliases[tier]:
+                return tier, PLAN_TIER_LABELS[tier]
     return "unknown", PLAN_TIER_LABELS["unknown"]
 
 
@@ -328,96 +319,226 @@ def _iso_utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _extract_quota_summary(quota: dict[str, Any] | None) -> dict[str, Any]:
-    """Build compact, group-safe quota summary (percentages and reset_at only)."""
-    if not isinstance(quota, dict):
-        return {
-            "has_quota": False,
-            "fetched_at_iso": "",
-            "gemini_5h_pct": None,
-            "gemini_5h_reset_at": None,
-            "gemini_weekly_pct": None,
-            "gemini_weekly_reset_at": None,
-            "claude_gpt_5h_pct": None,
-            "claude_gpt_5h_reset_at": None,
-            "claude_gpt_weekly_pct": None,
-            "claude_gpt_weekly_reset_at": None,
-            "groups": [],
-        }
+SOURCE_NAMES = ("identity", "token", "tier", "quota", "catalog")
+SOURCE_TTLS = {"identity": 600, "token": 600, "tier": 600, "quota": 600, "catalog": 10800}
+SOURCE_OUTCOMES = frozenset({"unknown", "success", "transient_error", "auth_required", "permission_denied",
+    "eligibility_blocked", "verification_required", "rate_limited", "collector_unsupported", "schema_error"})
+BLOCKED_OUTCOMES = frozenset({"auth_required", "permission_denied", "eligibility_blocked", "verification_required"})
 
-    out: dict[str, Any] = {
-        "has_quota": False,
-        "fetched_at_iso": str(quota.get("fetched_at_iso") or ""),
-        "gemini_5h_pct": None,
-        "gemini_5h_reset_at": None,
-        "gemini_weekly_pct": None,
-        "gemini_weekly_reset_at": None,
-        "claude_gpt_5h_pct": None,
-        "claude_gpt_5h_reset_at": None,
-        "claude_gpt_weekly_pct": None,
-        "claude_gpt_weekly_reset_at": None,
-        "groups": [],
-    }
-    raw_groups = quota.get("groups")
-    if isinstance(raw_groups, list):
-        safe_groups: list[dict[str, Any]] = []
-        for grp in raw_groups:
-            if not isinstance(grp, dict):
-                continue
-            gname = str(grp.get("name") or "").strip()
-            gl = gname.lower()
-            safe_buckets: list[dict[str, Any]] = []
-            for b in (grp.get("buckets") or []):
-                if not isinstance(b, dict):
-                    continue
-                try:
-                    rem_frac = float(b.get("remaining_fraction", 0.0))
-                except (TypeError, ValueError):
-                    continue
-                if not math.isfinite(rem_frac):
-                    continue
-                rem_frac = max(0.0, min(1.0, rem_frac))
-                rem_pct = round(rem_frac * 100.0, 1)
-                win = str(b.get("window") or "").strip().lower()
-                bname = str(b.get("name") or "").strip()
-                reset_time = str(b.get("reset_time") or "").strip() or None
-                safe_buckets.append({
-                    "id": str(b.get("id") or ""),
-                    "name": bname,
-                    "window": win,
-                    "remaining_fraction": rem_frac,
-                    "remaining_pct": rem_pct,
-                    "reset_time": reset_time,
-                })
-                out["has_quota"] = True
-                if "gemini" in gl:
-                    if win == "5h" or "hour" in bname.lower():
-                        if out["gemini_5h_pct"] is None or rem_pct < out["gemini_5h_pct"]:
-                            out["gemini_5h_pct"] = rem_pct
-                            out["gemini_5h_reset_at"] = reset_time
-                    elif win == "weekly" or "weekly" in bname.lower():
-                        if out["gemini_weekly_pct"] is None or rem_pct < out["gemini_weekly_pct"]:
-                            out["gemini_weekly_pct"] = rem_pct
-                            out["gemini_weekly_reset_at"] = reset_time
-                    elif out["gemini_weekly_pct"] is None:
-                        out["gemini_weekly_pct"] = rem_pct
-                        out["gemini_weekly_reset_at"] = reset_time
-                elif "claude" in gl or "gpt" in gl:
-                    if win == "5h" or "hour" in bname.lower():
-                        if out["claude_gpt_5h_pct"] is None or rem_pct < out["claude_gpt_5h_pct"]:
-                            out["claude_gpt_5h_pct"] = rem_pct
-                            out["claude_gpt_5h_reset_at"] = reset_time
-                    elif win == "weekly" or "weekly" in bname.lower():
-                        if out["claude_gpt_weekly_pct"] is None or rem_pct < out["claude_gpt_weekly_pct"]:
-                            out["claude_gpt_weekly_pct"] = rem_pct
-                            out["claude_gpt_weekly_reset_at"] = reset_time
-                    elif out["claude_gpt_weekly_pct"] is None:
-                        out["claude_gpt_weekly_pct"] = rem_pct
-                        out["claude_gpt_weekly_reset_at"] = reset_time
-            if safe_buckets:
-                safe_groups.append({"name": gname, "buckets": safe_buckets})
-        out["groups"] = safe_groups
+
+SAFE_ERROR_CODES = frozenset({"eligibility_location_restricted", "auth_required", "invalid_grant",
+    "permission_denied", "verification_required", "rate_limited", "schema_error", "collector_unsupported",
+    *(name + "_collection_failed" for name in SOURCE_NAMES)})
+
+
+def _failure_outcome(exc: Exception, source: str) -> tuple[str, str]:
+    """Structured status only; never guess a refusal from arbitrary upstream prose."""
+    if isinstance(exc, AccountEligibilityError):
+        return "eligibility_blocked", "eligibility_location_restricted"
+    code = getattr(exc, "error_code", "")
+    if code in ("verification_required", "invalid_grant", "schema_error", "collector_unsupported"):
+        return ("auth_required" if code == "invalid_grant" else code), code
+    status = getattr(exc, "status_code", None)
+    if status == 401:
+        return "auth_required", "auth_required"
+    if status == 403:
+        return "permission_denied", "permission_denied"
+    if status == 429:
+        return "rate_limited", "rate_limited"
+    return "transient_error", source + "_collection_failed"
+
+
+def _failure_delay(state: dict[str, Any], *, retry_after_sec: Any = None) -> float:
+    step = min(4, max(0, int(state.get("failure_count", 1)) - 1))
+    base = (120, 240, 480, 960, 1800)[step]
+    delay = base * (1 + secrets.randbelow(101) / 1000)
+    try:
+        retry = float(retry_after_sec)
+        if math.isfinite(retry) and retry > 0:
+            delay = max(delay, min(retry, 86400))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return delay
+
+
+def _safe_fact_label(value: Any, limit: int = 160) -> str:
+    """Metadata only, not an escape hatch for upstream stderr/URLs/credentials."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if (not value or len(value) > limit or redact_secrets(value) != value or
+            any(c in value for c in ("@", "://", "\\", "<", ">", "\n", "\r")) or
+            value.startswith(("/", "~", "Bearer "))):
+        return ""
+    return value if re.fullmatch(r"[\w .:/()+,\-]+", value, re.UNICODE) else ""
+
+
+def _safe_fact_time(value: Any) -> str:
+    dt = _parse_iso_utc(value)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else ""
+
+
+def _iso_at(epoch: float) -> str:
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _source_view(rec: dict[str, Any], source: str, *, now: float | None = None) -> dict[str, Any]:
+    """Pure projection: legacy observations remain stale, never blessed by GET."""
+    now = time.time() if now is None else now
+    sources = rec.get("sources") if isinstance(rec.get("sources"), dict) else {}
+    raw = sources.get(source) or {}
+    raw = raw if isinstance(raw, dict) else {}
+    out = {k: _safe_fact_time(raw.get(k)) for k in
+           ("attempted_at", "succeeded_at", "observed_at", "expires_at", "next_attempt_at")}
+    out.update(outcome=raw.get("outcome") if raw.get("outcome") in SOURCE_OUTCOMES else "unknown",
+               quality=raw.get("quality") if raw.get("quality") in ("unknown", "partial", "complete") else "unknown",
+               safe_error_code=raw.get("safe_error_code") if raw.get("safe_error_code") in SAFE_ERROR_CODES else "",
+               source_kind=_safe_fact_label(raw.get("source_kind"), 64),
+               source_version=_safe_fact_label(raw.get("source_version"), 64))
+    observed = bool(out["observed_at"])
+    if source == "quota" and not observed and isinstance(rec.get("quota"), dict):
+        out["observed_at"] = _safe_fact_time(rec["quota"].get("fetched_at_iso"))
+        observed = bool(rec["quota"].get("groups"))
+    expires = _parse_iso_utc(out["expires_at"])
+    observed_dt = _parse_iso_utc(out["observed_at"])
+    out["freshness"] = ("invalidated" if raw.get("freshness") == "invalidated" else
+        "fresh" if out["outcome"] == "success" and expires and expires.timestamp() > now
+          and observed_dt and 0 <= now - observed_dt.timestamp() < SOURCE_TTLS[source] else
+        "stale" if observed or out["succeeded_at"] else "never")
     return out
+
+
+def _set_source_outcome(rec: dict[str, Any], source: str, outcome: str, *, now: float,
+                        error_code: str = "", observed_at: str = "", retry_after_sec: Any = None) -> None:
+    if not isinstance(rec.get("sources"), dict):
+        rec["sources"] = {}
+    sources = rec["sources"]
+    prev = sources.get(source) if isinstance(sources.get(source), dict) else {}
+    stamp = _iso_at(now)
+    state = dict(prev)
+    state.update(attempted_at=stamp, outcome=outcome, safe_error_code=error_code,
+                 source_kind={"identity":"google_userinfo", "token":"native_acp", "tier":"native_acp",
+                              "quota":"native_usage", "catalog":"native_models"}[source],
+                 source_version="normalized_v1")
+    if outcome == "success":
+        observed = _parse_iso_utc(observed_at or stamp)
+        observed_epoch = observed.timestamp() if observed else now
+        state.update(succeeded_at=stamp, observed_at=observed_at or stamp,
+                     expires_at=_iso_at(min(now, observed_epoch) + SOURCE_TTLS[source]), next_attempt_at="",
+                     freshness="fresh", quality="partial" if source in ("quota", "catalog") else "complete")
+        state.pop("failure_count", None)
+    else:
+        state.update(freshness="stale" if prev.get("observed_at") or prev.get("succeeded_at") or
+                     (source == "quota" and rec.get("quota")) else "never", quality=prev.get("quality", "unknown"))
+        failures = prev.get("failure_count", 0)
+        state["failure_count"] = min(100, (failures if type(failures) is int and failures >= 0 else 0) + 1)
+        state["next_attempt_at"] = (_iso_at(now + _failure_delay(state, retry_after_sec=retry_after_sec))
+                                    if outcome not in BLOCKED_OUTCOMES else "")
+        # Retain source-owned strict diagnostics until matching success/re-authorization.
+        if prev.get("outcome") in BLOCKED_OUTCOMES and outcome not in BLOCKED_OUTCOMES:
+            state.update(outcome=prev["outcome"], safe_error_code=prev.get("safe_error_code", error_code))
+    sources[source] = state
+
+
+def _fraction_presence(bucket: dict[str, Any]) -> dict[str, Any]:
+    key = next((k for k in ("remaining_fraction", "remainingFraction") if k in bucket), None)
+    if isinstance(bucket.get("fraction"), dict):
+        fact = bucket["fraction"]
+        if fact.get("state") in ("missing", "invalid"):
+            return {"state": fact["state"]}
+        if fact.get("state") == "explicit":
+            return _fraction_presence({"remaining_fraction": fact.get("value")})
+    if key is None:
+        return {"state": "missing"}  # normalized CLI JSON has no established proto3 default contract
+    raw = bucket[key]
+    try:
+        val = float(raw) if not isinstance(raw, (bool, type(None), dict, list)) else float("nan")
+    except (ValueError, TypeError, OverflowError):
+        val = float("nan")
+    return {"state": "explicit", "value": val} if math.isfinite(val) and 0 <= val <= 1 else {"state": "invalid"}
+
+
+def _extract_quota_summary(quota: dict[str, Any] | None) -> dict[str, Any]:
+    """Preserve arbitrary observations; four legacy projections are evidence-labelled only."""
+    quota = quota if isinstance(quota, dict) else {}
+    out: dict[str, Any] = {"has_quota": False, "fetched_at_iso": _safe_fact_time(quota.get("fetched_at_iso")), "groups": []}
+    for family in ("gemini", "claude_gpt"):
+        for win in ("5h", "weekly"):
+            out[f"{family}_{win}_pct"] = None
+            out[f"{family}_{win}_reset_at"] = None
+    groups = quota.get("groups")
+    for grp in (groups[:128] if isinstance(groups, list) else []):
+        if not isinstance(grp, dict):
+            continue
+        gid = _safe_fact_label(grp.get("id") or grp.get("group_id") or grp.get("groupId"))
+        name = _safe_fact_label(grp.get("name") or grp.get("displayName") or grp.get("display_name"))
+        model_ids = [_safe_fact_label(m) for m in (grp.get("model_ids") or grp.get("modelIds") or [])[:128]
+                     if isinstance(m, str)] if isinstance(grp.get("model_ids") or grp.get("modelIds") or [], list) else []
+        model_ids = [m for m in model_ids if m]
+        mapping = "explicit_model_ids" if model_ids else "heuristic" if re.search(r"gemini|claude|gpt", name, re.I) else "unknown"
+        label = " ".join(model_ids) if model_ids else name
+        family = "gemini" if re.search(r"gemini", label, re.I) else "claude_gpt" if re.search(r"claude|gpt", label, re.I) else None
+        safe_group = {"id": gid, "group_id": gid, "name": name, "display_name": name,
+                      "mapping_evidence": mapping, "model_ids": model_ids, "buckets": []}
+        buckets = grp.get("buckets")
+        for bucket in (buckets[:128] if isinstance(buckets, list) else []):
+            if not isinstance(bucket, dict):
+                continue
+            fraction = _fraction_presence(bucket)
+            value = fraction.get("value")
+            pct = round(value * 100, 3) if value is not None else None
+            win = _safe_fact_label(bucket.get("window") or bucket.get("refreshWindowLabel"))
+            win_class = win.lower() if win.lower() in ("5h", "weekly", "daily") else "unknown"
+            reset = _safe_fact_time(bucket.get("reset_time") or bucket.get("resetTime") or bucket.get("reset_at")) or None
+            bid = _safe_fact_label(bucket.get("id") or bucket.get("bucketId") or bucket.get("bucket_id"))
+            bname = _safe_fact_label(bucket.get("name") or bucket.get("displayName") or bucket.get("display_name"))
+            item = {"id": bid, "bucket_id": bid, "name": bname, "display_name": bname,
+                    "window": win, "window_raw": win, "window_class": win_class,
+                    "fraction": fraction, "remaining_fraction": value, "remaining_pct": pct,
+                    "reset_time": reset, "reset_at": reset, "mapping_source": mapping,
+                    "model_ids": model_ids, "observed_at": out["fetched_at_iso"]}
+            if isinstance(bucket.get("disabled"), bool):
+                item["disabled"] = bucket["disabled"]
+            safe_group["buckets"].append(item)
+            out["has_quota"] = True
+            if family and win_class in ("5h", "weekly") and pct is not None and not bucket.get("disabled"):
+                key = f"{family}_{win_class}"
+                if out[key + "_pct"] is None or pct < out[key + "_pct"]:
+                    out[key + "_pct"], out[key + "_reset_at"] = pct, reset
+        out["groups"].append(safe_group)
+    return out
+
+
+def _safe_catalog(raw: Any) -> dict[str, Any]:
+    """Native listing is catalogue/selectability evidence, never proof of entitlement."""
+    raw = raw if isinstance(raw, dict) else {}
+    out: dict[str, Any] = {"models": [], "entitlement": "unknown",
+                           "observed_at": _safe_fact_time(raw.get("observed_at"))}
+    rows = raw.get("models")
+    for row in (rows[:256] if isinstance(rows, list) else []):
+        if not isinstance(row, dict) or not (mid := _safe_fact_label(row.get("id"))):
+            continue
+        item = {"id": mid, "display_name": _safe_fact_label(row.get("display_name")),
+                "provenance": row.get("provenance") if row.get("provenance") in
+                    ("native", "static", "alias", "native_cli", "native_models", "unknown") else "unknown",
+                "alias_of": _safe_fact_label(row.get("alias_of")), "entitlement": "unknown",
+                "entitlement_evidence": "", "quota_bucket_refs": [],
+                "observed_at": _safe_fact_time(row.get("observed_at")) or out["observed_at"]}
+        for flag in ("selectable", "disabled"):
+            if type(row.get(flag)) is bool:
+                item[flag] = row[flag]
+        refs = row.get("quota_bucket_refs")
+        if isinstance(refs, list):
+            item["quota_bucket_refs"] = [v for ref in refs[:128] if (v := _safe_fact_label(ref))]
+        out["models"].append(item)
+    return out
+
+
+def _current_quota(rec: dict[str, Any]) -> bool:
+    source = _source_view(rec, "quota")
+    return (rec.get("status") == "ready" and source["outcome"] == "success" and source["freshness"] == "fresh"
+            and rec.get("last_error") != ELIGIBILITY_LOCATION_ERROR
+            and not any(_source_view(rec, name)["outcome"] in BLOCKED_OUTCOMES for name in SOURCE_NAMES))
 
 
 def sanitize_account_for_group(acct: dict[str, Any]) -> dict[str, Any]:
@@ -461,6 +582,15 @@ def to_public_dict(
     plan_label = str(acct.get("plan_label") or PLAN_TIER_LABELS.get(plan_tier, "Unknown"))
     is_active = bool(acct.get("is_active", False)) if active_account_id is None else (account_id == active_account_id)
     quota_summary = _extract_quota_summary(acct.get("quota"))
+    sources = {source: _source_view(acct, source) for source in SOURCE_NAMES}
+    quota_summary["fetched_at_iso"] = sources["quota"]["observed_at"] or quota_summary["fetched_at_iso"]
+    quota_summary.update(freshness=sources["quota"]["freshness"], outcome=sources["quota"]["outcome"],
+                         last_success_at=sources["quota"]["succeeded_at"],
+                         safe_error_code=sources["quota"]["safe_error_code"])
+    raw_tier = acct.get("tier") if isinstance(acct.get("tier"), dict) else {}
+    tier_state = ("failed" if sources["tier"]["outcome"] not in ("success", "unknown") else
+                  "recognized" if raw_tier.get("normalized_class") in ("pro", "ultra", "enterprise", "free") else
+                  "unrecognized" if raw_tier.get("raw_id") or raw_tier.get("raw_name") else "pending")
     base: dict[str, Any] = {
         "account_id": account_id,
         "alias": sanitize_alias(acct.get("alias"), account_id),
@@ -471,6 +601,13 @@ def to_public_dict(
         "duplicate_of": duplicate_of if duplicate_of is not None else (acct.get("duplicate_of") or None),
         "status": str(acct.get("status") or "pending_login"),
         "quota_summary": quota_summary,
+        "schema_version": 2,
+        "sources": sources,
+        "tier": {"classification_state": tier_state, "normalized_class": plan_tier,
+                 "raw_id": _safe_fact_label(raw_tier.get("raw_id")),
+                 "raw_name": _safe_fact_label(raw_tier.get("raw_name")),
+                 "source": "native_acp_effective_tier"},
+        "catalog": _safe_catalog(acct.get("catalog")),
     }
     if for_group:
         return sanitize_account_for_group(base)
@@ -479,7 +616,6 @@ def to_public_dict(
         "email_masked": mask_email(acct.get("email") or ""),
         "auth_method": str(acct.get("auth_method") or "oauth-personal"),
         "is_host_adopted": bool(acct.get("is_host_adopted", False)),
-        "credential_fingerprint": str(acct.get("credential_fingerprint") or ""),
         "paid_tier_id": str(acct.get("paid_tier_id") or ""),
         "current_tier_id": str(acct.get("current_tier_id") or ""),
         "last_checked_at": str(acct.get("last_checked_at") or ""),
@@ -614,18 +750,23 @@ def _write_bytes_atomic_0600(
         raise
 
 
-def _assert_no_secret_keys_recursive(obj: Any, *, depth: int = 0) -> None:
+def _assert_no_secret_keys_recursive(obj: Any, *, depth: int = 0, path: tuple = ()) -> None:
     if depth > 16:
         return
     if isinstance(obj, dict):
         for k, v in obj.items():
             kl = str(k).strip().lower()
-            if kl in _FORBIDDEN_REGISTRY_SECRET_KEYS:
+            source_metadata = (kl == "token" and len(path) == 3 and path[0] == "accounts"
+                and path[2] == "sources" and isinstance(v, dict) and set(v) <= {
+                    "attempted_at", "succeeded_at", "observed_at", "expires_at", "next_attempt_at",
+                    "outcome", "freshness", "quality", "safe_error_code", "source_kind", "source_version",
+                    "failure_count"})
+            if kl in _FORBIDDEN_REGISTRY_SECRET_KEYS and not source_metadata:
                 raise AccountError(f"Refusing to persist forbidden secret key in registry: {kl}")
-            _assert_no_secret_keys_recursive(v, depth=depth + 1)
+            _assert_no_secret_keys_recursive(v, depth=depth + 1, path=path + (k,))
     elif isinstance(obj, list):
         for item in obj:
-            _assert_no_secret_keys_recursive(item, depth=depth + 1)
+            _assert_no_secret_keys_recursive(item, depth=depth + 1, path=path + ("[]",))
 
 
 def parse_oauth_token_bytes(raw: bytes) -> dict[str, Any]:
@@ -842,7 +983,14 @@ def _acp_read_response(proc: Any, want: int, deadline: float) -> dict[str, Any]:
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     reader.join(timeout=max(0.01, deadline - time.monotonic()))
-    if not result or "error" in result[0] or not isinstance(result[0].get("result"), dict):
+    if result and isinstance(result[0].get("error"), dict):
+        error = result[0]["error"]
+        details = error.get("data") if isinstance(error.get("data"), dict) else {}
+        status = details.get("http_status")
+        code = details.get("code")
+        raise GoogleProbeError("Native ACP collection failed", status_code=status,
+                               error_code=code if code in SAFE_ERROR_CODES else "")
+    if not result or not isinstance(result[0].get("result"), dict):
         raise AccountError("ACP handshake failed or timed out")
     return result[0]
 
@@ -1000,15 +1148,19 @@ def google_https_json_request(
         try:
             if 300 <= code < 400:
                 raise GoogleProbeError(f"HTTP {code} redirect blocked (fail-closed)", status_code=code) from exc
-            snippet = ""
             try:
                 body_err = exc.read(512)
                 if body_err:
-                    snippet = redact_secrets(body_err.decode("utf-8", errors="replace"))[:160]
+                    redact_secrets(body_err.decode("utf-8", errors="replace"))
             except Exception:
                 pass
-            detail = f"HTTP {code}" + (f": {snippet}" if snippet else "")
-            raise GoogleProbeError(detail, status_code=code) from exc
+            retry_after = (exc.headers.get("Retry-After") if exc.headers else None)
+            try:
+                retry_after = float(retry_after)
+            except (ValueError, TypeError):
+                retry_dt = _parse_iso_utc(retry_after)
+                retry_after = max(0, retry_dt.timestamp() - time.time()) if retry_dt else None
+            raise GoogleProbeError(f"HTTP {code}", status_code=code, retry_after_sec=retry_after) from exc
         finally:
             try:
                 exc.close()
@@ -1020,7 +1172,7 @@ def google_https_json_request(
                 except Exception:
                     pass
     except Exception as exc:
-        raise GoogleProbeError(f"Probe transport error ({type(exc).__name__}): {redact_secrets(exc)}") from exc
+        raise GoogleProbeError("Google identity transport failed") from exc
 
     try:
         parsed = json.loads(raw.decode("utf-8"))
@@ -1049,6 +1201,7 @@ class GoogleAccountManager:
         http_request_fn: Callable[..., dict[str, Any]] | None = None,
         popen_fn: Callable[..., Any] | None = None,
         auto_adopt_host: bool = True,
+        clock_fn: Callable[[], float] | None = None,
     ) -> None:
         home = Path.home()
         env_root = os.environ.get("AGY_GOOGLE_ACCOUNTS_DIR", "").strip()
@@ -1069,9 +1222,13 @@ class GoogleAccountManager:
         self._popen_fn = popen_fn or subprocess.Popen
         self._thread_lock = threading.RLock()
         self._auto_adopt_host = bool(auto_adopt_host)
+        self._clock_fn = clock_fn or time.time
 
         if self._auto_adopt_host:
             self._ensure_initialized_with_host_adoption()
+
+    def _now(self) -> float:
+        return getattr(self, "_clock_fn", time.time)()
 
     # -- Path Helpers -------------------------------------------------------
 
@@ -1109,6 +1266,85 @@ class GoogleAccountManager:
                     os.close(fd)
                 except OSError:
                     pass
+
+    @contextmanager
+    def _try_collection_lock(self, name: str) -> Iterator[bool]:
+        """One nonblocking safe file lease; no registry lock held over collection."""
+        directory = self.root_dir / "collector-locks"
+        _ensure_secure_dir(directory, boundary=self.root_dir)
+        path = directory / name
+        _assert_no_symlink_chain(path, stop_at=self.root_dir)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        acquired = False
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                raise SymlinkSecurityError("Unsafe collector lease")
+            os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                pass
+            yield acquired
+        finally:
+            if acquired:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    @contextmanager
+    def _collector_slot(self) -> Iterator[bool]:
+        # Three cross-process slots, no waiting queue or unbounded worker pool.
+        for idx in range(3):
+            with self._try_collection_lock("global-" + str(idx)) as acquired:
+                if acquired:
+                    yield True
+                    return
+        yield False
+
+    @contextmanager
+    def _source_lease(self, aid: str, snapshot: tuple, source: str) -> Iterator[str]:
+        key = hashlib.sha256(json.dumps([aid, snapshot, source]).encode()).hexdigest()
+        with self._try_collection_lock(key) as acquired:
+            if not acquired:
+                yield "joined"
+                return
+            with self._exclusive_lock():
+                rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
+                if _account_lifecycle_snapshot(rec) != snapshot:
+                    status = "blocked"
+                else:
+                    view = _source_view(rec, source, now=self._now())
+                    next_at = _parse_iso_utc(view["next_attempt_at"])
+                    account_blocked = any(_source_view(rec, name, now=self._now())["outcome"]
+                        == "verification_required" for name in SOURCE_NAMES)
+                    if source in ("quota", "tier", "catalog"):
+                        account_blocked = account_blocked or any(_source_view(rec, name, now=self._now())["outcome"]
+                            in BLOCKED_OUTCOMES for name in SOURCE_NAMES)
+                    status = ("blocked" if account_blocked or view["outcome"] in BLOCKED_OUTCOMES else
+                              "cached" if view["freshness"] == "fresh" else
+                              "cooldown" if next_at and next_at.timestamp() > self._now() else "started")
+            if status != "started":
+                yield status
+                return
+            with self._collector_slot() as available:
+                yield "started" if available else "cooldown"
+
+    @contextmanager
+    def collection_lease(self, owner: dict[str, str], source: str) -> Iterator[bool]:
+        """Existing native model collector joins the same cross-process bounded budget."""
+        if source != "catalog":
+            raise AccountError("Unsupported external collector source")
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            current = self._active_owner_locked(reg)
+            snapshot = _account_lifecycle_snapshot((reg.get("accounts") or {}).get(owner.get("account_id")))
+        if not current or owner != current or snapshot is None:
+            yield False
+            return
+        with self._source_lease(owner["account_id"], snapshot, source) as status:
+            # Recheck active owner after queueing, not only at publication.
+            yield status == "started" and self.active_cache_owner() == owner
 
     def _default_registry(self) -> dict[str, Any]:
         return {
@@ -1315,31 +1551,38 @@ class GoogleAccountManager:
             now_iso = _iso_utc_now()
             existing = accounts.get(aid) or {}
             clean_alias = sanitize_alias(alias or existing.get("alias"), aid)
-            email = str(token_doc.get("id_token_email") or existing.get("email") or "").strip()
-            auth_method = str(token_doc.get("auth_method") or existing.get("auth_method") or "oauth-personal").strip()
+            email = _normalized_identity_email(token_doc.get("id_token_email"))
+            same_identity = bool(email and email == _normalized_identity_email(existing.get("email")))
+            old = existing if same_identity else {}
+            auth_method = str(token_doc.get("auth_method") or "oauth-personal").strip()
             accounts[aid] = {
-                "account_id": aid,
-                "alias": clean_alias,
+                "account_id": aid, "alias": clean_alias,
                 "is_host_adopted": bool(existing.get("is_host_adopted", False)),
-                "auth_method": auth_method or "oauth-personal",
-                "email": email,
-                "google_user_id": str(existing.get("google_user_id") or ""),
-                "credential_fingerprint": str(existing.get("credential_fingerprint") or ""),
-                "plan_tier": str(existing.get("plan_tier") or "unknown"),
-                "plan_label": str(existing.get("plan_label") or PLAN_TIER_LABELS["unknown"]),
-                "paid_tier_id": str(existing.get("paid_tier_id") or ""),
-                "current_tier_id": str(existing.get("current_tier_id") or ""),
-                "quota": existing.get("quota"),
-                "status": "ready",
-                "last_error": "",
-                "last_checked_at": str(existing.get("last_checked_at") or ""),
+                "auth_method": auth_method or "oauth-personal", "email": email,
+                "google_user_id": str(old.get("google_user_id") or ""),
+                "credential_fingerprint": str(old.get("credential_fingerprint") or ""),
+                "plan_tier": str(old.get("plan_tier") or "unknown"),
+                "plan_label": str(old.get("plan_label") or PLAN_TIER_LABELS["unknown"]),
+                "paid_tier_id": str(old.get("paid_tier_id") or ""),
+                "current_tier_id": str(old.get("current_tier_id") or ""),
+                "quota": old.get("quota"), "tier": old.get("tier", {}),
+                "catalog": old.get("catalog", {}), "sources": old.get("sources", {}),
+                "status": "ready", "last_error": str(old.get("last_error") or ""),
+                "last_checked_at": str(old.get("last_checked_at") or ""),
                 "created_at": str(existing.get("created_at") or now_iso),
-                "lifecycle_generation": uuid.uuid4().hex,
-                "updated_at": now_iso,
+                "lifecycle_generation": uuid.uuid4().hex, "updated_at": now_iso,
             }
+            if same_identity:
+                for state in accounts[aid]["sources"].values():
+                    if isinstance(state, dict) and state.get("outcome") in BLOCKED_OUTCOMES:
+                        state.update(outcome="unknown", freshness="stale", safe_error_code="", next_attempt_at="")
+                if accounts[aid]["last_error"] == ELIGIBILITY_LOCATION_ERROR:
+                    accounts[aid]["last_error"] = ""
             if not reg.get("active_account_id") and not self.host_token_path.exists():
                 reg["active_account_id"] = aid
             self._save_registry_locked(reg)
+            if reg.get("active_account_id") == aid:
+                self._sync_quota_and_cost_caches_locked(aid, accounts[aid])
             dup_map = self._compute_duplicates(reg)
             return to_public_dict(
                 accounts[aid],
@@ -1348,50 +1591,164 @@ class GoogleAccountManager:
                 duplicate_of=dup_map.get(aid),
             )
 
+    @staticmethod
+    def _active_owner_locked(reg: dict[str, Any]) -> dict[str, str] | None:
+        aid = reg.get("active_account_id")
+        rec = (reg.get("accounts") or {}).get(aid)
+        if (not isinstance(aid, str) or not isinstance(rec, dict) or rec.get("status") != "ready"
+                or not isinstance(rec.get("lifecycle_generation"), str) or not rec["lifecycle_generation"]):
+            return None
+        return {"account_id": aid, "lifecycle_generation": rec["lifecycle_generation"]}
+
+    def active_cache_owner(self) -> dict[str, str] | None:
+        """Pure ownership lookup: never adopts credentials or performs upstream I/O."""
+        if self.registry_path.is_symlink() or not self.registry_path.is_file():
+            return None
+        with self._exclusive_lock():
+            return self._active_owner_locked(self._load_registry_locked())
+
+    @staticmethod
+    def _activation_epoch_locked(reg: dict[str, Any]) -> int:
+        # Legacy registries start at zero. Never derive a fence from wall time or
+        # process-local state: same-second ABA and a second manager must differ.
+        epoch = reg.get("activation_epoch", 0)
+        if type(epoch) is not int or epoch < 0:
+            raise AccountError("Invalid account activation epoch")
+        return epoch
+
+    @classmethod
+    def _advance_activation_epoch_locked(cls, reg: dict[str, Any]) -> None:
+        reg["activation_epoch"] = cls._activation_epoch_locked(reg) + 1
+
+    def catalog_collection_epoch(self, owner: dict[str, str]) -> int | None:
+        """Capture the ambient host activation fence atomically with its owner."""
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            if not owner or self._active_owner_locked(reg) != owner:
+                return None
+            return self._activation_epoch_locked(reg)
+
+    def cache_snapshot_matches(self, snapshot: Any, *, max_age_sec: float = 86400) -> bool:
+        if not isinstance(snapshot, dict):
+            return False
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            owner = self._active_owner_locked(reg)
+            if not owner or any(snapshot.get(k) != v for k, v in owner.items()):
+                return False
+            # File ownership/age is not evidence of current account eligibility.
+            # A refusal from any source wins even if a delayed writer restores a
+            # pre-refusal cache, or an unrelated source succeeds afterwards.
+            rec = reg["accounts"][owner["account_id"]]
+            if (rec.get("last_error") == ELIGIBILITY_LOCATION_ERROR or
+                    any(_source_view(rec, name, now=self._now())["outcome"] in BLOCKED_OUTCOMES
+                        for name in SOURCE_NAMES)):
+                return False
+            try:
+                stamp = float(snapshot.get("fetched_at_epoch"))
+                age = self._now() - stamp
+                return (math.isfinite(age) and 0 <= age <= max_age_sec and stamp > 0
+                        and snapshot.get("freshness") != "invalidated")
+            except (ValueError, TypeError, OverflowError):
+                return False
+
+    def publish_active_quota(self, owner: dict[str, str], snapshot: dict[str, Any]) -> bool:
+        """Publish only after an atomic active owner/generation recheck."""
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            current = self._active_owner_locked(reg)
+            if not current or current != owner:
+                return False
+            if any(k in snapshot and snapshot[k] != v for k, v in owner.items()):
+                return False
+            # Publication is a registry projection, not another collection path.
+            # Never graft caller facts onto source metadata: even a matching owner
+            # is not evidence that those groups/timestamps were observed.
+            rec = reg["accounts"][owner["account_id"]]
+            self._sync_quota_and_cost_caches_locked(owner["account_id"], rec)
+            return True
+
+    def active_catalog_snapshot(self, owner: dict[str, str]) -> dict[str, Any] | None:
+        if self.registry_path.is_symlink() or not self.registry_path.is_file():
+            return None
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            if not owner or self._active_owner_locked(reg) != owner:
+                return None
+            rec = reg["accounts"][owner["account_id"]]
+            blocked = next((_source_view(rec, name, now=self._now())["outcome"]
+                for name in SOURCE_NAMES if _source_view(rec, name, now=self._now())["outcome"] in BLOCKED_OUTCOMES), "")
+            if not blocked and rec.get("last_error") == ELIGIBILITY_LOCATION_ERROR:
+                blocked = "eligibility_blocked"
+            return {**owner, "catalog": _safe_catalog(rec.get("catalog")), "blocked_outcome": blocked,
+                    "sources": {"catalog": _source_view(rec, "catalog", now=self._now())}}
+
+    def publish_catalog(self, owner: dict[str, str], models: list[dict[str, Any]], outcome: str,
+                        observed_at_epoch: float | None = None, *,
+                        activation_epoch: int | None = None) -> bool:
+        """Ambient collectors supply their captured epoch for an atomic ABA fence."""
+        with self._exclusive_lock():
+            reg = self._load_registry_locked()
+            if self._active_owner_locked(reg) != owner or not owner:
+                return False
+            if activation_epoch is not None and (type(activation_epoch) is not int or
+                    activation_epoch != self._activation_epoch_locked(reg)):
+                return False
+            rec = reg["accounts"][owner["account_id"]]
+            outcome = outcome if outcome in SOURCE_OUTCOMES else "schema_error"
+            now = self._now()
+            observed = _iso_at(observed_at_epoch if observed_at_epoch is not None else now)
+            _set_source_outcome(rec, "catalog", outcome, now=now,
+                                observed_at=observed if outcome == "success" else "",
+                                error_code="" if outcome == "success" else "catalog_collection_failed")
+            if outcome == "success":
+                rec["catalog"] = _safe_catalog({"models": models, "observed_at": observed})
+            self._save_registry_locked(reg)
+            return True
+
     def _sync_quota_and_cost_caches(self, account_id: str, rec: dict[str, Any]) -> None:
         with self._exclusive_lock():
             self._sync_quota_and_cost_caches_locked(account_id, rec)
 
-    def _sync_quota_and_cost_caches_locked(self, account_id: str, rec: dict[str, Any]) -> None:
-        """Atomically mirror ACTIVE account quota & weekly reset into Bridge cache files if configured.
+    def _invalidate_active_quota_cache_locked(self) -> None:
+        if self.quota_cache_file is not None:
+            _write_bytes_atomic_0600(self.quota_cache_file,
+                b'{"groups":[],"freshness":"invalidated","outcome":"unknown"}\n',
+                enforce_parent_0700=False)
 
-        Only the active account's quota may overwrite the shared cache; non-active
-        accounts' quota refreshes never clobber it.
-        """
-        if account_id != self._load_registry_locked().get("active_account_id"):
+    def _sync_quota_and_cost_caches_locked(self, account_id: str, rec: dict[str, Any]) -> None:
+        """No ownerless adoption, fabricated timestamp, or previous account fallback."""
+        reg = self._load_registry_locked()
+        owner = self._active_owner_locked(reg)
+        current = (reg.get("accounts") or {}).get(account_id)
+        if (not owner or owner["account_id"] != account_id or
+                _account_lifecycle_snapshot(current) != _account_lifecycle_snapshot(rec)):
             return
         quota = rec.get("quota")
-        if self.quota_cache_file is not None and isinstance(quota, dict) and quota.get("groups"):
-            snap = {
-                "fetched_at_epoch": float(quota.get("fetched_at_epoch") or time.time()),
-                "fetched_at_iso": str(quota.get("fetched_at_iso") or _iso_utc_now()),
-                "description": str(quota.get("description") or ""),
-                "groups": quota.get("groups") or [],
-                "account_id": account_id,
-                "plan_tier": str(rec.get("plan_tier") or "unknown"),
-            }
-            payload = (json.dumps(snap, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-            try:
-                _write_bytes_atomic_0600(self.quota_cache_file, payload, enforce_parent_0700=False)
-            except Exception:
-                pass
-
-        if self.cost_config_file is not None and isinstance(quota, dict):
+        source = _source_view(rec, "quota", now=self._now())
+        if self.quota_cache_file is not None:
+            observed = _parse_iso_utc(source["observed_at"])
+            snap = dict(owner, groups=[], fetched_at_epoch=0, fetched_at_iso="",
+                        freshness="invalidated", outcome=source["outcome"], sources={"quota": source})
+            if isinstance(quota, dict) and quota.get("groups") and observed:
+                snap.update(groups=quota["groups"], fetched_at_epoch=observed.timestamp(),
+                            fetched_at_iso=source["observed_at"], freshness=source["freshness"],
+                            description=_safe_fact_label(quota.get("description")),
+                            plan_tier=str(rec.get("plan_tier") or "unknown"))
+            _write_bytes_atomic_0600(self.quota_cache_file,
+                (json.dumps(snap, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                enforce_parent_0700=False)
+        if self.cost_config_file is not None and _current_quota(rec) and isinstance(quota, dict):
             wk = quota.get("weekly_reset_utc")
             if isinstance(wk, dict) and "weekday" in wk and "hour" in wk:
                 try:
                     try:
-                        import cost_usage  # type: ignore[import-not-found]
+                        import cost_usage
                     except ImportError:
                         from bridge import cost_usage
-                    cost_usage.save_weekly_reset_utc(
-                        str(self.cost_config_file),
-                        int(wk["weekday"]),
-                        int(wk["hour"]),
-                        int(wk.get("minute", 0)),
-                        account_id=account_id,
-                    )
-                except Exception:
+                    cost_usage.save_weekly_reset_utc(str(self.cost_config_file), int(wk["weekday"]),
+                        int(wk["hour"]), int(wk.get("minute", 0)), account_id=account_id)
+                except (ValueError, TypeError, OSError):
                     pass
 
     def switch_account(self, account_id: str) -> dict[str, Any]:
@@ -1462,6 +1819,9 @@ class GoogleAccountManager:
                 prev_tpath = self.token_path_for(prev_id)
                 _write_bytes_atomic_0600(prev_tpath, host_raw, boundary=self.root_dir, enforce_parent_0700=True)
 
+            # Advance under the same lock before changing ambient credentials,
+            # including self-switches. Publication rechecks this persistent fence.
+            self._advance_activation_epoch_locked(reg)
             # Replace host and active state only with the verified target (or its valid same-identity refresh).
             _write_bytes_atomic_0600(self.host_token_path, target_raw, enforce_parent_0700=False)
             reg["active_account_id"] = aid
@@ -1502,8 +1862,13 @@ class GoogleAccountManager:
             accounts[aid]["status"] = "logged_out"
             accounts[aid]["lifecycle_generation"] = uuid.uuid4().hex
             accounts[aid]["quota"] = None
+            accounts[aid]["catalog"] = {"models": [], "entitlement": "unknown"}
+            accounts[aid]["sources"] = {key: {"freshness": "invalidated", "outcome": "unknown"}
+                                        for key in SOURCE_NAMES}
             accounts[aid]["updated_at"] = _iso_utc_now()
             self._save_registry_locked(reg)
+            if was_active:
+                self._invalidate_active_quota_cache_locked()
             return {
                 "ok": True,
                 "account_id": aid,
@@ -1528,6 +1893,8 @@ class GoogleAccountManager:
                 reg["active_account_id"] = None
             accounts.pop(aid, None)
             self._save_registry_locked(reg)
+            if was_active:
+                self._invalidate_active_quota_cache_locked()
             return {
                 "ok": True,
                 "account_id": aid,
@@ -1600,7 +1967,7 @@ class GoogleAccountManager:
                             _commit_probe_token(source, self.root_dir, updated, version)
                         except FileNotFoundError:
                             return
-            except (AccountError, GeneratorExit, KeyboardInterrupt, SystemExit):
+            except (AccountError, GoogleProbeError, GeneratorExit, KeyboardInterrupt, SystemExit):
                 raise
             except Exception as exc:
                 # Never interpolate CLI stdout/stderr/exception strings: an
@@ -1637,9 +2004,11 @@ class GoogleAccountManager:
                     raise AccountError("usage probe returned invalid JSON") from None
                 if not isinstance(groups, list) or not groups or not all(isinstance(g, dict) for g in groups):
                     raise AccountError("no quota summary is available for this account")
-                result = {"groups": groups, "fetched_at_epoch": time.time(),
-                          "fetched_at_iso": _iso_utc_now(),
-                          "description": str(data.get("description") or "")}
+                observed = self._now()
+                safe = _extract_quota_summary({"groups": groups, "fetched_at_iso": _iso_at(observed)})
+                result = {"groups": safe["groups"], "fetched_at_epoch": observed,
+                          "fetched_at_iso": _iso_at(observed),
+                          "description": _safe_fact_label(data.get("description"))}
             except subprocess.TimeoutExpired:
                 raise AccountError("usage probe timed out") from None
             except AccountError:
@@ -1693,89 +2062,124 @@ class GoogleAccountManager:
         """Initialize + session/new only; never send a prompt or inherit a daemon."""
         return self._run_isolated_acp(account_id, tier=True, timeout_sec=timeout_sec)
 
-    def refresh_account_quota_and_tier(self, account_id: str) -> dict[str, Any]:
-        """Collect official quota + tier for one account and persist into its registry record.
+    def _collect_account_source(self, aid: str, source: str, snapshot: tuple) -> dict[str, Any]:
+        """Collect under a per-lifecycle lease, publish only to its captured lifecycle."""
+        changed = {"ok": False, "state_changed": True, "receipt_status": "blocked",
+                   "error": "Account state changed during collection"}
+        with self._source_lease(aid, snapshot, source) as status:
+            with self._exclusive_lock():
+                rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
+                if _account_lifecycle_snapshot(rec) != snapshot:
+                    return changed
+                view = _source_view(rec, source, now=self._now())
+            if status != "started":
+                result = {"ok": status == "cached", "receipt_status": status, "source": view}
+                if status == "blocked":
+                    result["error"] = "Account collection blocked; explicit reauthorization required"
+                    if view["outcome"] == "eligibility_blocked":
+                        result.update(error=ELIGIBILITY_LOCATION_ERROR, eligibility_blocked=True)
+                return result
+            data, outcome, code, retry_after = None, "success", "", None
+            try:
+                data = (self.fetch_account_quota_isolated(aid) if source == "quota" else
+                        self.fetch_account_tier_isolated(aid))
+                if (not isinstance(data, dict) or
+                        (source == "quota" and not isinstance(data.get("groups"), list)) or
+                        (source == "tier" and not (data.get("tier_id") or data.get("tier_name")))):
+                    raise GoogleProbeError("Collector schema not recognized", error_code="schema_error")
+            except Exception as exc:
+                outcome, code = _failure_outcome(exc, source)
+                retry_after = getattr(exc, "retry_after_sec", None)
+            with self._exclusive_lock():
+                reg = self._load_registry_locked()
+                rec = (reg.get("accounts") or {}).get(aid)
+                if _account_lifecycle_snapshot(rec) != snapshot:
+                    return changed
+                now = self._now()
+                _set_source_outcome(rec, source, outcome, now=now, error_code=code,
+                    observed_at=_safe_fact_time(data.get("fetched_at_iso"))
+                        if source == "quota" and isinstance(data, dict) else "",
+                    retry_after_sec=retry_after)
+                if outcome == "success" and source == "quota":
+                    safe_quota = _extract_quota_summary(data)
+                    rec["quota"] = {"groups": safe_quota["groups"],
+                        "fetched_at_iso": _source_view(rec, source, now=now)["observed_at"],
+                        "fetched_at_epoch": (_parse_iso_utc(_source_view(rec, source, now=now)["observed_at"]).timestamp()),
+                        "description": _safe_fact_label(data.get("description"))}
+                    if isinstance(data.get("weekly_reset_utc"), dict):
+                        # Backward compatible local reset policy only when explicit numeric fields are supplied.
+                        wr = data["weekly_reset_utc"]
+                        if (type(wr.get("weekday")) is int and 0 <= wr["weekday"] <= 6 and
+                            type(wr.get("hour")) is int and 0 <= wr["hour"] <= 23 and
+                            type(wr.get("minute", 0)) is int and 0 <= wr.get("minute", 0) <= 59):
+                            rec["quota"]["weekly_reset_utc"] = {key: wr.get(key, 0) for key in ("weekday", "hour", "minute")}
+                    if (rec.get("last_error") == ELIGIBILITY_LOCATION_ERROR and
+                            not any(_source_view(rec, other)["outcome"] == "eligibility_blocked"
+                                    for other in SOURCE_NAMES if other != source)):
+                        rec["last_error"] = ""
+                elif outcome == "success":
+                    plan, label = classify_plan_tier(data.get("tier_id"), data.get("tier_name"))
+                    rec.update(plan_tier=plan, plan_label=label,
+                               current_tier_id=_safe_fact_label(data.get("tier_id")))
+                    rec["tier"] = {"raw_id": _safe_fact_label(data.get("tier_id")),
+                                   "raw_name": _safe_fact_label(data.get("tier_name")),
+                                   "normalized_class": plan, "source": "native_acp_effective_tier"}
+                elif outcome == "eligibility_blocked":
+                    rec["last_error"] = ELIGIBILITY_LOCATION_ERROR
+                rec["updated_at"] = _iso_at(now)
+                self._save_registry_locked(reg)
+                # Failed attempts also invalidate freshness in the active cache.
+                if source == "quota":
+                    self._sync_quota_and_cost_caches_locked(aid, rec)
+                result = {"ok": outcome == "success", "source": _source_view(rec, source, now=now),
+                          "receipt_status": "started"}
+                if outcome != "success":
+                    result["error"] = (ELIGIBILITY_LOCATION_ERROR if outcome == "eligibility_blocked"
+                                       else "Account " + source + " collection failed")
+                    if outcome == "eligibility_blocked":
+                        result["eligibility_blocked"] = True
+                if source == "tier" and outcome == "success":
+                    result.update(plan_tier=rec["plan_tier"], plan_label=rec["plan_label"])
+                return result
 
-        Updates `quota` (groups/buckets shape consumed by `_extract_quota_summary`),
-        `plan_tier`/`plan_label` via `classify_plan_tier`, and `current_tier_id`.
-        Fail-soft per section: quota failure keeps the old quota; tier failure keeps
-        the old tier. Returns a compact status dict.
-        """
+    def refresh_account_quota_and_tier(self, account_id: str) -> dict[str, Any]:
+        """Manual/batch/host refresh all join the same bounded per-source policy."""
         aid = validate_account_id(account_id)
-        result: dict[str, Any] = {"account_id": aid, "quota_ok": False, "tier_ok": False}
-        # Each section takes its own snapshot; neither holds the registry lock
-        # across external collection, nor reuses identity metadata from the other.
-        # -- quota --
-        try:
-            with self._exclusive_lock():
-                rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
-                snapshot = _account_lifecycle_snapshot(rec)
-            if snapshot is None:
-                result["quota_error"] = "Account state changed during collection"
-            else:
-                try:
-                    quota_doc = self.fetch_account_quota_isolated(aid)
-                except AccountEligibilityError:
-                    # Only a fixed diagnostic may persist, and only for the full
-                    # lifecycle collected outside the lock (including generation).
-                    with self._exclusive_lock():
-                        reg = self._load_registry_locked()
-                        rec = (reg.get("accounts") or {}).get(aid)
-                        if _account_lifecycle_snapshot(rec) != snapshot:
-                            result["quota_error"] = "Account state changed during collection"
-                        else:
-                            result["quota_error"] = ELIGIBILITY_LOCATION_ERROR
-                            result["eligibility_blocked"] = True
-                            rec["last_error"] = ELIGIBILITY_LOCATION_ERROR
-                            rec["updated_at"] = _iso_utc_now()
-                            self._save_registry_locked(reg)
-                else:
-                    with self._exclusive_lock():
-                        reg = self._load_registry_locked()
-                        rec = (reg.get("accounts") or {}).get(aid)
-                        if _account_lifecycle_snapshot(rec) != snapshot:
-                            result["quota_error"] = "Account state changed during collection"
-                        else:
-                            rec["quota"] = quota_doc
-                            if rec.get("last_error") == ELIGIBILITY_LOCATION_ERROR:
-                                rec["last_error"] = ""
-                            rec["updated_at"] = _iso_utc_now()
-                            self._save_registry_locked(reg)
-                            self._sync_quota_and_cost_caches_locked(aid, rec)
-                            result["quota_ok"] = True
-        except Exception:
-            result["quota_error"] = "Account quota collection failed"
-        # -- tier --
-        try:
-            with self._exclusive_lock():
-                rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
-                snapshot = _account_lifecycle_snapshot(rec)
-            if snapshot is None:
-                result["tier_error"] = "Account state changed during collection"
-            else:
-                tier_doc = self.fetch_account_tier_isolated(aid)
-                plan_tier, plan_label = classify_plan_tier(
-                    tier_doc.get("tier_name"), tier_doc.get("tier_id")
-                )
-                with self._exclusive_lock():
-                    reg = self._load_registry_locked()
-                    rec = (reg.get("accounts") or {}).get(aid)
-                    if _account_lifecycle_snapshot(rec) != snapshot:
-                        result["tier_error"] = "Account state changed during collection"
-                    else:
-                        rec["plan_tier"] = plan_tier
-                        rec["plan_label"] = plan_label
-                        rec["current_tier_id"] = str(tier_doc.get("tier_id") or "")
-                        rec["updated_at"] = _iso_utc_now()
-                        self._save_registry_locked(reg)
-                        result["tier_ok"] = True
-                        result["plan_tier"] = plan_tier
-                        result["plan_label"] = plan_label
-        except Exception:
-            result["tier_error"] = "Account tier collection failed"
+        with self._exclusive_lock():
+            snapshot = _account_lifecycle_snapshot((self._load_registry_locked().get("accounts") or {}).get(aid))
+        result: dict[str, Any] = {"account_id": aid, "quota_ok": False, "tier_ok": False, "sources": {}}
+        receipts = {}
+        abort = snapshot is None
+        for source in ("quota", "tier"):
+            item = ({"ok": False, "receipt_status": "blocked", "state_changed": True,
+                     "error": "Account state changed during collection"} if abort else
+                    self._collect_account_source(aid, source, snapshot))
+            abort = abort or item.get("state_changed", False)
+            result[source + "_ok"] = item["ok"]
+            if item.get("error"):
+                result[source + "_error"] = item["error"]
+            if item.get("source"):
+                result["sources"][source] = item["source"]
+            for key in ("eligibility_blocked", "plan_tier", "plan_label"):
+                if key in item:
+                    result[key] = item[key]
+            receipts[source] = {"status": item["receipt_status"],
+                                "next_attempt_at": item.get("source", {}).get("next_attempt_at", "")}
+            # A strict refusal is not permission to try another source/account/host.
+            if item.get("source", {}).get("outcome") in BLOCKED_OUTCOMES:
+                abort = True
+        statuses = [v["status"] for v in receipts.values()]
+        result["receipt"] = {"status": next((x for x in ("started", "joined", "blocked", "cooldown", "cached")
+                                                          if x in statuses), "blocked"), "sources": receipts}
         return result
 
     def refresh_all_quotas_and_tiers(self) -> dict[str, Any]:
+        with self._try_collection_lock("automatic-bulk") as acquired:
+            if not acquired:
+                return {"ok": True, "results": {}, "receipt": {"status": "joined", "sources": {}}}
+            return self._refresh_all_quotas_and_tiers()
+
+    def _refresh_all_quotas_and_tiers(self) -> dict[str, Any]:
         """Collect official quota + tier for every logged-in account (zero LLM tokens).
 
         Per-account failures never abort the loop; each result is returned in the
@@ -1793,12 +2197,12 @@ class GoogleAccountManager:
         for aid in candidate_ids:
             try:
                 results[aid] = self.refresh_account_quota_and_tier(aid)
-            except Exception as exc:
+            except Exception:
                 results[aid] = {
                     "account_id": aid,
                     "quota_ok": False,
                     "tier_ok": False,
-                    "error": scrub_paths_for_public(str(exc))[:200],
+                    "error": "Account quota/tier collection failed",
                 }
         return {
             "ok": all(r.get("quota_ok") and r.get("tier_ok") for r in results.values()) if results else True,
@@ -1840,51 +2244,65 @@ class GoogleAccountManager:
             _write_bytes_atomic_0600(tpath, host_raw, boundary=self.root_dir, enforce_parent_0700=True)
             return {"ok": True, "status": "synced", "account_id": aid}
 
-    def refresh_all_slots_periodic(self, *, timeout_sec: float = DEFAULT_REFRESH_SUBPROC_TIMEOUT_SEC) -> dict[str, Any]:
-        """Renew every logged-in account's isolated slot token (zero-LLM-token headless refresh).
-
-        Keeps non-active accounts' slots fresh so switching to them never requires a manual
-        re-login. Per-account failures are recorded in the registry as `last_error` and never
-        abort the loop.
-        """
+    def _renew_token_scheduled(self, aid: str, snapshot: tuple, *,
+                               timeout_sec: float = DEFAULT_REFRESH_SUBPROC_TIMEOUT_SEC) -> dict[str, Any]:
+        """Valid credentials are not renewed as keepalive; failure never changes account."""
         with self._exclusive_lock():
-            reg = self._load_registry_locked()
-            candidate_ids = [
-                aid
-                for aid, rec in (reg.get("accounts") or {}).items()
-                if rec.get("status") != "logged_out" and self.token_path_for(aid).exists()
-            ]
-        renewed: list[str] = []
-        skipped: dict[str, str] = {}
-        errors: dict[str, str] = {}
-        for aid in candidate_ids:
+            rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
+            if _account_lifecycle_snapshot(rec) != snapshot:
+                return {"ok": False, "status": "blocked", "error": "Account state changed during collection"}
+            raw = _read_bytes_nofollow(self.token_path_for(aid), boundary=self.root_dir)
+            doc = parse_oauth_token_bytes(raw)
+            if not is_token_expiring(doc):
+                return {"ok": True, "status": "valid", "token_doc": doc}
+        with self._source_lease(aid, snapshot, "token") as status:
+            if status != "started":
+                # Expiry is authoritative: a cached renewal receipt cannot bless an expired file.
+                return {"ok": False, "status": status, "error": "Token renewal deferred"}
+            outcome, code, renewed, retry_after = "success", "", None, None
             try:
-                self.refresh_token_isolated(aid, timeout_sec=timeout_sec)
-                renewed.append(aid)
-                with self._exclusive_lock():
-                    reg = self._load_registry_locked()
-                    if aid in (reg.get("accounts") or {}):
-                        reg["accounts"][aid]["last_error"] = ""
-                        reg["accounts"][aid]["updated_at"] = _iso_utc_now()
-                        self._save_registry_locked(reg)
+                renewed = self.refresh_token_isolated(aid, timeout_sec=timeout_sec)
+                renewed = parse_oauth_token_bytes(json.dumps(renewed).encode())
+                if is_token_expiring(renewed, skew_sec=0):
+                    raise AccountError("Token renewal left an expired credential")
             except Exception as exc:
-                msg = scrub_paths_for_public(str(exc))[:200]
-                errors[aid] = msg
+                outcome, code = _failure_outcome(exc, "token")
+                retry_after = getattr(exc, "retry_after_sec", None)
+            with self._exclusive_lock():
+                reg = self._load_registry_locked()
+                rec = (reg.get("accounts") or {}).get(aid)
+                if _account_lifecycle_snapshot(rec) != snapshot:
+                    return {"ok": False, "status": "blocked", "error": "Account state changed during collection"}
+                _set_source_outcome(rec, "token", outcome, now=self._now(), error_code=code,
+                                    retry_after_sec=retry_after)
+                rec["updated_at"] = _iso_at(self._now())
+                self._save_registry_locked(reg)
+            return {"ok": outcome == "success", "status": "started", "token_doc": renewed,
+                    "error": "" if outcome == "success" else "Account token collection failed"}
+
+    def refresh_all_slots_periodic(self, *, timeout_sec: float = DEFAULT_REFRESH_SUBPROC_TIMEOUT_SEC) -> dict[str, Any]:
+        """Serial automatic renewal; TTL/backoff and lifecycle leases are shared with manual refresh."""
+        with self._try_collection_lock("automatic-bulk") as acquired:
+            if not acquired:
+                return {"ok": True, "renewed": [], "skipped": {}, "errors": {}, "status": "joined"}
+            with self._exclusive_lock():
+                reg = self._load_registry_locked()
+                candidates = [(aid, _account_lifecycle_snapshot(rec))
+                    for aid, rec in (reg.get("accounts") or {}).items()
+                    if rec.get("status") != "logged_out" and self.token_path_for(aid).exists()]
+            renewed, skipped, errors = [], {}, {}
+            for aid, snapshot in candidates:
                 try:
-                    with self._exclusive_lock():
-                        reg = self._load_registry_locked()
-                        if aid in (reg.get("accounts") or {}):
-                            reg["accounts"][aid]["last_error"] = msg
-                            reg["accounts"][aid]["updated_at"] = _iso_utc_now()
-                            self._save_registry_locked(reg)
+                    item = self._renew_token_scheduled(aid, snapshot, timeout_sec=timeout_sec)
+                    if item["ok"] and item["status"] == "started":
+                        renewed.append(aid)
+                    elif item["ok"] or item["status"] in ("joined", "cooldown", "cached"):
+                        skipped[aid] = item["status"]
+                    else:
+                        errors[aid] = item["error"]
                 except Exception:
-                    pass
-        return {
-            "ok": len(errors) == 0,
-            "renewed": renewed,
-            "skipped": skipped,
-            "errors": errors,
-        }
+                    errors[aid] = "Account token collection failed"
+            return {"ok": not errors, "renewed": renewed, "skipped": skipped, "errors": errors}
 
     # -- Isolated Zero-Token Token Renewal ----------------------------------
 
@@ -1922,90 +2340,87 @@ class GoogleAccountManager:
         }
 
     def refresh_account(self, account_id: str | None = None, *, timeout_sec: float = MAX_PROBE_TIMEOUT_SEC) -> dict[str, Any]:
-        """Sync Google OAuth userinfo identity for `account_id` (defaults to active account).
-
-        Unofficial internal quota probing is permanently disabled to prevent Google account suspension.
-        Preserves any existing legacy `plan_tier`/`plan_label`/`quota`, defaults new accounts to
-        `"unknown"`/`"Unknown"`, never fabricates quota percentages, and never overwrites `quota_cache_file`.
-        """
+        """Official userinfo only; fenced identity I/O cannot revive an obsolete login."""
         with self._exclusive_lock():
             reg = self._load_registry_locked()
             aid = validate_account_id(account_id) if account_id is not None else reg.get("active_account_id")
-            if not aid or aid not in (reg.get("accounts") or {}):
-                raise AccountError("No target or active account found to refresh")
-            rec = reg["accounts"][aid]
+            rec = (reg.get("accounts") or {}).get(aid)
+            snapshot = _account_lifecycle_snapshot(rec)
+            if not aid or snapshot is None:
+                raise AccountError("No available target or active account found to refresh")
             auth_method = str(rec.get("auth_method") or "oauth-personal")
+            expected_subject = str(rec.get("google_user_id") or "").strip()
             tpath = self.token_path_for(aid)
-            if not tpath.exists():
-                raise AccountError(f"Account '{aid}' has no OAuth token; please login first")
-            raw_tok = _read_bytes_nofollow(tpath, boundary=self.root_dir)
+            raw_tok, version = _read_probe_token(tpath, self.root_dir)
             tok_doc = parse_oauth_token_bytes(raw_tok)
-
-        # Perform network/refresh I/O outside registry lock so concurrent readers aren't stalled
+        # Renew only when the documented credential expiry actually requires it.
         if is_token_expiring(tok_doc):
-            tok_doc = self.refresh_token_isolated(aid)
-
-        access_token = str(tok_doc["token"]["access_token"])
-        try:
-            probe_data = self._probe_endpoints_for_token(access_token, auth_method, timeout_sec=timeout_sec)
-        except GoogleProbeError as exc:
-            if exc.status_code == 401:
+            renewal = self._renew_token_scheduled(aid, snapshot)
+            if not renewal["ok"]:
+                raise AccountError(renewal["error"])
+            tok_doc = renewal["token_doc"]
+            with self._exclusive_lock():
+                current = (self._load_registry_locked().get("accounts") or {}).get(aid)
+                if _account_lifecycle_snapshot(current) != snapshot:
+                    raise AccountError("Account state changed during collection")
+                _, version = _read_probe_token(tpath, self.root_dir)
+        with self._source_lease(aid, snapshot, "identity") as status:
+            if status != "started":
+                account = self.get_account(aid)
+                if not account:
+                    raise AccountError("Account state changed during collection")
+                account["refresh_receipt"] = {"status": status, "sources": {
+                    "identity": {"status": status, "next_attempt_at": account["sources"]["identity"]["next_attempt_at"]}}}
+                return account
+            outcome, code, probe_data, failure, retry_after = "success", "", None, None, None
+            try:
+                access = str(tok_doc["token"]["access_token"])
+                probe_data = self._probe_endpoints_for_token(access, auth_method, timeout_sec=timeout_sec)
+                if not probe_data.get("google_user_id") or not _normalized_identity_email(probe_data.get("email")):
+                    raise GoogleProbeError("Identity schema not recognized", error_code="schema_error")
+                expected = _normalized_identity_email(tok_doc.get("id_token_email")) or snapshot[1]
+                if ((expected and _normalized_identity_email(probe_data.get("email")) != expected)
+                        or (expected_subject and probe_data["google_user_id"] != expected_subject)
+                        or (snapshot[2] and probe_data["credential_fingerprint"] != snapshot[2])):
+                    raise GoogleProbeError("Identity mismatch", error_code="invalid_grant")
+            except Exception as exc:
+                # No blanket 401 retry: valid token refusal/invalid grant is blocked.
+                # A credential can expire between the initial check and HTTP response;
+                # the next explicit refresh enters the single bounded renewal path above.
+                outcome, code = _failure_outcome(exc, "identity")
+                retry_after = getattr(exc, "retry_after_sec", None)
+                failure = GoogleProbeError("Account identity collection failed",
+                    status_code=getattr(exc, "status_code", None), error_code=code)
+            with self._exclusive_lock():
+                reg = self._load_registry_locked()
+                rec = (reg.get("accounts") or {}).get(aid)
+                if _account_lifecycle_snapshot(rec) != snapshot:
+                    raise AccountError("Account state changed during collection")
                 try:
-                    tok_doc = self.refresh_token_isolated(aid)
-                    access_token = str(tok_doc["token"]["access_token"])
-                    probe_data = self._probe_endpoints_for_token(access_token, auth_method, timeout_sec=timeout_sec)
-                except GoogleProbeError as retry_exc:
-                    with self._exclusive_lock():
-                        reg = self._load_registry_locked()
-                        if aid in (reg.get("accounts") or {}):
-                            reg["accounts"][aid]["last_error"] = scrub_paths_for_public(str(retry_exc))[:240]
-                            reg["accounts"][aid]["last_checked_at"] = _iso_utc_now()
-                            self._save_registry_locked(reg)
-                    raise
-            else:
-                with self._exclusive_lock():
-                    reg = self._load_registry_locked()
-                    if aid in (reg.get("accounts") or {}):
-                        reg["accounts"][aid]["last_error"] = scrub_paths_for_public(str(exc))[:240]
-                        reg["accounts"][aid]["last_checked_at"] = _iso_utc_now()
-                        self._save_registry_locked(reg)
-                raise
-
-        with self._exclusive_lock():
-            reg = self._load_registry_locked()
-            accounts = reg.get("accounts") or {}
-            if aid not in accounts:
-                raise AccountError(f"Account '{aid}' was deleted during refresh")
-            rec = accounts[aid]
-            now_iso = _iso_utc_now()
-            if probe_data.get("email"):
-                rec["email"] = probe_data["email"]
-            if probe_data.get("google_user_id"):
-                rec["google_user_id"] = probe_data["google_user_id"]
-            if probe_data.get("credential_fingerprint"):
-                rec["credential_fingerprint"] = probe_data["credential_fingerprint"]
-            # Preserve existing valid plan_tier/plan_label; default new/missing accounts to "unknown"/"Unknown"
-            existing_tier = str(rec.get("plan_tier") or "").strip().lower()
-            if existing_tier not in PLAN_TIER_LABELS:
-                rec["plan_tier"] = "unknown"
-                rec["plan_label"] = PLAN_TIER_LABELS["unknown"]
-            elif not str(rec.get("plan_label") or "").strip():
-                rec["plan_label"] = PLAN_TIER_LABELS[existing_tier]
-            rec["status"] = "ready"
-            # Userinfo success does not establish Antigravity eligibility. Only
-            # successful quota collection may clear this lifecycle's diagnostic.
-            if rec.get("last_error") != ELIGIBILITY_LOCATION_ERROR:
-                rec["last_error"] = ""
-            rec["last_checked_at"] = now_iso
-            rec["updated_at"] = now_iso
-            self._save_registry_locked(reg)
-            dup_map = self._compute_duplicates(reg)
-            return to_public_dict(
-                rec,
-                active_account_id=reg.get("active_account_id"),
-                is_duplicate=(aid in dup_map),
-                duplicate_of=dup_map.get(aid),
-            )
+                    current_version = _read_probe_token(tpath, self.root_dir)[1]
+                except (OSError, AccountError):
+                    raise AccountError("Account state changed during collection") from None
+                if current_version != version:
+                    raise AccountError("Account credential changed during collection")
+                now = self._now()
+                _set_source_outcome(rec, "identity", outcome, now=now, error_code=code,
+                                    retry_after_sec=retry_after)
+                if outcome == "success":
+                    rec.update(email=probe_data["email"], google_user_id=probe_data["google_user_id"],
+                               credential_fingerprint=probe_data["credential_fingerprint"],
+                               status="ready", last_checked_at=_iso_at(now))
+                    if str(rec.get("plan_tier") or "") not in PLAN_TIER_LABELS:
+                        rec.update(plan_tier="unknown", plan_label=PLAN_TIER_LABELS["unknown"])
+                rec["updated_at"] = _iso_at(now)
+                self._save_registry_locked(reg)
+                dup_map = self._compute_duplicates(reg)
+                result = to_public_dict(rec, active_account_id=reg.get("active_account_id"),
+                    is_duplicate=(aid in dup_map), duplicate_of=dup_map.get(aid))
+            if failure:
+                raise failure
+            result["refresh_receipt"] = {"status": "started", "sources": {
+                "identity": {"status": "started", "next_attempt_at": ""}}}
+            return result
 
     def refresh_all_accounts(self, *, timeout_sec: float = MAX_PROBE_TIMEOUT_SEC) -> dict[str, Any]:
         """Refresh all logged-in accounts and return updated summaries + per-account errors."""
@@ -2020,8 +2435,8 @@ class GoogleAccountManager:
         for aid in candidate_ids:
             try:
                 refreshed.append(self.refresh_account(aid, timeout_sec=timeout_sec))
-            except Exception as exc:
-                errors[aid] = scrub_paths_for_public(str(exc))[:200]
+            except Exception:
+                errors[aid] = "Account identity collection failed"
         return {
             "ok": len(errors) == 0,
             "refreshed": refreshed,
@@ -2085,6 +2500,8 @@ class GoogleAccountManager:
                 tier_entry["unique_accounts"] += 1
                 total_unique += 1
 
+                if not _current_quota(rec):
+                    continue
                 qs = _extract_quota_summary(rec.get("quota"))
                 for pk in pool_keys:
                     pct_val = qs.get(f"{pk}_pct")
@@ -2146,7 +2563,7 @@ class GoogleAccountManager:
 
             for aid in ordered_ids:
                 rec = accounts[aid]
-                if rec.get("status") != "ready":
+                if not _current_quota(rec):
                     continue
                 fp = str(rec.get("credential_fingerprint") or "").strip()
                 if aid in dup_map or (fp and fp in seen_fps):

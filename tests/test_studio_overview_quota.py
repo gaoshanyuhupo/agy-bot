@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -44,11 +46,54 @@ class TestOverviewQuotaCompatibility(unittest.TestCase):
         self.assertIn("export interface QuotaGroup {", types_src)
         self.assertIn("quota_groups: QuotaGroup[];", types_src)
 
+    def test_c5_costs_reject_unknown_switched_and_logged_out_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "quota.json"
+            owner = {"account_id": "a", "lifecycle_generation": "life-a"}
+            snap = {**owner, "fetched_at_epoch": time.time() - 30, "freshness": "stale",
+                    "outcome": "transient_error", "groups": [{"name": "Gemini Models", "buckets": []}]}
+            path.write_text(json.dumps(snap))
+            sources = StudioDataSources(bus_dir=root / "bus", schedules_file=root / "schedules.json",
+                cost_ledger_file=root / "ledger.json", cost_config_file=root / "cost.json", quota_cache_file=path,
+                google_accounts_dir=root / "accounts")
+            for current in (None, {"account_id": "b", "lifecycle_generation": "life-b"}, {**owner, "lifecycle_generation": "new-a"}):
+                with self.subTest(owner=current), mock.patch.object(sources, "active_cache_owner_ro", return_value=current):
+                    result = sources.get_costs(scope="all")
+                self.assertEqual([], result["quota_groups"])
+                self.assertEqual("unknown", result["quota_snapshot"]["outcome"])
+            with mock.patch.object(sources, "active_cache_owner_ro", return_value=owner), mock.patch.object(sources, "_account_cache_manager_ro", return_value=mock.Mock(cache_snapshot_matches=mock.Mock(return_value=True))):
+                result = sources.get_costs(scope="all")
+            self.assertEqual("stale", result["quota_snapshot"]["freshness"])
+            self.assertEqual("transient_error", result["quota_snapshot"]["outcome"])
+            self.assertEqual("a", result["quota_snapshot"]["account_id"])
+            self.assertGreaterEqual(result["quota_snapshot"]["age_sec"], 30)
+            self.assertNotIn("lifecycle_generation", json.dumps(result))
+            snap.pop("account_id")
+            path.write_text(json.dumps(snap))
+            with mock.patch.object(sources, "active_cache_owner_ro", return_value=owner), mock.patch.object(sources, "_account_cache_manager_ro", return_value=mock.Mock(cache_snapshot_matches=mock.Mock(return_value=True))):
+                self.assertEqual([], sources.get_costs(scope="all")["quota_groups"])
+
+    def test_c5_costs_requires_authoritative_current_source_proof(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            owner = {"account_id": "a", "lifecycle_generation": "life-a"}
+            path = root / "quota.json"
+            path.write_text(json.dumps({**owner, "fetched_at_epoch": time.time() - 30, "freshness": "fresh", "outcome": "success", "groups": [{"name": "Gemini Models", "buckets": []}]}))
+            sources = StudioDataSources(bus_dir=root / "bus", quota_cache_file=path, google_accounts_dir=root / "accounts")
+            manager = mock.Mock()
+            manager.cache_snapshot_matches.return_value = False  # e.g. new token/tier refusal after cached success
+            with mock.patch.object(sources, "active_cache_owner_ro", return_value=owner), mock.patch.object(sources, "_account_cache_manager_ro", return_value=manager):
+                self.assertEqual([], sources.get_costs()["quota_groups"])
+            manager.cache_snapshot_matches.assert_called_once()
+
     def test_c8_cached_quota_known_labels_exact_only_and_api_compatible(self) -> None:
         with tempfile.TemporaryDirectory(prefix="studio_c8_quota_") as td:
             root = Path(td)
             quota_cache = root / "quota_usage.json"
+            owner = {"account_id": "synthetic-a", "lifecycle_generation": "synthetic-generation"}
             snapshot = {
+                **owner, "fetched_at_epoch": time.time(), "freshness": "fresh", "outcome": "success",
                 "groups": [
                     {
                         "name": "Gemini Models",
@@ -89,7 +134,8 @@ class TestOverviewQuotaCompatibility(unittest.TestCase):
                 quota_cache_file=quota_cache,
                 google_accounts_dir=root / "accounts",
             )
-            result = sources.get_costs(scope="all")
+            with mock.patch.object(sources, "active_cache_owner_ro", return_value=owner), mock.patch.object(sources, "_account_cache_manager_ro", return_value=mock.Mock(cache_snapshot_matches=mock.Mock(return_value=True))):
+                result = sources.get_costs(scope="all")
             self.assertTrue(result["ok"])
             self.assertTrue(result["readonly"])
             groups = result["quota_groups"]

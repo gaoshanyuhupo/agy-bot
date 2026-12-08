@@ -14,6 +14,7 @@ import datetime
 import fcntl
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import time
@@ -56,6 +57,51 @@ _FORBIDDEN_CHAT_SEND_KEYS = frozenset({
     "abs_path",
     "ipc_sock",
 })
+
+
+def _public_model_catalog(raw: Any, *, expected_owner=None) -> tuple[dict[str, Any], bool]:
+    """Allowlisted listing evidence, not an authorization result or private fence."""
+    raw = raw if isinstance(raw, dict) else {}
+    owner_matches = bool(isinstance(expected_owner, dict) and all(
+        isinstance(expected_owner.get(key), str) and expected_owner[key] and raw.get(key) == expected_owner[key]
+        for key in ("account_id", "lifecycle_generation")
+    ))
+    outcomes = {"unknown", "success", "transient_error", "auth_required", "permission_denied", "eligibility_blocked", "verification_required", "rate_limited", "collector_unsupported", "schema_error"}
+    outcome = raw.get("outcome")
+    if not owner_matches or not isinstance(outcome, str) or outcome not in outcomes:
+        outcome = "unknown"
+    freshness = raw.get("freshness")
+    if not owner_matches or not isinstance(freshness, str) or freshness not in {"never", "fresh", "stale", "invalidated"}:
+        freshness = "never"
+    public: dict[str, Any] = {
+        "account_id": _sanitize_slug(expected_owner.get("account_id"), max_len=64) if owner_matches else None,
+        "outcome": outcome,
+        "freshness": freshness,
+        "entitlement": "unknown",
+        "source_kind": "native_models",
+    }
+    for key in ("observed_at_epoch", "attempted_at_epoch", "age_sec"):
+        value = raw.get(key)
+        public[key] = value if owner_matches and isinstance(value, (float, int)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else None
+    return public, owner_matches
+
+
+def _public_model_entry(raw: dict[str, Any]) -> dict[str, Any]:
+    provenance = raw.get("provenance")
+    if not isinstance(provenance, str) or provenance not in {"native", "static", "alias"}:
+        provenance = "unknown"
+    entry = {
+        "id": _sanitize_slug(raw.get("id") or "", max_len=MAX_MODEL_SLUG_LEN),
+        "label": redact_secrets_only(raw.get("label") or raw.get("id") or "", max_len=160),
+        "provenance": provenance,
+        "entitlement": "unknown",
+    }
+    if provenance == "alias" and raw.get("alias_of"):
+        entry["alias_of"] = _sanitize_slug(raw["alias_of"], max_len=MAX_MODEL_SLUG_LEN)
+    for key in ("selectable", "disabled"):
+        if isinstance(raw.get(key), bool):
+            entry[key] = raw[key]
+    return entry
 
 
 def _find_forbidden_chat_key(obj: Any, forbidden: frozenset[str], *, depth: int = 0) -> str | None:
@@ -565,6 +611,7 @@ class StudioChatService:
         resolved = self._resolve_ipc_endpoint(req_bot)
         if resolved is not None:
             bot_handle, sock_path, token = resolved
+            owner_before = self.data_sources.active_cache_owner_ro()
             sc, meta = await self._ipc_request_json(
                 sock_path=sock_path,
                 token=token,
@@ -578,6 +625,15 @@ class StudioChatService:
                     eff_val = ""
                 act_m = _sanitize_slug(meta.get("active_model") or "", max_len=MAX_MODEL_SLUG_LEN)
                 eff_m = _sanitize_slug(meta.get("effective_model") or act_m, max_len=MAX_MODEL_SLUG_LEN)
+                owner_after = self.data_sources.active_cache_owner_ro()
+                expected_owner = owner_before if owner_before == owner_after else None
+                catalog, owner_matches = _public_model_catalog(meta.get("model_catalog"), expected_owner=expected_owner)
+                models = [
+                    _public_model_entry(m)
+                    for m in (meta.get("models") or [])[:120]
+                    if isinstance(m, dict) and m.get("id")
+                    and (m.get("provenance") == "static" or (owner_matches and catalog["freshness"] in ("fresh", "stale") and catalog["outcome"] not in {"auth_required", "permission_denied", "eligibility_blocked", "verification_required"}))
+                ]
                 return web.json_response({
                     "ok": True,
                     "bot": _sanitize_slug(meta.get("handle") or bot_handle, max_len=64),
@@ -587,14 +643,8 @@ class StudioChatService:
                     "default_effort": eff_val,
                     "default_project": _sanitize_slug(meta.get("default_project") or "", max_len=64),
                     "efforts": list(meta.get("efforts") or ["low", "medium", "high", "xhigh", "max"]),
-                    "models": [
-                        {
-                            "id": _sanitize_slug(m.get("id") or "", max_len=MAX_MODEL_SLUG_LEN),
-                            "label": redact_secrets_only(m.get("label") or m.get("id") or "", max_len=160),
-                        }
-                        for m in (meta.get("models") or [])
-                        if isinstance(m, dict) and m.get("id")
-                    ],
+                    "models": models,
+                    "model_catalog": catalog,
                     "projects": [
                         {
                             "id": _sanitize_slug(p.get("id") or "", max_len=64),
@@ -608,7 +658,7 @@ class StudioChatService:
 
         # Fallback read-only catalog from roster when IPC is not online
         bots_data = self.data_sources.get_bots()
-        fallback_models: list[dict[str, str]] = []
+        fallback_models: list[dict[str, Any]] = []
         seen_m: set[str] = set()
         req_bot_norm = _sanitize_slug(str(req_bot or "").lstrip("@").lower(), max_len=64)
         matched_bot: dict[str, Any] | None = None
@@ -618,7 +668,7 @@ class StudioChatService:
             em = str(b.get("effective_model") or "").strip()
             if em and em != "default" and em not in seen_m:
                 seen_m.add(em)
-                fallback_models.append({"id": em, "label": em})
+                fallback_models.append({"id": em, "label": em, "provenance": "static", "entitlement": "unknown"})
         fallback_projects = [
             {"id": p["id"], "name": p["name"]}
             for p in self.data_sources.get_allowed_projects()
@@ -644,6 +694,7 @@ class StudioChatService:
             "default_project": fallback_projects[0]["id"] if fallback_projects else "",
             "efforts": ["low", "medium", "high", "xhigh", "max"],
             "models": fallback_models,
+            "model_catalog": _public_model_catalog(None)[0],
             "projects": fallback_projects,
             "ipc_online": False,
         })

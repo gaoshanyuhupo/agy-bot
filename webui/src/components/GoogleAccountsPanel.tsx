@@ -39,7 +39,10 @@ import type {
   StudioSession,
 } from "../types";
 
-import { AccountDiagnostic, accountRefreshWarning, QuotaMiniBar } from "./GoogleAccountStatus";
+import {
+  AccountCatalogDetails, AccountDiagnostic, AccountQuotaDetails, AccountSourceDetails, AccountTierDetails,
+  accountQuotaIsCurrent, accountRefreshWarning, accountTierLabel, refreshReceiptMessage,
+} from "./GoogleAccountStatus";
 
 const WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
@@ -220,12 +223,14 @@ export function GoogleAccountsPanel({
       const res = await refreshAllGoogleAccountsQuota();
       applySnapshot(res.snapshot);
       const errCount = Object.keys(res.errors || {}).length;
+      const receipts = Object.values(res.quota_tier || {}).map((result) => refreshReceiptMessage(result.receipt)).filter(Boolean);
       if (errCount > 0) {
         const blockedCount = Object.values(res.quota_tier || {}).filter((result) => result.eligibility_blocked).length;
         setError(`已同步 ${res.refreshed.length} 个账号身份，${errCount} 项身份或套餐/额度采集异常。` +
-          (blockedCount > 0 ? `${blockedCount} 个账号绑定地区暂不支持 Antigravity，请查看账号提示。` : "请查看账号提示。"));
+          (blockedCount > 0 ? `${blockedCount} 个账号收到资格或位置受限诊断，请查看来源状态。` : "请查看账号提示。") +
+          (receipts.length ? ` ${receipts.join("；")}` : ""));
       } else {
-        setNotice(`已同步 ${res.refreshed.length} 个账号的身份、套餐与额度。`);
+        setNotice(receipts.length ? receipts.join("；") : `已完成 ${res.refreshed.length} 个账号的刷新请求；请以各来源状态确认结果。`);
       }
     } catch (e) {
       setError(handleApiError(e, "批量同步账号身份失败"));
@@ -261,8 +266,9 @@ export function GoogleAccountsPanel({
       const res = await refreshGoogleAccountQuota(accountId);
       applySnapshot(res.snapshot);
       const warning = accountRefreshWarning(res.quota_tier);
-      if (warning) setError(warning);
-      else setNotice(`已同步 ${accountId} 的身份、套餐与额度。`);
+      const receipt = refreshReceiptMessage(res.quota_tier?.receipt);
+      if (warning) setError(warning + (receipt ? ` ${receipt}` : ""));
+      else setNotice(receipt || `已完成 ${accountId} 的刷新请求；请以各来源状态确认结果。`);
     } catch (e) {
       setError(handleApiError(e, "同步单账号身份失败"));
     } finally {
@@ -416,8 +422,10 @@ export function GoogleAccountsPanel({
 
   const tiers: PlanTierQuotaSummary[] = snapshot?.by_plan?.tiers || [];
   const accounts: GoogleAccountItem[] = snapshot?.accounts || [];
-  const recClaudeGpt = snapshot?.recommendation?.claude_gpt?.recommended || null;
-  const recGemini = snapshot?.recommendation?.gemini?.recommended || null;
+  const recClaudeGptRaw = snapshot?.recommendation?.claude_gpt?.recommended;
+  const recClaudeGpt = recClaudeGptRaw && accountQuotaIsCurrent(recClaudeGptRaw) ? recClaudeGptRaw : null;
+  const recGeminiRaw = snapshot?.recommendation?.gemini?.recommended;
+  const recGemini = recGeminiRaw && accountQuotaIsCurrent(recGeminiRaw) ? recGeminiRaw : null;
   const activeId = snapshot?.active_account_id || null;
   const switchSuggestion =
     recClaudeGpt && recClaudeGpt.account_id !== activeId
@@ -449,7 +457,7 @@ export function GoogleAccountsPanel({
               )}
             </div>
             <p className="text-xs text-slate-400">
-              无头 PKCE OAuth 登录与凭据指纹去重 · 仅通过官方 Google userinfo 同步身份，查看当前激活账号配额请使用官方 agy /usage
+              无头 PKCE OAuth 登录 · 身份、令牌、档位、额度与模型目录分别记录，目录或档位不代表当前可调用
             </p>
           </div>
         </div>
@@ -636,51 +644,13 @@ export function GoogleAccountsPanel({
                   {tier.duplicate_slots > 0 ? ` (去重 ${tier.duplicate_slots})` : ""}
                 </span>
               </div>
-              <div className="space-y-2">
-                <QuotaMiniBar
-                  label="Gemini 5h"
-                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
-                  pct={tier.pools.gemini_5h.avg_remaining_pct}
-                  resetAt={tier.pools.gemini_5h.earliest_reset_at}
-                  poolHint={
-                    tier.unique_accounts > 1 && tier.pools.gemini_5h.accounts_with_data > 0
-                      ? `池 ${(tier.pools.gemini_5h.total_remaining_fraction * 100).toFixed(0)}%`
-                      : undefined
-                  }
-                />
-                <QuotaMiniBar
-                  label="Gemini 周额度"
-                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
-                  pct={tier.pools.gemini_weekly.avg_remaining_pct}
-                  resetAt={tier.pools.gemini_weekly.earliest_reset_at}
-                  poolHint={
-                    tier.unique_accounts > 1 && tier.pools.gemini_weekly.accounts_with_data > 0
-                      ? `池 ${(tier.pools.gemini_weekly.total_remaining_fraction * 100).toFixed(0)}%`
-                      : undefined
-                  }
-                />
-                <QuotaMiniBar
-                  label="Claude / GPT 5h"
-                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
-                  pct={tier.pools.claude_gpt_5h.avg_remaining_pct}
-                  resetAt={tier.pools.claude_gpt_5h.earliest_reset_at}
-                  poolHint={
-                    tier.unique_accounts > 1 && tier.pools.claude_gpt_5h.accounts_with_data > 0
-                      ? `池 ${(tier.pools.claude_gpt_5h.total_remaining_fraction * 100).toFixed(0)}%`
-                      : undefined
-                  }
-                />
-                <QuotaMiniBar
-                  label="Claude / GPT 周额度"
-                  hasQuota={Object.values(tier.pools).some((pool) => pool.accounts_with_data > 0)}
-                  pct={tier.pools.claude_gpt_weekly.avg_remaining_pct}
-                  resetAt={tier.pools.claude_gpt_weekly.earliest_reset_at}
-                  poolHint={
-                    tier.unique_accounts > 1 && tier.pools.claude_gpt_weekly.accounts_with_data > 0
-                      ? `池 ${(tier.pools.claude_gpt_weekly.total_remaining_fraction * 100).toFixed(0)}%`
-                      : undefined
-                  }
-                />
+              <div className="space-y-2 text-xs text-slate-400">
+                <p>新鲜且采集成功：{accounts.filter((acct) => tier.account_ids.includes(acct.account_id) && !acct.is_duplicate && accountQuotaIsCurrent(acct)).length}/{tier.unique_accounts} 个独立账号</p>
+                <p>按账号查看实际分组与窗口；不同账号百分比不相加为官方总额度。</p>
+                {accounts.filter((acct) => tier.account_ids.includes(acct.account_id) && !acct.is_duplicate).map((acct) => <details key={acct.account_id}>
+                  <summary className="cursor-pointer">{acct.alias || acct.account_id} · {accountQuotaIsCurrent(acct) ? "新鲜观察" : "未确认 / 历史观察"}</summary>
+                  <div className="pt-2"><AccountQuotaDetails account={acct} /></div>
+                </details>)}
               </div>
             </div>
           ))}
@@ -703,7 +673,6 @@ export function GoogleAccountsPanel({
         ) : (
           <div className="divide-y divide-slate-800/80">
             {accounts.map((acct) => {
-              const qs = acct.quota_summary;
               const isBusyThis = busyAction !== null && busyAction.endsWith(`:${acct.account_id}`);
               return (
                 <div
@@ -726,7 +695,7 @@ export function GoogleAccountsPanel({
                             acct.plan_tier,
                           )}`}
                         >
-                          {acct.plan_label}
+                          {accountTierLabel(acct)}
                         </span>
                         {acct.is_active && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
@@ -757,17 +726,18 @@ export function GoogleAccountsPanel({
                         <span>{acct.email_masked || "未绑定邮箱（待授权）"}</span>
                         {acct.weekly_reset_utc && (
                           <span className="text-slate-500">
-                            周重置锚点: UTC {WEEKDAY_LABELS[acct.weekly_reset_utc.weekday % 7]}{" "}
+                            用户估计周重置锚点（非服务观察）: UTC {WEEKDAY_LABELS[acct.weekly_reset_utc.weekday % 7]}{" "}
                             {String(acct.weekly_reset_utc.hour).padStart(2, "0")}:
                             {String(acct.weekly_reset_utc.minute || 0).padStart(2, "0")}
                           </span>
                         )}
                         {acct.last_checked_at && (
                           <span className="text-slate-500">
-                            更新于 {acct.last_checked_at.replace("T", " ").replace("Z", " UTC")}
+                            身份上次检查 {acct.last_checked_at.replace("T", " ").replace("Z", " UTC")}
                           </span>
                         )}
                       </div>
+                      <AccountTierDetails account={acct} />
                       {acct.last_error && <AccountDiagnostic error={acct.last_error} />}
                     </div>
 
@@ -793,7 +763,7 @@ export function GoogleAccountsPanel({
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-2.5 py-1 text-xs text-slate-200 cursor-pointer"
                           >
                             <RefreshCw className={`w-3 h-3 ${isBusyThis ? "animate-spin" : ""}`} />
-                            同步身份
+                            刷新账号事实
                           </button>
                         )}
                         <button
@@ -841,32 +811,9 @@ export function GoogleAccountsPanel({
                     )}
                   </div>
 
-                  {/* Per-Account Quota Bars */}
-                  {!qs.has_quota && <p className="text-xs text-slate-300">仅身份同步，尚未采集到套餐与额度。</p>}
-                  {qs.has_quota && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
-                      <QuotaMiniBar
-                        label="Gemini 5h"
-                        pct={qs.gemini_5h_pct}
-                        resetAt={qs.gemini_5h_reset_at}
-                      />
-                      <QuotaMiniBar
-                        label="Gemini 周额度"
-                        pct={qs.gemini_weekly_pct}
-                        resetAt={qs.gemini_weekly_reset_at}
-                      />
-                      <QuotaMiniBar
-                        label="Claude / GPT 5h"
-                        pct={qs.claude_gpt_5h_pct}
-                        resetAt={qs.claude_gpt_5h_reset_at}
-                      />
-                      <QuotaMiniBar
-                        label="Claude / GPT 周额度"
-                        pct={qs.claude_gpt_weekly_pct}
-                        resetAt={qs.claude_gpt_weekly_reset_at}
-                      />
-                    </div>
-                  )}
+                  <AccountSourceDetails account={acct} />
+                  <AccountQuotaDetails account={acct} />
+                  <AccountCatalogDetails account={acct} />
                 </div>
               );
             })}
@@ -909,7 +856,7 @@ export function GoogleAccountsPanel({
                   onChange={(e) => setEditResetEnabled(e.target.checked)}
                   className="rounded border-slate-600 bg-slate-950"
                 />
-                为该账号配置独立每周重置锚点（UTC，不影响全局默认）
+                为该账号配置用户估计的每周重置锚点（UTC，不覆盖服务观察）
               </label>
 
               {editResetEnabled && (

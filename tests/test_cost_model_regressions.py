@@ -125,5 +125,66 @@ class TestHistoricalCostModelMappings(unittest.TestCase):
         self.assertAlmostEqual(expected_neon, bridge_steps[1][5])
 
 
+class TestC5ActivityCacheOwnership(unittest.TestCase):
+    OWNER_A = {"account_id": "a", "lifecycle_generation": "generation-a"}
+    OWNER_B = {"account_id": "b", "lifecycle_generation": "generation-b"}
+
+    def snapshot(self, **extra):
+        return {
+            **self.OWNER_A, "fetched_at_epoch": 1000.0, "freshness": "fresh", "outcome": "success",
+            "groups": [{"name": "Gemini", "buckets": [{"remaining_fraction": 0.72}]}], **extra,
+        }
+
+    def test_c5_ownerless_switch_logout_and_new_lifecycle_fail_closed(self):
+        data = self.snapshot()
+        self.assertIsNotNone(bridge_cost.validate_cached_plan_quota(data, owner=self.OWNER_A, now=1001))
+        for owner in (None, {}, self.OWNER_B, {**self.OWNER_A, "lifecycle_generation": "new-a"}):
+            with self.subTest(owner=owner):
+                self.assertIsNone(bridge_cost.validate_cached_plan_quota(data, owner=owner, now=1001))
+        for key in self.OWNER_A:
+            old = dict(data)
+            old.pop(key)
+            self.assertIsNone(bridge_cost.validate_cached_plan_quota(old, owner=self.OWNER_A, now=1001))
+        self.assertEqual("a", data["account_id"])
+
+    def test_c5_fallback_preserves_owner_age_outcome_and_is_bounded_stale(self):
+        data = self.snapshot(outcome="transient_error")
+        out = bridge_cost.validate_cached_plan_quota(data, owner=self.OWNER_A, now=1100)
+        self.assertEqual("a", out["account_id"])
+        self.assertEqual(100, out["age_sec"])
+        self.assertEqual("transient_error", out["outcome"])
+        self.assertEqual("stale", out["freshness"])
+        self.assertEqual(1000, out["fetched_at_epoch"])
+        self.assertEqual("stale", bridge_cost.validate_cached_plan_quota(self.snapshot(), owner=self.OWNER_A, now=1600)["freshness"])
+        self.assertIsNone(bridge_cost.validate_cached_plan_quota(data, owner=self.OWNER_A, now=87401))
+        for stamp in (True, "nan", "inf", None, 0, 1200):
+            self.assertIsNone(bridge_cost.validate_cached_plan_quota(self.snapshot(fetched_at_epoch=stamp), owner=self.OWNER_A, now=1100))
+        for freshness in ("invalidated", "never", []):
+            self.assertIsNone(bridge_cost.validate_cached_plan_quota(self.snapshot(freshness=freshness), owner=self.OWNER_A, now=1100))
+
+    def test_c5_blocked_quota_never_falls_back(self):
+        for outcome in ("auth_required", "permission_denied", "eligibility_blocked", "verification_required"):
+            self.assertIsNone(bridge_cost.validate_cached_plan_quota(self.snapshot(outcome=outcome), owner=self.OWNER_A, now=1100))
+
+    def test_c5_unknown_account_reset_does_not_inherit_global_account_a(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "cost.json"
+            path.write_text(json.dumps({"weekly_reset_utc_weekday": 2, "weekly_reset_utc_hour": 11,
+                                        "account_weekly_resets": {"a": {"weekly_reset_utc_weekday": 2, "weekly_reset_utc_hour": 11}}}))
+            self.assertEqual((2, 11, 0), bridge_cost.load_weekly_reset_utc(str(path), account_id="a"))
+            self.assertEqual(bridge_cost.DEFAULT_WEEKLY_RESET_UTC, bridge_cost.load_weekly_reset_utc(str(path), account_id="b"))
+            self.assertEqual((2, 11, 0), bridge_cost.load_weekly_reset_utc(str(path)))
+
+    def test_c5_file_reader_never_adopts_unknown_owner_or_symlink(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "quota.json"
+            path.write_text(json.dumps(self.snapshot()))
+            self.assertIsNone(bridge_cost.load_cached_plan_quota(str(path), now=1100))
+            self.assertIsNotNone(bridge_cost.load_cached_plan_quota(str(path), owner=self.OWNER_A, now=1100))
+            link = Path(td) / "link.json"
+            link.symlink_to(path)
+            self.assertIsNone(bridge_cost.load_cached_plan_quota(str(link), owner=self.OWNER_A, now=1100))
+
+
 if __name__ == "__main__":
     unittest.main()

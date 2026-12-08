@@ -304,7 +304,9 @@ class TestStudioMvp(unittest.IsolatedAsyncioTestCase):
             quota_cache_file=self.tmp / "quota_usage.json",
             live_browser_url="http://127.0.0.1:19999",
             live_browser_config_dir=self.live_cfg,
+            google_accounts_dir=self.tmp / "google_accounts",
         )
+        (self.tmp / "google_accounts").mkdir(exist_ok=True)
         self.app = create_app(
             auth_mgr=self.auth_mgr,
             data_sources=self.sources,
@@ -852,8 +854,33 @@ class TestStudioMvp(unittest.IsolatedAsyncioTestCase):
             1000, 0, 500, 1, 0.01, 0.01
         ]
         self.cost_ledger_file.write_text(json.dumps(cost_raw), encoding="utf-8")
+        # Synthetic registry + owner binding: the costs quota cache is only
+        # accepted for a ready account with matching lifecycle generation.
+        accounts_dir = self.tmp / "google_accounts"
+        accounts_dir.mkdir(exist_ok=True)
+        lifecycle = "2026-12-08T00:00:00Z"
+        (accounts_dir / "registry.json").write_text(
+            json.dumps({
+                "version": 1,
+                "active_account_id": "fixture-primary",
+                "accounts": {
+                    "fixture-primary": {
+                        "status": "ready",
+                        "lifecycle_generation": lifecycle,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        self.sources.google_accounts_dir = accounts_dir
         (self.tmp / "quota_usage.json").write_text(
             json.dumps({
+                "account_id": "fixture-primary",
+                "lifecycle_generation": lifecycle,
+                "fetched_at_epoch": time.time(),
+                "outcome": "success",
+                "freshness": "fresh",
+                "sources": {"quota": {"outcome": "success", "freshness": "fresh"}},
                 "groups": [
                     {
                         "name": "valid-group-1",
@@ -1679,7 +1706,9 @@ class TestStudioPasswordAuth(unittest.IsolatedAsyncioTestCase):
             quota_cache_file=self.tmp / "quota_usage.json",
             live_browser_url="http://127.0.0.1:19999",
             live_browser_config_dir=self.live_cfg,
+            google_accounts_dir=self.tmp / "google_accounts",
         )
+        (self.tmp / "google_accounts").mkdir(exist_ok=True)
         self.app = create_app(
             auth_mgr=self.auth_mgr,
             data_sources=self.sources,

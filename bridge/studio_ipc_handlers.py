@@ -348,14 +348,25 @@ def _studio_ipc_get_meta():
     bb = _mod("bot_bus", _default_bot_bus, host=h)
     cfg = h._current_bot_cfg()
     sc = h.get_scope_state(h.PRIMARY_SCOPE_KEY)
+    owner_fn = getattr(h, "_active_google_cache_owner", lambda: None)
+    catalog_owner_before = owner_fn()
     try:
         models_raw = h.agy_models(include_gateways=True, force_refresh=False)
     except Exception:
         models_raw = []
+    metadata_fn = getattr(h, "_model_listing_metadata", lambda _slug: {"provenance": "unknown", "entitlement": "unknown"})
     models_out = [
-        {"id": _sanitize_ipc_slug(slug, max_len=MAX_IPC_MODEL_SLUG_LEN), "label": _redact_ipc_text(desc, max_len=160)}
+        {
+            "id": _sanitize_ipc_slug(slug, max_len=MAX_IPC_MODEL_SLUG_LEN),
+            "label": _redact_ipc_text(desc, max_len=160),
+            **metadata_fn(slug),
+        }
         for slug, desc in models_raw[:120]
     ]
+    catalog_status = getattr(h, "_native_model_catalog_status", lambda: {"outcome": "unknown", "freshness": "never", "entitlement": "unknown"})()
+    if catalog_owner_before != owner_fn():
+        models_out = []
+        catalog_status = {"outcome": "unknown", "freshness": "invalidated", "entitlement": "unknown"}
     try:
         projs_raw = h.list_agy_projects()
     except Exception:
@@ -390,6 +401,7 @@ def _studio_ipc_get_meta():
         "default_project": h.current_project(h.PRIMARY_SCOPE_KEY) or "",
         "efforts": list(h.EFFORTS),
         "models": models_out,
+        "model_catalog": catalog_status,
         "projects": projects_out,
     }
 
@@ -1606,14 +1618,25 @@ def _studio_ipc_get_bot_config():
     bb = _mod("bot_bus", _default_bot_bus, host=h)
     cfg = h._current_bot_cfg()
     sc = h.get_scope_state(h.PRIMARY_SCOPE_KEY)
+    owner_fn = getattr(h, "_active_google_cache_owner", lambda: None)
+    catalog_owner_before = owner_fn()
     try:
         models_raw = h.agy_models(include_gateways=True, force_refresh=False)
     except Exception:
         models_raw = []
+    metadata_fn = getattr(h, "_model_listing_metadata", lambda _slug: {"provenance": "unknown", "entitlement": "unknown"})
     models_out = [
-        {"id": _sanitize_ipc_slug(slug, max_len=MAX_IPC_MODEL_SLUG_LEN), "label": _redact_ipc_text(desc, max_len=160)}
+        {
+            "id": _sanitize_ipc_slug(slug, max_len=MAX_IPC_MODEL_SLUG_LEN),
+            "label": _redact_ipc_text(desc, max_len=160),
+            **metadata_fn(slug),
+        }
         for slug, desc in models_raw[:120]
     ]
+    catalog_status = getattr(h, "_native_model_catalog_status", lambda: {"outcome": "unknown", "freshness": "never", "entitlement": "unknown"})()
+    if catalog_owner_before != owner_fn():
+        models_out = []
+        catalog_status = {"outcome": "unknown", "freshness": "invalidated", "entitlement": "unknown"}
     try:
         projs_raw = h.list_agy_projects()
     except Exception:
@@ -1650,6 +1673,7 @@ def _studio_ipc_get_bot_config():
         "default_project": _sanitize_ipc_slug(h.current_project(h.PRIMARY_SCOPE_KEY) or cfg.get("default_project") or "", max_len=64),
         "efforts": list(h.EFFORTS),
         "models": models_out,
+        "model_catalog": catalog_status,
         "projects": projects_out,
         "skills": _collect_sanitized_skills_list(),
         "mcp_servers": _collect_sanitized_mcp_list(),
@@ -1949,6 +1973,9 @@ def _schedule_ipc_hot_reload(delay_sec=0.25):
 def _recycle_warm_sessions_for_account_switch(reason="account_switch", account_id=None):
     """Recycle idle warm `AgentSession` processes and mark any running session dirty (never force-killing active turns)."""
     h = _h()
+    invalidate_models = getattr(h, "_invalidate_native_models_cache", None)
+    if callable(invalidate_models):
+        invalidate_models()
     to_close = []
     recycled_idle = 0
     deferred_running = 0

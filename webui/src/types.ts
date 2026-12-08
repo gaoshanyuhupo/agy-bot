@@ -318,23 +318,74 @@ export interface PlanCostRow extends CostAgg {
 
 export type PlanTierId = "ultra" | "pro" | "enterprise" | "free" | "unknown" | string;
 
+export type AccountSourceName = "identity" | "token" | "tier" | "quota" | "catalog";
+export type AccountSourceOutcome =
+  | "unknown" | "success" | "transient_error" | "auth_required" | "permission_denied"
+  | "eligibility_blocked" | "verification_required" | "rate_limited" | "collector_unsupported" | "schema_error";
+export type AccountSourceFreshness = "never" | "fresh" | "stale" | "invalidated";
+
+export interface AccountSourceState {
+  outcome: AccountSourceOutcome;
+  freshness: AccountSourceFreshness;
+  quality: "unknown" | "partial" | "complete";
+  attempted_at: string;
+  succeeded_at: string;
+  observed_at: string;
+  expires_at: string;
+  next_attempt_at: string;
+  safe_error_code: string;
+  source_kind: string;
+  source_version: string;
+}
+
+export type AccountSources = Record<AccountSourceName, AccountSourceState>;
+export type AccountReceiptStatus = "started" | "joined" | "cached" | "cooldown" | "blocked";
+export interface AccountRefreshReceipt {
+  status: AccountReceiptStatus;
+  next_attempt_at?: string;
+  sources: Partial<Record<AccountSourceName, { status: AccountReceiptStatus; next_attempt_at?: string }>>;
+}
+
+export interface AccountQuotaFraction {
+  state: "explicit" | "schema_default" | "missing" | "invalid";
+  value?: number;
+}
+
 export interface AccountQuotaBucket {
   id: string;
   name: string;
   window: string;
-  remaining_fraction: number;
-  remaining_pct: number;
+  bucket_id?: string;
+  display_name?: string;
+  window_raw?: string;
+  window_class?: string;
+  fraction: AccountQuotaFraction;
+  remaining_fraction: number | null;
+  remaining_pct: number | null;
   reset_time: string | null;
+  reset_at?: string | null;
+  amount?: { value: number; unit?: string };
+  model_ids?: string[];
+  mapping_source?: string;
+  observed_at?: string;
+  disabled?: boolean;
 }
 
 export interface AccountQuotaGroup {
   name: string;
+  group_id?: string;
+  display_name?: string;
+  mapping_evidence?: string;
+  model_ids?: string[];
   buckets: AccountQuotaBucket[];
 }
 
 export interface AccountQuotaSummary {
   has_quota: boolean;
   fetched_at_iso: string;
+  freshness?: AccountSourceFreshness;
+  outcome?: AccountSourceOutcome;
+  last_success_at?: string;
   gemini_5h_pct: number | null;
   gemini_5h_reset_at: string | null;
   gemini_weekly_pct: number | null;
@@ -346,6 +397,39 @@ export interface AccountQuotaSummary {
   groups: AccountQuotaGroup[];
 }
 
+export interface AccountTierFact {
+  raw_id?: string;
+  raw_name?: string;
+  source_kind?: string;
+  observed_at?: string;
+}
+export interface AccountTierState extends AccountTierFact {
+  classification_state: "pending" | "failed" | "unrecognized" | "recognized";
+  normalized_class: PlanTierId;
+  effective_tier?: AccountTierFact;
+  paid_tier?: AccountTierFact;
+  license_tier?: AccountTierFact;
+}
+
+export type AccountEntitlement = "unknown" | "explicitly_allowed" | "explicitly_denied";
+export interface AccountCatalogModel {
+  id: string;
+  display_name?: string;
+  provenance: string;
+  selectable?: boolean;
+  disabled?: boolean;
+  alias_of?: string;
+  entitlement: AccountEntitlement;
+  entitlement_evidence?: string;
+  quota_bucket_refs?: string[];
+  observed_at?: string;
+}
+export interface AccountCatalog {
+  models: AccountCatalogModel[];
+  entitlement: AccountEntitlement;
+  observed_at?: string;
+}
+
 export interface WeeklyResetUtcConfig {
   weekday: number;
   hour: number;
@@ -353,6 +437,10 @@ export interface WeeklyResetUtcConfig {
 }
 
 export interface GoogleAccountItem {
+  schema_version?: number;
+  sources?: AccountSources;
+  tier?: AccountTierState;
+  catalog?: AccountCatalog;
   account_id: string;
   alias: string;
   email_masked: string;
@@ -364,7 +452,6 @@ export interface GoogleAccountItem {
   status: "ready" | "pending_login" | "logged_out" | string;
   auth_method?: string;
   is_host_adopted?: boolean;
-  credential_fingerprint?: string;
   paid_tier_id?: string;
   current_tier_id?: string;
   last_checked_at?: string;
@@ -443,6 +530,8 @@ export interface GoogleAccountPatchPayload {
 }
 
 export interface AccountQuotaTierStatus {
+  sources?: AccountSources;
+  receipt?: AccountRefreshReceipt;
   quota_ok: boolean;
   tier_ok: boolean;
   eligibility_blocked: boolean;

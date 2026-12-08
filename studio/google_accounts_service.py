@@ -29,6 +29,7 @@ import fcntl
 import inspect
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -127,6 +128,11 @@ _PUBLIC_FORBIDDEN_KEYS = frozenset({
     "host_token_path",
     "owner_session_id",
     "google_user_id",
+    "credential_fingerprint",
+    "credential_hash",
+    "credential_revision",
+    "subject_reference",
+    "verified_subject",
 })
 
 
@@ -144,6 +150,361 @@ def _sanitize_audit_error(raw: Any, max_len: int = 240) -> str:
     s = _EMAIL_PLAIN_RE.sub("[email-redacted]", s)
     s = " ".join(s.split())
     return s[:max_len]
+
+
+_SOURCE_NAMES = ("identity", "token", "tier", "quota", "catalog")
+_SOURCE_OUTCOMES = frozenset({
+    "unknown", "success", "transient_error", "auth_required", "permission_denied",
+    "eligibility_blocked", "verification_required", "rate_limited",
+    "collector_unsupported", "schema_error",
+})
+_SOURCE_FRESHNESS = frozenset({"never", "fresh", "stale", "invalidated"})
+_SAFE_ERROR_CODES = frozenset({
+    "eligibility_location_restricted", "auth_required", "invalid_grant", "permission_denied",
+    "verification_required", "rate_limited", "schema_error", "collector_unsupported",
+    *(name + "_collection_failed" for name in _SOURCE_NAMES),
+})
+_RECEIPT_STATES = frozenset({"started", "joined", "cached", "cooldown", "blocked"})
+_TIER_CLASSES = frozenset({"free", "pro", "ultra", "enterprise", "unknown"})
+_ENTITLEMENTS = frozenset({"unknown", "explicitly_allowed", "explicitly_denied"})
+_PUBLIC_LABEL_RE = re.compile(r"[\w .,:()/+\[\]%-]+", re.UNICODE)
+_PUBLIC_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:-]*")
+_PUBLIC_UNSAFE_RE = re.compile(
+    r"(?i)(?:https?://|www\.|@|\b(?:access_token|refresh_token|id_token|bearer|code_verifier|oauth_state)\b|"
+    r"ya29[.]|1//|gh[pousr]_|(?:^|\s)/(?:home|tmp|var|etc|root|usr|opt|run)(?:/|\b)|[A-Z]:\\)"
+)
+
+
+def _public_label(raw: Any, *, max_len: int = 160, identifier: bool = False) -> str:
+    """Bounded metadata only: not arbitrary diagnostics, paths, URLs or credentials."""
+    if not isinstance(raw, str) or not raw or len(raw) > max_len:
+        return ""
+    text = raw.strip()
+    pattern = _PUBLIC_ID_RE if identifier else _PUBLIC_LABEL_RE
+    if not text or google_accounts.redact_secrets(text) != text or _PUBLIC_UNSAFE_RE.search(text) or not pattern.fullmatch(text):
+        return ""
+    return text
+
+
+def _public_iso(raw: Any) -> str:
+    if not isinstance(raw, str) or len(raw) > 40 or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", raw,
+    ):
+        return ""
+    try:
+        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError):
+        return ""
+
+
+def _public_number(raw: Any, *, maximum: float | None = None) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    try:
+        value = float(raw)
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(value) or value < 0 or (maximum is not None and value > maximum):
+        return None
+    return value
+
+
+def _public_choice(raw: Any, allowed: Any, default: str) -> str:
+    return raw if isinstance(raw, str) and raw in allowed else default
+
+
+def _public_source(raw: Any, name: str = "quota") -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    out: dict[str, Any] = {
+        "outcome": _public_choice(doc.get("outcome"), _SOURCE_OUTCOMES, "unknown"),
+        "freshness": _public_choice(doc.get("freshness"), _SOURCE_FRESHNESS, "never"),
+        "quality": doc.get("quality") if doc.get("quality") in ("partial", "complete") else "unknown",
+    }
+    for key in ("attempted_at", "succeeded_at", "observed_at", "expires_at", "next_attempt_at"):
+        out[key] = _public_iso(doc.get(key))
+    out["safe_error_code"] = _public_choice(doc.get("safe_error_code"), _SAFE_ERROR_CODES, "")
+    for key in ("source_kind", "source_version"):
+        out[key] = _public_label(doc.get(key), max_len=80, identifier=True)
+    # A claimed fresh flag is not evidence without a successful, unexpired source.
+    if out["freshness"] == "fresh":
+        expires = datetime.datetime.fromisoformat(out["expires_at"].replace("Z", "+00:00")) if out["expires_at"] else None
+        observed = datetime.datetime.fromisoformat(out["observed_at"].replace("Z", "+00:00")) if out["observed_at"] else None
+        now = time.time()
+        ttl = 10800 if name == "catalog" else 600
+        if (out["outcome"] != "success" or expires is None or expires.timestamp() <= now
+                or observed is None or not 0 <= now - observed.timestamp() < ttl):
+            out["freshness"] = "stale" if out["succeeded_at"] or out["observed_at"] else "never"
+    return out
+
+
+def _public_sources(raw: Any) -> dict[str, dict[str, Any]]:
+    doc = raw if isinstance(raw, dict) else {}
+    return {name: _public_source(doc.get(name), name) for name in _SOURCE_NAMES}
+
+
+def _public_receipt(raw: Any) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    status = doc.get("status")
+    if not isinstance(status, str) or status not in _RECEIPT_STATES:
+        return {}
+    out: dict[str, Any] = {"status": status, "sources": {}}
+    out["next_attempt_at"] = _public_iso(doc.get("next_attempt_at"))
+    raw_sources = doc.get("sources")
+    if isinstance(raw_sources, dict):
+        for name in _SOURCE_NAMES:
+            rec = raw_sources.get(name)
+            if isinstance(rec, dict) and isinstance(rec.get("status"), str) and rec["status"] in _RECEIPT_STATES:
+                out["sources"][name] = {
+                    "status": rec["status"], "next_attempt_at": _public_iso(rec.get("next_attempt_at")),
+                }
+    return out
+
+
+def _merge_identity_receipt(status: dict[str, Any], identity: Any) -> dict[str, Any]:
+    """Compose only actual collector receipts, without implying another I/O call."""
+    identity_doc = identity if isinstance(identity, dict) else {}
+    identity_receipt = _public_receipt(identity_doc.get("refresh_receipt"))
+    identity_source = identity_receipt.get("sources", {}).get("identity")
+    if not identity_source:
+        return status
+    receipt = _public_receipt(status.get("receipt"))
+    sources = {**receipt.get("sources", {}), "identity": identity_source}
+    statuses = [item["status"] for item in sources.values()]
+    if receipt:
+        statuses.append(receipt["status"])
+    aggregate = next(value for value in ("started", "joined", "blocked", "cooldown", "cached") if value in statuses)
+    attempts = [item["next_attempt_at"] for item in sources.values() if item["next_attempt_at"]]
+    if receipt.get("next_attempt_at"):
+        attempts.append(receipt["next_attempt_at"])
+    return {**status, "receipt": {"status": aggregate, "sources": sources, "next_attempt_at": min(attempts) if attempts else ""}}
+
+
+def _public_fraction(raw: Any) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    state = doc.get("state")
+    if state not in ("explicit", "schema_default", "missing", "invalid"):
+        return {"state": "missing"}
+    if state in ("explicit", "schema_default"):
+        value = _public_number(doc.get("value"), maximum=1)
+        if value is None:
+            return {"state": "invalid"}
+        return {"state": state, "value": value}
+    return {"state": state}
+
+
+def _public_ids(raw: Any, *, limit: int = 128) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [safe for item in raw[:limit] if (safe := _public_label(item, identifier=True))]
+
+
+def _public_quota(raw: Any, source: dict[str, Any]) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    out: dict[str, Any] = {
+        "has_quota": doc.get("has_quota") is True,
+        "fetched_at_iso": _public_iso(doc.get("fetched_at_iso")),
+        "freshness": source["freshness"], "outcome": source["outcome"],
+        "last_success_at": source["succeeded_at"], "groups": [],
+    }
+    for key in ("gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"):
+        out[f"{key}_pct"] = _public_number(doc.get(f"{key}_pct"), maximum=100)
+        out[f"{key}_reset_at"] = _public_iso(doc.get(f"{key}_reset_at")) or None
+    groups = doc.get("groups")
+    for group in (groups[:64] if isinstance(groups, list) else []):
+        if not isinstance(group, dict):
+            continue
+        name = _public_label(group.get("display_name") or group.get("name"))
+        safe_group: dict[str, Any] = {
+            "group_id": _public_label(group.get("group_id") or group.get("id"), identifier=True),
+            "name": name, "display_name": name,
+            "mapping_evidence": _public_label(group.get("mapping_evidence"), max_len=80),
+            "model_ids": _public_ids(group.get("model_ids")),
+            "buckets": [],
+        }
+        buckets = group.get("buckets")
+        for bucket in (buckets[:64] if isinstance(buckets, list) else []):
+            if not isinstance(bucket, dict):
+                continue
+            fraction = _public_fraction(bucket.get("fraction"))
+            # Legacy buckets may be shown as historical, but never invent presence.
+            if "fraction" not in bucket and "remaining_fraction" in bucket:
+                value = _public_number(bucket["remaining_fraction"], maximum=1)
+                fraction = {"state": "explicit", "value": value} if value is not None else {"state": "invalid"}
+            value = fraction.get("value")
+            bid = _public_label(bucket.get("bucket_id") or bucket.get("id"), identifier=True)
+            bname = _public_label(bucket.get("display_name") or bucket.get("name"))
+            window = _public_label(bucket.get("window_raw") or bucket.get("window"), max_len=80)
+            reset = _public_iso(bucket.get("reset_at") or bucket.get("reset_time")) or None
+            safe_bucket: dict[str, Any] = {
+                "bucket_id": bid, "id": bid, "display_name": bname, "name": bname,
+                "window_raw": window, "window": window,
+                "window_class": _public_label(bucket.get("window_class"), max_len=40, identifier=True),
+                "fraction": fraction, "remaining_fraction": value,
+                "remaining_pct": value * 100 if value is not None else None,
+                "reset_at": reset, "reset_time": reset,
+                "model_ids": _public_ids(bucket.get("model_ids")),
+                "mapping_source": _public_label(bucket.get("mapping_source"), max_len=80, identifier=True),
+                "observed_at": _public_iso(bucket.get("observed_at")),
+            }
+            if type(bucket.get("disabled")) is bool:
+                safe_bucket["disabled"] = bucket["disabled"]
+            amount = bucket.get("amount")
+            if isinstance(amount, dict) and (amount_value := _public_number(amount.get("value"))) is not None:
+                safe_bucket["amount"] = {"value": amount_value, "unit": _public_label(amount.get("unit"), max_len=40)}
+            safe_group["buckets"].append(safe_bucket)
+        out["groups"].append(safe_group)
+    return out
+
+
+def _public_tier(raw: Any, *, plan_tier: str, source: dict[str, Any]) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    state = doc.get("classification_state")
+    if state not in ("pending", "failed", "unrecognized", "recognized"):
+        state = "failed" if source["outcome"] not in ("unknown", "success") else "pending"
+    normalized = doc.get("normalized_class")
+    out: dict[str, Any] = {
+        "classification_state": state,
+        "normalized_class": normalized if isinstance(normalized, str) and normalized in _TIER_CLASSES else plan_tier,
+        "raw_id": _public_label(doc.get("raw_id"), identifier=True),
+        "raw_name": _public_label(doc.get("raw_name")),
+    }
+    for key in ("effective_tier", "paid_tier", "license_tier"):
+        fact = doc.get(key)
+        if isinstance(fact, dict):
+            out[key] = {
+                "raw_id": _public_label(fact.get("raw_id") or fact.get("id"), identifier=True),
+                "raw_name": _public_label(fact.get("raw_name") or fact.get("name")),
+                "source_kind": _public_label(fact.get("source_kind"), max_len=80, identifier=True),
+                "observed_at": _public_iso(fact.get("observed_at")),
+            }
+    return out
+
+
+def _public_catalog(raw: Any, source: dict[str, Any]) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    entitlement = doc.get("entitlement")
+    out: dict[str, Any] = {
+        "models": [], "entitlement": entitlement if isinstance(entitlement, str) and entitlement in _ENTITLEMENTS else "unknown",
+        "observed_at": _public_iso(doc.get("observed_at")) or source["observed_at"],
+    }
+    models = doc.get("models")
+    for model in (models[:256] if isinstance(models, list) else []):
+        if not isinstance(model, dict) or not (mid := _public_label(model.get("id"), identifier=True)):
+            continue
+        ent = model.get("entitlement")
+        safe_model: dict[str, Any] = {
+            "id": mid, "display_name": _public_label(model.get("display_name")),
+            "provenance": _public_label(model.get("provenance"), max_len=80, identifier=True) or "unknown",
+            "entitlement": ent if isinstance(ent, str) and ent in _ENTITLEMENTS else "unknown",
+            "entitlement_evidence": _public_label(model.get("entitlement_evidence"), max_len=80),
+            "alias_of": _public_label(model.get("alias_of"), identifier=True),
+            "quota_bucket_refs": _public_ids(model.get("quota_bucket_refs")),
+            "observed_at": _public_iso(model.get("observed_at")) or out["observed_at"],
+        }
+        for key in ("selectable", "disabled"):
+            if type(model.get(key)) is bool:
+                safe_model[key] = model[key]
+        out["models"].append(safe_model)
+    return out
+
+
+def _public_account(raw: Any) -> dict[str, Any]:
+    """Strict account schema, even if a collector or registry contains extra keys."""
+    doc = raw if isinstance(raw, dict) else {}
+    plan = doc.get("plan_tier")
+    plan = plan if isinstance(plan, str) and plan in _TIER_CLASSES else "unknown"
+    sources = _public_sources(doc.get("sources"))
+    out: dict[str, Any] = {
+        "schema_version": 2,
+        "account_id": _public_label(doc.get("account_id"), max_len=48, identifier=True),
+        "alias": _public_label(doc.get("alias")) or _public_label(doc.get("account_id"), identifier=True),
+        "plan_tier": plan, "plan_label": google_accounts.PLAN_TIER_LABELS.get(plan, "Unknown"),
+        "status": doc.get("status") if doc.get("status") in ("ready", "pending_login", "logged_out") else "unknown",
+        "is_active": doc.get("is_active") is True, "is_duplicate": doc.get("is_duplicate") is True,
+        "duplicate_of": _public_label(doc.get("duplicate_of"), max_len=48, identifier=True) or None,
+        "sources": sources, "quota_summary": _public_quota(doc.get("quota_summary"), sources["quota"]),
+        "tier": _public_tier(doc.get("tier"), plan_tier=plan, source=sources["tier"]),
+        "catalog": _public_catalog(doc.get("catalog"), sources["catalog"]),
+    }
+    masked = doc.get("email_masked")
+    out["email_masked"] = masked[:160] if isinstance(masked, str) and re.fullmatch(r"[A-Za-z0-9._%+*-]+\*+[A-Za-z0-9._%+*-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", masked) else ""
+    for key in ("created_at", "updated_at", "last_checked_at"):
+        out[key] = _public_iso(doc.get(key))
+    for key in ("auth_method", "paid_tier_id", "current_tier_id"):
+        out[key] = _public_label(doc.get(key), max_len=80, identifier=True)
+    reset = doc.get("weekly_reset_utc")
+    out["weekly_reset_utc"] = None
+    if isinstance(reset, dict):
+        wd, hr, mn = reset.get("weekday"), reset.get("hour"), reset.get("minute", 0)
+        if all(type(v) is int for v in (wd, hr, mn)) and 0 <= wd <= 6 and 0 <= hr <= 23 and 0 <= mn <= 59:
+            out["weekly_reset_utc"] = {"weekday": wd, "hour": hr, "minute": mn}
+    out["is_host_adopted"] = doc.get("is_host_adopted") is True
+    error = doc.get("last_error")
+    out["last_error"] = ELIGIBILITY_LOCATION_ERROR if error == ELIGIBILITY_LOCATION_ERROR else ("Account synchronization failed" if error else "")
+    return out
+
+
+def _public_plan_summary(raw: Any) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    out: dict[str, Any] = {
+        "active_account_id": _public_label(doc.get("active_account_id"), max_len=48, identifier=True) or None,
+        "for_group": doc.get("for_group") is True, "tiers": [],
+    }
+    for key in ("total_unique_accounts", "total_slots", "duplicate_slot_count"):
+        out[key] = int(_public_number(doc.get(key), maximum=1_000_000) or 0)
+    tiers = doc.get("tiers")
+    for tier in (tiers[:16] if isinstance(tiers, list) else []):
+        if not isinstance(tier, dict):
+            continue
+        plan = _public_choice(tier.get("plan_tier"), _TIER_CLASSES, "unknown")
+        safe: dict[str, Any] = {
+            "plan_tier": plan, "plan_label": google_accounts.PLAN_TIER_LABELS.get(plan, "Unknown"),
+            "account_ids": _public_ids(tier.get("account_ids")), "pools": {},
+        }
+        for key in ("unique_accounts", "slot_count", "duplicate_slots"):
+            safe[key] = int(_public_number(tier.get(key), maximum=1_000_000) or 0)
+        pools = tier.get("pools")
+        pools = pools if isinstance(pools, dict) else {}
+        for name in ("gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"):
+            pool = pools.get(name)
+            pool = pool if isinstance(pool, dict) else {}
+            safe["pools"][name] = {
+                "accounts_with_data": int(_public_number(pool.get("accounts_with_data"), maximum=1_000_000) or 0),
+                "total_remaining_fraction": _public_number(pool.get("total_remaining_fraction"), maximum=1_000_000) or 0,
+                "avg_remaining_pct": _public_number(pool.get("avg_remaining_pct"), maximum=100),
+                "max_remaining_pct": _public_number(pool.get("max_remaining_pct"), maximum=100),
+                "exhausted_count": int(_public_number(pool.get("exhausted_count"), maximum=1_000_000) or 0),
+                "earliest_reset_at": _public_iso(pool.get("earliest_reset_at")) or None,
+            }
+        out["tiers"].append(safe)
+    return out
+
+
+def _account_can_recommend(account: dict[str, Any]) -> bool:
+    blocked = {"auth_required", "permission_denied", "eligibility_blocked", "verification_required"}
+    sources = account["sources"]
+    return (
+        account["status"] == "ready"
+        and account["last_error"] != ELIGIBILITY_LOCATION_ERROR
+        and sources["quota"]["outcome"] == "success" and sources["quota"]["freshness"] == "fresh"
+        and not any(sources[name]["outcome"] in blocked for name in _SOURCE_NAMES)
+    )
+
+
+def _public_recommendation(raw: Any, group: str) -> dict[str, Any]:
+    doc = raw if isinstance(raw, dict) else {}
+    candidates = doc.get("candidates")
+    safe = [_public_account(acct) for acct in candidates[:128] if isinstance(acct, dict)] if isinstance(candidates, list) else []
+    # A recommendation never promotes a failed/old observation to current availability.
+    safe = [acct for acct in safe if _account_can_recommend(acct)]
+    recommended = _public_account(doc["recommended"]) if isinstance(doc.get("recommended"), dict) else None
+    if recommended and not _account_can_recommend(recommended):
+        recommended = None
+    return {
+        "model_group": group, "recommended": recommended, "candidates": safe,
+        "reason": _public_label(doc.get("reason"), max_len=240) if recommended else "尚无新鲜且采集成功的同语义额度观察",
+    }
 
 
 def _public_quota_tier_status(raw: Any) -> dict[str, Any]:
@@ -169,6 +530,11 @@ def _public_quota_tier_status(raw: Any) -> dict[str, Any]:
         )
     if blocked:
         status["quota_error"] = ELIGIBILITY_LOCATION_ERROR
+    if isinstance(doc.get("sources"), dict):
+        status["sources"] = _public_sources(doc["sources"])
+    receipt = _public_receipt(doc.get("receipt"))
+    if receipt:
+        status["receipt"] = receipt
     return status
 
 
@@ -177,6 +543,8 @@ def _strip_forbidden_public_keys(obj: Any, *, depth: int = 0) -> Any:
     if depth > 12:
         return None
     if isinstance(obj, dict):
+        if "account_id" in obj and "quota_summary" in obj:
+            return _public_account(obj)
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if str(k).strip().lower() in _PUBLIC_FORBIDDEN_KEYS:
@@ -409,12 +777,12 @@ class StudioGoogleAccountsService:
 
     # ------------------------------------------------------------------ Public Snapshot (C1/C6)
     def list_snapshot(self, *, can_edit: bool = False) -> dict[str, Any]:
-        """Return strictly desensitized accounts, multi-plan pool summary, and recommendations."""
+        """Pure read of cached facts; no collector, refresh or cache write is permitted."""
         accounts = self.account_manager.list_accounts(for_group=False)
         resets_map = self._load_account_weekly_resets()
         enriched: list[dict[str, Any]] = []
         for acct in accounts:
-            item = dict(acct)
+            item = _public_account(acct)
             aid = str(item.get("account_id") or "")
             if aid in resets_map:
                 item["weekly_reset_utc"] = resets_map[aid]
@@ -422,9 +790,9 @@ class StudioGoogleAccountsService:
                 item["weekly_reset_utc"] = None
             enriched.append(item)
 
-        by_plan = self.account_manager.summarize_plan_quotas(for_group=False)
-        rec_cg = self.account_manager.recommend_account("claude_gpt", for_group=False)
-        rec_gem = self.account_manager.recommend_account("gemini", for_group=False)
+        by_plan = _public_plan_summary(self.account_manager.summarize_plan_quotas(for_group=False))
+        rec_cg = _public_recommendation(self.account_manager.recommend_account("claude_gpt", for_group=False), "claude_gpt")
+        rec_gem = _public_recommendation(self.account_manager.recommend_account("gemini", for_group=False), "gemini")
 
         snap = {
             "ok": True,
@@ -437,8 +805,8 @@ class StudioGoogleAccountsService:
             },
             "quota_probe_disabled": False,
             "quota_probe_notice": (
-                "配额与订阅等级通过官方 agy usage / ACP 会话元数据采集（零 LLM token）；"
-                "每 6 小时随令牌保活自动刷新，也可在账号卡片手动刷新。"
+                "身份、令牌、有效档位、额度与模型目录独立记录；列表只读取已有快照。"
+                "刷新请求按来源复用缓存、合并或冷却；有效档位不等于账单订阅，目录列出不等于可调用授权。"
             ),
             "can_edit": bool(can_edit),
             "updated_at": _utc_iso_now(),
@@ -1378,7 +1746,7 @@ class StudioGoogleAccountsService:
             return body_resp
 
         try:
-            acct = await asyncio.to_thread(self.account_manager.refresh_account, aid)
+            identity_result = await asyncio.to_thread(self.account_manager.refresh_account, aid)
         except SymlinkSecurityError as exc:
             msg = scrub_paths_for_public(str(exc))
             self.audit.record(action="refresh", ok=False, sess=sess, account_id=aid, error=msg)
@@ -1403,13 +1771,13 @@ class StudioGoogleAccountsService:
                 status=500,
             )
 
-        # Official quota & tier collection for this account (zero LLM tokens);
+        # Native quota & tier collection for this account;
         # identity success and quota/tier partial failure are distinct outcomes.
         try:
             qt_res = await asyncio.to_thread(self.account_manager.refresh_account_quota_and_tier, aid)
         except Exception:
             qt_res = None
-        quota_tier = _public_quota_tier_status(qt_res)
+        quota_tier = _merge_identity_receipt(_public_quota_tier_status(qt_res), identity_result)
         self.audit.record(
             action="refresh", ok=quota_tier["quota_ok"] and quota_tier["tier_ok"],
             sess=sess, account_id=aid,
@@ -1417,10 +1785,11 @@ class StudioGoogleAccountsService:
         )
         self._publish_accounts_updated(action="refresh", account_id=aid)
         snap = await asyncio.to_thread(self.list_snapshot, can_edit=True)
+        current_account = next((item for item in snap["accounts"] if item["account_id"] == aid), None)
         return web.json_response(
             _strip_forbidden_public_keys({
                 "ok": True,
-                "account": acct,
+                **({"account": current_account} if current_account else {}),
                 "quota_tier": quota_tier,
                 "snapshot": snap,
             })
@@ -1456,8 +1825,10 @@ class StudioGoogleAccountsService:
 
         identity_errors = res.get("errors")
         errs = dict(identity_errors) if isinstance(identity_errors, dict) else {}
-        # Official quota & tier collection for every logged-in account (zero LLM
-        # tokens); per-account failures never abort the snapshot response.
+        identity_results = {item["account_id"]: item for item in (res.get("refreshed") or [])
+                            if isinstance(item, dict) and isinstance(item.get("account_id"), str)}
+        # Native facts for every logged-in account; per-account failures never
+        # abort the snapshot response.
         quota_tier: dict[str, dict[str, Any]] = {}
         try:
             qt_res = await asyncio.to_thread(self.account_manager.refresh_all_quotas_and_tiers)
@@ -1467,7 +1838,7 @@ class StudioGoogleAccountsService:
                 except (TypeError, ValueError):
                     errs.setdefault("quota_tier", "配额/订阅采集失败")
                     continue
-                status = _public_quota_tier_status(raw_status)
+                status = _merge_identity_receipt(_public_quota_tier_status(raw_status), identity_results.get(aid))
                 quota_tier[aid] = status
                 if not (status["quota_ok"] and status["tier_ok"]):
                     errs.setdefault(aid, status.get("quota_error") or status["tier_error"])

@@ -1,5 +1,8 @@
 import type {
   AccountCostRow,
+  AccountSources,
+  AccountSourceState,
+  AccountQuotaTierStatus,
   ActiveSessionTurnResponse,
   AttentionDecideResponse,
   AttentionItem,
@@ -1705,7 +1708,30 @@ const DEMO_PLAN_PRIORITY: Record<string, number> = {
 };
 
 const DEMO_QUOTA_PROBE_NOTICE =
-  "已停用非官方内部配额 API 探测以防 Google 账号风控；刷新操作仅通过官方 Google userinfo 同步账号身份，查看当前激活账号配额请使用官方 agy /usage。";
+  "演示数据不访问真实账号：身份与档位为合成事实，额度和模型授权未确认；刷新只演示来源状态与回执。";
+
+function demoAccountSources(checkedAt: string, tierKnown = false): AccountSources {
+  const unknown = (): AccountSourceState => ({
+    outcome: "unknown", freshness: "never", quality: "unknown", attempted_at: "", succeeded_at: "", observed_at: "",
+    expires_at: "", next_attempt_at: "", safe_error_code: "", source_kind: "demo_fixture", source_version: "fixture_v1",
+  });
+  const observed = (): AccountSourceState => ({
+    ...unknown(), outcome: "success", freshness: "fresh", quality: "complete", attempted_at: checkedAt,
+    succeeded_at: checkedAt, observed_at: checkedAt, expires_at: new Date(Date.now() + 600_000).toISOString(),
+  });
+  return {
+    identity: observed(), token: unknown(), tier: tierKnown ? observed() : unknown(),
+    quota: { ...unknown(), outcome: "collector_unsupported", safe_error_code: "collector_unsupported" }, catalog: unknown(),
+  };
+}
+
+function demoQuotaStatus(account: GoogleAccountItem): AccountQuotaTierStatus {
+  return {
+    quota_ok: false, tier_ok: account.sources?.tier.outcome === "success", eligibility_blocked: false,
+    quota_error: "Account quota collection failed", sources: account.sources,
+    receipt: { status: "blocked", sources: { quota: { status: "blocked" }, tier: { status: "cached" }, catalog: { status: "blocked" } } },
+  };
+}
 
 const emptyDemoQuotaSummary = () => ({
   has_quota: false,
@@ -1735,7 +1761,9 @@ let demoGoogleAccounts: GoogleAccountItem[] = [
     status: "ready",
     auth_method: "oauth-personal",
     is_host_adopted: true,
-    credential_fingerprint: "demo_fp_ultra_01",
+    schema_version: 2,
+    sources: demoAccountSources(isoAgo(120), true),
+    tier: { classification_state: "recognized", normalized_class: "ultra", raw_id: "demo-ultra", raw_name: "Synthetic ultra" },
     last_checked_at: isoAgo(120),
     last_error: "",
     weekly_reset_utc: { weekday: 4, hour: 23, minute: 0 },
@@ -1753,7 +1781,9 @@ let demoGoogleAccounts: GoogleAccountItem[] = [
     status: "ready",
     auth_method: "oauth-personal",
     is_host_adopted: false,
-    credential_fingerprint: "demo_fp_pro_02",
+    schema_version: 2,
+    sources: demoAccountSources(isoAgo(300), true),
+    tier: { classification_state: "recognized", normalized_class: "pro", raw_id: "demo-pro", raw_name: "Synthetic pro" },
     last_checked_at: isoAgo(300),
     last_error: "",
     weekly_reset_utc: { weekday: 1, hour: 8, minute: 0 },
@@ -1771,7 +1801,9 @@ let demoGoogleAccounts: GoogleAccountItem[] = [
     status: "ready",
     auth_method: "oauth-personal",
     is_host_adopted: false,
-    credential_fingerprint: "demo_fp_free_03",
+    schema_version: 2,
+    sources: demoAccountSources(isoAgo(600), true),
+    tier: { classification_state: "recognized", normalized_class: "free", raw_id: "demo-free", raw_name: "Synthetic free" },
     last_checked_at: isoAgo(600),
     last_error: "",
     weekly_reset_utc: null,
@@ -1783,7 +1815,7 @@ const demoLoginFlows = new Map<string, GoogleLoginFlowState>();
 
 function buildDemoPlanSummary(): MultiPlanQuotaSummary {
   const tierMap = new Map<string, PlanTierQuotaSummary>();
-  const seenFp = new Set<string>();
+  const seenAccounts = new Set<string>();
   let totalUnique = 0;
   let dupSlots = 0;
 
@@ -1817,13 +1849,13 @@ function buildDemoPlanSummary(): MultiPlanQuotaSummary {
     }
     t.slot_count += 1;
     t.account_ids.push(acct.account_id);
-    const dedupKey = acct.credential_fingerprint ? `fp:${acct.credential_fingerprint}` : `slot:${acct.account_id}`;
-    if (seenFp.has(dedupKey)) {
+    const dedupKey = acct.duplicate_of || acct.account_id;
+    if (seenAccounts.has(dedupKey)) {
       t.duplicate_slots += 1;
       dupSlots += 1;
       continue;
     }
-    seenFp.add(dedupKey);
+    seenAccounts.add(dedupKey);
     t.unique_accounts += 1;
     totalUnique += 1;
 
@@ -2078,7 +2110,9 @@ export async function submitGoogleLoginCode(
       is_duplicate: false,
       duplicate_of: null,
       status: "ready",
-      credential_fingerprint: `demo_fp_${flow.account_id}`,
+      schema_version: 2,
+      sources: demoAccountSources(new Date().toISOString()),
+      tier: { classification_state: "pending", normalized_class: "unknown" },
       last_checked_at: new Date().toISOString(),
       last_error: "",
       weekly_reset_utc: null,
@@ -2089,6 +2123,7 @@ export async function submitGoogleLoginCode(
     target.status = "ready";
     target.email_masked = target.email_masked || `${target.account_id[0] || "u"}***@example.com`;
     target.last_checked_at = new Date().toISOString();
+    target.sources = { ...(target.sources || demoAccountSources(target.last_checked_at)), identity: demoAccountSources(target.last_checked_at).identity };
   }
   flow.status = "completed";
   flow.account = { ...target };
@@ -2182,8 +2217,9 @@ export async function refreshGoogleAccountQuota(
     throw new StudioApiError(`账号 '${accountId}' 不存在`, 404, "studio_api");
   }
   target.last_checked_at = new Date().toISOString();
+  target.sources = { ...(target.sources || demoAccountSources(target.last_checked_at)), identity: demoAccountSources(target.last_checked_at).identity };
   emitDemoEvent("accounts_updated", { action: "refresh", account_id: accountId, ts: nowSec() });
-  return { ok: true, account: { ...target }, snapshot: buildDemoGoogleAccountsSnapshot() };
+  return { ok: true, account: { ...target }, quota_tier: demoQuotaStatus(target), snapshot: buildDemoGoogleAccountsSnapshot() };
 }
 
 export async function refreshAllGoogleAccountsQuota(): Promise<GoogleAccountRefreshAllResponse> {
@@ -2193,15 +2229,17 @@ export async function refreshAllGoogleAccountsQuota(): Promise<GoogleAccountRefr
   for (const a of demoGoogleAccounts) {
     if (a.status === "ready") {
       a.last_checked_at = nowIso;
+      a.sources = { ...(a.sources || demoAccountSources(nowIso)), identity: demoAccountSources(nowIso).identity };
     }
   }
   emitDemoEvent("accounts_updated", { action: "refresh_all", ts: nowSec() });
   const snap = buildDemoGoogleAccountsSnapshot();
   return {
     ok: true,
-    all_succeeded: true,
+    all_succeeded: false,
     refreshed: snap.accounts.filter((a) => a.status === "ready"),
-    errors: {},
+    quota_tier: Object.fromEntries(snap.accounts.filter((a) => a.status === "ready").map((a) => [a.account_id, demoQuotaStatus(a)])),
+    errors: Object.fromEntries(snap.accounts.filter((a) => a.status === "ready").map((a) => [a.account_id, "Account quota collection failed"])),
     snapshot: snap,
   };
 }

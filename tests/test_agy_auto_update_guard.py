@@ -373,7 +373,16 @@ class TestBridgeAutoUpdateGuard(unittest.TestCase):
                 captured_envs.append(dict(kwargs["env"]))
                 return subprocess.CompletedProcess(cmd, 0, stdout="gemini-4-hydrogen-low\tFlash\n", stderr="")
 
-            with mock.patch.object(bridge.subprocess, "run", side_effect=_fake_run):
+            owner = {"account_id": "guard", "lifecycle_generation": "guard-generation"}
+            manager = mock.Mock()
+            manager.collection_lease.side_effect = lambda *_a: contextlib.nullcontext(True)
+            manager.publish_catalog.return_value = True
+            with (
+                mock.patch.object(bridge.subprocess, "run", side_effect=_fake_run),
+                mock.patch.object(bridge, "_active_google_cache_owner", return_value=owner),
+                mock.patch.object(bridge, "_get_google_cache_manager", return_value=manager),
+                mock.patch.object(bridge, "_native_models_snapshot", return_value=None),
+            ):
                 self._run_with_env(None, lambda: bridge.agy_native_models(use_cache=False))
                 self.assertEqual("1", captured_envs[-1].get("AGY_CLI_DISABLE_AUTO_UPDATE"))
 
@@ -381,27 +390,27 @@ class TestBridgeAutoUpdateGuard(unittest.TestCase):
                     self._run_with_env(falsy, lambda: bridge.agy_native_models(use_cache=False))
                     self.assertNotIn("AGY_CLI_DISABLE_AUTO_UPDATE", captured_envs[-1])
 
-    def test_site6_fetch_plan_quota_data_all_modes(self):
+    def test_site6_fetch_plan_quota_data_joins_shared_account_scheduler(self):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = _load_isolated_bridge(tmp)
-            bridge.QUOTA_CACHE_FILE = os.path.join(tmp, "quota_cache.json")
-            captured_envs: list[dict[str, str]] = []
-            fake_payload = json.dumps(
-                {"command": {"data": {"groups": [{"label": "Pro", "remainingFraction": 0.9}]}}}
-            )
-
-            def _fake_run_group(cmd, cwd, timeout_s, env=None, shell=False):
-                captured_envs.append(dict(env or {}))
-                return 0, fake_payload, ""
-
-            with mock.patch.object(bridge, "_run_subprocess_group", side_effect=_fake_run_group):
-                self._run_with_env(None, lambda: bridge.fetch_plan_quota_data(force_live=True))
-                self.assertEqual("1", captured_envs[-1].get("AGY_CLI_DISABLE_AUTO_UPDATE"))
-
-                for falsy in (" False ", "0", "no", "off"):
-                    Path(bridge.QUOTA_CACHE_FILE).unlink(missing_ok=True)
-                    self._run_with_env(falsy, lambda: bridge.fetch_plan_quota_data(force_live=True))
-                    self.assertNotIn("AGY_CLI_DISABLE_AUTO_UPDATE", captured_envs[-1])
+            owner = {"account_id": "guard", "lifecycle_generation": "guard-generation"}
+            manager = mock.Mock()
+            manager.active_cache_owner.return_value = owner
+            manager.refresh_account_quota_and_tier.return_value = {"quota_ok": True}
+            snapshot = {**owner, "groups": [{"name": "Pro"}], "freshness": "fresh", "outcome": "success"}
+            with (
+                mock.patch.object(bridge, "_active_google_cache_owner", return_value=owner),
+                mock.patch.object(bridge, "_get_google_account_manager", return_value=manager),
+                mock.patch.object(bridge, "_load_cached_plan_quota", return_value=snapshot),
+                mock.patch.object(bridge, "_run_subprocess_group", side_effect=AssertionError("ambient host collector forbidden")) as ambient,
+            ):
+                for mode in (None, " False ", "0", "no", "off"):
+                    observed = []
+                    self._run_with_env(mode, lambda: observed.append(bridge.fetch_plan_quota_data(force_live=True)))
+                    self.assertEqual([(snapshot, False, "")], observed)
+                self.assertEqual(5, manager.refresh_account_quota_and_tier.call_count)
+                manager.refresh_account_quota_and_tier.assert_called_with("guard")
+                ambient.assert_not_called()
 
 
 class TestShimAutoUpdateGuard(unittest.TestCase):

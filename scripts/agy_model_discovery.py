@@ -53,38 +53,65 @@ def _checked_model_id(value: object) -> str:
     return model_id
 
 
-def parse_agy_models(output: str) -> tuple[str, ...]:
-    """Parse CLI ID/name rows (ANSI-safe), or an explicit JSON models inventory.
+def parse_agy_model_inventory(output: str) -> tuple[dict[str, object], ...]:
+    """Shared inventory parser for CLI discovery and account-bound display.
 
-    The documented CLI emits two whitespace-aligned columns without a heading.
-    Header/separator lines and bare slug rows are accepted, but arbitrary prose,
-    unknown JSON schemas, and empty listings fail rather than inventing a model.
-    Discovery order is retained so gateway-native fallback uses its first entry.
+    Only explicit native/static/alias provenance is retained. A listed identifier
+    is never an entitlement decision; aliases are entries, not extra quota pools.
+    Unknown JSON schemas, malformed rows and empty listings are failures.
     """
     if not isinstance(output, str):
         raise ModelDiscoveryError("agy models output must be text")
     text = _ANSI_ESCAPE.sub("", output).strip()
     if not text:
         raise ModelDiscoveryError("agy models returned an empty model inventory")
-    models: list[str] = []
+    entries: dict[str, dict[str, object]] = {}
+
+    def add(value: object, metadata: dict | None = None) -> None:
+        model_id = _checked_model_id(value)
+        meta = metadata or {}
+        provenance = meta.get("provenance", "native")
+        if not isinstance(provenance, str) or provenance not in {"native", "static", "alias"}:
+            raise ModelDiscoveryError("Invalid model provenance in agy models output")
+        alias_of = meta.get("alias_of")
+        if alias_of is not None:
+            alias_of = _checked_model_id(alias_of)
+            provenance = "alias"
+        if provenance == "alias" and not alias_of:
+            raise ModelDiscoveryError("Model alias is missing its target")
+        label = meta.get("label", meta.get("name", model_id))
+        if not isinstance(label, str):
+            raise ModelDiscoveryError("Invalid model label in agy models output")
+        entry: dict[str, object] = {
+            "id": model_id,
+            "label": re.sub(r"[\x00-\x1f\x7f]", "", label).strip()[:160] or model_id,
+            "provenance": provenance,
+            "entitlement": "unknown",
+        }
+        if alias_of:
+            entry["alias_of"] = alias_of
+        for key in ("selectable", "disabled"):
+            if key in meta:
+                if not isinstance(meta[key], bool):
+                    raise ModelDiscoveryError(f"Invalid model {key} in agy models output")
+                entry[key] = meta[key]
+        entries.setdefault(model_id, entry)
+
     if text.startswith(("[", "{")):
         try:
             data = json.loads(text)
         except (TypeError, ValueError) as exc:
-            raise ModelDiscoveryError(f"Invalid JSON from agy models: {exc}") from exc
+            raise ModelDiscoveryError("Invalid JSON from agy models") from exc
         if isinstance(data, dict):
             data = data.get("models")
         if not isinstance(data, list):
             raise ModelDiscoveryError("agy models JSON must be a model list or an object with a models list")
         for item in data:
-            value = item.get("id") if isinstance(item, dict) else item
-            models.append(_checked_model_id(value))
+            add(item.get("id") if isinstance(item, dict) else item, item if isinstance(item, dict) else None)
     else:
         for line_number, raw_line in enumerate(text.splitlines(), 1):
             line = raw_line.strip()
-            if not line:
-                continue
-            if line.lower().rstrip(":") == "available models":
+            if not line or line.lower().rstrip(":") == "available models":
                 continue
             if re.fullmatch(r"[-=+|\s]+", line):
                 continue
@@ -92,17 +119,20 @@ def parse_agy_models(output: str) -> tuple[str, ...]:
             first = columns[0].strip()
             if len(columns) == 2 and first.lower() in _HEADERS:
                 continue
-            # Bare slugs can be a one-column listing, but ordinary prose cannot.
             if len(columns) == 1 and not re.search(r"[-._:/@+0-9]", first):
                 raise ModelDiscoveryError(f"Unrecognized agy models row {line_number} (expected model ID/name columns)")
             try:
-                models.append(_checked_model_id(first))
+                add(first, {"label": columns[1].strip() if len(columns) == 2 else first})
             except ModelDiscoveryError as exc:
                 raise ModelDiscoveryError(f"Unrecognized agy models row {line_number} (expected model ID/name columns)") from exc
-    unique = tuple(dict.fromkeys(models))
-    if not unique:
+    if not entries:
         raise ModelDiscoveryError("agy models returned no usable model identifiers")
-    return unique
+    return tuple(entries.values())
+
+
+def parse_agy_models(output: str) -> tuple[str, ...]:
+    """Parse ANSI-safe ID/name, JSON or bare slugs using the shared inventory contract."""
+    return tuple(str(entry["id"]) for entry in parse_agy_model_inventory(output))
 
 
 

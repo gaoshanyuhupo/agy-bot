@@ -988,6 +988,16 @@ def _handle_request(req: Dict[str, Any]) -> None:
             )
             return
         args = params.get("arguments") or {}
+        # MCP clients may send `arguments` as a JSON string instead of an object
+        # (observed after harness restarts). Normalize both forms fail-safe.
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+            except Exception:
+                parsed = None
+            args = parsed if isinstance(parsed, dict) else {}
+        elif not isinstance(args, dict):
+            args = {}
         fn = _TOOL_DISPATCH.get(tname)
         if not fn:
             _reply_err(req_id, -32602, f"Unknown tool: {tname}")

@@ -556,6 +556,8 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
 
             # Seed fake repo with minimal valid files matching subset of MAPPINGS
             (fake_repo / "bridge").mkdir(parents=True)
+            (fake_repo / "scripts").mkdir(parents=True)
+            shutil.copy2(SCRIPTS_DIR / "agy_model_discovery.py", fake_repo / "scripts" / "agy_model_discovery.py")
             for fname in ("bridge.py", "job_queue.py", "agent_driver.py", "live_streamer.py", "studio_ipc_handlers.py", "tg_transport.py", "browser_panel.py", "channel_adapter.py", "channel_gateway.py", "channel_runners.py", "channel_manager.py", "memory_guard.py", "formatting.py", "access_control.py", "model_failover.py", "provider_reply_gate.py", "cost_usage.py", "scheduler.py", "bot_bus.py", "bot_bus_mcp.py", "github_webhook.py", "gateway_adapter.py", "studio_ipc.py", "google_accounts.py", "bot_profiles.py", "claude_mem_mcp_proxy.py"):
                 shutil.copy2(BRIDGE_DIR / fname, fake_repo / "bridge" / fname)
 
@@ -605,6 +607,7 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
                         ("bridge/google_accounts.py", live_bridge / "google_accounts.py", "file", True),
                         ("bridge/bot_profiles.py", live_bridge / "bot_profiles.py", "file", True),
                         ("bridge/claude_mem_mcp_proxy.py", live_bridge / "claude_mem_mcp_proxy.py", "file", True),
+                        ("scripts/agy_model_discovery.py", live_bridge / "agy_model_discovery.py", "file", True),
                     ]
 
                     # 1. Pre-deploy py_compile failure aborts before modifying live

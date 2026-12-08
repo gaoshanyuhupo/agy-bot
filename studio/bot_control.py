@@ -31,6 +31,8 @@ from .chat_service import (
     MAX_PROMPT_BODY_BYTES,
     StudioAuditLogger,
     _extract_media_type,
+    _public_model_catalog,
+    _public_model_entry,
     _read_bounded_json_body,
 )
 from .control_plane import _find_forbidden_key_recursive
@@ -391,14 +393,14 @@ class StudioBotControlService:
         raw: dict[str, Any],
         ipc_online: bool,
         can_edit: bool,
+        expected_owner=None,
     ) -> dict[str, Any]:
+        catalog, owner_matches = _public_model_catalog(raw.get("model_catalog"), expected_owner=expected_owner)
         models_out = [
-            {
-                "id": _sanitize_slug(m.get("id"), max_len=MAX_MODEL_SLUG_LEN),
-                "label": _redact_bot_text(m.get("label") or m.get("id") or "", max_len=160),
-            }
+            _public_model_entry(m)
             for m in (raw.get("models") or [])[:120]
             if isinstance(m, dict) and m.get("id")
+            and (m.get("provenance") == "static" or (owner_matches and catalog["freshness"] in ("fresh", "stale") and catalog["outcome"] not in {"auth_required", "permission_denied", "eligibility_blocked", "verification_required"}))
         ]
         if isinstance(raw.get("projects"), list) and raw.get("projects"):
             projects_out = [
@@ -445,6 +447,7 @@ class StudioBotControlService:
             "default_project": _sanitize_slug(raw.get("default_project") or "", max_len=64),
             "efforts": efforts_out,
             "models": models_out,
+            "model_catalog": catalog,
             "projects": projects_out,
             "skills": _sanitize_skills_list(raw.get("skills")),
             "mcp_servers": _sanitize_mcp_list(raw.get("mcp_servers")),
@@ -476,6 +479,7 @@ class StudioBotControlService:
         can_edit = sess.get("role") == "admin"
         if ipc_ep is not None:
             sock_p, tok = ipc_ep
+            owner_before = self.data_sources.active_cache_owner_ro()
             sc, data = await self._ipc_request_json(
                 sock_path=sock_p,
                 token=tok,
@@ -483,12 +487,14 @@ class StudioBotControlService:
                 path="/ipc/bot/config",
             )
             if sc == 200 and data.get("ok"):
+                owner_after = self.data_sources.active_cache_owner_ro()
                 return web.json_response(
                     self._sanitize_config_response(
                         handle=handle,
                         raw=data,
                         ipc_online=True,
                         can_edit=can_edit,
+                        expected_owner=owner_before if owner_before == owner_after else None,
                     )
                 )
 
@@ -806,6 +812,7 @@ class StudioBotControlService:
                 raw=data,
                 ipc_online=True,
                 can_edit=True,
+                expected_owner=self.data_sources.active_cache_owner_ro(),
             )
         )
 

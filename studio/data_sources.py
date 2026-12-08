@@ -2475,6 +2475,33 @@ class StudioDataSources:
             pass
         return empty_summary, alias_map
 
+    def _account_cache_manager_ro(self):
+        if self.account_manager is not None:
+            return self.account_manager
+        reg_path = self.google_accounts_dir / "registry.json"
+        if not reg_path.is_file() or reg_path.is_symlink():
+            return None
+        return google_accounts.GoogleAccountManager(root_dir=self.google_accounts_dir, auto_adopt_host=False)
+
+    def active_cache_owner_ro(self) -> dict[str, str] | None:
+        """Read account/lifecycle only; never read credentials or adopt the host."""
+        try:
+            mgr = self._account_cache_manager_ro()
+            return mgr.active_cache_owner() if mgr is not None else None
+        except Exception:
+            return None
+
+    def _read_active_quota_cache_ro(self) -> dict[str, Any] | None:
+        """Validate both ownership directions without adopting host credentials."""
+        owner = self.active_cache_owner_ro()
+        snap = cost_usage.load_cached_plan_quota(str(self.quota_cache_file), owner=owner)
+        try:
+            mgr = self._account_cache_manager_ro()
+            verified = snap is not None and mgr is not None and mgr.cache_snapshot_matches(snap)
+        except Exception:
+            verified = False
+        return snap if verified and owner is not None and owner == self.active_cache_owner_ro() else None
+
     def get_costs(
         self,
         *,
@@ -2681,7 +2708,7 @@ class StudioDataSources:
                 **_pack_agg(pagg),
             })
 
-        quota_snap = cost_usage.load_cached_plan_quota(str(self.quota_cache_file))
+        quota_snap = self._read_active_quota_cache_ro()
         quota_groups: list[dict[str, Any]] = []
         if isinstance(quota_snap, dict):
             for grp in quota_snap.get("groups") or []:
@@ -2731,6 +2758,13 @@ class StudioDataSources:
                 "plan_tier": clean_tier,
             },
             "quota_groups": quota_groups,
+            "quota_snapshot": {
+                "account_id": str(quota_snap.get("account_id") or "") if quota_snap else None,
+                "freshness": quota_snap.get("freshness", "never") if quota_snap else "never",
+                "outcome": quota_snap.get("outcome", "unknown") if quota_snap else "unknown",
+                "fetched_at_epoch": quota_snap.get("fetched_at_epoch") if quota_snap else None,
+                "age_sec": quota_snap.get("age_sec") if quota_snap else None,
+            },
         }
 
     # ------------------------------------------------------------------ Browser Status (Read-Only)

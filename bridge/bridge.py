@@ -48,6 +48,15 @@ except ImportError:
 import requests
 
 try:
+    import agy_model_discovery
+except ImportError:
+    try:
+        from scripts import agy_model_discovery
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        import agy_model_discovery
+
+try:
     import scheduler
 except ImportError:
     from bridge import scheduler
@@ -1512,7 +1521,9 @@ _gateway_lock = threading.Lock()
 _gateway_runtime = gateway_adapter.GatewayRuntimeState()
 _gateway_adapter_srv = None
 _native_models_lock = threading.Lock()
-_native_models_cache = (0.0, [])  # (fetched_ts, [(slug, desc), ...])
+_native_models_cache = {}  # private owner/lifecycle + source time + sanitized listing
+_NATIVE_MODELS_TTL_SEC = 10800.0
+_NATIVE_MODELS_MAX_STALE_SEC = 86400.0
 _MODEL_CB_MAP = {}  # (driver, "ms:<12hex>") -> model_id
 _PI_PROVIDER_CB_MAP = {}  # "<10hex>" -> pi provider_id
 _TEAM_BOT_CB_MAP = {}  # "<8hex>" -> normalized bot handle
@@ -1566,9 +1577,122 @@ def _stop_gateway_adapter():
         srv.stop()
 
 
-def _cached_native_models_only():
+def _native_models_snapshot():
+    """Hydrate only the active owner's persisted, source-authoritative listing.
+
+    This pure registry projection also fences warm process caches against another
+    process's refresh/refusal. Reading never advances the observation timestamp.
+    """
+    global _native_models_cache
+    owner = _active_google_cache_owner()
+    if owner is None:
+        return None
+    try:
+        persisted = _get_google_cache_manager().active_catalog_snapshot(owner)
+        if not isinstance(persisted, dict) or owner != _active_google_cache_owner():
+            return None
+        if any(key in persisted and persisted[key] != value for key, value in owner.items()):
+            return None
+        catalog = persisted.get("catalog")
+        catalog = catalog if isinstance(catalog, dict) else {}
+        sources = persisted.get("sources")
+        source = sources.get("catalog") if isinstance(sources, dict) else {}
+        source = source if isinstance(source, dict) else {}
+        outcomes = {"unknown", "success", "transient_error", "auth_required", "permission_denied",
+                    "eligibility_blocked", "verification_required", "rate_limited", "collector_unsupported", "schema_error"}
+        blocked = {"auth_required", "permission_denied", "eligibility_blocked", "verification_required"}
+        outcome = source.get("outcome")
+        outcome = outcome if isinstance(outcome, str) and outcome in outcomes else "unknown"
+        if persisted.get("blocked_outcome") in blocked:
+            outcome = persisted["blocked_outcome"]
+        observed_dt = cost_usage.parse_iso_z(source.get("observed_at"))
+        attempted_dt = cost_usage.parse_iso_z(source.get("attempted_at"))
+        observed = observed_dt.timestamp() if observed_dt else None
+        attempted = attempted_dt.timestamp() if attempted_dt else None
+        age = time.time() - observed if observed is not None else None
+        rows = catalog.get("models")
+        models = []
+        freshness = "never"
+        if outcome in blocked or source.get("freshness") == "invalidated":
+            freshness = "invalidated"
+        elif observed is not None and math.isfinite(observed) and age is not None and math.isfinite(age) and 0 <= age <= _NATIVE_MODELS_MAX_STALE_SEC:
+            if source.get("freshness") not in ("never", "invalidated") and isinstance(rows, list) and rows:
+                normalized = []
+                for row in rows[:256]:
+                    if not isinstance(row, dict):
+                        raise agy_model_discovery.ModelDiscoveryError("Invalid persisted inventory")
+                    entry = {**row, "label": row.get("display_name") or row.get("label") or row.get("id")}
+                    if entry.get("provenance") in ("native_cli", "native_models"):
+                        entry["provenance"] = "native"
+                    if not entry.get("alias_of"):
+                        entry.pop("alias_of", None)
+                    normalized.append(entry)
+                models = list(agy_model_discovery.parse_agy_model_inventory(json.dumps(normalized)))
+                freshness = "fresh" if outcome == "success" and source.get("freshness") == "fresh" and age < _NATIVE_MODELS_TTL_SEC else "stale"
+        elif observed is not None:
+            freshness = "invalidated"
+        snap = {**owner, "models": models, "observed_at_epoch": observed,
+                "attempted_at_epoch": attempted, "age_sec": round(age, 3) if age is not None and math.isfinite(age) and age >= 0 else None,
+                "outcome": outcome, "freshness": freshness}
+    except agy_model_discovery.ModelDiscoveryError:
+        snap = {**owner, "models": [], "observed_at_epoch": None, "attempted_at_epoch": None,
+                "age_sec": None, "outcome": "schema_error", "freshness": "invalidated"}
+    except Exception:
+        return None
+    if owner != _active_google_cache_owner():
+        return None
     with _native_models_lock:
-        return list(_native_models_cache[1])
+        _native_models_cache = snap
+    return snap
+
+
+def _cached_native_models_only():
+    snap = _native_models_snapshot()
+    return [(entry["id"], entry["label"]) for entry in snap.get("models", [])] if snap else []
+
+
+def _invalidate_native_models_cache():
+    """Invalidate listings, not running sessions, on explicit account lifecycle changes."""
+    global _native_models_cache
+    with _native_models_lock:
+        _native_models_cache = {}
+
+
+def _native_model_catalog_status():
+    snap = _native_models_snapshot()
+    return {
+        "account_id": snap.get("account_id") if snap else None,
+        # Internal IPC fence only; Studio drops the generation from public JSON.
+        "lifecycle_generation": snap.get("lifecycle_generation") if snap else None,
+        "outcome": snap.get("outcome", "unknown") if snap else "unknown",
+        "freshness": snap.get("freshness", "never") if snap else "never",
+        "observed_at_epoch": snap.get("observed_at_epoch") if snap else None,
+        "attempted_at_epoch": snap.get("attempted_at_epoch") if snap else None,
+        "age_sec": snap.get("age_sec") if snap else None,
+        "source_kind": "native_models",
+        "entitlement": "unknown",
+    }
+
+
+def _model_listing_metadata(slug):
+    """Describe listing evidence without treating a menu entry as authorization."""
+    snap = _native_models_snapshot()
+    for entry in snap.get("models", []) if snap else []:
+        if entry.get("id") == slug:
+            return {key: entry[key] for key in ("provenance", "alias_of", "selectable", "disabled", "entitlement") if key in entry}
+    if _is_pi_driver_active():
+        return {"provenance": "static", "entitlement": "unknown"}
+    # Gateway inventory is separately configured; inspect existing cache/static
+    # configuration only (metadata reads must not add provider probes).
+    if str(slug).startswith("gw:"):
+        return {"provenance": "static", "entitlement": "unknown"}
+    try:
+        gateways = {gid: gw for gid, gw in _get_gateways_map().items() if gw.enabled}
+        if any(slug in ids for ids in _cached_gateway_catalogs(gateways).values()):
+            return {"provenance": "static", "entitlement": "unknown"}
+    except Exception:
+        pass
+    return {"provenance": "unknown", "entitlement": "unknown"}
 
 
 def _get_gateway_catalogs(gateways, force_refresh=False):
@@ -11832,37 +11956,65 @@ def worker():
 
 # ---------------------------------------------------------------- helpers
 def agy_native_models(use_cache=True):
-    """Fetch native Google Antigravity models via `agy models` with gateway env stripped."""
-    global _native_models_cache
-    now = time.time()
-    if use_cache:
-        with _native_models_lock:
-            ts, cached = _native_models_cache
-            if cached and (now - ts) < 120.0:
-                return list(cached)
+    """List only the current active account, fencing the result across switches.
+
+    The existing native invocation is retained (no per-account extra probes).
+    Unknown ownership and failed schemas are observable unknown listings, never
+    authorized-empty catalogs or permission to reuse a previous account's rows.
+    """
+    owner = _active_google_cache_owner()
+    if owner is None:
+        _invalidate_native_models_cache()
+        return []
+    snap = _native_models_snapshot()
+    if use_cache and snap and snap.get("freshness") == "fresh":
+        return [(entry["id"], entry["label"]) for entry in snap.get("models", [])]
+    try:
+        mgr = _get_google_cache_manager()
+        with mgr.collection_lease(owner, "catalog") as acquired:
+            if not acquired:
+                return _cached_native_models_only()
+            return _collect_native_models(owner, mgr)
+    except Exception:
+        log("agy_models failed: native_models_collection_failed")
+        return []
+
+
+def _collect_native_models(owner, mgr):
+    """Run the existing ambient listing with a persistent activation/ABA fence."""
+    activation_epoch = mgr.catalog_collection_epoch(owner)
+    if activation_epoch is None:
+        return []
     env = dict(os.environ)
     _strip_gateway_env(env)
     _apply_agy_auto_update_env(env)
     _inject_bot_isolation_env(env)
     env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
+    outcome = "transient_error"
+    entries = []
+    observed = time.time()
     try:
-        r = subprocess.run([AGY_BIN, "models"], capture_output=True, text=True,
-                           timeout=60, env=env, cwd=WORKDIR)
-        if r.returncode != 0:
-            return _cached_native_models_only()
-        models = []
-        for line in (r.stdout or "").splitlines():
-            parts = re.split(r"\t+| {2,}", line.strip(), maxsplit=1)
-            if len(parts) == 2 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]*", parts[0]):
-                models.append((parts[0], parts[1].strip()))
-        if models:
-            with _native_models_lock:
-                _native_models_cache = (now, list(models))
-        return models
-    except Exception as e:
-        log("agy_models failed: %s" % e)
-        with _native_models_lock:
-            return list(_native_models_cache[1])
+        result = subprocess.run([AGY_BIN, "models"], capture_output=True, text=True,
+                                timeout=60, env=env, cwd=WORKDIR)
+        if result.returncode == 0:
+            outcome = "schema_error"
+            entries = list(agy_model_discovery.parse_agy_model_inventory(result.stdout or ""))
+            outcome = "success"
+            observed = time.time()
+    except agy_model_discovery.ModelDiscoveryError:
+        outcome = "schema_error"
+    except Exception:
+        log("agy_models failed: native_models_collection_failed")
+    if owner != _active_google_cache_owner():
+        return []
+    # Core persistence redacts untrusted labels and retains source-owned history.
+    rows = [{**entry, "display_name": entry["label"]} for entry in entries]
+    if not mgr.publish_catalog(owner, rows, outcome,
+            observed_at_epoch=observed if outcome == "success" else None, activation_epoch=activation_epoch):
+        return []
+    if owner != _active_google_cache_owner() or mgr.catalog_collection_epoch(owner) != activation_epoch:
+        return []
+    return _cached_native_models_only()
 
 
 def _normalize_cb_driver(driver=None):
@@ -13589,92 +13741,78 @@ _usage_fetch_lock = threading.Lock()
 QUOTA_LOCK_FILE = "/tmp/agy_quota_usage.lock"
 
 
+def _get_google_cache_manager():
+    """Reuse a manager or create a registry-only facade, never adopting the host."""
+    with _google_accounts_lock:
+        mgr = _google_account_mgr
+    return mgr if mgr is not None else google_accounts.GoogleAccountManager(
+        root_dir=GOOGLE_ACCOUNTS_DIR, auto_adopt_host=False,
+    )
+
+
+def _active_google_cache_owner():
+    """Read ownership without host adoption, credentials or upstream requests."""
+    try:
+        mgr = _get_google_cache_manager()
+        registry_path = getattr(mgr, "registry_path", None)
+        if registry_path is not None and (not registry_path.is_file() or registry_path.is_symlink()):
+            return None
+        return mgr.active_cache_owner()
+    except Exception:
+        return None
+
+
 def _load_cached_plan_quota():
-    return cost_usage.load_cached_plan_quota(QUOTA_CACHE_FILE)
+    owner = _active_google_cache_owner()
+    snap = cost_usage.load_cached_plan_quota(QUOTA_CACHE_FILE, owner=owner)
+    try:
+        verified = snap is not None and _get_google_cache_manager().cache_snapshot_matches(snap)
+    except Exception:
+        verified = False
+    return snap if verified and owner is not None and owner == _active_google_cache_owner() else None
 
 
 def fetch_plan_quota_data(force_live=True):
-    """Fetch live account subscription quota from `agy -p /usage --output-format json` (0 LLM tokens).
-    Returns (snapshot_dict_or_none, is_cached_fallback, error_str).
+    """Read active quota through the shared per-account refresh scheduler.
+
+    No ambient host collector bypasses the singleflight/TTL/cooldown contract.
+    ``force_live`` requests a refresh, not permission to bypass that policy.
+    Returns (snapshot_or_none, is_stale_or_blocked, fixed_safe_error_code).
+    A blocked collection returns no current quota and marks degradation explicitly.
     """
     with _usage_fetch_lock:
+        owner = _active_google_cache_owner()
+        if owner is None:
+            return None, False, "quota_owner_unknown"
         cached = _load_cached_plan_quota()
-        now_ts = time.time()
-        if cached:
-            age = now_ts - float(cached.get("fetched_at_epoch") or 0)
-            if (not force_live and age < 60.0) or (force_live and age < 5.0):
-                return cached, False, ""
-
-        env = dict(os.environ)
-        _strip_gateway_env(env)
-        _apply_agy_auto_update_env(env)
-        _inject_bot_isolation_env(env)
-        env["AGY_INTERNAL_OBSERVER"] = "1"
-        env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
-        env.setdefault("HOME", HOME)
+        if not force_live and cached and cached.get("freshness") == "fresh":
+            return cached, False, ""
         try:
-            rc, out, err = _run_subprocess_group(
-                [AGY_BIN, "-p", "/usage", "--output-format", "json", "--print-timeout", "20s"],
-                cwd=HOME,
-                timeout_s=25,
-                env=env,
-                shell=False,
-            )
-            if rc != 0:
-                raise RuntimeError((err or out or f"exit {rc}").strip()[:180])
-
-            payload_obj = None
-            for line in reversed([ln.strip() for ln in out.splitlines() if ln.strip()]):
-                if line.startswith("{") and line.endswith("}"):
-                    try:
-                        cand = json.loads(line)
-                        if isinstance(cand, dict) and ("command" in cand or "response" in cand):
-                            payload_obj = cand
-                            break
-                    except Exception:
-                        continue
-            if payload_obj is None:
-                payload_obj = json.loads(out.strip())
-
-            cmd_data = ((payload_obj.get("command") or {}).get("data")) or {}
-            groups = cmd_data.get("groups") or []
-            if not groups:
-                raise RuntimeError("Empty quota groups in CLI response")
-
-            # Auto-sync weekly reset anchor for /cost from official gemini-weekly reset_time
-            for grp in groups:
-                for b in (grp.get("buckets") or []):
-                    if b.get("id") == "gemini-weekly" or (
-                        "gemini" in (grp.get("name") or "").lower() and b.get("window") == "weekly"
-                    ):
-                        rst_dt = _parse_iso_z(b.get("reset_time"))
-                        if rst_dt is not None:
-                            _save_weekly_reset_utc(rst_dt.weekday(), rst_dt.hour, rst_dt.minute)
-                        break
-
-            snap = {
-                "fetched_at_epoch": time.time(),
-                "fetched_at_iso": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "description": cmd_data.get("description") or "",
-                "groups": groups,
-            }
-            os.makedirs(os.path.dirname(QUOTA_CACHE_FILE), exist_ok=True)
-            try:
-                with open(QUOTA_LOCK_FILE, "w") as lf:
-                    fcntl.flock(lf, fcntl.LOCK_EX)
-                    tmp = f"{QUOTA_CACHE_FILE}.{os.getpid()}.tmp"
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        json.dump(snap, f, ensure_ascii=False, indent=2)
-                    os.replace(tmp, QUOTA_CACHE_FILE)
-            except Exception as we:
-                log("quota cache write warning: %r" % we)
-            return snap, False, ""
-        except Exception as e:
-            err_msg = str(e)
-            log("fetch_plan_quota_data failed: %s" % err_msg)
+            mgr = _get_google_account_manager()
+            if owner != mgr.active_cache_owner():
+                return None, False, "quota_owner_changed"
+            receipt = mgr.refresh_account_quota_and_tier(owner["account_id"])
+            if owner != _active_google_cache_owner():
+                return None, False, "quota_owner_changed"
+            snap = _load_cached_plan_quota()
+            if snap is None:
+                if receipt.get("receipt", {}).get("status") == "blocked":
+                    return None, True, "quota_collection_blocked"
+                return None, False, "quota_unavailable"
+            stale = snap.get("freshness") != "fresh" or not receipt.get("quota_ok")
+            if stale:
+                snap = {**snap, "freshness": "stale"}
+            return snap, stale, "quota_collection_failed" if stale else ""
+        except Exception:
+            # Never return raw collector stderr, credential details or filesystem
+            # paths; bounded same-owner history is the only permissible fallback.
+            log("fetch_plan_quota_data failed: quota_collection_failed")
+            if owner != _active_google_cache_owner():
+                return None, False, "quota_owner_changed"
+            cached = _load_cached_plan_quota()
             if cached:
-                return cached, True, err_msg
-            return None, False, err_msg
+                return {**cached, "freshness": "stale"}, True, "quota_collection_failed"
+            return None, False, "quota_collection_failed"
 
 
 _google_accounts_lock = threading.Lock()
@@ -18919,11 +19057,15 @@ def _token_keepalive_loop() -> None:
     """Periodically keep every Google account slot token fresh (daemon thread).
 
     1. Sync the CLI-kept-fresh host token back into the active account's slot.
-    2. Headless-renew every logged-in account's slot token (zero LLM tokens).
+    2. Renew slots only when expiry requires it; quota/tier uses shared scheduling.
 
     Any exception is logged and the loop continues; never crashes the bridge.
     """
-    interval = max(600, int(os.environ.get("AGY_TG_TOKEN_KEEPALIVE_INTERVAL_SEC") or 0) or 21600)
+    try:
+        configured_interval = int(os.environ.get("AGY_TG_TOKEN_KEEPALIVE_INTERVAL_SEC") or 0)
+    except (ValueError, TypeError, OverflowError):
+        configured_interval = 0
+    interval = min(86400, max(600, configured_interval or 21600))
     while not shutting_down:
         time.sleep(interval)
         if shutting_down:
@@ -18947,8 +19089,8 @@ def _token_keepalive_loop() -> None:
                 log("token keepalive: slot renewal errors for accounts: %s" % ",".join(sorted(renew_res["errors"].keys())))
             else:
                 log("token keepalive: renewed %d slot token(s)" % len(renew_res.get("renewed") or []))
-            # Official quota & tier collection (zero LLM tokens) so the WebUI
-            # always shows fresh 5h/weekly remaining percentages per account.
+            # Shared source scheduler: TTL, cooldown and per-lifecycle singleflight
+            # also apply to manual/bulk requests and other Bridge processes.
             try:
                 qt_res = mgr.refresh_all_quotas_and_tiers()
                 ok_n = sum(1 for r in (qt_res.get("results") or {}).values() if r.get("quota_ok") and r.get("tier_ok"))

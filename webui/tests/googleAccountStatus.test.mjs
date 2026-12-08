@@ -23,73 +23,173 @@ const renderQuota = (props) => renderToStaticMarkup(React.createElement(status.Q
   label: "Claude / GPT 5h", resetAt: "2099-12-07T07:00:00Z", ...props,
 }));
 
-test("C6 observed plan null bucket is unavailable, with no track, percentage or reset", () => {
+const sourceState = (changes = {}) => ({
+  outcome: "success", freshness: "fresh", quality: "partial", attempted_at: "2099-12-07T06:00:00Z",
+  succeeded_at: "2099-12-07T06:00:00Z", observed_at: "2099-12-07T06:00:00Z", expires_at: "2099-12-07T06:10:00Z",
+  next_attempt_at: "", source_kind: "native_usage", source_version: "normalized_v1", safe_error_code: "", ...changes,
+});
+const accountFixture = (changes = {}) => ({
+  account_id: "example", alias: "Example", status: "ready", last_error: "", plan_tier: "pro", plan_label: "Pro", sources: { quota: sourceState(), tier: sourceState(), catalog: sourceState() },
+  quota_summary: { has_quota: true, groups: [{ group_id: "future-group", display_name: "未来共享池", mapping_evidence: "explicit_model_ids", buckets: [{
+    id: "daily-future", bucket_id: "daily-future", display_name: "新模型日窗口", window_raw: "daily", fraction: { state: "explicit", value: 0.72 },
+    reset_at: "2099-12-07T07:00:00Z", model_ids: ["future/model-x"], mapping_source: "explicit_model_ids",
+  }] }] }, ...changes,
+});
+const renderComponent = (name, props) => renderToStaticMarkup(React.createElement(status[name], props));
+
+test("C1 missing bucket means unreturned or unknown, never plan denial or numeric quota", () => {
   const html = renderQuota({ pct: null, hasQuota: true, poolHint: "池 0%" });
-  assert.match(html, /该套餐无此项/);
+  assert.match(html, /本次未返回 \/ 未确认/);
   assert.match(html, /data-quota-state="missing"/);
-  assert.doesNotMatch(html, /仅身份同步|progressbar|account-quota-track|width:|0%|后重置|即将重置/);
+  assert.doesNotMatch(html, /该套餐无此项|progressbar|account-quota-track|width:|0%|重置/);
 });
 
-test("C6 real zero retains an accessible red exhausted progressbar and percentage", () => {
+test("C1 real explicit zero is exhausted and accessible; positive fractions retain precision", () => {
   const html = renderQuota({ pct: 0, hasQuota: true });
   assert.match(html, /0% · 已耗尽/);
   assert.match(html, /data-quota-state="exhausted"/);
   assert.match(html, /role="progressbar"[^>]*aria-valuenow="0"/);
   assert.match(html, /account-quota-fill-exhausted/);
-  assert.match(html, /后重置/);
+  assert.match(html, /服务报告重置：2099-12-07 07:00:00 UTC/);
   assert.doesNotMatch(html, /该套餐无此项|仅身份同步/);
-});
-
-test("C6 positive quota is labelled remaining, not missing or exhausted", () => {
-  for (const pct of [1, 15, 16, 45, 46, 72, 100]) {
-    const html = renderQuota({ pct, hasQuota: true });
-    assert.match(html, new RegExp(`${pct}% · 剩余`));
-    assert.match(html, new RegExp(`aria-valuenow="${pct}"`));
-    assert.doesNotMatch(html, /该套餐无此项|仅身份同步|已耗尽/);
+  for (const pct of [1, 15, 16, 45, 46, 72, 99.5, 100]) {
+    const positive = renderQuota({ pct, hasQuota: true });
+    assert.match(positive, new RegExp(`${pct}% · 剩余`));
+    assert.match(positive, new RegExp(`aria-valuenow="${pct}"`));
+    assert.doesNotMatch(positive, /该套餐无此项|仅身份同步|已耗尽/);
   }
 });
 
-test("C6 no quota evidence is identity-only even if a stale number is supplied", () => {
+test("C1 no quota evidence cannot turn stale supplied numbers into a balance", () => {
   for (const pct of [null, 0, 72]) {
     const html = renderQuota({ pct, hasQuota: false });
-    assert.match(html, /仅身份同步/);
-    assert.doesNotMatch(html, /该套餐无此项|progressbar|account-quota-track|width:|%|后重置/);
+    assert.match(html, /仅身份同步 · 额度未确认/);
+    assert.doesNotMatch(html, /该套餐无此项|progressbar|account-quota-track|width:|%|重置/);
   }
 });
 
-test("C5 identity refresh distinguishes full, eligibility and quota/tier partial results", () => {
+test("C2 arbitrary groups, model IDs and daily windows render without weekly projection", () => {
+  const html = renderComponent("AccountQuotaDetails", { account: accountFixture() });
+  for (const text of ["未来共享池", "新模型日窗口", "daily", "future/model-x", "72%", "2099-12-07 07:00:00 UTC"]) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(html, /weekly|周额度|5h|该套餐无此项/);
+});
+
+test("C2 fraction presence never treats missing, invalid or bad numeric data as zero", () => {
+  for (const fractionState of ["missing", "invalid"]) {
+    const html = renderQuota({ pct: 0, fractionState });
+    assert.match(html, /未确认/);
+    assert.doesNotMatch(html, /0%|耗尽|progressbar|重置/);
+  }
+  for (const pct of [-1, 101, NaN, Infinity, "0", undefined]) {
+    const html = renderQuota({ pct });
+    assert.doesNotMatch(html, /progressbar|已耗尽|width:/);
+  }
+  assert.match(renderQuota({ pct: 0, fractionState: "schema_default" }), /schema 定义的默认零值/);
+});
+
+test("C2 unknown tiers distinguish pending, failed and unrecognized without free fallback", () => {
+  for (const [state, label] of [["pending", "待确认"], ["failed", "采集失败"], ["unrecognized", "未识别档位"]]) {
+    const account = accountFixture({ plan_tier: "unknown", tier: { classification_state: state, raw_id: "future-tier", raw_name: "未来档位" } });
+    assert.equal(status.accountTierLabel(account), `Unknown · ${label}`);
+    const html = renderComponent("AccountTierDetails", { account });
+    assert.match(html, /future-tier.*未来档位/);
+    assert.doesNotMatch(html, /Free/);
+  }
+});
+
+test("C3 stale and failed quota is gray history with source-owned last success", () => {
+  for (const outcome of ["success", "transient_error", "eligibility_blocked", "permission_denied", "verification_required"]) {
+    const quotaSource = sourceState({ outcome, freshness: "stale", succeeded_at: "2026-12-06T05:00:00Z" });
+    const account = accountFixture({ sources: { identity: sourceState(), quota: quotaSource } });
+    const html = renderComponent("AccountQuotaDetails", { account });
+    assert.match(html, /查看上次观测/);
+    assert.match(html, /data-quota-state="historical"/);
+    assert.match(html, /var\(--account-quota-muted\)/);
+    assert.match(html, /2026-12-06 05:00:00 UTC/);
+    assert.doesNotMatch(html, /account-quota-fill-available|data-quota-state="available"|72% · 剩余/);
+  }
+  assert.equal(status.sourceIsCurrent(sourceState({ expires_at: "2026-01-01T00:00:00Z" })), false);
+});
+
+test("C4 any blocked account source or legacy eligibility suppresses green balance and recommendation", () => {
+  for (const name of ["identity", "token", "tier", "quota", "catalog"]) {
+    for (const outcome of ["auth_required", "permission_denied", "eligibility_blocked", "verification_required"]) {
+      const account = accountFixture({ sources: { quota: sourceState(), [name]: sourceState({ outcome }) } });
+      assert.equal(status.accountQuotaIsCurrent(account), false, `${name}/${outcome}`);
+      const html = renderComponent("AccountQuotaDetails", { account });
+      assert.match(html, /data-quota-state="historical"/);
+      assert.doesNotMatch(html, /account-quota-fill-available|72% · 剩余/);
+    }
+  }
+  assert.equal(status.accountQuotaIsCurrent(accountFixture({ last_error: status.ELIGIBILITY_LOCATION_ERROR })), false);
+  assert.equal(status.sourceIsCurrent(sourceState({ expires_at: "" })), false);
+});
+
+test("C3 expired reset is an observation awaiting confirmation, not an automatic refill", () => {
+  const html = renderQuota({ pct: 0, resetAt: "2026-01-01T00:00:00Z" });
+  assert.match(html, /已到报告时刻，待刷新确认/);
+  assert.match(html, /0% · 已耗尽/);
+  assert.doesNotMatch(html, /即将重置|100%|后重置/);
+});
+
+test("C4 partial refresh and eligibility use fixed neutral text, never account-country guesses", () => {
   assert.equal(status.accountRefreshWarning({ quota_ok: true, tier_ok: true, eligibility_blocked: false }), null);
   for (const result of [
     { quota_ok: false, tier_ok: false, eligibility_blocked: true },
-    { quota_ok: false, tier_ok: false, quota_error: status.ELIGIBILITY_LOCATION_ERROR },
-  ]) assert.match(status.accountRefreshWarning(result), /已同步身份.*当前账号绑定地区暂不支持 Antigravity/);
-  assert.match(status.accountRefreshWarning({ quota_ok: true, tier_ok: false }), /已同步身份与额度.*无法拉取套餐/);
-  assert.match(status.accountRefreshWarning({ quota_ok: false, tier_ok: true }), /已同步身份与套餐.*无法拉取额度/);
+    { quota_ok: false, tier_ok: true, quota_error: status.ELIGIBILITY_LOCATION_ERROR },
+  ]) assert.match(status.accountRefreshWarning(result), /资格或位置受限.*历史额度不能代表当前可用性/);
+  assert.match(status.accountRefreshWarning({ quota_ok: true, tier_ok: false }), /无法确认档位/);
+  assert.match(status.accountRefreshWarning({ quota_ok: false, tier_ok: true }), /无法确认当前额度/);
   for (const result of [undefined, {}, { quota_error: "UNTRUSTED_PRIVATE_MESSAGE", tier_error: "UNTRUSTED_PRIVATE_MESSAGE" }]) {
     const warning = status.accountRefreshWarning(result);
-    assert.match(warning, /已同步身份.*无法拉取套餐与额度/);
-    assert.doesNotMatch(warning, /UNTRUSTED/);
+    assert.match(warning, /无法确认档位与当前额度/);
+    assert.doesNotMatch(warning, /UNTRUSTED|绑定地区|关联国家/);
+  }
+  const blocked = renderComponent("AccountDiagnostic", { error: status.ELIGIBILITY_LOCATION_ERROR });
+  assert.match(blocked, /资格或位置受限/);
+  assert.match(blocked, /不能据此确认账号绑定国家/);
+  assert.match(blocked, /role="status"/);
+  assert.doesNotMatch(blocked, /当前账号绑定地区暂不支持|账号设置中核查关联国家/);
+  const generic = renderComponent("AccountDiagnostic", { error: "UNTRUSTED_PRIVATE_MESSAGE <script>alert(1)</script>" });
+  assert.match(generic, /账号同步异常/);
+  assert.doesNotMatch(generic, /UNTRUSTED|<script>/);
+  assert.match(status.accountRefreshWarning({ sources: { quota: sourceState({ outcome: "verification_required" }) } }), /需要人工验证.*停止自动采集/);
+});
+
+test("source details and receipts separate all five sources and retry times", () => {
+  const sources = Object.fromEntries(["identity", "token", "tier", "quota", "catalog"].map((name) => [name, sourceState()]));
+  const html = renderComponent("AccountSourceDetails", { account: accountFixture({ sources }) });
+  for (const name of Object.keys(sources)) assert.match(html, new RegExp(`data-source="${name}"`));
+  for (const receiptStatus of ["started", "joined", "cached", "cooldown", "blocked"]) {
+    const text = status.refreshReceiptMessage({ status: receiptStatus, sources: { quota: { status: receiptStatus, next_attempt_at: "2099-12-07T07:00:00Z" } } });
+    assert.match(text, /额度：.*最早重试 2099-12-07 07:00:00 UTC/);
   }
 });
 
-test("C5/C7 diagnostic cards render only fixed account-country verification guidance", () => {
-  const blocked = renderToStaticMarkup(React.createElement(status.AccountDiagnostic, { error: status.ELIGIBILITY_LOCATION_ERROR }));
-  assert.match(blocked, /地区资格受限/);
-  assert.match(blocked, /当前账号绑定地区暂不支持 Antigravity/);
-  assert.match(blocked, /Google 账号设置中核查关联国家\/地区/);
-  assert.match(blocked, /按 Google 官方指引申请更正/);
-  assert.match(blocked, /role="status"/);
-  const generic = renderToStaticMarkup(React.createElement(status.AccountDiagnostic, { error: "UNTRUSTED_PRIVATE_MESSAGE <script>alert(1)</script>" }));
-  assert.match(generic, /账号同步异常/);
-  assert.doesNotMatch(generic, /UNTRUSTED|<script>|地区资格受限/);
+test("catalog listing, selectable, disabled, entitlement and quota linkage are separate facts", () => {
+  const account = accountFixture({ catalog: { observed_at: "2099-12-07T06:00:00Z", entitlement: "unknown", models: [
+    { id: "future/model-x", provenance: "native", selectable: true, disabled: true, entitlement: "unknown", quota_bucket_refs: ["daily-future"] },
+  ] } });
+  const html = renderComponent("AccountCatalogDetails", { account });
+  for (const text of ["客户端列出（native）", "客户端可选", "明确禁用", "授权未确认", "daily-future", "2099-12-07 06:00:00 UTC"]) assert.ok(html.includes(text), text);
+  assert.doesNotMatch(html, /确定可用|已授权且可调用|剩余.*72%/);
+  for (const [provenance, label] of [["static", "静态配置"], ["alias", "别名映射"], ["unknown", "目录来源未确认"]]) {
+    const listed = renderComponent("AccountCatalogDetails", { account: accountFixture({ catalog: { models: [{ id: "model-fixture", provenance, entitlement: "unknown" }] } }) });
+    assert.match(listed, new RegExp(label));
+    assert.doesNotMatch(listed, /客户端列出/);
+  }
 });
 
-test("C6 panel respects quota evidence and uses real refresh response classification", async () => {
+test("panel uses dynamic facts and fresh coverage without summed quota or identity freshness", async () => {
   const panel = await readFile(new URL("../src/components/GoogleAccountsPanel.tsx", import.meta.url), "utf8");
   assert.match(panel, /accountRefreshWarning\(res\.quota_tier\)/);
-  assert.match(panel, /\{qs\.has_quota && \(/);
-  assert.match(panel, /!qs\.has_quota && <p[^>]*>仅身份同步/);
-  assert.match(panel, /hasQuota=\{Object\.values\(tier\.pools\)\.some/);
+  assert.match(panel, /<AccountQuotaDetails account=\{acct\}/);
+  assert.match(panel, /<AccountSourceDetails account=\{acct\}/);
+  assert.match(panel, /<AccountCatalogDetails account=\{acct\}/);
+  assert.match(panel, /accountQuotaIsCurrent\(acct\)/);
+  assert.match(panel, /不同账号百分比不相加为官方总额度/);
+  assert.match(panel, /用户估计周重置锚点/);
+  assert.doesNotMatch(panel, /total_remaining_fraction|更新于 \{acct\.last_checked_at|该套餐无此项/);
   assert.doesNotMatch(source, /!pct\b|truncate|line-clamp|whitespace-nowrap/);
 });
 

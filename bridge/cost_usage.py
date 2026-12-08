@@ -8,6 +8,7 @@ import fcntl
 import glob
 import html as html_mod
 import json
+import math
 import os
 import re
 import time
@@ -450,6 +451,9 @@ def load_weekly_reset_utc(cost_config_file: str, account_id: str | None = None):
                         hr = int(rec.get("weekly_reset_utc_hour", DEFAULT_WEEKLY_RESET_UTC[1])) % 24
                         mn = int(rec.get("weekly_reset_utc_minute", DEFAULT_WEEKLY_RESET_UTC[2])) % 60
                         return wd, hr, mn
+                # An explicit account may not inherit another account's global
+                # calibration. This default is local billing estimation only.
+                return DEFAULT_WEEKLY_RESET_UTC
             wd = int(cfg.get("weekly_reset_utc_weekday", DEFAULT_WEEKLY_RESET_UTC[0])) % 7
             hr = int(cfg.get("weekly_reset_utc_hour", DEFAULT_WEEKLY_RESET_UTC[1])) % 24
             mn = int(cfg.get("weekly_reset_utc_minute", DEFAULT_WEEKLY_RESET_UTC[2])) % 60
@@ -925,17 +929,75 @@ def render_cost_panel(
     return header + body + footer, make_cost_keyboard(view=view, scope=scope)
 
 
-def load_cached_plan_quota(quota_cache_file: str):
-    if not os.path.isfile(quota_cache_file):
+PLAN_QUOTA_MAX_CACHE_AGE_SEC = 86400.0
+PLAN_QUOTA_FRESH_TTL_SEC = 600.0
+
+
+def validate_cached_plan_quota(
+    data,
+    *,
+    owner=None,
+    max_age_sec=PLAN_QUOTA_MAX_CACHE_AGE_SEC,
+    freshness_ttl_sec=PLAN_QUOTA_FRESH_TTL_SEC,
+    now=None,
+):
+    """Accept history only for a verified active account and lifecycle.
+
+    Unknown-owner legacy snapshots are deliberately not adopted. Reading does not
+    refresh the source clock; failed/old observations are bounded, explicit stale
+    history rather than evidence of currently available quota.
+    """
+    if not isinstance(owner, dict) or not all(
+        isinstance(owner.get(key), str) and owner[key].strip()
+        for key in ("account_id", "lifecycle_generation")
+    ):
+        return None
+    if not isinstance(data, dict) or any(data.get(key) != owner[key] for key in ("account_id", "lifecycle_generation")):
+        return None
+    if not isinstance(data.get("groups"), list) or not data["groups"]:
+        return None
+    try:
+        observed = data.get("fetched_at_epoch")
+        if isinstance(observed, bool):
+            return None
+        observed = float(observed)
+        age = float(time.time() if now is None else now) - observed
+        limit = min(float(max_age_sec), PLAN_QUOTA_MAX_CACHE_AGE_SEC)
+        ttl = float(freshness_ttl_sec)
+        if not all(math.isfinite(v) for v in (observed, age, limit, ttl)):
+            return None
+        if observed <= 0 or age < 0 or age > limit or ttl < 0:
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    source = (data.get("sources") or {}).get("quota") if isinstance(data.get("sources"), dict) else None
+    source = source if isinstance(source, dict) else {}
+    outcome = source.get("outcome", data.get("outcome", "unknown"))
+    if not isinstance(outcome, str) or outcome not in {
+        "unknown", "success", "transient_error", "auth_required", "permission_denied",
+        "eligibility_blocked", "verification_required", "rate_limited", "collector_unsupported", "schema_error",
+    }:
+        outcome = "unknown"
+    freshness = source.get("freshness", data.get("freshness", "stale"))
+    if outcome in {"auth_required", "permission_denied", "eligibility_blocked", "verification_required"}:
+        return None
+    if not isinstance(freshness, str) or freshness not in {"fresh", "stale"}:
+        return None
+    snap = dict(data)
+    snap["age_sec"] = round(age, 3)
+    snap["outcome"] = outcome
+    snap["freshness"] = "fresh" if outcome == "success" and freshness == "fresh" and age < ttl else "stale"
+    return snap
+
+
+def load_cached_plan_quota(quota_cache_file: str, *, owner=None, **validation):
+    if not os.path.isfile(quota_cache_file) or os.path.islink(quota_cache_file):
         return None
     try:
         with open(quota_cache_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("groups"), list) and data["groups"]:
-            return data
-    except Exception:
-        pass
-    return None
+            return validate_cached_plan_quota(json.load(f), owner=owner, **validation)
+    except (OSError, TypeError, ValueError):
+        return None
 
 
 def parse_iso_z(ts_str):

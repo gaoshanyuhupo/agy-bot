@@ -51,7 +51,14 @@ from studio.auth import (  # noqa: E402
     save_users_file_atomic,
 )
 from studio.data_sources import StudioDataSources  # noqa: E402
-from studio.google_accounts_service import StudioGoogleAccountsService  # noqa: E402
+from studio.google_accounts_service import (  # noqa: E402
+    StudioGoogleAccountsService,
+    _merge_identity_receipt,
+    _public_account,
+    _public_quota_tier_status,
+    _public_recommendation,
+    _public_source,
+)
 from studio.server import EVENT_HUB_KEY, GOOGLE_ACCOUNTS_KEY, create_app  # noqa: E402
 
 
@@ -158,6 +165,136 @@ class _FakeOAuthProc:
         if self._rc is None:
             self._rc = -9
         self._done_ev.set()
+
+
+
+def _phase_a_source(**changes) -> dict:
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    stamp = now.isoformat().replace("+00:00", "Z")
+    expires = (now + datetime.timedelta(seconds=600)).isoformat().replace("+00:00", "Z")
+    return {
+        "outcome": "success", "freshness": "fresh", "quality": "partial",
+        "attempted_at": stamp, "succeeded_at": stamp,
+        "observed_at": stamp, "expires_at": expires, "next_attempt_at": "",
+        "safe_error_code": "", "source_kind": "offline_fixture", "source_version": "fixture_v1", **changes,
+    }
+
+
+class TestPhaseAPublicAccountSchema(unittest.TestCase):
+    def test_c2_dynamic_groups_presence_unknown_tier_catalog_and_amount(self) -> None:
+        public = _public_account({
+            "account_id": "synthetic", "alias": "Synthetic", "status": "ready", "plan_tier": "unknown",
+            "sources": {name: _phase_a_source() for name in ga.SOURCE_NAMES},
+            "tier": {"classification_state": "unrecognized", "normalized_class": "unknown", "raw_id": "future-tier",
+                     "raw_name": "未来档位", "paid_tier": {"raw_id": "paid-fixture", "source_kind": "offline_fixture"}},
+            "quota_summary": {"has_quota": True, "groups": [{"group_id": "future-group", "display_name": "未来共享池",
+                "model_ids": ["future/model-x"], "mapping_evidence": "explicit_model_ids", "buckets": [
+                    {"bucket_id": "daily-future", "window_raw": "daily", "fraction": {"state": "explicit", "value": 0},
+                     "reset_at": "2099-12-08T06:00:00Z", "model_ids": ["future/model-x"], "amount": {"value": 30, "unit": "credits"}},
+                    {"bucket_id": "omitted", "fraction": {"state": "missing"}},
+                    {"bucket_id": "invalid", "fraction": {"state": "invalid"}},
+                    {"bucket_id": "default", "fraction": {"state": "schema_default", "value": 0}},
+                ]}]},
+            "catalog": {"entitlement": "unknown", "models": [{"id": "future/model-x", "provenance": "native",
+                "selectable": True, "disabled": True, "entitlement": "unknown", "quota_bucket_refs": ["daily-future"],
+                "observed_at": "2099-12-07T06:00:00Z"}]},
+        })
+        self.assertEqual(public["tier"]["classification_state"], "unrecognized")
+        self.assertEqual(public["tier"]["raw_id"], "future-tier")
+        self.assertEqual(public["tier"]["paid_tier"]["raw_id"], "paid-fixture")
+        self.assertEqual(public["plan_tier"], "unknown")
+        group = public["quota_summary"]["groups"][0]
+        self.assertEqual(group["group_id"], "future-group")
+        self.assertEqual(group["model_ids"], ["future/model-x"])
+        buckets = group["buckets"]
+        self.assertEqual(buckets[0]["fraction"], {"state": "explicit", "value": 0})
+        self.assertEqual(buckets[0]["window_raw"], "daily")
+        self.assertEqual(buckets[0]["amount"], {"value": 30, "unit": "credits"})
+        self.assertIsNone(public["quota_summary"]["gemini_weekly_pct"])
+        self.assertEqual([b["fraction"]["state"] for b in buckets], ["explicit", "missing", "invalid", "schema_default"])
+        self.assertIsNone(buckets[1]["remaining_pct"])
+        model = public["catalog"]["models"][0]
+        self.assertEqual(model["id"], "future/model-x")
+        self.assertTrue(model["disabled"])
+        self.assertTrue(model["selectable"])
+        self.assertEqual(model["entitlement"], "unknown")
+        self.assertEqual(model["quota_bucket_refs"], ["daily-future"])
+
+    def test_public_allowlist_drops_private_metadata_and_malformed_values(self) -> None:
+        private_dir = tempfile.TemporaryDirectory(prefix="studio_schema_private_")
+        self.addCleanup(private_dir.cleanup)
+        private_path = str(Path(private_dir.name) / "private-fixture")
+        private = f"PRIVATE_VALUE user@example.com {private_path} https://example.invalid/private"
+        raw = {
+            "account_id": "fixture", "alias": "Fixture", "credential_fingerprint": "PRIVATE_FINGERPRINT",
+            "access_token": private, "private_debug": private, "status": [], "plan_tier": {},
+            "sources": {"quota": {"outcome": [], "freshness": {}, "quality": [], "safe_error_code": "PRIVATE_ERROR",
+                                   "source_kind": private, "observed_at": private}},
+            "tier": {"classification_state": [], "raw_id": private, "raw_name": private},
+            "quota_summary": {"groups": [{"name": private, "private": private, "buckets": [{
+                "id": private, "window": private, "fraction": {"state": "explicit", "value": float("nan")}, "private": private}]}]},
+            "catalog": {"models": [{"id": "fixture-model", "display_name": private, "private": private, "alias_of": private}]},
+        }
+        public = _public_account(raw)
+        text = json.dumps(public, allow_nan=False)
+        for forbidden in ("PRIVATE_VALUE", "PRIVATE_ERROR", "PRIVATE_FINGERPRINT", "user@example.com", "/tmp/fixture-private", "https://", "credential_fingerprint", "access_token", "private_debug"):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(public["sources"]["quota"]["outcome"], "unknown")
+        self.assertEqual(public["quota_summary"]["groups"][0]["buckets"][0]["fraction"], {"state": "invalid"})
+        for value in (-1, 1.1, True, "0", float("inf"), float("nan")):
+            item = _public_account({"quota_summary": {"groups": [{"buckets": [{"fraction": {"state": "explicit", "value": value}}]}]}})
+            self.assertEqual(item["quota_summary"]["groups"][0]["buckets"][0]["fraction"], {"state": "invalid"})
+        self.assertEqual(_public_source(_phase_a_source(expires_at=""))["freshness"], "stale")
+        self.assertEqual(_public_source(_phase_a_source(expires_at="2020-01-01T00:00:00Z"))["freshness"], "stale")
+
+    def test_receipts_are_allowlisted_bounded_and_keep_source_retry_times(self) -> None:
+        for state in ("started", "joined", "cached", "cooldown", "blocked"):
+            public = _public_quota_tier_status({"quota_ok": True, "tier_ok": True,
+                "receipt": {"status": state, "private": "PRIVATE", "next_attempt_at": "2099-12-07T07:00:00Z",
+                    "sources": {"quota": {"status": state, "next_attempt_at": "2099-12-07T07:00:00Z", "private": "PRIVATE"},
+                                "not_a_source": {"status": "started"}}},
+                "sources": {"quota": _phase_a_source(), "not_a_source": {"private": "PRIVATE"}}})
+            self.assertEqual(public["receipt"]["status"], state)
+            self.assertEqual(public["receipt"]["sources"]["quota"]["next_attempt_at"], "2099-12-07T07:00:00Z")
+            self.assertEqual(set(public["sources"]), set(ga.SOURCE_NAMES))
+            self.assertNotIn("PRIVATE", json.dumps(public))
+            self.assertNotIn("not_a_source", json.dumps(public))
+        self.assertNotIn("receipt", _public_quota_tier_status({"receipt": {"status": []}}))
+
+    def test_identity_receipt_merge_keeps_real_statuses_and_priority(self) -> None:
+        for identity_state, quota_state, aggregate in (
+            ("started", "blocked", "started"), ("joined", "cached", "joined"),
+            ("cached", "blocked", "blocked"), ("cached", "cooldown", "cooldown"),
+            ("cached", "cached", "cached"),
+        ):
+            quota = _public_quota_tier_status({"quota_ok": True, "tier_ok": True, "receipt": {
+                "status": quota_state, "sources": {"quota": {"status": quota_state, "next_attempt_at": "2099-12-07T07:00:00Z"}}}})
+            result = _merge_identity_receipt(quota, {"refresh_receipt": {"status": identity_state, "sources": {
+                "identity": {"status": identity_state, "private": "PRIVATE"}, "catalog": {"status": "started"}}}})
+            self.assertEqual(result["receipt"]["status"], aggregate)
+            self.assertEqual(result["receipt"]["sources"]["identity"]["status"], identity_state)
+            self.assertEqual(result["receipt"]["sources"]["quota"]["status"], quota_state)
+            self.assertEqual(result["receipt"]["next_attempt_at"], "2099-12-07T07:00:00Z")
+            self.assertNotIn("catalog", result["receipt"]["sources"])
+            self.assertNotIn("PRIVATE", json.dumps(result))
+        self.assertEqual(_merge_identity_receipt({}, {"refresh_receipt": {"status": "started", "sources": {}}}), {})
+
+    def test_recommendations_reject_stale_expired_and_any_blocked_account_source(self) -> None:
+        account = {"account_id": "fixture", "status": "ready", "last_error": "", "quota_summary": {},
+                   "sources": {name: _phase_a_source() for name in ga.SOURCE_NAMES}}
+        self.assertIsNotNone(_public_recommendation({"recommended": account, "candidates": [account]}, "gemini")["recommended"])
+        for name in ("identity", "token", "tier", "quota", "catalog"):
+            for outcome in ("auth_required", "permission_denied", "eligibility_blocked", "verification_required"):
+                blocked = {**account, "sources": {**account["sources"], name: _phase_a_source(outcome=outcome)}}
+                public = _public_recommendation({"recommended": blocked, "candidates": [blocked]}, "gemini")
+                self.assertIsNone(public["recommended"], (name, outcome))
+                self.assertEqual(public["candidates"], [])
+        for patch in ({"last_error": ga.ELIGIBILITY_LOCATION_ERROR}, {"status": "logged_out"},
+                      {"sources": {"quota": _phase_a_source(expires_at="2020-01-01T00:00:00Z")}}):
+            blocked = {**account, **patch}
+            public = _public_recommendation({"recommended": blocked, "candidates": [blocked]}, "gemini")
+            self.assertIsNone(public["recommended"])
+            self.assertEqual(public["candidates"], [])
 
 
 class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
@@ -612,8 +749,8 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(forbidden, list_txt, f"Leak detected in GET /api/google-accounts: {forbidden}")
             list_json = json.loads(list_txt)
             self.assertIs(list_json.get("quota_probe_disabled"), False)
-            self.assertIn("agy usage", str(list_json.get("quota_probe_notice") or ""))
-            self.assertIn("ACP", str(list_json.get("quota_probe_notice") or ""))
+            self.assertIn("列表只读取已有快照", str(list_json.get("quota_probe_notice") or ""))
+            self.assertIn("有效档位不等于账单订阅", str(list_json.get("quota_probe_notice") or ""))
             masked_emails = {a["email_masked"] for a in list_json["accounts"]}
             self.assertIn("b***a@example.com", masked_emails)
 
@@ -723,10 +860,10 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ref_data["all_succeeded"])
             self.assertIs(ref_data["snapshot"].get("quota_probe_disabled"), False)
             self.assertCountEqual(self.quota_refresh_calls, ["primary", "primary", "pro_two"])
-            self.assertIn("agy usage", str(ref_data["snapshot"].get("quota_probe_notice") or ""))
-            self.assertIn("ACP", str(ref_data["snapshot"].get("quota_probe_notice") or ""))
+            self.assertIn("列表只读取已有快照", str(ref_data["snapshot"].get("quota_probe_notice") or ""))
+            self.assertIn("目录列出不等于可调用授权", str(ref_data["snapshot"].get("quota_probe_notice") or ""))
             self.assertLessEqual(set(self.http_calls), {ga.GOOGLE_USERINFO_URL})
-            self.assertEqual(len(self.http_calls), 3)
+            self.assertEqual(len(self.http_calls), 2, "Repeated identity refresh reuses the source TTL cache")
             tier_ids = [t["plan_tier"] for t in ref_data["snapshot"]["by_plan"]["tiers"]]
             self.assertEqual(tier_ids, ["unknown"])
 
@@ -988,7 +1125,8 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(summary_ro["total_unique_accounts"], 3)
             self.assertEqual(aliases_ro.get("legacy_missing"), "Legacy Missing")
             tier_map = {t["plan_tier"]: t for t in summary_ro["tiers"]}
-            self.assertEqual(tier_map["ultra"]["pools"]["gemini_weekly"]["avg_remaining_pct"], 72.0)
+            # Legacy numeric observations remain history, not fresh aggregate availability.
+            self.assertIsNone(tier_map["ultra"]["pools"]["gemini_weekly"]["avg_remaining_pct"])
 
             r_costs = await admin_a.get("/api/costs?scope=all")
             self.assertEqual(r_costs.status, 200)
@@ -1012,6 +1150,131 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
         finally:
             await admin_a.close()
 
+
+
+    # Phase A quota truth contracts: offline registry -> core extraction -> HTTP API.
+    async def test_phase_a_c1_partial_observation_and_explicit_zero_api_chain(self) -> None:
+        admin, _ = await self._login_client("admin_a", PASS_ADMIN_A)
+        observed = _phase_a_source()["observed_at"]
+        quota = {
+            "fetched_at_iso": observed,
+            "groups": [{"id": "gemini-family", "name": "Gemini Models", "model_ids": ["gemini-fixture"],
+                        "buckets": [{"id": "gemini-weekly", "name": "Weekly", "window": "weekly",
+                                     "remaining_fraction": 0.72, "reset_time": "2099-12-08T06:00:00Z"}]}],
+        }
+        try:
+            with self.ga_mgr._exclusive_lock():
+                reg = self.ga_mgr._load_registry_locked()
+                reg["accounts"]["primary"].update({
+                    "plan_tier": "pro", "plan_label": "Google AI Pro", "status": "ready", "quota": quota,
+                    "tier": {"raw_id": "pro-fixture", "normalized_class": "pro"},
+                    "sources": {name: _phase_a_source() for name in ga.SOURCE_NAMES},
+                })
+                self.ga_mgr._save_registry_locked(reg)
+            self.http_calls.clear()
+            before = self.ga_mgr.registry_path.read_bytes()
+            for fraction in (0.72, 0):
+                if fraction == 0:
+                    with self.ga_mgr._exclusive_lock():
+                        reg = self.ga_mgr._load_registry_locked()
+                        reg["accounts"]["primary"]["quota"]["groups"][0]["buckets"][0]["remaining_fraction"] = 0
+                        self.ga_mgr._save_registry_locked(reg)
+                    before = self.ga_mgr.registry_path.read_bytes()
+                response = await admin.get("/api/google-accounts")
+                self.assertEqual(response.status, 200, await response.text())
+                body = await response.json()
+                account = next(a for a in body["accounts"] if a["account_id"] == "primary")
+                summary = account["quota_summary"]
+                self.assertEqual(summary["gemini_weekly_pct"], fraction * 100)
+                for field in ("gemini_5h_pct", "claude_gpt_5h_pct", "claude_gpt_weekly_pct"):
+                    self.assertIsNone(summary[field], field)
+                self.assertEqual(summary["groups"][0]["buckets"][0]["fraction"], {"state": "explicit", "value": fraction})
+                self.assertEqual(account["plan_tier"], "pro")
+                self.assertEqual(account["tier"]["classification_state"], "recognized")
+                pool = next(t for t in body["by_plan"]["tiers"] if t["plan_tier"] == "pro")["pools"]["gemini_weekly"]
+                self.assertEqual(pool["accounts_with_data"], 1)
+                self.assertEqual(pool["avg_remaining_pct"], fraction * 100)
+                self.assertIsNone(body["recommendation"]["claude_gpt"]["recommended"])
+                if fraction == 0:
+                    self.assertIsNone(body["recommendation"]["gemini"]["recommended"])
+                self.assertEqual(self.ga_mgr.registry_path.read_bytes(), before, "GET must not mutate facts")
+            self.assertEqual(self.http_calls, [])
+            self.assertEqual(self.quota_refresh_calls, [])
+        finally:
+            await admin.close()
+
+    async def test_phase_a_c3_c4_identity_refresh_retains_stale_quota_and_eligibility(self) -> None:
+        admin, csrf = await self._login_client("admin_a", PASS_ADMIN_A)
+        old = "2026-12-06T05:00:00Z"
+        try:
+            with self.ga_mgr._exclusive_lock():
+                reg = self.ga_mgr._load_registry_locked()
+                reg["accounts"]["primary"].update({
+                    "plan_tier": "pro", "status": "ready", "last_error": ga.ELIGIBILITY_LOCATION_ERROR,
+                    "quota": {"fetched_at_iso": old, "groups": [{"name": "Gemini Models", "buckets": [
+                        {"id": "old-weekly", "window": "weekly", "remaining_fraction": 0.72}]}]},
+                    "sources": {"quota": _phase_a_source(outcome="eligibility_blocked", freshness="stale",
+                        succeeded_at=old, observed_at=old, expires_at="2026-12-06T05:10:00Z",
+                        safe_error_code="eligibility_location_restricted"), "tier": _phase_a_source()},
+                })
+                self.ga_mgr._save_registry_locked(reg)
+            raw = {"quota_ok": False, "tier_ok": True, "eligibility_blocked": True,
+                   "quota_error": "PRIVATE_DIAGNOSTIC user@example.com /tmp/fixture-private",
+                   "sources": {"quota": _phase_a_source(outcome="eligibility_blocked", freshness="stale",
+                        succeeded_at=old, observed_at=old, expires_at="2026-12-06T05:10:00Z"), "tier": _phase_a_source()},
+                   "receipt": {"status": "blocked", "sources": {"quota": {"status": "blocked"}, "tier": {"status": "cached"}}}}
+            self.ga_mgr.refresh_account_quota_and_tier.return_value = raw
+            self.ga_mgr.refresh_account_quota_and_tier.side_effect = None
+            response = await admin.post("/api/google-accounts/primary/refresh-quota",
+                                        headers=self._write_headers(csrf), json={})
+            self.assertEqual(response.status, 200, await response.text())
+            refreshed = await response.json()
+            self.assertTrue(refreshed["quota_tier"]["tier_ok"])
+            self.assertEqual(refreshed["quota_tier"]["receipt"]["sources"]["quota"]["status"], "blocked")
+            self.assertEqual(refreshed["quota_tier"]["receipt"]["sources"]["identity"]["status"], "started")
+            self.assertNotIn("PRIVATE_DIAGNOSTIC", json.dumps(refreshed))
+            account = refreshed["account"]
+            self.assertEqual(account, next(a for a in refreshed["snapshot"]["accounts"] if a["account_id"] == "primary"))
+            self.assertEqual(account["sources"]["identity"]["outcome"], "success")
+            self.assertNotEqual(account["sources"]["identity"]["succeeded_at"], old)
+            self.assertEqual(account["sources"]["quota"]["succeeded_at"], old)
+            self.assertEqual(account["sources"]["quota"]["freshness"], "stale")
+            self.assertEqual(account["sources"]["quota"]["outcome"], "eligibility_blocked")
+            self.assertEqual(account["last_error"], ga.ELIGIBILITY_LOCATION_ERROR)
+            self.assertEqual(account["quota_summary"]["gemini_weekly_pct"], 72)
+            self.http_calls.clear()
+            before = self.ga_mgr.registry_path.read_bytes()
+            for _ in range(2):
+                response = await admin.get("/api/google-accounts")
+                reloaded = await response.json()
+                latest = next(a for a in reloaded["accounts"] if a["account_id"] == "primary")
+                self.assertEqual(latest["sources"]["quota"], account["sources"]["quota"])
+                self.assertIsNone(reloaded["recommendation"]["gemini"]["recommended"])
+                self.assertEqual(self.ga_mgr.registry_path.read_bytes(), before)
+            self.assertEqual(self.http_calls, [])
+        finally:
+            await admin.close()
+
+    async def test_phase_a_refresh_account_uses_post_collection_snapshot(self) -> None:
+        admin, csrf = await self._login_client("admin_a", PASS_ADMIN_A)
+        def collect(account_id):
+            with self.ga_mgr._exclusive_lock():
+                reg = self.ga_mgr._load_registry_locked()
+                record = reg["accounts"][account_id]
+                record["sources"] = {"quota": _phase_a_source(), "tier": _phase_a_source()}
+                record["quota"] = {"fetched_at_iso": "2099-12-07T06:00:00Z", "groups": [
+                    {"name": "Gemini", "buckets": [{"id": "new-weekly", "window": "weekly", "remaining_fraction": 0.37}]}]}
+                self.ga_mgr._save_registry_locked(reg)
+            return {"quota_ok": True, "tier_ok": True, "receipt": {"status": "started", "sources": {"quota": {"status": "started"}}}}
+        try:
+            self.ga_mgr.refresh_account_quota_and_tier.side_effect = collect
+            response = await admin.post("/api/google-accounts/primary/refresh-quota", headers=self._write_headers(csrf), json={})
+            self.assertEqual(response.status, 200, await response.text())
+            body = await response.json()
+            self.assertEqual(body["account"]["quota_summary"]["gemini_weekly_pct"], 37)
+            self.assertEqual(body["account"], next(a for a in body["snapshot"]["accounts"] if a["account_id"] == "primary"))
+        finally:
+            await admin.close()
 
     async def test_refresh_all_merges_identity_and_quota_errors_without_500(self) -> None:
         admin_a, csrf_a = await self._login_client("admin_a", PASS_ADMIN_A)
@@ -1094,7 +1357,8 @@ class TestStudioGoogleAccountsM2(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status, 200, await response.text())
                     body = await response.json()
                     self.assertTrue(body["ok"], "Identity success must survive collection failures")
-                    self.assertEqual(body["quota_tier"], expected)
+                    self.assertEqual({key: value for key, value in body["quota_tier"].items() if key != "receipt"}, expected)
+                    self.assertIn(body["quota_tier"]["receipt"]["sources"]["identity"]["status"], ("started", "cached"))
                     self.assertEqual(body["account"]["status"], "ready")
                     self.assertNotIn(private, json.dumps(body) + self.audit_log_path.read_text())
                     audit = json.loads(self.audit_log_path.read_text().splitlines()[-1])
