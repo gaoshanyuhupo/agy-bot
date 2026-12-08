@@ -757,25 +757,51 @@ class TestC3WatchdogConfigAndNoFalsePositive(unittest.TestCase):
                     "AGY_TURN_SILENCE_TIMEOUT": "0.25",
                 },
             )
-            # Active steps spaced by 0.11s -> total > 0.44s (> 0.25s timeout), must succeed without false positive!
+            # Advance virtual time instead of sleeping: CI scheduling must not turn
+            # an active stream into a silent one. Total time is 0.44s (> both 0.25s limits).
             events = [
                 {"event": "init", "conversation_id": "conv-active-1"},
-                ("__SLEEP__", 0.11),
+                ("__ADVANCE_TIME__", 0.11),
                 {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "Step 1 milestone"}},
                 {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "step_index": 1}},
-                # Now in waiting_bg! Next step_update arrives at +0.11s (< 0.25s) and must clear waiting_bg
-                ("__SLEEP__", 0.11),
+                None,  # Immediate-result peek is empty; enter waiting_bg before the next gap.
+                ("__ADVANCE_TIME__", 0.11),
                 {"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "step_index": 2, "tool_name": "run_cmd", "tool_info": {}}},
-                ("__SLEEP__", 0.11),
+                ("__ADVANCE_TIME__", 0.11),
                 {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "step_index": 2, "tool_name": "run_cmd", "duration_seconds": 0.1}},
-                ("__SLEEP__", 0.11),
+                ("__ADVANCE_TIME__", 0.11),
                 {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "conv-active-1", "response": "All done!"}},
             ]
             fake_sess = _FakeAgySession(events, cid="conv-active-1")
             sent_msgs = []
             web_events = []
+            clock_start = 1000.0
+            clock = [clock_start]
+            waiting_bg_before_tool = []
+            waiting_bg_after_tool = []
+
+            def fake_next_event(timeout=0.25):
+                if fake_sess._pushback:
+                    item = fake_sess._pushback.popleft()
+                else:
+                    item = fake_sess._event_q.get_nowait()
+                if isinstance(item, tuple) and item[0] == "__ADVANCE_TIME__":
+                    clock[0] += item[1]
+                    return None
+                if isinstance(item, dict):
+                    su = item.get("step_update") or {}
+                    if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+                        waiting_bg_before_tool.append((bridge.turn_waiting_bg, bridge.turn_waiting_bg_since))
+                return item
+
+            def record_event(kind, payload):
+                web_events.append((kind, payload))
+                if kind == "tool_use":
+                    waiting_bg_after_tool.append((bridge.turn_waiting_bg, bridge.turn_waiting_bg_since))
 
             with (
+                mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                mock.patch.object(fake_sess, "next_event", side_effect=fake_next_event),
                 mock.patch.object(bridge, "_acquire_session", return_value=(fake_sess, False)),
                 mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_msgs.append((a, kw)) or 101),
                 mock.patch.object(bridge, "send_rich", side_effect=lambda *a, **kw: sent_msgs.append((a, kw)) or (102, "ok")),
@@ -789,9 +815,15 @@ class TestC3WatchdogConfigAndNoFalsePositive(unittest.TestCase):
                     "long active task",
                     user_role="admin",
                     user_id=ADMIN_UID,
-                    event_sink=lambda t, p: web_events.append((t, p)),
+                    event_sink=record_event,
                 )
 
+            self.assertGreater(clock[0] - clock_start, bridge.TURN_SILENCE_TIMEOUT)
+            self.assertGreater(clock[0] - clock_start, bridge.BG_WAIT_TIMEOUT)
+            self.assertEqual(1, len(waiting_bg_before_tool))
+            self.assertTrue(waiting_bg_before_tool[0][0])
+            self.assertAlmostEqual(clock_start + 0.11, waiting_bg_before_tool[0][1])
+            self.assertEqual([(False, None)], waiting_bg_after_tool)
             self.assertEqual([], fake_sess.close_calls)
             self.assertFalse(bridge.turn_running)
             self.assertFalse(bridge.turn_waiting_bg)
