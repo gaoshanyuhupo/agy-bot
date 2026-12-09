@@ -177,7 +177,7 @@ async def security_headers_middleware(
     )
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
-    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
     resp.headers.setdefault("Content-Security-Policy", csp_value)
     if request.path.startswith(("/api/", "/auth/", "/internal/")):
         if request.method == "GET" and request.path.startswith("/api/chat/attachments/"):

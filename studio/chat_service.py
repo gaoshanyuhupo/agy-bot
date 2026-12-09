@@ -1565,7 +1565,7 @@ class StudioChatService:
                     "X-Accel-Buffering": "no",
                     "X-Content-Type-Options": "nosniff",
                     "Referrer-Policy": "no-referrer",
-                    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+                    "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
                     "Content-Security-Policy": csp_val,
                 },
             )

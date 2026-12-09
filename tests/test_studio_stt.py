@@ -544,8 +544,12 @@ class STTStaticAndDNS(unittest.IsolatedAsyncioTestCase):
                     {("GET", "/api/stt/config"), ("PUT", "/api/stt/config"), ("POST", "/api/stt/transcribe")} <= routes
                 )
                 self.assertIsInstance(app[server.STT_SERVICE_KEY], stt.STTService)
-                app.freeze()
-                await app.cleanup()
+                async with TestClient(TestServer(app)) as client:
+                    resp = await client.get("/api/auth/me")
+                    self.assertEqual(
+                        resp.headers.get("Permissions-Policy"),
+                        "camera=(), microphone=(self), geolocation=()",
+                    )
                 self.assertTrue(app[server.STT_SERVICE_KEY]._closed)
         source = (ROOT / "studio/server.py").read_text()
         for route in ("/api/stt/config", "/api/stt/transcribe"):
