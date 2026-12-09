@@ -26,6 +26,7 @@ import math
 import os
 from pathlib import Path
 import stat
+import secrets
 import time
 from typing import Any
 
@@ -157,6 +158,7 @@ class StudioEventHub:
         self.max_streams_global = max(1, int(max_streams_global))
 
         self._events: deque[tuple[int, str, dict[str, Any]]] = deque()
+        self.epoch = secrets.token_hex(16)
         self._next_seq: int = 1
         self._dropped_before_seq: int = 0
         self._active_streams: dict[int, dict[str, Any]] = {}
@@ -859,12 +861,12 @@ class StudioEventHub:
             return
 
     # ------------------------------------------------------------------ Publishing & Framing
-    @staticmethod
-    def _format_sse_frame(event_name: str, data: dict[str, Any], seq: int | None = None) -> bytes:
+    def _format_sse_frame(self, event_name: str, data: dict[str, Any], seq: int | None = None) -> bytes:
+        data = {**data, "epoch": self.epoch}
         raw_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         encoded_json = raw_json.encode("utf-8")
         if len(encoded_json) > MAX_SSE_EVENT_BYTES - 128:
-            compact: dict[str, Any] = {"truncated": True}
+            compact: dict[str, Any] = {"truncated": True, "epoch": self.epoch}
             for k in (
                 "action",
                 "cid",
@@ -915,7 +917,7 @@ class StudioEventHub:
             raw_json = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
             if len(raw_json.encode("utf-8")) > MAX_SSE_EVENT_BYTES - 128:
                 raw_json = json.dumps(
-                    {"truncated": True, "event": str(event_name)[:48]},
+                    {"truncated": True, "event": str(event_name)[:48], "epoch": self.epoch},
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
@@ -934,6 +936,9 @@ class StudioEventHub:
         if not isinstance(sanitized, dict):
             sanitized = {}
         sanitized.setdefault("ts", int(time.time()))
+        # Store the exact bounded wire payload, not an unbounded pre-framing object.
+        wire = self._format_sse_frame(clean_type, sanitized).decode("utf-8")
+        sanitized = json.loads(wire.split("data: ", 1)[1].strip())
 
         seq = self._next_seq
         self._next_seq += 1
@@ -1247,13 +1252,15 @@ class StudioEventHub:
 
             # Initial replay or connected handshake frame
             latest_seq = self._next_seq - 1
-            if has_resume:
-                if self._dropped_before_seq > 0 and after_seq < self._dropped_before_seq:
+            client_epoch = request.query.get("epoch") or request.headers.get("X-Event-Epoch")
+            if has_resume or client_epoch:
+                if (client_epoch and client_epoch != self.epoch) or after_seq > latest_seq or after_seq < self._dropped_before_seq:
                     earliest = self._events[0][0] if self._events else self._next_seq
                     resync_frame = self._format_sse_frame(
                         "resync_required",
                         {
-                            "reason": "buffer_overflow",
+                            "reason": ("epoch_mismatch" if client_epoch and client_epoch != self.epoch else "future_cursor" if after_seq > latest_seq else "buffer_overflow"),
+                            "current_epoch": self.epoch, "current_seq": self._next_seq - 1,
                             "dropped_before_seq": self._dropped_before_seq,
                             "earliest_available_seq": earliest,
                             "latest_seq": latest_seq,
@@ -1310,6 +1317,7 @@ class StudioEventHub:
                                 "dropped_before_seq": self._dropped_before_seq,
                                 "earliest_available_seq": earliest,
                                 "latest_seq": cur_latest,
+                                "current_seq": cur_latest, "current_epoch": self.epoch,
                             },
                             seq=cur_latest if cur_latest > 0 else None,
                         )

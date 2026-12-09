@@ -24,7 +24,9 @@ import {
   X,
   ZoomIn,
 } from "lucide-react";
-import { fetchFileTree, uploadChatAttachment } from "../api";
+import { fetchFileTree, uploadChatAttachment, isDemoMode } from "../api";
+import { ImageAnnotatorModal } from "./ImageAnnotatorModal";
+import { AnnotationTransaction } from "../imageAnnotator";
 import type { ChatAttachmentItem, FileTreeNode } from "../types";
 
 export const MAX_ATTACHMENTS_PER_MSG = 6;
@@ -196,11 +198,13 @@ function kindChipStyle(kind: string): {
 
 export interface UseAttachmentComposerOptions {
   disabled?: boolean;
+  sessionKey?: string;
   onAuthError?: (err: unknown) => boolean;
 }
 
 export function useAttachmentComposer({
   disabled = false,
+  sessionKey = "default",
   onAuthError,
 }: UseAttachmentComposerOptions = {}) {
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
@@ -208,6 +212,18 @@ export function useAttachmentComposer({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [annotationBusy, setAnnotationBusy] = useState(false);
+  const [annotationError, setAnnotationError] = useState<string | null>(null);
+  const annotationTransaction = useRef(new AnnotationTransaction());
+  const editorRef = useRef<string | null>(null);
+  const scopeRef = useRef(sessionKey); scopeRef.current = sessionKey;
+  const disabledRef = useRef(disabled); disabledRef.current = disabled;
+  const cancelAnnotation = useCallback(() => { annotationTransaction.current.cancel(); editorRef.current = null; setEditingId(null); setAnnotationBusy(false); setAnnotationError(null); }, []);
+  useEffect(() => { cancelAnnotation(); }, [sessionKey, disabled, cancelAnnotation]);
+  const retiredUrls = useRef<string[]>([]);
+  // Effects run after the replacement has been committed to the DOM, never while old pixels are displayed.
+  useEffect(() => { for (const url of retiredUrls.current.splice(0)) URL.revokeObjectURL(url); }, [pendingAttachments]);
   const mountedRef = useRef(true);
   const dragDepthRef = useRef(0);
   const pendingRef = useRef<PendingAttachment[]>([]);
@@ -219,6 +235,8 @@ export function useAttachmentComposer({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      annotationTransaction.current.cancel();
+      for (const url of retiredUrls.current.splice(0)) URL.revokeObjectURL(url);
       for (const item of pendingRef.current) {
         if (item.localPreviewUrl) {
           URL.revokeObjectURL(item.localPreviewUrl);
@@ -317,6 +335,7 @@ export function useAttachmentComposer({
   );
 
   const removeAttachment = useCallback((localId: string) => {
+    if (editorRef.current === localId) cancelAnnotation();
     setPendingAttachments((prev) => {
       const target = prev.find((i) => i.localId === localId);
       if (target?.localPreviewUrl) {
@@ -348,6 +367,7 @@ export function useAttachmentComposer({
   }, []);
 
   const clearAll = useCallback(() => {
+    cancelAnnotation();
     setPendingAttachments((prev) => {
       for (const item of prev) {
         if (item.localPreviewUrl) {
@@ -437,6 +457,42 @@ export function useAttachmentComposer({
     [addFiles, disabled],
   );
 
+  const beginAnnotation = useCallback((localId: string) => {
+    if (disabledRef.current) return;
+    const item = pendingRef.current.find(p => p.localId === localId);
+    if (!item || item.kind !== "image" || item.status !== "ready") return;
+    cancelAnnotation(); editorRef.current = localId; setEditingId(localId);
+  }, [cancelAnnotation]);
+  const saveAnnotation = async (blob: Blob) => {
+    const localId = editorRef.current, scope = scopeRef.current;
+    const original = pendingRef.current.find(p => p.localId === localId);
+    if (!original || disabledRef.current) return;
+    setAnnotationBusy(true); setAnnotationError(null);
+    const name = original.name.replace(/\.[^.]+$/, "") + "-annotated." + (blob.type === "image/webp" ? "webp" : "png");
+    const file = new File([blob], name, { type: blob.type });
+    let newUrl: string | undefined;
+    try {
+      const committed = await annotationTransaction.current.run(
+        async () => isDemoMode ? { attachment: { ...original.attachment!, id: `demo-annotated-${Date.now()}`, name, size: file.size, kind: "image" } } : uploadChatAttachment(file),
+        () => mountedRef.current && !disabledRef.current && scopeRef.current === scope && editorRef.current === localId && pendingRef.current.find(p => p.localId === localId) === original,
+        res => {
+          newUrl = URL.createObjectURL(blob);
+          const replacement: PendingAttachment = { ...original, name, size: file.size, status: "ready", localPreviewUrl: newUrl, attachment: { ...res.attachment, preview_url: isDemoMode ? newUrl : res.attachment.preview_url } };
+          // Update the ref synchronously too: two saves/removes cannot commit against the old identity.
+          const next = pendingRef.current.map(p => p === original ? replacement : p);
+          pendingRef.current = next; setPendingAttachments(next);
+          if (original.localPreviewUrl) retiredUrls.current.push(original.localPreviewUrl);
+          cancelAnnotation();
+        },
+      );
+      if (!committed && newUrl) URL.revokeObjectURL(newUrl);
+    } catch (err) {
+      if (scopeRef.current === scope && editorRef.current === localId && mountedRef.current) { onAuthErrorRef.current?.(err); setAnnotationError(err instanceof Error ? err.message : "保存失败，原附件未更改"); throw err; }
+    } finally { if (scopeRef.current === scope && editorRef.current === localId && mountedRef.current) setAnnotationBusy(false); }
+  };
+  const editingAttachment = pendingAttachments.find(p => p.localId === editingId);
+  const annotationModal = editingAttachment && !disabled ? <ImageAnnotatorModal key={`${sessionKey}:${editingId}`} source={editingAttachment.localPreviewUrl || editingAttachment.attachment?.preview_url || ""} name={editingAttachment.name} onSave={saveAnnotation} onClose={cancelAnnotation} busy={annotationBusy} error={annotationError} /> : null;
+
   const isUploading = pendingAttachments.some((p) => p.status === "uploading");
   const readyAttachments = useMemo(
     () =>
@@ -452,6 +508,9 @@ export function useAttachmentComposer({
 
   return {
     pendingAttachments,
+    annotationModal,
+    beginAnnotation,
+    annotationBusy,
     contextFiles,
     uploadError,
     setUploadError,
@@ -481,6 +540,7 @@ export interface ComposerAttachmentTrayProps {
   onRemoveAttachment: (localId: string) => void;
   onRemoveContextFile: (relPath: string) => void;
   onPreviewImage: (src: string, name: string) => void;
+  onEditImage?: (localId: string) => void;
 }
 
 export function ComposerAttachmentTray({
@@ -491,6 +551,7 @@ export function ComposerAttachmentTray({
   onRemoveAttachment,
   onRemoveContextFile,
   onPreviewImage,
+  onEditImage,
 }: ComposerAttachmentTrayProps) {
   if (attachments.length === 0 && contextFiles.length === 0 && !uploadError) {
     return null;
@@ -545,6 +606,7 @@ export function ComposerAttachmentTray({
                       </span>
                     )}
                   </button>
+                  {item.status === "ready" && onEditImage && <button type="button" aria-label={`标注 ${item.name}`} title="标注图片" onClick={() => onEditImage(item.localId)} className="absolute bottom-0 left-0 right-0 bg-slate-950/85 text-white text-[10px]">标注</button>}
                   {item.status === "uploading" && (
                     <div className="absolute inset-0 bg-slate-950/65 flex items-center justify-center">
                       <Loader2 className="w-4 h-4 animate-spin text-sky-400" />

@@ -906,7 +906,7 @@ class TestPBC3ChatSyncAndEventHubIsolation(_PhaseBStudioBase):
         self.assertTrue(sess_evs, f"Expected session_updated event for readonly subscriber, got: {evs}")
         ev_data = sess_evs[-1]["data"]
         assert isinstance(ev_data, dict)
-        allowed_event_keys = {"cid", "bot", "source", "status", "busy", "updated_at", "ts"}
+        allowed_event_keys = {"cid", "bot", "source", "status", "busy", "updated_at", "ts", "epoch"}
         self.assertTrue(set(ev_data.keys()).issubset(allowed_event_keys), f"Unexpected keys: {ev_data.keys()}")
         self.assertEqual(ev_data["cid"], "conv_valid_0001")
         self.assertEqual(ev_data["status"], "done")
@@ -1159,8 +1159,9 @@ class TestPBC5TgStreamRevocationConcurrencyAndRedaction(_PhaseBStudioBase):
             headers={"Cookie": f"{SESSION_COOKIE_NAME}={sid_a}"},
         )
         self.assertEqual(resp_tg.status, 200)
-        first_tg = await _read_sse_events(resp_tg, max_events=1, timeout=1.0)
-        self.assertEqual(first_tg[0]["event"], "turn_start")
+        first_tg = await _read_sse_events(resp_tg, max_events=2, timeout=1.0)
+        self.assertEqual([event["event"] for event in first_tg], ["connected", "turn_start"])
+        self.assertTrue(first_tg[0]["data"]["epoch"])
 
         resp_ev = await self.client.get(
             "/api/events",
@@ -1238,7 +1239,10 @@ class TestPBC6FrontendSyncRaceAndDedup(unittest.TestCase):
         self.assertIn('"session_updated"', types_src)
         self.assertIn("sync_tg?: boolean;", types_src)
         self.assertIn("ActiveSessionTurnResponse", types_src)
-        self.assertIn('bindType("session_updated")', api_src)
+        # The adapter now registers its typed event list with the shared controller.
+        self.assertIn('"session_updated"', api_src)
+        self.assertIn("for (const type of events)", api_src)
+        self.assertIn("this.stream.addEventListener(type", api_src)
         self.assertIn("export function fetchActiveSessionTurn", api_src)
         self.assertIn("/active-turn", api_src)
 

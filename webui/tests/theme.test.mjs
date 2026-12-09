@@ -687,6 +687,7 @@ test("C5 settings preserves identity/role/login track and only password sessions
   const { SettingsView } = loadCommonJs(settingsSource, {
     "../theme": theme,
     "./ThemeSwitcher": { ThemeSwitcher: () => React.createElement("div", { "data-test-theme": true }) },
+    "./SttSettingsCard": { SttSettingsCard: () => React.createElement("div", { "data-test-stt-settings": true }) },
   });
   for (const auth_track of ["password", "telegram", "magic_link"]) {
     for (const role of ["admin", "readonly"]) {

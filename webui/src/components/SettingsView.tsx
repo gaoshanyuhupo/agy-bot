@@ -1,9 +1,11 @@
+import { SttSettingsCard } from "./SttSettingsCard";
 import { KeyRound, LogOut, Palette, UserRound } from "lucide-react";
 import type { StudioSession } from "../types";
 import { ThemeSwitcher } from "./ThemeSwitcher";
 
 interface SettingsViewProps {
   session: StudioSession;
+  gatewaysEventVer?: number;
   accountLabel: string;
   isPasswordTrack: boolean;
   onOpenPasswordModal: () => void;
@@ -12,6 +14,7 @@ interface SettingsViewProps {
 
 export function SettingsView({
   session,
+  gatewaysEventVer,
   accountLabel,
   isPasswordTrack,
   onOpenPasswordModal,
@@ -69,6 +72,8 @@ export function SettingsView({
           </button>
         </div>
       </section>
+
+      <SttSettingsCard canEdit={session.role === "admin"} eventVersion={gatewaysEventVer} />
 
       <section aria-labelledby="appearance-settings-title" className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 sm:p-5">
         <h2 id="appearance-settings-title" className="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-100">

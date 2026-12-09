@@ -39,6 +39,7 @@ build/
 *.jpg
 *.jpeg
 *.webp
+!docs/images/demo-*.webp
 uploads/
 state/
 backups/

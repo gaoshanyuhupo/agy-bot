@@ -932,6 +932,27 @@ class TestPAC4GlobalSSEEvents(_ControlPlaneBaseTest):
             self.assertIn("application/json", r_hs.headers.get("Content-Type", ""))
         self.assertEqual(len(hub._active_streams), 0)
 
+    async def test_wave1_c2_epoch_future_empty_and_equal_cursor(self):
+        hub = self.app[EVENT_HUB_KEY]
+        _, sid, _ = await self._login("admin_user", TEST_PASS_ADMIN)
+        cookies = {SESSION_COOKIE_NAME: sid}
+        for query, headers, reason in (
+            ("?epoch=old&after_seq=0", {}, "epoch_mismatch"),
+            ("?after_seq=1", {"X-Event-Epoch": hub.epoch}, "future_cursor"),
+            ("", {"Last-Event-ID": "1", "X-Event-Epoch": hub.epoch}, "future_cursor"),
+        ):
+            response = await self.client.get("/api/events" + query, cookies=cookies, headers=headers)
+            events = await _read_sse_events(response, max_events=1, timeout=.5)
+            response.close()
+            self.assertEqual(events[0]["event"], "resync_required")
+            self.assertEqual(events[0]["data"]["reason"], reason)
+            self.assertEqual(events[0]["data"]["current_epoch"], hub.epoch)
+        response = await self.client.get(f"/api/events?after_seq=0&epoch={hub.epoch}", cookies=cookies)
+        events = await _read_sse_events(response, max_events=1, timeout=.5)
+        response.close()
+        self.assertEqual(events[0]["event"], "connected")
+        self.assertEqual(events[0]["data"]["epoch"], hub.epoch)
+
     async def test_pa_c4_events_last_event_id_replay_and_resync_required(self) -> None:
         hub = self.app[EVENT_HUB_KEY]
         _, sid, _ = await self._login("admin_user", TEST_PASS_ADMIN)

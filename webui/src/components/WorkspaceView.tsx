@@ -1,3 +1,6 @@
+import { createChatTurnRecovery, takeQueuedChatTurn, type ChatTurnCompletion } from "../chatTurnRecovery";
+import { replaceAssistantSnapshot } from "../chatSnapshot";
+import { ResumableStream } from "../resumableStream";
 import {
   type ReactNode,
   useCallback,
@@ -50,7 +53,10 @@ import {
 import {
   StudioApiError,
   abortChatTurn,
+  chatStreamLifecycle,
   fetchActiveSessionTurn,
+  fetchChatSnapshot,
+  fetchMe,
   fetchBotConfig,
   fetchBots,
   fetchFederationOverview,
@@ -114,6 +120,7 @@ import {
 } from "./FederationPane";
 import { JobsView } from "./JobsView";
 import { RoomPanel, type RoomMetaSummary } from "./RoomPanel";
+import { VoiceInputButton } from "./VoiceInputButton";
 import { SafeMarkdown } from "./SafeMarkdown";
 
 const WORKBENCH_STORAGE_KEY = "agy_studio_workbench_v1";
@@ -1130,7 +1137,8 @@ export function ChatPane({
   const [resyncNeeded, setResyncNeeded] = useState(false);
 
   const mountedRef = useRef(true);
-  const esRef = useRef<EventSource | null>(null);
+  const queueDrainTimerRef = useRef<number | null>(null);
+  const esRef = useRef<ResumableStream<Awaited<ReturnType<typeof fetchChatSnapshot>>> | null>(null);
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const activeAssistantIdRef = useRef<string | null>(null);
   const genRef = useRef<number>(0);
@@ -1218,6 +1226,10 @@ export function ChatPane({
 
   const closeEventSource = useCallback(() => {
     stopDegradePoll();
+    if (queueDrainTimerRef.current !== null) {
+      window.clearTimeout(queueDrainTimerRef.current);
+      queueDrainTimerRef.current = null;
+    }
     if (esRef.current) {
       esRef.current.close();
       esRef.current = null;
@@ -1705,6 +1717,7 @@ export function ChatPane({
   }, [selectedProject, customProjects, backendProjectIdSet, meta?.default_project, meta?.projects]);
 
   const composerAtts = useAttachmentComposer({
+    sessionKey: activeCid || "",
     disabled: isReadonly || interrupting,
     onAuthError: handleApiAuthError,
   });
@@ -2524,9 +2537,58 @@ export function ChatPane({
       }
 
       setStreamDegraded(false);
-      const qs = new URLSearchParams({ turn_id: turnId });
-      if (safeBotHandle) qs.set("bot", safeBotHandle);
-      const es = new EventSource(`/api/chat/stream?${qs.toString()}`);
+      const recovery = createChatTurnRecovery({
+        mode,
+        isStale: () => isStale(),
+        finish: (completion) => finishAndAlign(completion),
+        reconnecting: () => setStatusNotice("连接中断，正在恢复事件流…"),
+      });
+      const es = new ResumableStream({
+        url: ({ epoch, seq }) => {
+          const qs = new URLSearchParams({ turn_id: turnId });
+          if (safeBotHandle) qs.set("bot", safeBotHandle);
+          if (epoch || seq) qs.set("after_seq", String(seq));
+          if (epoch) qs.set("epoch", epoch);
+          return `/api/chat/stream?${qs}`;
+        },
+        events: ["connected", "turn_start", "init", "status", "thinking", "tool_use", "tool_result",
+          "text_delta", "done", "aborted", "error"],
+        lifecycle: chatStreamLifecycle,
+        recovery: chatStreamLifecycle,
+        probeSession: fetchMe,
+        snapshot: () => fetchChatSnapshot(turnId, safeBotHandle || undefined),
+        applySnapshot: (snapshot) => {
+          if (isStale()) return;
+          // Replace all rendered fields in one React update before resuming after the
+          // producer's atomic snapshot watermark. Never append a snapshot to deltas.
+          updateAssistantBubble((m) => replaceAssistantSnapshot(m, snapshot));
+          if (snapshot.conversation_id) setActiveCidSynced(snapshot.conversation_id);
+          if (snapshot.finished) {
+            const terminal = snapshot.terminal || {};
+            if (snapshot.status === "error") {
+              setErrorBanner(typeof terminal.error === "string" ? terminal.error : "对话执行出错");
+            }
+            recovery.snapshot(snapshot);
+          }
+        },
+        onStatus: (status) => {
+          if (isStale()) return;
+          recovery.status(status);
+        },
+        onAuthError: (reason) => {
+          if (isStale()) return;
+          resetStreamState();
+          onSessionRevoked(reason);
+        },
+        onExpired: (reason) => {
+          if (isStale()) return;
+          updateAssistantBubble((m) => ({ ...m, status: "EXPIRED" }));
+          resetStreamState();
+          setErrorBanner(reason);
+          setResyncNeeded(true);
+          setStatusNotice("事件流已过期，请重新同步历史记录。");
+        },
+      });
       esRef.current = es;
 
       const isStale = () =>
@@ -2544,18 +2606,19 @@ export function ChatPane({
         }
       };
 
-      const finishAndAlign = (cidHint?: string | null, shouldDrainQueue = false) => {
+      const finishAndAlign = ({ conversationId, alignHistory, drainQueue }: ChatTurnCompletion) => {
         resetStreamState();
         if (!mountedRef.current) return;
         setStatusNotice(null);
         void loadSessions();
-        const alignCid = cidHint || activeCidRef.current;
-        if (mode === "remote" && alignCid && genRef.current === streamGen) {
+        const alignCid = conversationId || activeCidRef.current;
+        if (alignHistory && alignCid && genRef.current === streamGen) {
           void loadSessionHistory(alignCid, null, { expectedGen: streamGen, silent: true });
         }
-        if (shouldDrainQueue && pendingQueueRef.current.length > 0) {
-          window.setTimeout(() => {
-            drainNextQueuedTurnRef.current();
+        if (drainQueue && pendingQueueRef.current.length > 0) {
+          queueDrainTimerRef.current = window.setTimeout(() => {
+            queueDrainTimerRef.current = null;
+            if (mountedRef.current && genRef.current === streamGen) drainNextQueuedTurnRef.current();
           }, 80);
         }
       };
@@ -2639,80 +2702,44 @@ export function ChatPane({
         timelineEndRef.current?.scrollIntoView({ behavior: "auto" });
       });
 
-      es.addEventListener("done", (ev) => {
-        if (isStale()) return;
-        const d = parseData(ev as MessageEvent);
-        const resolvedCid =
-          typeof d.conversation_id === "string" && d.conversation_id ? d.conversation_id : null;
-        if (resolvedCid) {
-          setActiveCidSynced(resolvedCid);
-        }
-        if (d.worktree && typeof d.worktree === "object") {
-          syncActiveWorktree(d.worktree as SessionWorktreeInfo);
-        }
-        const finalResp = typeof d.response === "string" ? d.response : "";
-        updateAssistantBubble((m) => ({
-          ...m,
-          content: m.content.trim() ? m.content : finalResp || "(无文本输出)",
-          status: typeof d.status === "string" ? d.status : "DONE",
-        }));
-        finishAndAlign(resolvedCid, true);
-      });
-
-      es.addEventListener("aborted", (ev) => {
-        if (isStale()) return;
-        const d = parseData(ev as MessageEvent);
-        const partial = typeof d.partial_text === "string" ? d.partial_text : "";
-        const resolvedCid =
-          typeof d.conversation_id === "string" && d.conversation_id ? d.conversation_id : null;
-        updateAssistantBubble((m) => ({
-          ...m,
-          content: (m.content || partial) + "\n\n*[已停止生成]*",
-          status: "ABORTED",
-        }));
-        finishAndAlign(resolvedCid);
-      });
-
-      es.addEventListener("error", (ev) => {
-        if (isStale()) return;
-        const mev = ev as MessageEvent;
-        if (typeof mev.data === "string" && mev.data) {
-          const d = parseData(mev);
-          const msg = typeof d.error === "string" ? d.error : "对话执行出错";
+      recovery.bind(es, {
+        done: (d) => {
           const resolvedCid =
             typeof d.conversation_id === "string" && d.conversation_id ? d.conversation_id : null;
+          if (resolvedCid) setActiveCidSynced(resolvedCid);
+          if (d.worktree && typeof d.worktree === "object") {
+            syncActiveWorktree(d.worktree as SessionWorktreeInfo);
+          }
+          const finalResp = typeof d.response === "string" ? d.response : "";
+          updateAssistantBubble((m) => ({
+            ...m,
+            content: m.content.trim() ? m.content : finalResp || "(无文本输出)",
+            status: typeof d.status === "string" ? d.status : "DONE",
+          }));
+        },
+        aborted: (d) => {
+          const partial = typeof d.partial_text === "string" ? d.partial_text : "";
+          updateAssistantBubble((m) => ({
+            ...m,
+            content: (m.content || partial) + "\n\n*[已停止生成]*",
+            status: "ABORTED",
+          }));
+        },
+        error: (d) => {
+          const msg = typeof d.error === "string" ? d.error : "对话执行出错";
           setErrorBanner(msg);
           updateAssistantBubble((m) => ({
             ...m,
             content: m.content || `⚠️ ${msg}`,
             status: "ERROR",
           }));
-          finishAndAlign(resolvedCid);
-        } else if (mode === "remote") {
-          finishAndAlign(activeCidRef.current);
-        }
+        },
       });
 
-      es.addEventListener("resync_required", () => {
-        if (isStale()) return;
-        resetStreamState();
-        const curCid = activeCidRef.current;
-        if (curCid) {
-          setStatusNotice(null);
-          void loadSessionHistory(curCid, null, { expectedGen: streamGen, silent: true });
-        } else {
-          setResyncNeeded(true);
-          setStatusNotice("事件流超出缓冲窗口，请重新同步历史记录。");
-        }
-      });
+      // Both local and remote transports recover internally. Only producer terminal
+      // events (or a finished snapshot) may align history and drain the queue.
+      es.start();
 
-      es.addEventListener("auth_error", (ev) => {
-        if (isStale()) return;
-        const d = parseData(ev as MessageEvent);
-        const reason = typeof d.error === "string" ? d.error : "会话鉴权已失效";
-        resetStreamState();
-        onSessionRevoked(reason);
-      });
     },
     [
       acquireStreamSlot,
@@ -2867,8 +2894,11 @@ export function ChatPane({
         }
         void loadSessionHistory(curCid, null, { expectedGen: genRef.current, silent: true });
         if (sessionSyncEvent.status === "done" && pendingQueueRef.current.length > 0) {
-          window.setTimeout(() => {
-            drainNextQueuedTurnRef.current();
+          if (queueDrainTimerRef.current !== null) window.clearTimeout(queueDrainTimerRef.current);
+          const drainGen = genRef.current;
+          queueDrainTimerRef.current = window.setTimeout(() => {
+            queueDrainTimerRef.current = null;
+            if (mountedRef.current && genRef.current === drainGen) drainNextQueuedTurnRef.current();
           }, 120);
         }
       }
@@ -3358,19 +3388,16 @@ export function ChatPane({
   };
 
   drainNextQueuedTurnRef.current = () => {
-    if (
-      !mountedRef.current ||
-      isReadonly ||
-      isTeamModeRef.current ||
-      isFederationModeRef.current ||
-      streamingRef.current ||
-      interruptingRef.current
-    ) {
-      return;
-    }
-    const list = pendingQueueRef.current;
-    if (list.length === 0) return;
-    const [nextItem, ...rest] = list;
+    const queued = takeQueuedChatTurn(pendingQueueRef.current, {
+      mounted: mountedRef.current,
+      readonly: isReadonly,
+      team: isTeamModeRef.current,
+      federation: isFederationModeRef.current,
+      streaming: streamingRef.current,
+      interrupting: interruptingRef.current,
+    });
+    if (!queued) return;
+    const { next: nextItem, rest } = queued;
     pendingQueueRef.current = rest;
     setPendingQueue(rest);
     void dispatchChatTurn(nextItem, "queue");
@@ -4643,7 +4670,10 @@ export function ChatPane({
                   onRemoveAttachment={composerAtts.removeAttachment}
                   onRemoveContextFile={composerAtts.removeContextFile}
                   onPreviewImage={(src, name) => setLightboxImage({ src, name })}
+                  onEditImage={composerAtts.beginAnnotation}
                 />
+                {composerAtts.annotationModal}
+                <VoiceInputButton sessionKey={activeCid || ""} draft={draft} onDraftChange={setDraft} disabled={isReadonly || interrupting} />
 
                 <textarea
                   ref={composerTextareaRef}

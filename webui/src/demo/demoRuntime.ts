@@ -790,8 +790,11 @@ class DemoWebSocket {
 }
 
 function installFailClosedFetch(): void {
-  window.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+  const localFetch = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    // Local raster previews are created by the attachment UI, never a network escape.
+    if (url.startsWith(`blob:${window.location.origin}/`)) return localFetch(input, init);
     return new Response(
       JSON.stringify({
         ok: false,

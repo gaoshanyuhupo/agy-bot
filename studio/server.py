@@ -35,6 +35,7 @@ from .egress_pool_service import StudioEgressPoolService
 from .event_hub import StudioEventHub
 from .federation_service import StudioFederationService
 from .gateway_service import GatewayService
+from .stt_service import STTService
 from .git_workflow import StudioGitWorkflowService
 from .google_accounts_service import StudioGoogleAccountsService
 from .room_service import StudioRoomService
@@ -57,6 +58,7 @@ BOT_CONTROL_KEY: web.AppKey[StudioBotControlService] = web.AppKey("bot_control",
 ROOM_SERVICE_KEY: web.AppKey[StudioRoomService] = web.AppKey("room_service", StudioRoomService)
 ATTENTION_SERVICE_KEY: web.AppKey[StudioAttentionService] = web.AppKey("attention_service", StudioAttentionService)
 SECRETS_CONFIG_KEY: web.AppKey[SecretsConfigService] = web.AppKey("secrets_config", SecretsConfigService)
+STT_SERVICE_KEY: web.AppKey[STTService] = web.AppKey("stt_service", STTService)
 GATEWAY_SERVICE_KEY: web.AppKey[GatewayService] = web.AppKey("gateway_service", GatewayService)
 GOOGLE_ACCOUNTS_KEY: web.AppKey[StudioGoogleAccountsService] = web.AppKey(
     "google_accounts", StudioGoogleAccountsService
@@ -308,6 +310,7 @@ def create_app(
         chat_service.audit,
         event_hub=event_hub,
     )
+    stt_service = STTService(auth, secrets_config, chat_service.audit, gateway_service)
     google_accounts_svc = google_accounts_service or StudioGoogleAccountsService(
         auth,
         sources,
@@ -366,6 +369,7 @@ def create_app(
     app[ATTENTION_SERVICE_KEY] = attention_service
     app[SECRETS_CONFIG_KEY] = secrets_config
     app[GATEWAY_SERVICE_KEY] = gateway_service
+    app[STT_SERVICE_KEY] = stt_service
     app[GOOGLE_ACCOUNTS_KEY] = google_accounts_svc
     app[WORKBENCH_STATE_KEY] = workbench_state
     app[FEDERATION_SERVICE_KEY] = federation_svc
@@ -378,6 +382,7 @@ def create_app(
         event_hub.start_watcher()
 
     async def _on_cleanup(application: web.Application) -> None:
+        await stt_service.close_all()
         await browser_control_svc.close_all()
         await egress_pool_svc.close_all()
         await federation_svc.close_all()
@@ -684,6 +689,7 @@ def create_app(
     app.router.add_get("/api/chat/attachments/{att_id}", attachment_service.handle_get_attachment)
     app.router.add_post("/api/chat/send", chat_service.handle_chat_send)
     app.router.add_post("/api/chat/abort", chat_service.handle_chat_abort)
+    app.router.add_get("/api/chat/snapshot", chat_service.handle_chat_snapshot)
     app.router.add_get("/api/chat/stream", chat_service.handle_chat_stream)
 
     # Phase A M2: Jobs Control Plane, Safe Schedules R/W & Global Real-Time SSE
@@ -747,6 +753,9 @@ def create_app(
     app.router.add_post("/api/secrets/openbao/test", secrets_config.handle_test_openbao)
 
     # External Model Gateways CRUD & Bounded /probe (SecretStore-backed)
+    app.router.add_get("/api/stt/config", stt_service.handle_get_config)
+    app.router.add_put("/api/stt/config", stt_service.handle_put_config)
+    app.router.add_post("/api/stt/transcribe", stt_service.handle_transcribe)
     app.router.add_get("/api/gateways", gateway_service.handle_list_gateways)
     app.router.add_post("/api/gateways", gateway_service.handle_create_gateway)
     app.router.add_post("/api/gateways/probe", gateway_service.handle_probe_gateway)

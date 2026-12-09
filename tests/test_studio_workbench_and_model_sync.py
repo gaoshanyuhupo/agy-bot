@@ -205,8 +205,10 @@ class TestStaticAndSlugInvariants(unittest.TestCase):
         app_src = (REPO_ROOT / "webui" / "src" / "App.tsx").read_text(encoding="utf-8")
 
         # SSE bindings for cross-device sidebar sync & gateway hot updates
-        self.assertIn('bindType("gateways_updated")', api_src)
-        self.assertIn('bindType("workbench_state_updated")', api_src)
+        self.assertIn('"gateways_updated"', api_src)
+        self.assertIn('"workbench_state_updated"', api_src)
+        self.assertIn("for (const type of events)", api_src)
+        self.assertIn("this.stream.addEventListener(type", api_src)
         self.assertIn("fetchWorkbenchState", api_src)
         self.assertIn("updateWorkbenchState", api_src)
         self.assertIn('ev.type === "gateways_updated"', app_src)

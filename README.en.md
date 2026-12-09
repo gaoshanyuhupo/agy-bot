@@ -10,6 +10,34 @@ An open-source AI collaborative workbench and multi-channel agent suite built na
 
 ---
 
+## Real Demo Screenshots
+
+> **[▶ Open Live Demo · no installation](https://aibigbigworld.com/agy-bot/demo/)** — Synthetic data and locally simulated interactions only: no real backend, microphone, or external transcription. Real bots, secret custody, stream recovery and browser takeover require a configured deployment.
+
+| Desktop dark / Canvas annotation | Desktop light / dual-mode STT |
+| :--- | :--- |
+| ![Dark workbench](docs/images/demo-workbench-dark.webp) | ![Light workbench](docs/images/demo-workbench-light.webp) |
+| ![Canvas annotation](docs/images/demo-annotator.webp) | ![STT settings](docs/images/demo-stt-settings.webp) |
+
+![Mobile workbench](docs/images/demo-mobile.webp)
+
+### Three Levels to Get Started
+
+| Level | Action and capabilities |
+| :--- | :--- |
+| **L1 · 0-second online preview** | [Live Demo](https://aibigbigworld.com/agy-bot/demo/) · No signup, keys or backend required |
+| **L2 · 3-minute Docker Compose** | `docker compose -f docker-compose.example.yml up -d` · [Docker](docs/AI-INSTALL.md) |
+| **L3 · Full local deployment** | `agy-bot setup` → `agy-bot doctor` · [AI-INSTALL](docs/AI-INSTALL.md) · Multi-bot / 9 channels / federation / Live Browser; configure accounts and secrets before production use |
+
+### Latest Interaction Capabilities
+
+- **Wave 1** — Bounded `seq` event replay with `epoch` validation automatically resumes streams after mobile backgrounding or network changes, within the retained window and valid session; expired state safely resynchronizes.
+- **Wave 2** — Pure frontend Canvas screenshot annotation and direct send; dual-mode STT supports browser-native recognition and an OpenAI-compatible backend with OpenBao-managed secrets. Transcripts populate drafts, never auto-send; native recognition may use the browser vendor cloud.
+
+![Architecture](docs/images/architecture.svg)
+
+---
+
 ## Feature Highlights at a Glance
 
 | Core Capability | Pain Point Solved |

@@ -2467,3 +2467,25 @@ declare global {
     };
   }
 }
+
+/** Public STT configuration. Secrets are never returned by the server. */
+export interface SttConfig {
+  mode: "auto" | "browser" | "server";
+  language: string;
+  provider_type: "gateway" | "custom";
+  gateway_id: string;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  secret_backend_ready: boolean;
+  limits: {
+    max_audio_bytes: number;
+    max_multipart_bytes: number;
+    max_concurrent: number;
+    max_response_bytes: number;
+  };
+}
+export type SttConfigPatch = Partial<Pick<SttConfig,
+  "mode" | "language" | "provider_type" | "gateway_id" | "base_url" | "model"
+>> & { api_key?: string };

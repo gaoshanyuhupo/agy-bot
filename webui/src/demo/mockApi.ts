@@ -5702,3 +5702,47 @@ export function formatUsd(n: number): string {
   if (n < 1) return `$${n.toFixed(3)}`;
   return `$${n.toFixed(2)}`;
 }
+
+// Demo recovery remains entirely in memory; no request reaches /api/chat/snapshot.
+export async function fetchChatSnapshot(turnId: string, _bot?: string) {
+  return {
+    content: "", thinking: "", tool_calls: [] as import("../types").ChatToolCall[],
+    epoch: "demo", snapshot_seq: 0, status: "done", finished: true,
+    terminal: {}, conversation_id: turnId,
+  };
+}
+
+export const chatStreamLifecycle = false;
+
+export const isDemoMode = true;
+export async function simulateDemoTranscription(): Promise<{text: string}> {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  return { text: demoSttConfig.language.startsWith("en") ? "Demo voice transcription" : "演示语音转写" };
+}
+let demoSttConfig: import("../types").SttConfig = {
+  mode: "auto", language: "zh", provider_type: "custom", gateway_id: "", base_url: "", model: "whisper-1",
+  has_api_key: false, api_key_masked: "", secret_backend_ready: false,
+  limits: { max_audio_bytes: 10 * 1024 * 1024, max_multipart_bytes: 10 * 1024 * 1024 + 128 * 1024, max_concurrent: 4, max_response_bytes: 512 * 1024 },
+};
+function checkSttAbort(signal?: AbortSignal) {
+  if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
+}
+export async function fetchSttConfig(signal?: AbortSignal): Promise<import("../types").SttConfig> {
+  checkSttAbort(signal); requireAuth(); return structuredClone(demoSttConfig);
+}
+export async function updateSttConfig(patch: import("../types").SttConfigPatch, signal?: AbortSignal): Promise<import("../types").SttConfig> {
+  checkSttAbort(signal);
+  const session = requireAuth();
+  if (session.role !== "admin") throw new StudioApiError("只读账号不可修改语音设置", 403, "studio_stt");
+  const { api_key, ...safe } = patch;
+  demoSttConfig = { ...demoSttConfig, ...safe,
+    has_api_key: demoSttConfig.has_api_key || !!api_key,
+    api_key_masked: demoSttConfig.has_api_key || api_key ? "••••••••" : "" };
+  return structuredClone(demoSttConfig);
+}
+export async function transcribeAudio(_audio: Blob, signal?: AbortSignal): Promise<{ text: string }> {
+  checkSttAbort(signal);
+  const session = requireAuth();
+  if (session.role !== "admin") throw new StudioApiError("只读账号不可转写", 403, "studio_stt");
+  return { text: demoSttConfig.language.startsWith("en") ? "Demo voice transcription" : "演示语音转写" };
+}

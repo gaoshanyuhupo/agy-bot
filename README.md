@@ -10,6 +10,34 @@
 
 ---
 
+## 真实 Demo 界面
+
+> **[▶ 立即体验在线 Live Demo · 无需安装](https://aibigbigworld.com/agy-bot/demo/)** — 全部为合成数据与本地模拟交互；不会连接真实后端、调用麦克风或外部语音识别。真实 Bot、凭据托管、续流和浏览器接管需要部署并配置后端。
+
+| 桌面暗色 / Canvas 标注 | 桌面亮色 / 双模 STT |
+| :--- | :--- |
+| ![Dark workbench](docs/images/demo-workbench-dark.webp) | ![Light workbench](docs/images/demo-workbench-light.webp) |
+| ![Canvas annotation](docs/images/demo-annotator.webp) | ![STT settings](docs/images/demo-stt-settings.webp) |
+
+![Mobile workbench](docs/images/demo-mobile.webp)
+
+### 三级上手路径
+
+| 级别 | 操作与能力 |
+| :--- | :--- |
+| **L1 · 0 秒在线体验** | [Live Demo](https://aibigbigworld.com/agy-bot/demo/) · 免注册、免密钥、纯模拟 |
+| **L2 · 3 分钟 Docker Compose** | `docker compose -f docker-compose.example.yml up -d` · [Docker](docs/AI-INSTALL.md) |
+| **L3 · 本机完整部署** | `agy-bot setup` → `agy-bot doctor` · [AI-INSTALL](docs/AI-INSTALL.md) · 多 Bot / 9 渠道 / 联邦协作 / Live Browser；生产使用前配置账号与密钥 |
+
+### 最新交互能力
+
+- **Wave 1** — 有界 `seq` 事件重放与 `epoch` 校验，移动端切后台/切网后自动续流；在保留窗口与有效会话范围内恢复，过期时安全重新同步。
+- **Wave 2** — 纯前端 Canvas 截图标注后直发；双模 STT 支持浏览器原生识别与 OpenBao 托管密钥的 OpenAI 兼容后端。只填入草稿，不自动发送；浏览器原生识别可能使用厂商云服务。
+
+![Architecture](docs/images/architecture.svg)
+
+---
+
 ## 核心能力一览
 
 | 核心模块 | 解决什么痛点 |

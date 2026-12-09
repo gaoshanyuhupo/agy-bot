@@ -1,3 +1,4 @@
+import { VoiceInputButton } from "./VoiceInputButton";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -290,6 +291,7 @@ export function RoomPanel({
   );
 
   const composerAtts = useAttachmentComposer({
+    sessionKey: effectiveRoomId,
     disabled: isReadonly || sending,
     onAuthError: handleAuthErr,
   });
@@ -2135,7 +2137,10 @@ export function RoomPanel({
             onRemoveAttachment={composerAtts.removeAttachment}
             onRemoveContextFile={composerAtts.removeContextFile}
             onPreviewImage={(src, name) => setLightboxImage({ src, name })}
+            onEditImage={composerAtts.beginAnnotation}
           />
+          {composerAtts.annotationModal}
+          <VoiceInputButton sessionKey={effectiveRoomId} draft={draft} onDraftChange={setDraft} disabled={isReadonly || sending} />
 
           <textarea
             rows={2}

@@ -9,7 +9,7 @@ Provides zero-dependency stdlib HTTP/1.1-over-UDS IPC with:
   `CF-Connecting-IP`, `X-Real-IP`)
 - Zero trust in caller-supplied `role` fields: Bridge always recomputes live RBAC
 - Cross-process `fcntl.flock` conversation leases (`BUS_DIR/conv_locks/<sha256(cid)>.lock`)
-- Bounded per-bot turn event ring buffer (<= 32 turns; <= 512 events & <= 2 MiB per turn)
+- Bounded per-bot turn event ring buffer (<= 32 turns; <= 2048 events & <= 2 MiB per turn)
 """
 
 from __future__ import annotations
@@ -41,8 +41,11 @@ MAX_TG_GROUP_CONTENT_BYTES = 16 * 1024
 MAX_IPC_BODY_BYTES = 128 * 1024
 
 DEFAULT_MAX_TURNS = 32
-DEFAULT_MAX_EVENTS_PER_TURN = 512
+DEFAULT_MAX_EVENTS_PER_TURN = 2048
 DEFAULT_MAX_BYTES_PER_TURN = 2 * 1024 * 1024
+MAX_TURN_FRAME_BYTES = 12 * 1024
+MAX_TURN_SNAPSHOT_BYTES = 2 * 1024 * 1024
+PRODUCER_EPOCH = secrets.token_hex(16)
 
 _FORBIDDEN_PROXY_HEADERS = frozenset({"x-forwarded-for", "cf-connecting-ip", "x-real-ip"})
 _TERMINAL_EVENTS = frozenset({"done", "aborted", "error"})
@@ -668,6 +671,8 @@ class _TurnRecord:
         "aborted",
         "max_events",
         "max_bytes",
+        "redactors",
+        "snapshot",
     )
 
     def __init__(
@@ -684,6 +689,12 @@ class _TurnRecord:
         max_events: int,
         max_bytes: int,
     ) -> None:
+        try:
+            from .stream_redaction import StreamRedactor
+        except ImportError:
+            from stream_redaction import StreamRedactor
+        self.redactors = {k: StreamRedactor() for k in ("text_delta", "thinking")}
+        self.snapshot = {"content": "", "thinking": "", "tool_calls": []}
         self.turn_id = turn_id
         self.owner_user_id = int(owner_user_id)
         self.actor_username = str(actor_username or "")
@@ -707,7 +718,7 @@ class _TurnRecord:
 
 
 class TurnEventBuffer:
-    """Thread-safe bounded turn event buffer (<=32 turns; <=512 events & <=2MiB per turn)."""
+    """Thread-safe bounded turn event buffer (<=32 turns; <=2048 events & <=2MiB per turn)."""
 
     def __init__(
         self,
@@ -719,8 +730,10 @@ class TurnEventBuffer:
         self.max_turns = max(1, int(max_turns))
         self.max_events_per_turn = max(1, int(max_events_per_turn))
         self.max_bytes_per_turn = max(1024, int(max_bytes_per_turn))
+        self.epoch = PRODUCER_EPOCH
         self._cond = threading.Condition()
         self._turns: collections.OrderedDict[str, _TurnRecord] = collections.OrderedDict()
+        self._evicted_owners: collections.OrderedDict[str, int] = collections.OrderedDict()
 
     def create_turn(
         self,
@@ -757,11 +770,22 @@ class TurnEventBuffer:
             evicted = False
             for tid, rec in list(self._turns.items()):
                 if rec.finished:
+                    self._remember_evicted_locked(tid, rec.owner_user_id)
                     self._turns.pop(tid, None)
                     evicted = True
                     break
             if not evicted:
-                self._turns.popitem(last=False)
+                tid, rec = self._turns.popitem(last=False)
+                self._remember_evicted_locked(tid, rec.owner_user_id)
+
+    def _remember_evicted_locked(self, turn_id: str, owner: int) -> None:
+        self._evicted_owners[turn_id] = owner
+        while len(self._evicted_owners) > self.max_turns * 4:
+            self._evicted_owners.popitem(last=False)
+
+    def evicted_owner(self, turn_id: str) -> int | None:
+        with self._cond:
+            return self._evicted_owners.get(turn_id)
 
     def get_turn_info(self, turn_id: str) -> dict[str, Any] | None:
         with self._cond:
@@ -834,40 +858,122 @@ class TurnEventBuffer:
                     }
             return None
 
-    def append(self, turn_id: str, event_type: str, payload: dict[str, Any] | None = None) -> int:
-        data = dict(payload) if isinstance(payload, dict) else {}
-        if event_type == "init" and data.get("conversation_id"):
-            cid_val = str(data["conversation_id"])
-        else:
-            cid_val = None
-        encoded_len = len(
-            json.dumps({"event": event_type, "data": data}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        )
+    def snapshot(self, turn_id: str, owner_user_id: int) -> dict[str, Any] | None:
+        # Ownership and the watermark are checked/copied under the producer lock.
         with self._cond:
             rec = self._turns.get(turn_id)
-            if rec is None:
+            if rec is None or rec.owner_user_id != owner_user_id:
+                return None
+            return json.loads(json.dumps({
+                **rec.snapshot, "epoch": self.epoch, "snapshot_seq": rec.next_seq - 1,
+                "turn_id": turn_id, "conversation_id": rec.cid, "status": rec.status,
+                "finished": rec.finished,
+            }))
+
+    def _store_locked(self, rec: _TurnRecord, event_type: str, data: dict[str, Any]) -> int:
+        data = {**data, "epoch": self.epoch}
+        old_snapshot = {**rec.snapshot, "tool_calls": [dict(t) for t in rec.snapshot["tool_calls"]]}
+        # Real producers send the complete answer again at terminal. Keep the
+        # bounded frame compact without truncating or turning success into error;
+        # the client atomically fetches this authoritative text before finishing.
+        terminal_text_key = {"done": "response", "aborted": "partial_text"}.get(event_type)
+        if terminal_text_key and isinstance(data.get(terminal_text_key), str):
+            text = data[terminal_text_key]
+            if len(text.encode("utf-8")) > min(MAX_TURN_FRAME_BYTES, rec.max_bytes) // 2:
+                if len(text.encode("utf-8")) <= MAX_TURN_SNAPSHOT_BYTES - 512:
+                    rec.snapshot["content"] = text
+                    data = {k: v for k, v in data.items() if k != terminal_text_key}
+                    data["snapshot_required"] = True
+                else:
+                    event_type, data = "error", {"error": "turn_snapshot_limit", "epoch": self.epoch}
+        size = len(json.dumps({"seq": rec.next_seq, "event": event_type, "data": data}, ensure_ascii=False).encode("utf-8"))
+        if size > min(MAX_TURN_FRAME_BYTES, rec.max_bytes):
+            event_type, data = "error", {"error": "turn_frame_limit", "epoch": self.epoch}
+            size = len(json.dumps({"seq": rec.next_seq, "event": event_type, "data": data}).encode())
+        if event_type == "init" and data.get("conversation_id"):
+            rec.cid = str(data["conversation_id"])
+        if event_type == "turn_start":
+            rec.status = "running"
+        key = {"text_delta": "content", "thinking": "thinking"}.get(event_type)
+        if key:
+            candidate = rec.snapshot[key] + str(data.get("delta") or "")
+            if len(candidate.encode()) > MAX_TURN_SNAPSHOT_BYTES:
+                event_type, data = "error", {"error": "turn_snapshot_limit", "epoch": self.epoch}
+                size = len(json.dumps({"seq": rec.next_seq, "event": event_type, "data": data}).encode())
+            else:
+                rec.snapshot[key] = candidate
+        if event_type == "tool_use":
+            if len(rec.snapshot["tool_calls"]) >= 256:
+                event_type, data = "error", {"error": "turn_tool_limit", "epoch": self.epoch}
+                size = len(json.dumps({"seq": rec.next_seq, "event": event_type, "data": data}).encode())
+            else:
+                rec.snapshot["tool_calls"].append({"name": data.get("tool_name", "tool"), "active": True})
+        if event_type == "tool_result":
+            for tool in rec.snapshot["tool_calls"]:
+                if tool["name"] == data.get("tool_name") and tool["active"]:
+                    tool.update(active=False, duration_seconds=data.get("duration_seconds"))
+        if event_type in _TERMINAL_EVENTS:
+            rec.status, rec.finished, rec.finished_at = event_type, True, time.time()
+            rec.snapshot["terminal"] = {k: v for k, v in data.items() if k in (
+                "epoch", "conversation_id", "response", "partial_text", "error", "status", "reason", "code"
+            )}
+        if len(json.dumps(rec.snapshot, ensure_ascii=False).encode()) > MAX_TURN_SNAPSHOT_BYTES - 256:
+            rec.snapshot = old_snapshot
+            event_type, data = "error", {"error": "turn_snapshot_limit", "epoch": self.epoch}
+            rec.status, rec.finished, rec.finished_at = "error", True, time.time()
+            rec.snapshot["terminal"] = data
+            size = len(json.dumps({"seq": rec.next_seq, "event": event_type, "data": data}).encode())
+        seq = rec.next_seq
+        rec.next_seq += 1
+        rec.events.append((seq, event_type, data, size))
+        rec.total_bytes += size
+        while len(rec.events) > rec.max_events or rec.total_bytes > rec.max_bytes:
+            old_seq, _, _, old_len = rec.events.popleft()
+            rec.total_bytes -= old_len
+            rec.dropped_before_seq = old_seq
+        return seq
+
+    def append(self, turn_id: str, event_type: str, payload: dict[str, Any] | None = None) -> int:
+        try:
+            from .stream_redaction import redact_secrets_only
+        except ImportError:
+            from stream_redaction import redact_secrets_only
+        data = dict(payload or {})
+        with self._cond:
+            rec = self._turns.get(turn_id)
+            if rec is None or rec.finished:
                 return 0
-            if cid_val:
-                rec.cid = cid_val
-            if event_type == "turn_start":
-                rec.status = "running"
-            elif event_type in _TERMINAL_EVENTS:
-                rec.status = event_type
-                rec.finished = True
-                rec.finished_at = time.time()
-
-            seq = rec.next_seq
-            rec.next_seq += 1
-            rec.events.append((seq, event_type, data, encoded_len))
-            rec.total_bytes += encoded_len
-
-            while len(rec.events) > rec.max_events or (
-                len(rec.events) > 1 and rec.total_bytes > rec.max_bytes
-            ):
-                old_seq, _old_ev, _old_data, old_len = rec.events.popleft()
-                rec.total_bytes = max(0, rec.total_bytes - old_len)
-                rec.dropped_before_seq = max(rec.dropped_before_seq, old_seq)
-
+            seq = rec.next_seq - 1
+            if event_type in rec.redactors:
+                delta = rec.redactors[event_type].feed(str(data.get("delta") or ""))
+                # Split at Unicode boundaries before assigning stable producer IDs.
+                for i in range(0, len(delta), 1024):
+                    if rec.finished:
+                        break
+                    seq = self._store_locked(rec, event_type, {"step_index": int(data.get("step_index") or 0), "delta": delta[i:i+1024]})
+            else:
+                if event_type in _TERMINAL_EVENTS:
+                    for kind, redactor in rec.redactors.items():
+                        tail = redactor.flush()
+                        for i in range(0, len(tail), 1024):
+                            seq = self._store_locked(rec, kind, {"delta": tail[i:i+1024]})
+                # Deep redaction happens once, before storage and sequence assignment.
+                def sanitize(value: Any) -> Any:
+                    if isinstance(value, str):
+                        return redact_secrets_only(value)
+                    if isinstance(value, dict):
+                        return {
+                            str(k): "[REDACTED]" if re.search(
+                                r"(?i)(?:token|secret|password|passwd|credential|authorization|cookie|api.?key)", str(k)
+                            ) else sanitize(v)
+                            for k, v in value.items()
+                        }
+                    if isinstance(value, list):
+                        return [sanitize(v) for v in value]
+                    return value
+                safe = sanitize(data)
+                if not rec.finished:
+                    seq = self._store_locked(rec, event_type, safe)
             self._cond.notify_all()
             return seq
 
@@ -887,6 +993,7 @@ class TurnEventBuffer:
         turn_id: str,
         *,
         after_seq: int = 0,
+        epoch: str | None = None,
         should_stop: Callable[[], bool] | None = None,
         wait_slice_sec: float = 0.5,
     ) -> Iterator[dict[str, Any]]:
@@ -905,19 +1012,20 @@ class TurnEventBuffer:
                     yield {
                         "seq": cursor,
                         "event": "resync_required",
-                        "data": {"turn_id": turn_id, "reason": "turn_evicted"},
+                        "data": {"turn_id": turn_id, "reason": "turn_evicted", "epoch": self.epoch, "current_epoch": self.epoch, "current_seq": 0},
                     }
                     return
 
                 earliest_seq = rec.events[0][0] if rec.events else rec.next_seq
-                if rec.dropped_before_seq > 0 and cursor < rec.dropped_before_seq:
+                if (epoch and epoch != self.epoch) or cursor > rec.next_seq - 1 or cursor < rec.dropped_before_seq:
                     resync_ev = {
                         "seq": rec.next_seq - 1,
                         "event": "resync_required",
                         "data": {
                             "turn_id": turn_id,
                             "conversation_id": rec.cid,
-                            "reason": "buffer_overflow",
+                            "reason": ("epoch_mismatch" if epoch and epoch != self.epoch else "future_cursor" if cursor > rec.next_seq - 1 else "buffer_overflow"),
+                            "epoch": self.epoch, "current_epoch": self.epoch, "current_seq": rec.next_seq - 1,
                             "dropped_before_seq": rec.dropped_before_seq,
                             "earliest_available_seq": earliest_seq,
                         },
@@ -1249,7 +1357,7 @@ class _StudioIPCHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/ipc/chat/stream":
+        if path in ("/ipc/chat/stream", "/ipc/chat/snapshot"):
             raw_uid = (qs.get("user_id") or [self.headers.get("X-Bridge-User-Id") or ""])[0]
             ok_u, uid, err_u = self._authorize_admin_user(raw_uid)
             if not ok_u or uid is None:
@@ -1263,13 +1371,26 @@ class _StudioIPCHandler(http.server.BaseHTTPRequestHandler):
 
             info = self.ipc.buffer.get_turn_info(turn_id)
             if info is None:
-                self._send_json(404, {"ok": False, "error": "未找到对应的对话轮次"})
-                return
+                if self.ipc.buffer.evicted_owner(turn_id) != uid:
+                    self._send_json(404, {"ok": False, "error": "未找到对应的对话轮次"})
+                    return
+                if path == "/ipc/chat/snapshot":
+                    self._send_json(410, {"error": "turn_evicted", "reason": "turn_evicted"})
+                    return
+                info = {"owner_user_id": uid}
             if int(info["owner_user_id"]) != uid:
                 self._send_json(403, {"ok": False, "error": "无权订阅其他用户的对话流"})
                 return
 
-            raw_after = ((qs.get("after_seq") or ["0"])[0]).strip()
+            if path == "/ipc/chat/snapshot":
+                snapshot = self.ipc.buffer.snapshot(turn_id, uid)
+                if not self._authorize_admin_user(raw_uid)[0]:
+                    self._send_json(403, {"error": "access revoked"})
+                    return
+                self._send_json(200 if snapshot else 404, snapshot or {"error": "turn_evicted"})
+                return
+
+            raw_after = ((qs.get("after_seq") or [self.headers.get("Last-Event-ID", "0")])[0]).strip()
             try:
                 after_seq = max(0, int(raw_after))
             except ValueError:
@@ -1277,6 +1398,10 @@ class _StudioIPCHandler(http.server.BaseHTTPRequestHandler):
 
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("X-Event-Epoch", self.ipc.buffer.epoch)
+            # v1 guarantees cross-frame redaction BEFORE stable producer seq IDs.
+            self.send_header("X-Event-Redacted", "1")
+            self.send_header("X-Event-Protocol", "1")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Transfer-Encoding", "chunked")
             self.send_header("Connection", "close")
@@ -1287,9 +1412,12 @@ class _StudioIPCHandler(http.server.BaseHTTPRequestHandler):
                 for ev in self.ipc.buffer.iter_events(
                     turn_id,
                     after_seq=after_seq,
-                    should_stop=lambda: self.ipc._stopping.is_set(),
+                    epoch=(qs.get("epoch") or [self.headers.get("X-Event-Epoch")])[0],
+                    should_stop=lambda: self.ipc._stopping.is_set() or not self._authorize_admin_user(raw_uid)[0],
                     wait_slice_sec=0.35,
                 ):
+                    if not self._authorize_admin_user(raw_uid)[0]:
+                        break
                     line = (json.dumps(ev, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
                     chunk_hdr = f"{len(line):x}\r\n".encode("ascii")
                     self.wfile.write(chunk_hdr + line + b"\r\n")

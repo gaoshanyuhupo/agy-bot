@@ -825,6 +825,206 @@ class TestPAC2C3C4StudioChatEndToEnd(unittest.IsolatedAsyncioTestCase):
         sid = resp.cookies[SESSION_COOKIE_NAME].value
         return sid, body["csrf_token"]
 
+    async def test_round2_f1_legacy_split_stream_rejected_before_any_business_frame(self):
+        """Actual UDS handshake with a legacy/raw producer, not a per-frame regex mock."""
+        sid, csrf = await self._login("AdminA", "EXAMPLE_ADMIN_A_PW_01")
+        sent = await self.client.post("/api/chat/send", cookies={SESSION_COOKIE_NAME: sid},
+            headers={"Origin": self.origin, "X-Studio-CSRF": csrf}, json={"prompt": "mixed version"})
+        tid = (await sent.json())["turn_id"]
+        secret = "ghp_" + "EXAMPLE_ONLY_SYNTHETIC_12345"
+        service = self.app[CHAT_SERVICE_KEY]
+        original_header = studio_ipc._StudioIPCHandler.send_header
+        original_cleanup = service._close_upstream_stream
+        cleaned = []
+
+        async def close_and_record(entry):
+            await original_cleanup(entry)
+            cleaned.append(entry)
+
+        for terminal in ("done", "aborted", "error", None):
+            for capability in (None, "0", "missing_epoch", "missing_protocol"):
+                with self.subTest(terminal=terminal, capability=capability):
+                    def legacy_header(handler, name, value):
+                        if name == "X-Event-Redacted" and capability in (None, "0"):
+                            if capability == "0":
+                                original_header(handler, name, "0")
+                            return
+                        if name == "X-Event-Epoch" and capability == "missing_epoch":
+                            return
+                        if name == "X-Event-Protocol" and capability == "missing_protocol":
+                            return
+                        original_header(handler, name, value)
+
+                    def raw_frames(*args, **kwargs):
+                        seq = 0
+                        for kind in ("text_delta", "thinking"):
+                            for piece in (secret[:9], secret[9:]):
+                                seq += 1
+                                yield {"seq": seq, "event": kind, "data": {"delta": piece}}
+                        if terminal:
+                            yield {"seq": seq + 1, "event": terminal, "data": {"response": "LEGACY_END"}}
+
+                    with mock.patch.object(studio_ipc._StudioIPCHandler, "send_header", legacy_header), \
+                         mock.patch.object(self.ipc_buffer, "iter_events", raw_frames), \
+                         mock.patch.object(service, "_close_upstream_stream", close_and_record):
+                        response = await self.client.get(f"/api/chat/stream?turn_id={tid}",
+                            cookies={SESSION_COOKIE_NAME: sid})
+                        body = await asyncio.wait_for(response.text(), 2)
+                        self.assertEqual(response.status, 502)
+                        self.assertIn("bridge_stream_protocol_required", body)
+                        for forbidden in (secret[:9], secret[9:], "event:", "LEGACY_END"):
+                            self.assertNotIn(forbidden, body)
+                        self.assertNotIn("text/event-stream", response.headers.get("Content-Type", ""))
+                    self.assertFalse(service._active_streams)
+                    self.assertIsNone(cleaned[-1]["stream_resp"])
+                    self.assertTrue(cleaned[-1]["upstream_resp"].closed)
+                    self.assertTrue(cleaned[-1]["upstream_cli"].closed)
+
+    async def test_round2_f1_modern_stream_advertises_redaction_and_stable_protocol(self):
+        tid = "round2-protocol"
+        self.ipc_buffer.create_turn(tid, owner_user_id=ADMIN_UID_A)
+        self.ipc_buffer.append(tid, "done", {"response": "ok"})
+        status, headers, _body = await asyncio.to_thread(
+            _uds_http_request, self.ipc_srv.sock_path, "GET",
+            f"/ipc/chat/stream?turn_id={tid}&user_id={ADMIN_UID_A}",
+            headers={"X-Bridge-IPC-Token": self.ipc_srv.token})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["x-event-redacted"], "1")
+        self.assertEqual(headers["x-event-protocol"], "1")
+        self.assertEqual(headers["x-event-epoch"], self.ipc_buffer.epoch)
+
+    async def test_round2_f1_modern_capability_flushes_both_channels_on_each_terminal(self):
+        sid, csrf = await self._login("AdminA", "EXAMPLE_ADMIN_A_PW_01")
+        secret = "ghp_" + "EXAMPLE_ONLY_SYNTHETIC_12345"
+        for terminal in ("done", "aborted", "error"):
+            with self.subTest(terminal=terminal):
+                sent = await self.client.post("/api/chat/send", cookies={SESSION_COOKIE_NAME: sid},
+                    headers={"Origin": self.origin, "X-Studio-CSRF": csrf}, json={"prompt": "modern"})
+                tid = (await sent.json())["turn_id"]
+                for channel in ("text_delta", "thinking"):
+                    self.ipc_buffer.append(tid, channel, {"delta": "prefix " + secret[:9]})
+                    self.ipc_buffer.append(tid, channel, {"delta": secret[9:] + " suffix"})
+                self.ipc_buffer.append(tid, terminal, {"response": "", "error": "synthetic failure"})
+                response = await self.client.get(f"/api/chat/stream?turn_id={tid}",
+                    cookies={SESSION_COOKIE_NAME: sid})
+                self.assertEqual(response.status, 200)
+                body = await asyncio.wait_for(response.text(), 2)
+                channels = {"text_delta": "", "thinking": ""}
+                ids = []
+                for block in body.split("\n\n"):
+                    fields = dict(line.split(":", 1) for line in block.splitlines() if ":" in line)
+                    kind = fields.get("event", "").strip()
+                    if kind in channels:
+                        channels[kind] += json.loads(fields["data"])["delta"]
+                    if "id" in fields:
+                        ids.append(int(fields["id"]))
+                self.assertEqual(channels, {k: "prefix [REDACTED] suffix" for k in channels})
+                self.assertEqual(ids, sorted(set(ids)))
+                self.assertNotIn(secret, body)
+                self.assertEqual(body.count(f"event: {terminal}\n"), 1)
+
+    async def test_round2_f2_sse_capacity_429_snapshot_still_200_running(self):
+        sid, csrf = await self._login("AdminA", "EXAMPLE_ADMIN_A_PW_01")
+        sent = await self.client.post("/api/chat/send", cookies={SESSION_COOKIE_NAME: sid},
+            headers={"Origin": self.origin, "X-Studio-CSRF": csrf}, json={"prompt": "capacity"})
+        tid = (await sent.json())["turn_id"]
+        self.ipc_buffer.append(tid, "turn_start", {"turn_id": tid})
+        service = self.app[CHAT_SERVICE_KEY]
+        for limit in ("max_streams_global", "max_streams_per_session"):
+            with self.subTest(limit=limit), mock.patch.object(service, limit, 0):
+                stream = await self.client.get(f"/api/chat/stream?turn_id={tid}",
+                    cookies={SESSION_COOKIE_NAME: sid})
+                snapshot = await self.client.get(f"/api/chat/snapshot?turn_id={tid}",
+                    cookies={SESSION_COOKIE_NAME: sid})
+                self.assertEqual(stream.status, 429)
+                self.assertEqual(snapshot.status, 200)
+                payload = await snapshot.json()
+                self.assertFalse(payload["finished"])
+                self.assertEqual(payload["status"], "running")
+                self.assertFalse(service._active_streams)
+
+    async def test_wave1_c1_c2_snapshot_auth_epoch_query_and_headers(self):
+        sid, csrf = await self._login("AdminA", "EXAMPLE_ADMIN_A_PW_01")
+        other, _ = await self._login("AdminB", "EXAMPLE_ADMIN_B_PW_01")
+        ro, _ = await self._login("ViewerRO", "EXAMPLE_VIEWER_PW_01")
+        sent = await self.client.post("/api/chat/send", cookies={SESSION_COOKIE_NAME: sid},
+            headers={"Origin": self.origin, "X-Studio-CSRF": csrf}, json={"prompt": "resume"})
+        tid = (await sent.json())["turn_id"]
+        self.ipc_buffer.append(tid, "status", {"message": "OWNER_ONLY_MARKER"})
+        for path in ("snapshot", "stream"):
+            for cookie, status in ((None, 401), (other, 403), (ro, 403)):
+                response = await self.client.get(f"/api/chat/{path}?turn_id={tid}&epoch=fake&after_seq=9999999",
+                    cookies={SESSION_COOKIE_NAME: cookie} if cookie else {})
+                self.assertEqual(response.status, status)
+                self.assertNotIn("OWNER_ONLY_MARKER", await response.text())
+        for path in ("snapshot", "stream"):
+            response = await self.client.get(f"/api/chat/{path}?turn_id={tid}&bot=other_bot&after_seq=999999",
+                cookies={SESSION_COOKIE_NAME: sid})
+            self.assertEqual(response.status, 403)
+        snapshot = await self.client.get(f"/api/chat/snapshot?turn_id={tid}", cookies={SESSION_COOKIE_NAME: sid})
+        self.assertEqual(snapshot.status, 200)
+        snap = await snapshot.json()
+        self.assertEqual(snap["epoch"], self.ipc_buffer.epoch)
+        self.assertEqual(snap["snapshot_seq"], 1)
+        for headers, query, reason in (
+            ({"X-Event-Epoch": "old", "Last-Event-ID": "1"}, "", "epoch_mismatch"),
+            ({}, "&epoch=old&after_seq=1", "epoch_mismatch"),
+            ({"X-Event-Epoch": self.ipc_buffer.epoch, "Last-Event-ID": "2"}, "", "future_cursor"),
+        ):
+            response = await self.client.get(f"/api/chat/stream?turn_id={tid}{query}", headers=headers,
+                cookies={SESSION_COOKIE_NAME: sid})
+            body = await asyncio.wait_for(response.text(), 1)
+            self.assertIn(reason, body)
+            self.assertIn(self.ipc_buffer.epoch, body)
+            self.assertNotIn("OWNER_ONLY_MARKER", body)
+        await asyncio.sleep(.05)
+        self.assertFalse(self.app[CHAT_SERVICE_KEY]._active_streams)
+
+    async def test_wave1_c1_snapshot_rechecks_revocation_after_ipc(self):
+        sid, csrf = await self._login("AdminA", "EXAMPLE_ADMIN_A_PW_01")
+        sent = await self.client.post("/api/chat/send", cookies={SESSION_COOKIE_NAME: sid},
+            headers={"Origin": self.origin, "X-Studio-CSRF": csrf}, json={"prompt": "snapshot race"})
+        tid = (await sent.json())["turn_id"]
+        service = self.app[CHAT_SERVICE_KEY]
+        original = service._ipc_request_json
+        ready, resume = asyncio.Event(), asyncio.Event()
+        async def paused(**kwargs):
+            result = await original(**kwargs)
+            if "/snapshot?" in kwargs["path"]:
+                ready.set()
+                await resume.wait()
+            return result
+        with mock.patch.object(service, "_ipc_request_json", side_effect=paused):
+            future = asyncio.create_task(self.client.get(f"/api/chat/snapshot?turn_id={tid}",
+                cookies={SESSION_COOKIE_NAME: sid}))
+            await asyncio.wait_for(ready.wait(), 1)
+            await self.client.post("/api/auth/logout", cookies={SESSION_COOKIE_NAME: sid},
+                headers={"Origin": self.origin, "X-Studio-CSRF": csrf})
+            resume.set()
+            response = await future
+            self.assertEqual(response.status, 403)
+            self.assertNotIn("snapshot_seq", await response.text())
+
+    async def test_wave1_c1_ipc_snapshot_ownership_and_evicted_turn(self):
+        tid = "tg-" + "a" * 16
+        self.ipc_buffer.create_turn(tid, owner_user_id=ADMIN_UID_A)
+        self.ipc_buffer.append(tid, "status", {"message": "PRIVATE_OWNER_MARKER"})
+        connector = aiohttp.UnixConnector(path=str(self.ipc_srv.sock_path))
+        async with aiohttp.ClientSession(connector=connector) as cli:
+            for path in ("stream", "snapshot"):
+                response = await cli.get(f"http://localhost/ipc/chat/{path}",
+                    params={"turn_id": tid, "user_id": str(ADMIN_UID_B), "epoch": "fake", "after_seq": "9999"},
+                    headers={"X-Bridge-IPC-Token": self.ipc_srv.token})
+                self.assertEqual(response.status, 403)
+                self.assertNotIn("PRIVATE_OWNER_MARKER", await response.text())
+        self.ipc_buffer.max_turns = 1
+        self.ipc_buffer.create_turn("replacement", owner_user_id=ADMIN_UID_A)
+        sid, _ = await self._login("AdminA", "EXAMPLE_ADMIN_A_PW_01")
+        response = await self.client.get(f"/api/chat/stream?turn_id={tid}", cookies={SESSION_COOKIE_NAME: sid})
+        self.assertIn("turn_evicted", await asyncio.wait_for(response.text(), 1))
+        response = await self.client.get(f"/api/chat/snapshot?turn_id={tid}", cookies={SESSION_COOKIE_NAME: sid})
+        self.assertEqual(response.status, 410)
+
     async def test_pa_c1_api_bots_never_exposes_ipc_sock(self) -> None:
         sid, _csrf = await self._login("AdminA", "EXAMPLE_ADMIN_A_PW_01")
         resp = await self.client.get("/api/bots", cookies={SESSION_COOKIE_NAME: sid})
@@ -1264,7 +1464,7 @@ class TestPAC2C3C4StudioChatEndToEnd(unittest.IsolatedAsyncioTestCase):
             json={"prompt": "overflow test"},
         )
         tid_ov = (await r_ov.json())["turn_id"]
-        for idx in range(560):
+        for idx in range(studio_ipc.DEFAULT_MAX_EVENTS_PER_TURN + 48):
             self.ipc_buffer.append(tid_ov, "status", {"message": f"step-{idx}"})
         self.ipc_buffer.append(tid_ov, "done", {"response": "finished", "status": "SUCCESS"})
 

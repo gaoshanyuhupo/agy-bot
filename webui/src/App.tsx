@@ -981,6 +981,7 @@ export function App() {
               {activeTab === "settings" && (
                 <SettingsView
                   session={session}
+                  gatewaysEventVer={gatewaysEventVer}
                   accountLabel={accountLabel}
                   isPasswordTrack={isPasswordTrack}
                   onOpenPasswordModal={() => setPasswordModalOpen(true)}

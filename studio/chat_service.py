@@ -27,7 +27,6 @@ from aiohttp import web
 from .auth import StudioAuthManager, studio_auth_error, upstream_error
 from .data_sources import (
     MAX_MODEL_SLUG_LEN,
-    StreamRedactor,
     StudioDataSources,
     _SENSITIVE_HOST_PATH_RE,
     _sanitize_slug,
@@ -1372,6 +1371,35 @@ class StudioChatService:
         lines.append(f"data: {raw_json}")
         return ("\n".join(lines) + "\n\n").encode("utf-8")
 
+    async def handle_chat_snapshot(self, request: web.Request) -> web.Response:
+        ok, sess, err, sc = await self.auth_mgr.authenticate_request(request)
+        if not ok or not sess:
+            return studio_auth_error(err, status=sc)
+        if sess.get("role") != "admin":
+            return studio_auth_error("admin required", status=403)
+        turn_id = str(request.query.get("turn_id") or "")
+        owner = self._turn_owners.get(turn_id)
+        if owner and not self._is_turn_owner(owner, sess):
+            return studio_auth_error("turn ownership required", status=403)
+        if not owner and not studio_ipc.is_valid_tg_turn_id(turn_id):
+            return studio_auth_error("turn ownership required", status=403)
+        requested_bot = request.query.get("bot")
+        if owner and requested_bot and requested_bot.lstrip("@").lower() != str(owner.get("target_bot") or "").lstrip("@").lower():
+            return studio_auth_error("turn bot mismatch", status=403)
+        bot = (owner or {}).get("target_bot") or requested_bot
+        endpoint = self._resolve_ipc_endpoint(bot)
+        if not endpoint:
+            return upstream_error("Bridge unavailable", status=503)
+        _, sock, token = endpoint
+        qs = urllib.parse.urlencode({"turn_id": turn_id, "user_id": sess["user_id"]})
+        status, payload = await self._ipc_request_json(
+            sock_path=sock, token=token, method="GET",
+            path=f"/ipc/chat/snapshot?{qs}", timeout_sec=5.0)
+        ok, live, err, sc = await self.auth_mgr.authenticate_session_hash(str(sess["session_hash"]))
+        if not ok or not live or live.get("role") != "admin":
+            return studio_auth_error("access revoked", status=403)
+        return web.json_response(payload, status=status, headers={"Cache-Control": "no-store"})
+
     # ------------------------------------------------------------------ GET /api/chat/stream
     async def handle_chat_stream(self, request: web.Request) -> web.StreamResponse:
         # 1. Authenticate session cookie + live RBAC + must_change_password=False
@@ -1394,6 +1422,8 @@ class StudioChatService:
         if owner is not None:
             if not self._is_turn_owner(owner, sess):
                 return studio_auth_error("无权订阅其他用户的对话流", status=403)
+            if req_bot and req_bot.lstrip("@").lower() != str(owner.get("target_bot") or "").lstrip("@").lower():
+                return studio_auth_error("turn bot mismatch", status=403)
             target_bot: str | None = owner.get("target_bot") or req_bot
         elif studio_ipc.is_valid_tg_turn_id(turn_id):
             # Allow `tg-<16hex>` live DM turns only when pointing to a valid online IPC endpoint;
@@ -1464,6 +1494,7 @@ class StudioChatService:
                     params={
                         "turn_id": turn_id,
                         "after_seq": str(after_seq),
+                        "epoch": request.query.get("epoch") or request.headers.get("X-Event-Epoch", ""),
                         "user_id": str(int(sess["user_id"])),
                     },
                     headers={"X-Bridge-IPC-Token": ipc_token},
@@ -1494,6 +1525,15 @@ class StudioChatService:
                     },
                     status=st,
                 )
+
+            # Without a consumer streaming redactor, rolling-upgrade legacy peers
+            # are unsafe. Require cross-frame redaction + stable replay identities
+            # BEFORE preparing SSE or reading any business frames. finally releases
+            # the upstream response/session and reserved stream slot on rejection.
+            if (up_resp.headers.get("X-Event-Redacted") != "1"
+                    or up_resp.headers.get("X-Event-Protocol") != "1"
+                    or not up_resp.headers.get("X-Event-Epoch")):
+                return upstream_error("bridge_stream_protocol_required: redacted stable events v1", status=502)
 
             # Re-verify live admin auth before committing 200 SSE headers (0 frames on downgrade/revocation)
             ok_pre, live_pre, err_pre, _sc_pre = await self.auth_mgr.authenticate_session_hash(session_hash)
@@ -1540,8 +1580,6 @@ class StudioChatService:
                 )
                 return sse_resp
 
-            text_redactor = StreamRedactor(window_size=256)
-            think_redactor = StreamRedactor(window_size=256)
             last_write_ts = time.monotonic()
 
             async def _verify_live_admin() -> bool:
@@ -1577,22 +1615,11 @@ class StudioChatService:
                     entry["closing"] = True
                     return False
 
-            async def _flush_redactors(seq_hint: int | None) -> bool:
-                flushed_think = think_redactor.flush()
-                if flushed_think:
-                    ok_w = await _safe_write_frame(
-                        self._format_sse_frame("thinking", {"delta": flushed_think}, seq=None)
-                    )
-                    if not ok_w:
-                        return False
-                flushed_text = text_redactor.flush()
-                if flushed_text:
-                    ok_w = await _safe_write_frame(
-                        self._format_sse_frame("text_delta", {"delta": flushed_text}, seq=None)
-                    )
-                    if not ok_w:
-                        return False
-                return True
+            producer_epoch = up_resp.headers.get("X-Event-Epoch")
+            if producer_epoch and not await _safe_write_frame(
+                self._format_sse_frame("connected", {"epoch": producer_epoch})
+            ):
+                return sse_resp
 
             async def _pump_upstream() -> None:
                 try:
@@ -1614,37 +1641,7 @@ class StudioChatService:
                         seq_int = int(seq_val) if isinstance(seq_val, int) and seq_val > 0 else None
                         data = ev_obj.get("data") if isinstance(ev_obj.get("data"), dict) else {}
 
-                        if ev_name == "text_delta":
-                            safe_delta = text_redactor.feed(data.get("delta") or "")
-                            if safe_delta:
-                                if not await _safe_write_frame(
-                                    self._format_sse_frame(
-                                        "text_delta",
-                                        {"delta": safe_delta, "step_index": data.get("step_index", 0)},
-                                        seq=seq_int,
-                                    )
-                                ):
-                                    return
-                            continue
-
-                        if ev_name == "thinking":
-                            safe_th = think_redactor.feed(data.get("delta") or "")
-                            if safe_th:
-                                if not await _safe_write_frame(
-                                    self._format_sse_frame(
-                                        "thinking",
-                                        {"delta": safe_th, "step_index": data.get("step_index", 0)},
-                                        seq=seq_int,
-                                    )
-                                ):
-                                    return
-                            continue
-
-                        if ev_name in ("done", "aborted", "error", "tool_use", "tool_result", "resync_required"):
-                            if not await _flush_redactors(seq_int):
-                                return
-
-                        sanitized_data = self._sanitize_event_payload(ev_name, data)
+                        sanitized_data = data if ev_name in ("text_delta", "thinking") else self._sanitize_event_payload(ev_name, data)
                         if not await _safe_write_frame(
                             self._format_sse_frame(ev_name, sanitized_data, seq=seq_int)
                         ):

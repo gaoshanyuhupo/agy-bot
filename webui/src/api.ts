@@ -1,3 +1,4 @@
+import { ResumableStream } from "./resumableStream";
 import type {
   ActiveSessionTurnResponse,
   AttentionDecideResponse,
@@ -375,151 +376,61 @@ export function runScheduleNow(
 }
 
 export class StudioEventClient {
-  private es: EventSource | null = null;
-  private stopped = false;
-  private lastSeq = 0;
-  private reconnectTimer: number | null = null;
-  private reconnectDelayMs = 1500;
-  private readonly onEvent: (ev: StudioEventEnvelope) => void;
-  private readonly onStatus: (status: EventStreamStatus) => void;
-  private readonly onAuthError: (reason: string, code?: string) => void;
+  private readonly stream: ResumableStream;
 
   constructor(opts: {
     onEvent: (ev: StudioEventEnvelope) => void;
     onStatus: (status: EventStreamStatus) => void;
     onAuthError: (reason: string, code?: string) => void;
   }) {
-    this.onEvent = opts.onEvent;
-    this.onStatus = opts.onStatus;
-    this.onAuthError = opts.onAuthError;
-  }
-
-  start(): void {
-    this.stopped = false;
-    this.connect();
-  }
-
-  stop(): void {
-    this.stopped = true;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.es) {
-      this.es.close();
-      this.es = null;
-    }
-    this.onStatus("disconnected");
-  }
-
-  private connect(): void {
-    if (this.stopped) return;
-    if (this.es) {
-      this.es.close();
-      this.es = null;
-    }
-    this.onStatus(this.lastSeq > 0 ? "reconnecting" : "connecting");
-    const url = this.lastSeq > 0 ? `/api/events?after_seq=${this.lastSeq}` : "/api/events";
-    const es = new EventSource(url);
-    this.es = es;
-
-    const parseEvent = (raw: MessageEvent): Record<string, unknown> => {
-      try {
-        return JSON.parse(String(raw.data || "{}")) as Record<string, unknown>;
-      } catch {
-        return {};
-      }
-    };
-
-    const bindType = (evType: StudioEventType) => {
-      es.addEventListener(evType, (rawEv) => {
-        if (this.stopped || this.es !== es) return;
-        const msgEv = rawEv as MessageEvent;
-        const data = parseEvent(msgEv);
-        const seqNum = msgEv.lastEventId ? Number.parseInt(msgEv.lastEventId, 10) : NaN;
-        if (Number.isFinite(seqNum) && seqNum > this.lastSeq) {
-          this.lastSeq = seqNum;
-        }
-        if (evType === "auth_error") {
-          const reason =
-            typeof data.error === "string" && data.error ? data.error : "访问权限已被撤销";
-          const code = typeof data.code === "string" ? data.code : undefined;
-          this.stop();
-          this.onAuthError(reason, code);
-          return;
-        }
-        if (evType === "connected") {
-          this.reconnectDelayMs = 1500;
-          this.onStatus("connected");
-        }
-        this.onEvent({
-          type: evType,
-          seq: Number.isFinite(seqNum) ? seqNum : undefined,
-          data,
-        });
+    const events: StudioEventType[] = [
+      "connected", "job_updated", "schedule_updated", "bots_updated", "federation_updated",
+      "gateways_updated", "accounts_updated", "workbench_state_updated", "session_updated",
+      "room_message", "room_typing", "room_activity", "attention_updated", "resync_required",
+    ];
+    this.stream = new ResumableStream({
+      url: ({ epoch, seq }) => {
+        const query = new URLSearchParams();
+        if (epoch || seq) query.set("after_seq", String(seq));
+        if (epoch) query.set("epoch", epoch);
+        return `/api/events${query.size ? `?${query}` : ""}`;
+      },
+      events,
+      probeSession: fetchMe,
+      onStatus: opts.onStatus,
+      onAuthError: opts.onAuthError,
+    });
+    for (const type of events) {
+      this.stream.addEventListener(type, (event) => {
+        const seq = event.lastEventId ? Number(event.lastEventId) : NaN;
+        opts.onEvent({ type, seq: Number.isSafeInteger(seq) ? seq : undefined,
+          data: JSON.parse(event.data) as Record<string, unknown> });
       });
-    };
-
-    bindType("connected");
-    bindType("job_updated");
-    bindType("schedule_updated");
-    bindType("bots_updated");
-    bindType("federation_updated");
-    bindType("gateways_updated");
-    bindType("accounts_updated");
-    bindType("workbench_state_updated");
-    bindType("session_updated");
-    bindType("room_message");
-    bindType("room_typing");
-    bindType("room_activity");
-    bindType("attention_updated");
-    bindType("resync_required");
-    bindType("auth_error");
-
-    es.onopen = () => {
-      if (this.stopped || this.es !== es) return;
-      this.reconnectDelayMs = 1500;
-      this.onStatus("connected");
-    };
-
-    es.onerror = () => {
-      if (this.stopped || this.es !== es) return;
-      es.close();
-      this.es = null;
-      this.onStatus("reconnecting");
-
-      // Probe session state so 401/403 stops reconnect immediately (zero infinite loop)
-      void fetchMe()
-        .then((me) => {
-          if (this.stopped) return;
-          if (me.must_change_password) {
-            this.stop();
-            this.onAuthError("password_change_required", "password_change_required");
-            return;
-          }
-          const delay = this.reconnectDelayMs;
-          this.reconnectDelayMs = Math.min(15000, Math.round(this.reconnectDelayMs * 1.6));
-          this.reconnectTimer = window.setTimeout(() => {
-            this.reconnectTimer = null;
-            this.connect();
-          }, delay);
-        })
-        .catch((err) => {
-          if (this.stopped) return;
-          if (err instanceof StudioApiError && (err.status === 401 || err.status === 403)) {
-            this.stop();
-            this.onAuthError(err.message || "会话已失效，请重新登录");
-            return;
-          }
-          const delay = this.reconnectDelayMs;
-          this.reconnectDelayMs = Math.min(15000, Math.round(this.reconnectDelayMs * 1.6));
-          this.reconnectTimer = window.setTimeout(() => {
-            this.reconnectTimer = null;
-            this.connect();
-          }, delay);
-        });
-    };
+    }
   }
+
+  start(): void { this.stream.start(); }
+  stop(): void { this.stream.close(); }
+}
+
+export const chatStreamLifecycle = true;
+
+export interface ChatTurnSnapshot {
+  content: string;
+  thinking: string;
+  tool_calls: import("./types").ChatToolCall[];
+  epoch: string;
+  snapshot_seq: number;
+  status: string;
+  finished: boolean;
+  terminal?: Record<string, unknown>;
+  conversation_id: string | null;
+}
+
+export function fetchChatSnapshot(turnId: string, bot?: string): Promise<ChatTurnSnapshot> {
+  const query = new URLSearchParams({ turn_id: turnId });
+  if (bot) query.set("bot", bot);
+  return requestJson<ChatTurnSnapshot>(`/api/chat/snapshot?${query}`);
 }
 
 export function fetchCosts(
@@ -1768,4 +1679,25 @@ export function formatUsd(n: number): string {
   if (n < 0.01) return `$${n.toFixed(4)}`;
   if (n < 1) return `$${n.toFixed(3)}`;
   return `$${n.toFixed(2)}`;
+}
+
+export const isDemoMode = false;
+export async function simulateDemoTranscription(): Promise<{text: string}> { throw new Error("Demo 模式不可用"); }
+export function fetchSttConfig(signal?: AbortSignal): Promise<import("./types").SttConfig> {
+  return requestJson("/api/stt/config", { signal }, true);
+}
+export function updateSttConfig(patch: import("./types").SttConfigPatch, signal?: AbortSignal): Promise<import("./types").SttConfig> {
+  return requestJson("/api/stt/config", { method: "PUT", body: JSON.stringify(patch), signal }, true);
+}
+export async function transcribeAudio(audio: Blob, signal?: AbortSignal): Promise<{ text: string }> {
+  if (!audio.size || audio.size > 10 * 1024 * 1024) throw new Error("录音必须介于 1 字节和 10 MiB 之间");
+  const body = new FormData();
+  body.append("file", audio, "recording");
+  const headers = new Headers({ Accept: "application/json" });
+  if (csrfTokenMemory) headers.set("X-Studio-CSRF", csrfTokenMemory);
+  const response = await fetch("/api/stt/transcribe", { method: "POST", body, headers, signal, credentials: "same-origin" });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new StudioApiError(typeof payload.error === "string" ? payload.error : `HTTP ${response.status}`, response.status, "studio_stt");
+  if (typeof payload.text !== "string") throw new Error("转写响应无效");
+  return { text: payload.text };
 }

@@ -37,6 +37,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "federation_mcp_stdio.py",
     "federation_tg_bridge.py",
     "live_streamer.py",
+    "stream_redaction.py",
     "studio_ipc.py",
     "studio_ipc_handlers.py",
     "tg_transport.py",
