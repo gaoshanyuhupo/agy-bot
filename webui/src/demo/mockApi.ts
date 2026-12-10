@@ -241,6 +241,17 @@ function delay(ms = 40): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function normalizeHandle(raw?: string | null, fallback = "example_main_bot"): string {
+  const cleaned = String(raw || "").trim().replace(/^@+/, "");
+  return cleaned || fallback;
+}
+
+function findDemoBot(handle?: string | null): BotRosterItem | undefined {
+  const clean = normalizeHandle(handle, "").toLowerCase();
+  if (!clean) return undefined;
+  return demoBots.find((b) => b.handle.replace(/^@+/, "").toLowerCase() === clean);
+}
+
 // ---------------------------------------------------------------------------
 // In-memory Demo State
 // ---------------------------------------------------------------------------
@@ -249,7 +260,7 @@ let demoSession: StudioSession | null = {
   ok: true,
   authenticated: true,
   auth_mode: "password",
-  bot: "@example_main_bot",
+  bot: "example_main_bot",
   user_id: 1001,
   role: "admin",
   auth_track: "password",
@@ -402,7 +413,7 @@ function buildAllModelOptions(): ModelOption[] {
 
 let demoBots: BotRosterItem[] = [
   {
-    handle: "@example_main_bot",
+    handle: "example_main_bot",
     display_name: "主控协调器",
     role: "coordinator",
     online: true,
@@ -418,7 +429,7 @@ let demoBots: BotRosterItem[] = [
     last_seen: nowSec() - 4,
   },
   {
-    handle: "@your_bot_1",
+    handle: "your_bot_1",
     display_name: "核心开发 Bot",
     role: "worker",
     online: true,
@@ -434,7 +445,7 @@ let demoBots: BotRosterItem[] = [
     last_seen: nowSec() - 2,
   },
   {
-    handle: "@your_bot_2",
+    handle: "your_bot_2",
     display_name: "独立只读 QA",
     role: "worker",
     online: true,
@@ -458,7 +469,7 @@ const demoBotExtras: Record<
     mcp_servers: { name: string; transport: string; enabled: boolean }[];
   }
 > = {
-  "@example_main_bot": {
+  example_main_bot: {
     skills: [
       { name: "dev-qa-contract", scope: "project", description: "Dev-QA 分级门控与反例契约" },
       { name: "live-browser", scope: "project", description: "实时浏览器镜像与人工接管" },
@@ -469,14 +480,14 @@ const demoBotExtras: Record<
       { name: "claude-mem", transport: "stdio", enabled: true },
     ],
   },
-  "@your_bot_1": {
+  your_bot_1: {
     skills: [
       { name: "dev-qa-contract", scope: "project", description: "Dev-QA 分级门控与反例契约" },
       { name: "live-browser", scope: "project", description: "实时浏览器镜像与人工接管" },
     ],
     mcp_servers: [{ name: "acb-team", transport: "stdio", enabled: true }],
   },
-  "@your_bot_2": {
+  your_bot_2: {
     skills: [
       { name: "dev-qa-contract", scope: "project", description: "只读 QA 独立验收流水线" },
     ],
@@ -562,8 +573,8 @@ let demoJobs: JobDetail[] = [
     job_id: "job-demo-01",
     group_id: "grp-demo-01",
     label: "Shift-Left QA 预检契约与安全红线审计",
-    from_bot: "@example_main_bot",
-    target_bot: "@your_bot_2",
+    from_bot: "example_main_bot",
+    target_bot: "your_bot_2",
     status: "done",
     project: "agy-studio-demo",
     model: "gemini-2.5-pro",
@@ -584,8 +595,8 @@ let demoJobs: JobDetail[] = [
     job_id: "job-demo-02",
     group_id: "grp-demo-01",
     label: "外部模型方言适配与流式 SSE 健壮性修复",
-    from_bot: "@example_main_bot",
-    target_bot: "@your_bot_1",
+    from_bot: "example_main_bot",
+    target_bot: "your_bot_1",
     status: "done",
     project: "edge-gateway-kit",
     model: "gw:cpa-demo:gemini-2.5-pro",
@@ -606,8 +617,8 @@ let demoJobs: JobDetail[] = [
     job_id: "job-demo-03",
     group_id: "grp-demo-02",
     label: "实时浏览器 Canvas 触控拖拽与自适应码率联调",
-    from_bot: "@example_main_bot",
-    target_bot: "@your_bot_1",
+    from_bot: "example_main_bot",
+    target_bot: "your_bot_1",
     status: "running",
     project: "agy-studio-demo",
     model: "gw:cpa-demo:gemini-2.5-pro",
@@ -627,8 +638,8 @@ let demoJobs: JobDetail[] = [
     job_id: "job-demo-04",
     group_id: "grp-demo-00",
     label: "模拟超时网关重试演练",
-    from_bot: "@example_main_bot",
-    target_bot: "@your_bot_2",
+    from_bot: "example_main_bot",
+    target_bot: "your_bot_2",
     status: "error",
     project: "edge-gateway-kit",
     model: "gw:deepseek-demo:deepseek-reasoner",
@@ -658,7 +669,7 @@ let demoSchedules: ScheduleItem[] = [
     task_type: "prompt",
     model: "gemini-2.5-pro",
     project: "agy-studio-demo",
-    bot: "@your_bot_2",
+    bot: "your_bot_2",
     silent_if_empty: true,
     prompt: "运行 verify_gate.py --scope security --tier prod，若存在告警则推送摘要至协作大厅。",
     next_run_at: isoAgo(-14400),
@@ -679,7 +690,7 @@ let demoSchedules: ScheduleItem[] = [
     task_type: "prompt",
     model: "gemini-2.5-flash",
     project: "edge-gateway-kit",
-    bot: "@example_main_bot",
+    bot: "example_main_bot",
     silent_if_empty: true,
     prompt: "依次探测已启用的外部模型网关延迟与可用模型列表，仅在异常时告警。",
     next_run_at: isoAgo(-1800),
@@ -700,7 +711,7 @@ let demoSchedules: ScheduleItem[] = [
     task_type: "reminder",
     model: "gemini-2.5-flash",
     project: "agy-studio-demo",
-    bot: "@example_main_bot",
+    bot: "example_main_bot",
     silent_if_empty: false,
     prompt: "汇总过去 7 天各模型家族的 Token 消耗、Prefix Cache 命中率与节省费用报告。",
     next_run_at: null,
@@ -720,7 +731,7 @@ let demoRooms: RoomSummary[] = [
     topic: "AGY Studio 多 Bot 协同研发 · TG 双向镜像演示",
     mode: "tg_mirror",
     mirror_bound: true,
-    default_bot: "@example_main_bot",
+    default_bot: "example_main_bot",
     created_at: nowSec() - 86400,
     updated_at: nowSec() - 60,
     last_seq: 5,
@@ -732,7 +743,7 @@ let demoRooms: RoomSummary[] = [
     topic: "Prod-Release 门控签核 · 只读 QA 审查记录",
     mode: "web_room",
     mirror_bound: false,
-    default_bot: "@your_bot_2",
+    default_bot: "your_bot_2",
     created_at: nowSec() - 43200,
     updated_at: nowSec() - 600,
     last_seq: 2,
@@ -751,7 +762,7 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
       sender: "demo-admin",
       source: "web",
       content: "请 @example_main_bot 统筹本轮 AGY Studio 外部模型与实时浏览器回归，先做 Shift-Left QA 预检。",
-      mentions: ["@example_main_bot"],
+      mentions: ["example_main_bot"],
       chain_id: "chain-demo-01",
       hop: 0,
       status: "done",
@@ -763,14 +774,14 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
       room_id: "lobby",
       ts: nowSec() - 1140,
       sender_type: "bot",
-      sender: "@example_main_bot",
+      sender: "example_main_bot",
       sender_role: "coordinator",
       source: "web",
       stage_tag: "dispatch",
       job_id: "job-demo-01",
       content:
         "收到，已按 **Prod-Release** 门控拆解任务并已派单给 @your_bot_2（单号 `job-demo-01`）执行只读预检契约审计，同时排入 @your_bot_1 等待契约签出后推进开发。",
-      mentions: ["@your_bot_2", "@your_bot_1"],
+      mentions: ["your_bot_2", "your_bot_1"],
       chain_id: "chain-demo-01",
       hop: 1,
       status: "done",
@@ -782,13 +793,13 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
       room_id: "lobby",
       ts: nowSec() - 1080,
       sender_type: "bot",
-      sender: "@your_bot_2",
+      sender: "your_bot_2",
       sender_role: "worker",
       source: "web",
       stage_tag: "ack",
       job_id: "job-demo-01",
       content: "收到来自 @example_main_bot 的派单（`job-demo-01`），我开始在只读沙箱执行脱敏审计、SSRF 核验与反例清单整理。",
-      mentions: ["@example_main_bot"],
+      mentions: ["example_main_bot"],
       chain_id: "chain-demo-01",
       hop: 2,
       status: "done",
@@ -800,7 +811,7 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
       room_id: "lobby",
       ts: nowSec() - 780,
       sender_type: "bot",
-      sender: "@your_bot_2",
+      sender: "your_bot_2",
       sender_role: "worker",
       source: "web",
       stage_tag: "delivery",
@@ -818,7 +829,7 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
           preview_url: DEMO_PREVIEW_SVG,
         },
       ],
-      mentions: ["@your_bot_1"],
+      mentions: ["your_bot_1"],
       chain_id: "chain-demo-01",
       hop: 3,
       status: "done",
@@ -830,15 +841,15 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
       room_id: "lobby",
       ts: nowSec() - 120,
       sender_type: "bot",
-      sender: "@your_bot_1",
+      sender: "your_bot_1",
       sender_role: "worker",
       source: "web",
       stage_tag: "delivery",
       job_id: "job-demo-02",
       content:
-        "已交付 `job-demo-02`：外部模型方言适配与流式 SSE 健壮性修复全部完成，18/18 单元测试通过；可在左侧 **文件审查** 查看实时 Git Diff 与 Undo 检查点，或点击 **实时浏览器** 体验人工接管。",
+        "已交付 `job-demo-02`：外部模型方言适配与流式 SSE 健壮性修复全部完成，18/18 单元测试通过；可在右上角 **文件/Diff** 抽屉或 **审批中心** 查看实时 Git Diff 与 Undo 检查点，或点击 **实时浏览器** 体验人工接管。",
       context_files: ["bridge/gateway_adapter.py", "studio/server.py"],
-      mentions: ["@example_main_bot"],
+      mentions: ["example_main_bot"],
       chain_id: "chain-demo-01",
       hop: 4,
       status: "done",
@@ -852,7 +863,7 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
       room_id: "release-qa",
       ts: nowSec() - 1600,
       sender_type: "bot",
-      sender: "@your_bot_2",
+      sender: "your_bot_2",
       sender_role: "worker",
       source: "web",
       stage_tag: "reply",
@@ -869,7 +880,7 @@ const demoRoomMessages: Record<string, RoomMessageItem[]> = {
       room_id: "release-qa",
       ts: nowSec() - 600,
       sender_type: "bot",
-      sender: "@example_main_bot",
+      sender: "example_main_bot",
       sender_role: "coordinator",
       source: "web",
       stage_tag: "delivery",
@@ -891,7 +902,7 @@ let demoSessions: SessionSummaryItem[] = [
     updated_at: isoAgo(120),
     project_id: "agy-studio-demo",
     source: "web",
-    bot: "@example_main_bot",
+    bot: "example_main_bot",
     busy: false,
   },
   {
@@ -901,17 +912,17 @@ let demoSessions: SessionSummaryItem[] = [
     updated_at: isoAgo(1500),
     project_id: "edge-gateway-kit",
     source: "web",
-    bot: "@your_bot_1",
+    bot: "your_bot_1",
     busy: false,
   },
   {
     cid: "conv-demo-03",
     title: "脱敏规则与 360px 移动端视口复测",
-    preview: "11 个导航模块 + 底部 5 项栏 + 更多抽屉均无横向溢出…",
+    preview: "8 个主导航模块 + 独立实时浏览器 + 底部 4 项主栏 + 更多抽屉均无横向溢出…",
     updated_at: isoAgo(3600),
     project_id: "agy-studio-demo",
     source: "tg",
-    bot: "@your_bot_2",
+    bot: "your_bot_2",
     busy: false,
   },
 ];
@@ -1156,7 +1167,7 @@ let demoUndoStack: UndoCheckpointItem[] = [
     ts: nowSec() - 1900,
     cid: "conv-demo-01",
     project_id: "agy-studio-demo",
-    prompt: "初始化 OpenBao 演示配置与安全卡预留视图",
+    prompt: "初始化 OpenBao 演示配置与系统安全总览",
     truncated: false,
     changes_count: 1,
     changes: [{ path: "studio/event_hub.py", action: "modified" }],
@@ -1222,7 +1233,7 @@ export async function authLogin(username: string, _password: string): Promise<St
     ok: true,
     authenticated: true,
     auth_mode: "password",
-    bot: "@example_main_bot",
+    bot: "example_main_bot",
     user_id: 1001,
     role: "admin",
     auth_track: "password",
@@ -1375,12 +1386,13 @@ export async function dispatchJobs(payload: JobDispatchPayload): Promise<JobDisp
   for (const item of list) {
     const jid = nextDemoId("job");
     const ts = nowSec();
+    const targetBot = normalizeHandle(item.bot);
     const detail: JobDetail = {
       job_id: jid,
       group_id: groupId,
       label: item.label || item.prompt.slice(0, 32),
-      from_bot: "@example_main_bot",
-      target_bot: item.bot,
+      from_bot: "example_main_bot",
+      target_bot: targetBot,
       status: "running",
       project: item.project || "agy-studio-demo",
       model: item.model || "gemini-2.5-pro",
@@ -1400,7 +1412,7 @@ export async function dispatchJobs(payload: JobDispatchPayload): Promise<JobDisp
     created.push({ ...detail });
     emitDemoEvent("job_updated", {
       job_id: jid,
-      bot: item.bot,
+      bot: targetBot,
       status: "running",
       label: detail.label,
       ts,
@@ -1524,7 +1536,7 @@ export async function createSchedule(
     task_type: payload.task_type,
     model: payload.model || "gemini-2.5-pro",
     project: payload.project || "agy-studio-demo",
-    bot: payload.bot || "@example_main_bot",
+    bot: normalizeHandle(payload.bot),
     silent_if_empty: payload.silent_if_empty ?? true,
     prompt: payload.prompt,
     next_run_at: enabled ? isoAgo(-3600) : null,
@@ -1599,7 +1611,7 @@ export async function runScheduleNow(
     ok: true,
     queued: true,
     schedule_id: scheduleId,
-    bot: bot || target.bot || "@example_main_bot",
+    bot: normalizeHandle(bot || target.bot),
   };
 }
 
@@ -2990,14 +3002,14 @@ export async function fetchActiveSessionTurn(
     ok: true,
     active: false,
     cid,
-    bot: bot || "@example_main_bot",
+    bot: normalizeHandle(bot),
   };
 }
 
 export async function fetchModels(bot?: string): Promise<ModelsResponse> {
   await delay(25);
   requireAuth();
-  const target = demoBots.find((b) => b.handle === bot) || demoBots[0];
+  const target = findDemoBot(bot) || demoBots[0];
   return {
     ok: true,
     bot: target.handle,
@@ -3044,7 +3056,7 @@ export async function uploadChatAttachment(file: File): Promise<UploadAttachment
 export async function sendChatTurn(payload: ChatSendPayload): Promise<ChatSendResponse> {
   await delay(40);
   requireAuth();
-  const bot = payload.bot || "@example_main_bot";
+  const bot = normalizeHandle(payload.bot);
   const project = payload.project || "agy-studio-demo";
   const isNewSession = !payload.cid;
   const cid = payload.cid || nextDemoId("conv");
@@ -3170,7 +3182,7 @@ export async function abortChatTurn(turnId: string, bot?: string): Promise<ChatA
     ok: true,
     turn_id: turnId,
     aborted,
-    bot: bot || "@example_main_bot",
+    bot: normalizeHandle(bot),
   };
 }
 
@@ -3186,7 +3198,7 @@ const demoWorktrees: WorktreeSummaryItem[] = [
     project_id: "agy-studio-demo",
     branch: "agy-studio/wt-demo-trio01",
     cid: "demo_conv_main_001",
-    bot: "@example_main_bot",
+    bot: "example_main_bot",
     dirty_count: 2,
     commits_ahead: 1,
     busy: false,
@@ -3305,7 +3317,7 @@ export async function fetchUndoCheckpoints(params?: {
   return {
     ok: true,
     ipc_online: true,
-    bot: params?.bot || "@example_main_bot",
+    bot: normalizeHandle(params?.bot),
     undo_stack: demoUndoStack.map((u) => ({ ...u, changes: [...u.changes] })),
     redo_stack: demoRedoStack.map((r) => ({ ...r, changes: [...r.changes] })),
   };
@@ -3349,7 +3361,7 @@ export async function fetchCheckpointDiff(
   });
   return {
     ok: true,
-    bot: params?.bot || "@example_main_bot",
+    bot: normalizeHandle(params?.bot),
     entry_id: item.entry_id,
     ts: item.ts,
     cid: item.cid,
@@ -3548,7 +3560,7 @@ export async function applyUndoCheckpoint(payload: {
   return {
     ok: true,
     action: "undo",
-    bot: payload.bot || "@example_main_bot",
+    bot: normalizeHandle(payload.bot),
     entry_id: item.entry_id,
     cid: item.cid,
     project_id: item.project_id,
@@ -3577,7 +3589,7 @@ export async function redoUndoCheckpoint(payload: {
   return {
     ok: true,
     action: "redo",
-    bot: payload.bot || "@example_main_bot",
+    bot: normalizeHandle(payload.bot),
     entry_id: item.entry_id,
     cid: item.cid,
     project_id: item.project_id,
@@ -3590,7 +3602,7 @@ export async function redoUndoCheckpoint(payload: {
 export async function fetchBotConfig(handle: string): Promise<BotConfigResponse> {
   await delay(30);
   requireAuth();
-  const bot = demoBots.find((b) => b.handle === handle) || demoBots[0];
+  const bot = findDemoBot(handle) || demoBots[0];
   const extras = demoBotExtras[bot.handle] || { skills: [], mcp_servers: [] };
   const mode: "default" | "follow" | "custom" =
     bot.model_mode === "follow" || bot.model_mode === "custom" ? bot.model_mode : "default";
@@ -3625,7 +3637,7 @@ export async function updateBotConfig(
 ): Promise<BotConfigResponse> {
   await delay(50);
   requireAuth();
-  const bot = demoBots.find((b) => b.handle === handle);
+  const bot = findDemoBot(handle);
   if (!bot) {
     throw new StudioApiError(`未找到 Bot ${handle}`, 404, "studio_api");
   }
@@ -3653,10 +3665,11 @@ export async function updateBotConfig(
 export async function reloadBot(handle: string): Promise<BotReloadResponse> {
   await delay(60);
   requireAuth();
-  emitDemoEvent("bots_updated", { handle, ts: nowSec() });
+  const cleanHandle = normalizeHandle(handle);
+  emitDemoEvent("bots_updated", { handle: cleanHandle, ts: nowSec() });
   return {
     ok: true,
-    bot: handle,
+    bot: cleanHandle,
     scheduled: true,
     self_check: "ok (demo zero-downtime sentinel)",
     cooldown_sec: 15,
@@ -3701,7 +3714,7 @@ function ensureDemoBotProfile(handle: string) {
 export async function fetchBotProfile(handle: string): Promise<BotProfileResponse> {
   await delay(30);
   const sess = requireAuth();
-  const bot = demoBots.find((b) => b.handle === handle) || demoBots[0];
+  const bot = findDemoBot(handle) || demoBots[0];
   const clean = bot.handle.replace(/^@/, "").toLowerCase();
   const st = ensureDemoBotProfile(clean);
   const isCoord = bot.role === "coordinator";
@@ -3931,7 +3944,7 @@ export async function createRoom(payload: {
     topic: payload.topic?.trim() || "多 Bot 演示协作房间",
     mode: "web_room",
     mirror_bound: false,
-    default_bot: "@example_main_bot",
+    default_bot: "example_main_bot",
     created_at: ts,
     updated_at: ts,
     last_seq: 0,
@@ -4003,7 +4016,7 @@ export async function fetchRoomActivity(roomId: string): Promise<RoomActivityRes
     recent_jobs,
     recent_dispatch: {
       phase: "done",
-      target_bots: ["@your_bot_1", "@your_bot_2"],
+      target_bots: ["your_bot_1", "your_bot_2"],
       dispatched_at: ts - 180,
       stage_label: "已完成多 Bot 协同交付",
     },
@@ -4041,7 +4054,7 @@ export async function sendRoomMessage(
     content: payload.content,
     attachments: atts.length > 0 ? atts : undefined,
     context_files: payload.context_files,
-    mentions: ["@example_main_bot"],
+    mentions: ["example_main_bot"],
     chain_id: nextDemoId("chain"),
     hop: 0,
     status: "done",
@@ -4054,7 +4067,7 @@ export async function sendRoomMessage(
 
   emitDemoEvent("room_typing", {
     room_id: room.room_id,
-    bot: "@example_main_bot",
+    bot: "example_main_bot",
     typing: true,
     ts,
   });
@@ -4073,12 +4086,12 @@ export async function sendRoomMessage(
       room_id: room.room_id,
       ts: replyTs,
       sender_type: "bot",
-      sender: "@example_main_bot",
+      sender: "example_main_bot",
       sender_role: "coordinator",
       source: "web",
       stage_tag: "reply",
       content: replyText,
-      mentions: ["@your_bot_1", "@your_bot_2"],
+      mentions: ["your_bot_1", "your_bot_2"],
       chain_id: userMsg.chain_id,
       hop: 1,
       status: "done",
@@ -4090,7 +4103,7 @@ export async function sendRoomMessage(
     room.updated_at = replyTs;
     emitDemoEvent("room_typing", {
       room_id: room.room_id,
-      bot: "@example_main_bot",
+      bot: "example_main_bot",
       typing: false,
       ts: replyTs,
     });
@@ -4123,7 +4136,7 @@ export async function sendRoomMessage(
     failed_bots: [],
     execution_mode: payload.execution_mode || "queue",
     message: { ...userMsg },
-    dispatched_bots: ["@example_main_bot"],
+    dispatched_bots: ["example_main_bot"],
     blocked_bots: [],
     blocked_reason: "",
   };
@@ -5100,7 +5113,7 @@ const demoFedWorkbenchTimelines: Record<string, FederationTimelineJobItem[]> = {
       stores: ["pull", "bus"],
       bridged: true,
       label: "日报摘要",
-      from_actor: "@example_main_bot",
+      from_actor: "example_main_bot",
       team_id: "demo-squad",
       group_id: "batch-demo-01",
       project_id: "",

@@ -137,6 +137,37 @@ class TestDemoStatic(unittest.TestCase):
         if export_pub.is_file():
             self.assertIn('"dist-demo"', export_pub.read_text(encoding="utf-8"))
 
+    def test_demo_no_legacy_nav_labels_or_double_at_handles(self) -> None:
+        legacy_terms = ("安全卡预留", "11 个导航模块", "左侧 **文件审查**")
+        for fp in sorted(DEMO_SRC_DIR.glob("*")):
+            if not fp.is_file():
+                continue
+            text = fp.read_text(encoding="utf-8")
+            for term in legacy_terms:
+                self.assertNotIn(
+                    term,
+                    text,
+                    f"Legacy navigation label {term!r} found in {fp.name}",
+                )
+
+        mock_api_text = (DEMO_SRC_DIR / "mockApi.ts").read_text(encoding="utf-8")
+        leading_at_patterns = (
+            r'\bhandle:\s*"@',
+            r'\bdefault_bot:\s*"@',
+            r'\bfrom_bot:\s*"@',
+            r'\btarget_bot:\s*"@',
+            r'\bfrom_actor:\s*"@',
+            r'\bsender:\s*"@(?:example|your)_',
+            r'\bmentions:\s*\[[^\]]*"@',
+            r'\bdispatched_bots:\s*\[[^\]]*"@',
+            r'\btarget_bots:\s*\[[^\]]*"@',
+        )
+        for pat in leading_at_patterns:
+            self.assertIsNone(
+                re.search(pat, mock_api_text),
+                f"Bot handle field in mockApi.ts must not include leading '@': pattern {pat}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
