@@ -2430,5 +2430,448 @@ class TestAutoSafeRemovalAndEmptyReplyRecovery(unittest.TestCase):
             self.assertEqual(2, len(s4.sent_prompts))
 
 
+class TestBusOneShotPiDriverBP1ToBP6(unittest.TestCase):
+    """BP2/BP3/BP5/BP6 end-to-end Bus one-shot routing & usage isolation in `bridge._execute_bus_job`."""
+
+    @staticmethod
+    def _make_fake_pi_bin(tmpdir: str, name: str = "fake_pi_bus") -> str:
+        p = Path(tmpdir) / name
+        p.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(0)\n", encoding="utf-8")
+        p.chmod(0o755)
+        return str(p)
+
+    def test_bp2_bus_job_routes_to_pi_and_pi_local_and_fails_closed_unknown_driver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BOT_TEAM_ID": ""})
+            _seed_online_team(bridge.bot_bus)
+            fake_pi = self._make_fake_pi_bin(tmp)
+            import pi_driver  # noqa: E402
+
+            for drv_name in ("pi", "pi_local"):
+                with self.subTest(driver=drv_name):
+                    spawn_calls: list[dict] = []
+
+                    class _FakePiSess(bridge.agent_driver.AgentSession):
+                        def __init__(self, conv, mode, model, effort, **kw):
+                            self._init_common_state(
+                                conv, mode, model, effort,
+                                scope_key=kw.get("scope_key"),
+                                readonly=kw.get("readonly", False),
+                                untrusted=kw.get("untrusted", False),
+                                trust_level=kw.get("trust_level"),
+                                team_id=kw.get("team_id", ""),
+                                agent_origin=kw.get("agent_origin"),
+                                max_runtime_mode=kw.get("max_runtime_mode"),
+                                bus_role=kw.get("bus_role"),
+                                bus_enable=kw.get("bus_enable"),
+                                driver_name=drv_name,
+                                sec_ctx=kw.get("sec_ctx"),
+                                host=kw.get("host"),
+                            )
+                            self._q = io.StringIO("")
+                            self._done = False
+                            spawn_calls.append({"driver": drv_name, "model": model, "effort": effort})
+
+                        def is_alive(self) -> bool:
+                            return not self._done
+
+                        def send_user_prompt(self, prompt: str, raw_slash: bool = False) -> None:
+                            pass
+
+                        def next_event(self, timeout: float = 0.25):
+                            if not self._done:
+                                self._done = True
+                                return {
+                                    "event": "result",
+                                    "result": {
+                                        "status": "SUCCESS",
+                                        "conversation_id": f"cid-{drv_name}",
+                                        "response": f"ok-{drv_name}",
+                                    },
+                                }
+                            return {"event": "__eof__"}
+
+                        def close(self, force: bool = False, term_timeout=None) -> None:
+                            self._done = True
+
+                    jid = f"job-bp2-{drv_name}"
+                    job = {
+                        "job_id": jid,
+                        "from_bot": "coord_bot",
+                        "target_bot": "worker_bot",
+                        "prompt": "check",
+                        "label": jid,
+                        "workdir": tmp,
+                        "notify_group": False,
+                        "mode": "safe",
+                        "chain": ["coord_bot", "worker_bot"],
+                    }
+                    finished: list[dict] = []
+                    with (
+                        mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": drv_name, "AGY_PI_BIN": fake_pi}),
+                        mock.patch.object(pi_driver.PiDriver, "spawn_session", side_effect=lambda *a, **kw: _FakePiSess(*a, **kw)),
+                        mock.patch.object(bridge.subprocess, "Popen", side_effect=AssertionError("agy Popen forbidden")),
+                        mock.patch.object(bridge.bot_bus, "claim_job", return_value=job),
+                        mock.patch.object(bridge.bot_bus, "is_job_cancelled", return_value=False),
+                        mock.patch.object(bridge.bot_bus, "finish_job", side_effect=lambda _j, **kw: finished.append(kw)),
+                        mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                    ):
+                        bridge._execute_bus_job(jid)
+                    self.assertEqual(1, len(spawn_calls))
+                    self.assertEqual("done", finished[0]["status"])
+                    self.assertEqual(f"ok-{drv_name}", finished[0]["result_text"])
+
+            # Illegal / unknown AGY_AGENT_DRIVER in Bus path MUST fail closed with UNKNOWN_DRIVER and ZERO retry as agy
+            for bad_drv in ("unknown_driver_bp2", "   ", "\t"):
+                with self.subTest(bad_driver=bad_drv):
+                    jid = f"job-bp2-bad-{abs(hash(bad_drv))}"
+                    job = {
+                        "job_id": jid,
+                        "from_bot": "coord_bot",
+                        "target_bot": "worker_bot",
+                        "prompt": "do not run",
+                        "label": "bad drv",
+                        "workdir": tmp,
+                        "notify_group": False,
+                        "chain": ["coord_bot", "worker_bot"],
+                    }
+                    finished = []
+                    with (
+                        mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": bad_drv}),
+                        mock.patch.object(bridge.subprocess, "Popen", side_effect=AssertionError("Popen forbidden")),
+                        mock.patch.object(bridge, "_resolve_exec_target", side_effect=AssertionError("_resolve_exec_target forbidden")),
+                        mock.patch.object(bridge, "_summarize_conv_usage", side_effect=AssertionError("_summarize_conv_usage forbidden")),
+                        mock.patch.object(bridge.bot_bus, "claim_job", return_value=job),
+                        mock.patch.object(bridge.bot_bus, "is_job_cancelled", return_value=False),
+                        mock.patch.object(bridge.bot_bus, "finish_job", side_effect=lambda _j, **kw: finished.append(kw)),
+                        mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                    ):
+                        bridge._execute_bus_job(jid)
+                    self.assertEqual(1, len(finished))
+                    self.assertEqual("error", finished[0]["status"])
+                    self.assertEqual("UNKNOWN_DRIVER", finished[0]["error_code"])
+
+    def test_bp3_bus_job_pi_cancel_and_timeout_not_overridden_by_late_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BOT_TEAM_ID": ""})
+            _seed_online_team(bridge.bot_bus)
+            import pi_driver  # noqa: E402
+
+            class _SlowPiSess(bridge.agent_driver.AgentSession):
+                def __init__(self, conv, mode, model, effort, **kw):
+                    self._init_common_state(
+                        conv, mode, model, effort,
+                        scope_key=kw.get("scope_key"),
+                        readonly=kw.get("readonly", False),
+                        untrusted=kw.get("untrusted", False),
+                        trust_level=kw.get("trust_level"),
+                        team_id=kw.get("team_id", ""),
+                        agent_origin=kw.get("agent_origin"),
+                        max_runtime_mode=kw.get("max_runtime_mode"),
+                        bus_role=kw.get("bus_role"),
+                        bus_enable=kw.get("bus_enable"),
+                        driver_name="pi",
+                        sec_ctx=kw.get("sec_ctx"),
+                        host=kw.get("host"),
+                    )
+                    self.closed = False
+                    self.late_success_queued = False
+
+                def is_alive(self) -> bool:
+                    return not self.closed
+
+                def send_user_prompt(self, prompt: str, raw_slash: bool = False) -> None:
+                    pass
+
+                def next_event(self, timeout: float = 0.25):
+                    if self.late_success_queued:
+                        return {"event": "result", "result": {"status": "SUCCESS", "response": "late success"}}
+                    return None
+
+                def close(self, force: bool = False, term_timeout=None) -> None:
+                    self.closed = True
+                    self.late_success_queued = True
+
+            # 1. Cancel during Pi Bus run -> CANCELLED_BY_COORDINATOR
+            cancel_seq = iter([False, False, True])
+            job_c = {
+                "job_id": "job-bp3-pi-cancel",
+                "from_bot": "coord_bot",
+                "target_bot": "worker_bot",
+                "prompt": "wait",
+                "label": "cancel",
+                "workdir": tmp,
+                "notify_group": False,
+                "mode": "safe",
+                "chain": ["coord_bot", "worker_bot"],
+            }
+            fin_c: list[dict] = []
+            with (
+                mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": "pi"}),
+                mock.patch.object(pi_driver.PiDriver, "spawn_session", side_effect=lambda *a, **kw: _SlowPiSess(*a, **kw)),
+                mock.patch.object(bridge, "_summarize_conv_usage", side_effect=AssertionError("no agy usage")),
+                mock.patch.object(bridge.bot_bus, "claim_job", return_value=job_c),
+                mock.patch.object(bridge.bot_bus, "is_job_cancelled", side_effect=lambda _j: next(cancel_seq, True)),
+                mock.patch.object(bridge.bot_bus, "finish_job", side_effect=lambda _j, **kw: fin_c.append(kw)),
+                mock.patch.object(bridge, "_publish_bot_heartbeat"),
+            ):
+                bridge._execute_bus_job("job-bp3-pi-cancel")
+            self.assertEqual("cancelled", fin_c[0]["status"])
+            self.assertEqual("CANCELLED_BY_COORDINATOR", fin_c[0]["error_code"])
+
+            # 2. Timeout with fake monotonic clock & late SUCCESS queued -> TIMEOUT wins
+            fake_clock = [500.0]
+
+            def _mono():
+                v = fake_clock[0]
+                fake_clock[0] += 10.0
+                return v
+
+            job_t = {
+                "job_id": "job-bp3-pi-timeout",
+                "from_bot": "coord_bot",
+                "target_bot": "worker_bot",
+                "prompt": "timeout",
+                "label": "timeout",
+                "workdir": tmp,
+                "notify_group": False,
+                "mode": "safe",
+                "max_runtime_sec": 5.0,
+                "chain": ["coord_bot", "worker_bot"],
+            }
+            fin_t: list[dict] = []
+            sess_holder: list[_SlowPiSess] = []
+
+            def _spawn_with_late(*a, **kw):
+                s = _SlowPiSess(*a, **kw)
+                sess_holder.append(s)
+                return s
+
+            with (
+                mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": "pi"}),
+                mock.patch.object(pi_driver.PiDriver, "spawn_session", side_effect=_spawn_with_late),
+                mock.patch.object(bridge.agent_driver.time, "monotonic", side_effect=_mono),
+                mock.patch.object(bridge, "_summarize_conv_usage", side_effect=AssertionError("no agy usage")),
+                mock.patch.object(bridge.bot_bus, "claim_job", return_value=job_t),
+                mock.patch.object(bridge.bot_bus, "is_job_cancelled", return_value=False),
+                mock.patch.object(bridge.bot_bus, "finish_job", side_effect=lambda _j, **kw: fin_t.append(kw)),
+                mock.patch.object(bridge, "_publish_bot_heartbeat"),
+            ):
+                bridge._execute_bus_job("job-bp3-pi-timeout")
+            self.assertEqual("error", fin_t[0]["status"])
+            self.assertEqual("TIMEOUT", fin_t[0]["error_code"])
+            self.assertTrue(sess_holder[0].closed)
+
+    def test_bp5_bus_job_pi_usage_forwarding_nan_safety_and_zero_agy_transcript_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BOT_TEAM_ID": ""})
+            _seed_online_team(bridge.bot_bus)
+            import pi_driver  # noqa: E402
+
+            def _run_pi_bus_case(case_id: str, events: list[dict], *, raise_on_send: bool = False) -> dict:
+                class _ScriptPiSess(bridge.agent_driver.AgentSession):
+                    def __init__(self, conv, mode, model, effort, **kw):
+                        self._init_common_state(
+                            conv, mode, model, effort,
+                            scope_key=kw.get("scope_key"),
+                            readonly=kw.get("readonly", False),
+                            untrusted=kw.get("untrusted", False),
+                            trust_level=kw.get("trust_level"),
+                            team_id=kw.get("team_id", ""),
+                            agent_origin=kw.get("agent_origin"),
+                            max_runtime_mode=kw.get("max_runtime_mode"),
+                            bus_role=kw.get("bus_role"),
+                            bus_enable=kw.get("bus_enable"),
+                            driver_name="pi",
+                            sec_ctx=kw.get("sec_ctx"),
+                            host=kw.get("host"),
+                        )
+                        self._evs = list(events)
+                        self._exit_code = 0
+
+                    @property
+                    def exit_code(self):
+                        return self._exit_code
+
+                    def is_alive(self) -> bool:
+                        return False
+
+                    def send_user_prompt(self, prompt: str, raw_slash: bool = False) -> None:
+                        if raise_on_send:
+                            raise RuntimeError("pi send failed")
+
+                    def next_event(self, timeout: float = 0.25):
+                        if self._evs:
+                            return self._evs.pop(0)
+                        return {"event": "__eof__"}
+
+                    def close(self, force: bool = False, term_timeout=None) -> None:
+                        pass
+
+                job = {
+                    "job_id": case_id,
+                    "from_bot": "coord_bot",
+                    "target_bot": "worker_bot",
+                    "prompt": "run",
+                    "label": case_id,
+                    "workdir": tmp,
+                    "notify_group": False,
+                    "mode": "safe",
+                    "chain": ["coord_bot", "worker_bot"],
+                }
+                finished: list[dict] = []
+                with (
+                    mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": "pi"}),
+                    mock.patch.object(pi_driver.PiDriver, "spawn_session", side_effect=lambda *a, **kw: _ScriptPiSess(*a, **kw)),
+                    mock.patch.object(bridge, "_recover_turn_reply_from_transcript", side_effect=AssertionError("agy transcript recovery forbidden")),
+                    mock.patch.object(bridge, "_inspect_recovered_attempt_error", side_effect=AssertionError("agy attempt recovery forbidden")),
+                    mock.patch.object(bridge, "_summarize_conv_usage", side_effect=AssertionError("agy _summarize_conv_usage forbidden")),
+                    mock.patch.object(bridge.bot_bus, "claim_job", return_value=job),
+                    mock.patch.object(bridge.bot_bus, "is_job_cancelled", return_value=False),
+                    mock.patch.object(bridge.bot_bus, "finish_job", side_effect=lambda _j, **kw: finished.append(kw)),
+                    mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                ):
+                    bridge._execute_bus_job(case_id)
+                self.assertEqual(1, len(finished))
+                return finished[0]
+
+            # 1. Exact usage propagation (no double-count)
+            fin_ok = _run_pi_bus_case(
+                "job-bp5-usage-ok",
+                [
+                    {"event": "init", "conversation_id": "pi-c1"},
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "conversation_id": "pi-c1",
+                            "response": "pi result",
+                            "usage": {
+                                "input_tokens": 11,
+                                "output_tokens": 7,
+                                "cache_read_tokens": 3,
+                                "cost": {"total": 0.012},
+                            },
+                        },
+                    },
+                ],
+            )
+            self.assertEqual("done", fin_ok["status"])
+            self.assertEqual("pi result", fin_ok["result_text"])
+            u_ok = fin_ok["usage"]
+            self.assertEqual(11, u_ok["input_tokens"])
+            self.assertEqual(7, u_ok["output_tokens"])
+            self.assertEqual(3, u_ok["cache_read_tokens"])
+            self.assertAlmostEqual(0.012, u_ok["usd"], places=6)
+            self.assertEqual(1, u_ok["calls"])
+
+            # 2. Missing usage & NaN / Infinity usage -> zeroed safe fallback, no crash, no fabricated cost
+            fin_nan = _run_pi_bus_case(
+                "job-bp5-usage-nan",
+                [
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "conversation_id": "pi-c2",
+                            "response": "nan ok",
+                            "usage": {
+                                "input_tokens": float("nan"),
+                                "output_tokens": float("inf"),
+                                "cache_read_tokens": -5,
+                                "cost": {"total": float("nan")},
+                            },
+                        },
+                    }
+                ],
+            )
+            self.assertEqual("done", fin_nan["status"])
+            self.assertEqual(0, fin_nan["usage"]["input_tokens"])
+            self.assertEqual(0, fin_nan["usage"]["output_tokens"])
+            self.assertEqual(0, fin_nan["usage"]["cache_read_tokens"])
+            self.assertEqual(0.0, fin_nan["usage"]["usd"])
+
+            fin_missing = _run_pi_bus_case(
+                "job-bp5-usage-missing",
+                [{"event": "result", "result": {"status": "SUCCESS", "response": "no usage"}}],
+            )
+            self.assertEqual("done", fin_missing["status"])
+            self.assertEqual(0.0, fin_missing["usage"]["usd"])
+
+            # 3. Empty SUCCESS / ERROR / WAITING / EOF-only / Exception -> never call agy transcript/usage helpers
+            fin_empty = _run_pi_bus_case(
+                "job-bp5-empty",
+                [{"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-c3", "response": ""}}],
+            )
+            self.assertEqual("error", fin_empty["status"])
+
+            fin_err = _run_pi_bus_case(
+                "job-bp5-err",
+                [{"event": "result", "result": {"status": "ERROR", "conversation_id": "pi-c4", "error": "pi boom"}}],
+            )
+            self.assertEqual("error", fin_err["status"])
+            self.assertEqual("pi boom", fin_err["error"])
+
+            fin_wait = _run_pi_bus_case(
+                "job-bp5-wait",
+                [{"event": "result", "result": {"status": "WAITING", "response": ""}}],
+            )
+            self.assertEqual("error", fin_wait["status"])
+
+            fin_eof = _run_pi_bus_case("job-bp5-eof", [])
+            self.assertEqual("error", fin_eof["status"])
+            self.assertIn("pi exited", fin_eof["error"])
+
+            fin_exc = _run_pi_bus_case("job-bp5-exc", [], raise_on_send=True)
+            self.assertEqual("error", fin_exc["status"])
+
+    def test_bp6_bus_job_agy_regression_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BOT_TEAM_ID": ""})
+            _seed_online_team(bridge.bot_bus)
+
+            def _fake_popen(_cmd, **_kwargs):
+                class _FakeProc:
+                    pid = 91001
+                    returncode = 0
+                    stdout = io.StringIO(
+                        json.dumps({"event": "init", "conversation_id": "agy-bus-1"}) + "\n"
+                        + json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": "agy-bus-1", "response": "agy bus ok"}}) + "\n"
+                    )
+                    stderr = io.StringIO("")
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                return _FakeProc()
+
+            job = {
+                "job_id": "job-bp6-agy",
+                "from_bot": "coord_bot",
+                "target_bot": "worker_bot",
+                "prompt": "hello",
+                "label": "agy baseline",
+                "workdir": tmp,
+                "notify_group": False,
+                "mode": "safe",
+                "chain": ["coord_bot", "worker_bot"],
+            }
+            finished: list[dict] = []
+            with (
+                mock.patch.dict(os.environ, {"AGY_AGENT_DRIVER": "agy"}),
+                mock.patch.object(bridge.subprocess, "Popen", side_effect=_fake_popen),
+                mock.patch.object(bridge, "_summarize_conv_usage", return_value={"duration_s": 0.1, "usd": 0.05}) as m_usage,
+                mock.patch.object(bridge.bot_bus, "claim_job", return_value=job),
+                mock.patch.object(bridge.bot_bus, "is_job_cancelled", return_value=False),
+                mock.patch.object(bridge.bot_bus, "finish_job", side_effect=lambda _j, **kw: finished.append(kw)),
+                mock.patch.object(bridge, "_publish_bot_heartbeat"),
+            ):
+                bridge._execute_bus_job("job-bp6-agy")
+            m_usage.assert_called_once()
+            self.assertEqual("done", finished[0]["status"])
+            self.assertEqual("agy bus ok", finished[0]["result_text"])
+            self.assertEqual(0.05, finished[0]["usage"]["usd"])
+
+
 if __name__ == "__main__":
     unittest.main()

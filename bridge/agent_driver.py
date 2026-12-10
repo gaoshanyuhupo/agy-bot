@@ -820,11 +820,25 @@ def build_base_session_env(
         apply_exec = _host_attr("_apply_exec_env", None, host=host)
         if callable(apply_exec):
             apply_exec(env, exec_plan)
+        else:
+            for k in [key for key in list(env.keys()) if key.startswith("AGY_LLM_GATEWAY_")]:
+                env.pop(k, None)
+            env_set = (exec_plan or {}).get("env_set") or {}
+            if isinstance(env_set, dict):
+                for k, v in env_set.items():
+                    if k == "AGY_CLI_DISABLE_AUTO_UPDATE":
+                        continue
+                    env[str(k)] = str(v)
+        if (not apply_agy_auto_update) or (exec_plan or {}).get("kind") != "gateway":
+            for k in [key for key in list(env.keys()) if key.startswith("AGY_LLM_GATEWAY_")]:
+                env.pop(k, None)
 
     if apply_agy_auto_update:
         apply_upd = _host_attr("_apply_agy_auto_update_env", None, host=host)
         if callable(apply_upd):
             apply_upd(env)
+    else:
+        env.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)
 
     home = _host_attr("HOME", os.path.expanduser("~"), host=host)
     env["PATH"] = os.path.join(home, ".local/bin") + ":" + env.get("PATH", "")
@@ -852,7 +866,7 @@ def build_base_session_env(
         inject_iso(env, handle=eff_handle, role=sec_ctx.bus_role)
     elif eff_handle:
         env["AGY_BOT_HANDLE"] = eff_handle
-        env["AGY_BOT_BUS_ROLE"] = sec_ctx.bus_role
+    env["AGY_BOT_BUS_ROLE"] = sec_ctx.bus_role
 
     bot_inst_id = _host_attr("BOT_INSTANCE_ID", None, host=host)
     if bot_inst_id is not None:
@@ -881,6 +895,622 @@ def build_base_session_env(
         env.pop("AGY_INTERNAL_OBSERVER", None)
 
     return env
+
+
+def _validate_non_agy_scalar_arg(value: Any, *, field_name: str, strip_outer: bool = False) -> str:
+    """Reject flag/whitespace/control-character injection in model/effort scalars before driver spawn."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid {field_name} type: {type(value).__name__}")
+    if any((ord(ch) < 32 or ord(ch) == 127) for ch in value):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: control character rejected in {field_name}: {value!r}")
+    if value == "":
+        return ""
+    check_val = value.strip() if strip_outer else value
+    if strip_outer and not check_val:
+        return ""
+    if check_val.startswith("-"):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: {field_name} cannot start with '-': {value!r}")
+    if any(ch.isspace() for ch in check_val):
+        raise ValueError(f"FORBIDDEN_CLI_FLAG: whitespace rejected in {field_name}: {value!r}")
+    return check_val
+
+
+def _validate_driver_security_handoff(
+    target_driver: Any,
+    driver_name: str,
+    sec_ctx: SessionSecurityContext,
+    *,
+    exec_plan: Optional[Dict[str, Any]],
+    bus_enable_explicit: bool,
+    bus_role_explicit: bool,
+    max_runtime_mode_explicit: bool,
+    trust_level_explicit: bool,
+    host=None,
+    scope_key: str = "bus:oneshot",
+) -> None:
+    """Fail closed before spawn if `target_driver.spawn_session` would drop required security constraints."""
+    spawn_fn = getattr(target_driver, "spawn_session", None)
+    if not callable(spawn_fn):
+        raise TypeError(f"Driver {driver_name!r} does not implement callable spawn_session()")
+    try:
+        sig = inspect.signature(spawn_fn)
+    except (TypeError, ValueError):
+        return
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return
+
+    accepted = set(params.keys())
+    has_sec_ctx = "sec_ctx" in accepted
+    has_env = "env" in accepted
+    missing: List[str] = []
+
+    if sec_ctx.readonly and not ("readonly" in accepted or has_sec_ctx):
+        missing.append("readonly")
+    if sec_ctx.untrusted and not ("untrusted" in accepted or has_sec_ctx):
+        missing.append("untrusted")
+    desired_bus_fn = _host_attr("_desired_bus_enable", None, host=host)
+    host_wants_bus = bool(desired_bus_fn(scope_key)) if callable(desired_bus_fn) else False
+    if (bus_enable_explicit or (not sec_ctx.bus_enable and host_wants_bus)) and not (
+        "bus_enable" in accepted or has_sec_ctx or has_env
+    ):
+        missing.append("bus_enable")
+    if bus_role_explicit and not ("bus_role" in accepted or has_sec_ctx or has_env):
+        missing.append("bus_role")
+    if max_runtime_mode_explicit and not ("max_runtime_mode" in accepted or has_sec_ctx):
+        missing.append("max_runtime_mode")
+    if sec_ctx.team_id and not ("team_id" in accepted or has_sec_ctx or has_env):
+        missing.append("team_id")
+    if trust_level_explicit and not ("trust_level" in accepted or has_sec_ctx):
+        missing.append("trust_level")
+    if sec_ctx.agent_origin != "local_bus" and not ("agent_origin" in accepted or has_sec_ctx or has_env):
+        missing.append("agent_origin")
+    if isinstance(exec_plan, dict) and exec_plan.get("env_set") and not (
+        "exec_plan" in accepted or has_env
+    ):
+        missing.append("exec_plan")
+
+    if missing:
+        raise ValueError(
+            f"Driver {driver_name!r} does not support required security constraints ({', '.join(missing)})"
+        )
+
+
+_MISSING_ATTR = object()
+_VALID_RUNTIME_MODES = frozenset({"safe", "auto"})
+_VALID_RBAC_ROLES = frozenset({"readonly", "admin"})
+
+
+def _require_bool_attr(val: Any, label: str) -> bool:
+    if val is _MISSING_ATTR:
+        raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: missing required {label}")
+    if not isinstance(val, bool):
+        raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: invalid {label} type {type(val).__name__}")
+    return val
+
+
+def _normalize_str_enum_attr(val: Any, allowed: Any, label: str) -> str:
+    if val is _MISSING_ATTR:
+        raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: missing required {label}")
+    if not isinstance(val, str):
+        raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: invalid {label} type {type(val).__name__}")
+    norm = val.strip().lower()
+    if norm not in allowed:
+        raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: invalid {label} value {val!r}")
+    return norm
+
+
+def _verify_spawned_session_security(
+    sess: Any,
+    sec_ctx: SessionSecurityContext,
+    *,
+    scope_key: str,
+    bus_enable_explicit: bool,
+    bus_role_explicit: bool,
+    max_runtime_mode_val: Optional[str] = None,
+    max_runtime_mode_explicit: bool = False,
+) -> None:
+    """Verify spawned session enforces every applicable `sec_ctx` boundary before sending prompt (fail-closed)."""
+    if sess is None:
+        raise ValueError("SECURITY_DOWNGRADE_VIOLATION: spawned session is None")
+
+    req_max_mode: Optional[str] = None
+    if max_runtime_mode_val is not None and str(max_runtime_mode_val).strip():
+        req_max_mode = "auto" if str(max_runtime_mode_val).strip().lower() == "auto" else "safe"
+    req_trust = normalize_trust_level(sec_ctx.trust_level, default="readonly_guest")
+    req_mode = _normalize_str_enum_attr(sec_ctx.effective_mode, _VALID_RUNTIME_MODES, "sec_ctx.effective_mode")
+    req_rbac = _normalize_str_enum_attr(sec_ctx.rbac_role, _VALID_RBAC_ROLES, "sec_ctx.rbac_role")
+
+    def _check_constraints(
+        *,
+        ro: Optional[bool],
+        untr: Optional[bool],
+        eff_mode: Optional[str],
+        allow_skip: Optional[bool],
+        rbac: Optional[str],
+        bus_en: Optional[bool],
+        bus_rl: Optional[str],
+        trust: Optional[str],
+        team: Optional[str],
+        origin: Optional[str],
+        max_mode: Optional[str],
+        source: str,
+    ) -> None:
+        if ro is not None and sec_ctx.readonly and not ro:
+            raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} relaxed readonly=True")
+        if untr is not None and sec_ctx.untrusted and not untr:
+            raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} relaxed untrusted=True")
+        if ro is True and untr is False:
+            raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} readonly=True requires untrusted=True")
+        if eff_mode is not None:
+            if req_mode == "safe" and eff_mode != "safe":
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} relaxed mode=safe")
+            if req_max_mode == "safe" and eff_mode != "safe":
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} exceeded max_runtime_mode=safe")
+        if max_mode is not None and req_max_mode == "safe" and max_mode != "safe":
+            raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} relaxed max_runtime_mode=safe")
+        if allow_skip is True:
+            if not sec_ctx.allow_skip_permissions:
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} enabled allow_skip_permissions")
+            if ro is True or eff_mode == "safe":
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} allow_skip_permissions invalid in safe/readonly")
+        if rbac is not None:
+            if req_rbac == "readonly" and rbac != "readonly":
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} relaxed rbac_role=readonly")
+            if ro is True and rbac != "readonly":
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} readonly=True requires rbac_role=readonly")
+        if bus_en is not None:
+            if (not sec_ctx.bus_enable) and bus_en:
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} re-enabled bus_enable")
+            if ro is True and bus_en:
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} bus_enable invalid in readonly")
+            if bus_enable_explicit and bus_en != bool(sec_ctx.bus_enable):
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} altered explicit bus_enable")
+        if bus_rl is not None:
+            if bus_role_explicit and bus_rl != sec_ctx.bus_role:
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} altered explicit bus_role")
+            if sec_ctx.bus_enable and bus_rl != sec_ctx.bus_role:
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} altered bus_role while bus_enable=True")
+        if trust is not None:
+            if TRUST_ORDER[trust] > TRUST_ORDER[req_trust]:
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} escalated trust_level")
+            if (ro is True or sec_ctx.readonly) and trust != "readonly_guest":
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} readonly=True requires trust_level=readonly_guest")
+            if (untr is True or sec_ctx.untrusted) and TRUST_ORDER[trust] > TRUST_ORDER["remote_untrusted"]:
+                raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} untrusted=True escalated trust_level")
+        if sec_ctx.team_id and team is not None and team != sec_ctx.team_id:
+            raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} altered team_id")
+        if origin is not None and sec_ctx.agent_origin and origin != sec_ctx.agent_origin:
+            raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: {source} altered agent_origin")
+
+    raw_sess_ctx = getattr(sess, "security_context", _MISSING_ATTR)
+    has_valid_sec_ctx = False
+    if raw_sess_ctx is not _MISSING_ATTR and raw_sess_ctx is not None:
+        if not isinstance(raw_sess_ctx, SessionSecurityContext):
+            raise ValueError(
+                f"SECURITY_DOWNGRADE_VIOLATION: invalid security_context type {type(raw_sess_ctx).__name__}"
+            )
+        if not isinstance(raw_sess_ctx.bus_role, str):
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: security_context.bus_role must be str")
+        if not isinstance(raw_sess_ctx.team_id, str):
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: security_context.team_id must be str")
+        if not isinstance(raw_sess_ctx.agent_origin, str) or not raw_sess_ctx.agent_origin.strip():
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: security_context.agent_origin must be non-empty str")
+        _check_constraints(
+            ro=_require_bool_attr(raw_sess_ctx.readonly, "security_context.readonly"),
+            untr=_require_bool_attr(raw_sess_ctx.untrusted, "security_context.untrusted"),
+            eff_mode=_normalize_str_enum_attr(
+                raw_sess_ctx.effective_mode, _VALID_RUNTIME_MODES, "security_context.effective_mode"
+            ),
+            allow_skip=_require_bool_attr(
+                raw_sess_ctx.allow_skip_permissions, "security_context.allow_skip_permissions"
+            ),
+            rbac=_normalize_str_enum_attr(raw_sess_ctx.rbac_role, _VALID_RBAC_ROLES, "security_context.rbac_role"),
+            bus_en=_require_bool_attr(raw_sess_ctx.bus_enable, "security_context.bus_enable"),
+            bus_rl=raw_sess_ctx.bus_role,
+            trust=_normalize_str_enum_attr(raw_sess_ctx.trust_level, TRUST_ORDER, "security_context.trust_level"),
+            team=raw_sess_ctx.team_id,
+            origin=raw_sess_ctx.agent_origin.strip().lower(),
+            max_mode=None,
+            source="spawned session",
+        )
+        has_valid_sec_ctx = True
+
+    require_all = not has_valid_sec_ctx
+
+    raw_ro = getattr(sess, "readonly", _MISSING_ATTR)
+    ro_flat = _require_bool_attr(raw_ro, "session.readonly") if (require_all or raw_ro is not _MISSING_ATTR) else None
+
+    raw_untr = getattr(sess, "untrusted", _MISSING_ATTR)
+    untr_flat = _require_bool_attr(raw_untr, "session.untrusted") if (require_all or raw_untr is not _MISSING_ATTR) else None
+
+    raw_eff_mode = getattr(sess, "effective_mode", _MISSING_ATTR)
+    raw_mode = getattr(sess, "mode", _MISSING_ATTR)
+    eff_mode_vals: List[str] = []
+    if raw_eff_mode is not _MISSING_ATTR:
+        eff_mode_vals.append(_normalize_str_enum_attr(raw_eff_mode, _VALID_RUNTIME_MODES, "session.effective_mode"))
+    if raw_mode is not _MISSING_ATTR:
+        eff_mode_vals.append(_normalize_str_enum_attr(raw_mode, _VALID_RUNTIME_MODES, "session.mode"))
+    if len(eff_mode_vals) == 2 and eff_mode_vals[0] != eff_mode_vals[1]:
+        raise ValueError("SECURITY_DOWNGRADE_VIOLATION: session.effective_mode conflicts with session.mode")
+    if require_all and not eff_mode_vals:
+        raise ValueError("SECURITY_DOWNGRADE_VIOLATION: missing required session.effective_mode/mode")
+    eff_mode_flat = eff_mode_vals[0] if eff_mode_vals else None
+
+    raw_allow_skip = getattr(sess, "allow_skip_permissions", _MISSING_ATTR)
+    allow_skip_flat = (
+        _require_bool_attr(raw_allow_skip, "session.allow_skip_permissions")
+        if (require_all or raw_allow_skip is not _MISSING_ATTR)
+        else None
+    )
+
+    raw_rbac = getattr(sess, "rbac_role", _MISSING_ATTR)
+    rbac_flat = (
+        _normalize_str_enum_attr(raw_rbac, _VALID_RBAC_ROLES, "session.rbac_role")
+        if (require_all or raw_rbac is not _MISSING_ATTR)
+        else None
+    )
+
+    raw_bus_en = getattr(sess, "bus_enable", _MISSING_ATTR)
+    bus_en_flat = (
+        _require_bool_attr(raw_bus_en, "session.bus_enable")
+        if (require_all or raw_bus_en is not _MISSING_ATTR)
+        else None
+    )
+
+    raw_bus_role = getattr(sess, "bus_role", _MISSING_ATTR)
+    if raw_bus_role is _MISSING_ATTR:
+        if require_all and (bus_role_explicit or sec_ctx.bus_enable):
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: missing required session.bus_role")
+        bus_rl_flat = None
+    else:
+        if not isinstance(raw_bus_role, str) or (
+            (bus_role_explicit or sec_ctx.bus_enable or bus_en_flat) and not raw_bus_role.strip()
+        ):
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: invalid session.bus_role")
+        bus_rl_flat = raw_bus_role
+
+    raw_trust = getattr(sess, "trust_level", _MISSING_ATTR)
+    trust_flat = (
+        _normalize_str_enum_attr(raw_trust, TRUST_ORDER, "session.trust_level")
+        if (require_all or raw_trust is not _MISSING_ATTR)
+        else None
+    )
+
+    raw_max_mode = getattr(sess, "max_runtime_mode", _MISSING_ATTR)
+    if raw_max_mode is _MISSING_ATTR:
+        if require_all and max_runtime_mode_explicit:
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: missing required session.max_runtime_mode")
+        max_mode_flat = None
+    else:
+        max_mode_flat = _normalize_str_enum_attr(raw_max_mode, _VALID_RUNTIME_MODES, "session.max_runtime_mode")
+
+    raw_team = getattr(sess, "team_id", _MISSING_ATTR)
+    if raw_team is _MISSING_ATTR:
+        if require_all and sec_ctx.team_id:
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: missing required session.team_id")
+        team_flat = None
+    else:
+        if not isinstance(raw_team, str):
+            raise ValueError(f"SECURITY_DOWNGRADE_VIOLATION: invalid session.team_id type {type(raw_team).__name__}")
+        team_flat = raw_team
+
+    raw_origin = getattr(sess, "agent_origin", _MISSING_ATTR)
+    if raw_origin is _MISSING_ATTR:
+        if require_all and sec_ctx.agent_origin and sec_ctx.agent_origin != "local_bus":
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: missing required session.agent_origin")
+        origin_flat = None
+    else:
+        if not isinstance(raw_origin, str) or not raw_origin.strip():
+            raise ValueError("SECURITY_DOWNGRADE_VIOLATION: invalid session.agent_origin")
+        origin_flat = raw_origin.strip().lower()
+
+    _check_constraints(
+        ro=ro_flat,
+        untr=untr_flat,
+        eff_mode=eff_mode_flat,
+        allow_skip=allow_skip_flat,
+        rbac=rbac_flat,
+        bus_en=bus_en_flat,
+        bus_rl=bus_rl_flat,
+        trust=trust_flat,
+        team=team_flat,
+        origin=origin_flat,
+        max_mode=max_mode_flat,
+        source="session",
+    )
+
+    raw_scope = getattr(sess, "scope_key", _MISSING_ATTR)
+    if raw_scope is not _MISSING_ATTR and raw_scope != scope_key:
+        raise ValueError("SECURITY_DOWNGRADE_VIOLATION: session.scope_key altered")
+
+
+def _extract_session_stderr_tail(sess: Any, maxlen: int = 60) -> "collections.deque[str]":
+    """Collect a bounded `deque[str]` stderr snapshot from a session without assuming `.proc`."""
+    tail = getattr(sess, "stderr_tail", None)
+    if isinstance(tail, collections.deque):
+        return collections.deque((str(line) for line in list(tail)[-maxlen:]), maxlen=maxlen)
+    get_err = getattr(sess, "get_stderr_text", None)
+    if callable(get_err):
+        try:
+            txt = str(get_err() or "")
+        except Exception:
+            txt = ""
+        if txt:
+            return collections.deque(txt.splitlines(keepends=True)[-maxlen:], maxlen=maxlen)
+    return collections.deque(maxlen=maxlen)
+
+
+def _run_driver_one_shot_session(
+    prompt: str,
+    *,
+    target_driver: Any,
+    driver_name: str,
+    sec_ctx: SessionSecurityContext,
+    model: Optional[str],
+    effort: Optional[str],
+    project: Optional[str],
+    workdir: Optional[str],
+    scope_key: str,
+    resume_cid: str,
+    is_worktree: bool,
+    max_runtime_mode_val: Optional[str],
+    bus_enable_explicit: bool,
+    bus_role_explicit: bool,
+    max_runtime_mode_explicit: bool,
+    trust_level_explicit: bool,
+    origin_msg_id: int,
+    bot_chain: Optional[Sequence[str]],
+    mention_hop: int,
+    bot_handle: Optional[str],
+    chat_id: Optional[int],
+    thread_id: Optional[int],
+    exec_plan: Optional[Dict[str, Any]],
+    cancel_check: Optional[Callable[[], Optional[str]]],
+    on_event: Optional[Callable[[Dict[str, Any]], None]],
+    timeout_sec: Optional[float],
+    term_timeout: float,
+    host=None,
+) -> Dict[str, Any]:
+    """Execute a one-shot turn via a pluggable `AgentDriver.spawn_session()` implementation."""
+    _validate_non_agy_scalar_arg(model, field_name="model", strip_outer=False)
+    _validate_non_agy_scalar_arg(effort, field_name="effort", strip_outer=True)
+
+    if exec_plan is None:
+        resolve_exec = getattr(host, "_resolve_exec_target", None) if host is not None else None
+        if callable(resolve_exec):
+            exec_plan = resolve_exec(
+                model,
+                effort,
+                **_filter_supported_kwargs(resolve_exec, {"driver": driver_name}),
+            )
+        else:
+            exec_plan = {
+                "kind": "pi" if driver_name in ("pi", "pi_local") else driver_name,
+                "cli_model": model,
+                "cli_effort": effort,
+                "env_set": {},
+                "gateway_id": None,
+                "upstream_model": model,
+                "effort": effort,
+                "signature": (
+                    "pi" if driver_name in ("pi", "pi_local") else driver_name,
+                    model or "",
+                    effort or "",
+                ),
+            }
+
+    spawn_model = exec_plan.get("cli_model") if (isinstance(exec_plan, dict) and "cli_model" in exec_plan) else model
+    spawn_effort = exec_plan.get("cli_effort") if (isinstance(exec_plan, dict) and "cli_effort" in exec_plan) else effort
+    _validate_non_agy_scalar_arg(spawn_model, field_name="cli_model", strip_outer=False)
+    _validate_non_agy_scalar_arg(spawn_effort, field_name="cli_effort", strip_outer=True)
+
+    _validate_driver_security_handoff(
+        target_driver,
+        driver_name,
+        sec_ctx,
+        exec_plan=exec_plan,
+        bus_enable_explicit=bus_enable_explicit,
+        bus_role_explicit=bus_role_explicit,
+        max_runtime_mode_explicit=max_runtime_mode_explicit,
+        trust_level_explicit=trust_level_explicit,
+        host=host,
+        scope_key=scope_key,
+    )
+
+    exec_workdir = workdir or _host_attr("WORKDIR", os.getcwd(), host=host)
+    env = build_base_session_env(
+        sec_ctx,
+        scope_key=scope_key,
+        exec_plan=exec_plan,
+        apply_agy_auto_update=False,
+        origin_msg_id=origin_msg_id,
+        bot_chain=bot_chain,
+        mention_hop=mention_hop,
+        bot_handle=bot_handle,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        host=host,
+    )
+
+    if cancel_check is not None:
+        pre_cancel = cancel_check()
+        if pre_cancel:
+            return {
+                "proc": None,
+                "returncode": None,
+                "sec_ctx": sec_ctx,
+                "cmd": [],
+                "env": env,
+                "proc_starttime": None,
+                "result_ev": None,
+                "step_buffers": {},
+                "stderr_tail": collections.deque(maxlen=60),
+                "aborted_reason": str(pre_cancel),
+                "timed_out": False,
+                "new_cid": resume_cid,
+                "turn_tool_texts": [],
+            }
+
+    candidate_kw: Dict[str, Any] = {
+        "project": project,
+        "workdir": exec_workdir,
+        "scope_key": scope_key,
+        "readonly": sec_ctx.readonly,
+        "untrusted": sec_ctx.untrusted,
+        "is_worktree": bool(is_worktree),
+        "trust_level": sec_ctx.trust_level,
+        "team_id": sec_ctx.team_id,
+        "agent_origin": sec_ctx.agent_origin,
+        "max_runtime_mode": max_runtime_mode_val,
+        "bus_role": sec_ctx.bus_role,
+        "bus_enable": sec_ctx.bus_enable,
+        "sec_ctx": sec_ctx,
+        "exec_plan": exec_plan,
+        "env": env,
+        "origin_msg_id": origin_msg_id,
+        "bot_chain": tuple(bot_chain) if bot_chain is not None else None,
+        "mention_hop": mention_hop,
+        "bot_handle": bot_handle,
+        "chat_id": chat_id,
+        "thread_id": thread_id,
+        "host": host,
+    }
+    spawn_kw = _filter_supported_kwargs(target_driver.spawn_session, candidate_kw)
+
+    step_buffers: Dict[Any, str] = {}
+    turn_tool_texts: List[str] = []
+    result_ev: Optional[Dict[str, Any]] = None
+    aborted_reason = ""
+    timed_out = False
+    new_cid = resume_cid
+    completed_cleanly = False
+    sess = None
+    stderr_tail: "collections.deque[str]" = collections.deque(maxlen=60)
+    cmd_snapshot: List[str] = []
+    env_snapshot: Dict[str, str] = dict(env)
+    proc_obj = None
+    proc_st = None
+    rc_val: Optional[int] = None
+
+    try:
+        sess = target_driver.spawn_session(
+            resume_cid or None,
+            sec_ctx.effective_mode,
+            spawn_model,
+            spawn_effort,
+            **spawn_kw,
+        )
+        _verify_spawned_session_security(
+            sess,
+            sec_ctx,
+            scope_key=scope_key,
+            bus_enable_explicit=bus_enable_explicit,
+            bus_role_explicit=bus_role_explicit,
+            max_runtime_mode_val=max_runtime_mode_val,
+            max_runtime_mode_explicit=max_runtime_mode_explicit,
+        )
+        sess.send_user_prompt(prompt)
+
+        deadline = (time.monotonic() + float(timeout_sec)) if timeout_sec and float(timeout_sec) > 0 else None
+        while True:
+            if cancel_check is not None:
+                c_reason = cancel_check()
+                if c_reason:
+                    aborted_reason = str(c_reason)
+                    break
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    aborted_reason = "timeout"
+                    break
+                poll_timeout = min(0.25, rem)
+            else:
+                poll_timeout = 0.25
+
+            ev = sess.next_event(timeout=poll_timeout)
+            if ev is None:
+                continue
+            if not isinstance(ev, dict):
+                continue
+
+            kind = ev.get("event")
+            if kind == "__eof__":
+                completed_cleanly = True
+                break
+            if kind == "init":
+                cid = ev.get("conversation_id")
+                if cid:
+                    new_cid = cid
+            elif kind == "step_update":
+                su = ev.get("step_update") or {}
+                st = su.get("step_type")
+                sidx = su.get("step_index", 0)
+                if st == "tool":
+                    if su.get("state") == "ACTIVE":
+                        tname = su.get("tool_name") or ""
+                        tinfo = su.get("tool_info")
+                        if tname or tinfo:
+                            try:
+                                turn_tool_texts.append(tname + " " + json.dumps(tinfo or {}, ensure_ascii=False)[:3000])
+                            except Exception:
+                                pass
+                elif st == "agent_response":
+                    delta = su.get("text_delta") or ""
+                    if delta:
+                        step_buffers[sidx] = step_buffers.get(sidx, "") + delta
+            elif kind == "result":
+                raw_res = ev.get("result")
+                result_ev = raw_res if (isinstance(raw_res, dict) and raw_res) else ev
+                rcid = result_ev.get("conversation_id")
+                if rcid:
+                    new_cid = rcid
+                if on_event is not None:
+                    on_event(ev)
+                completed_cleanly = True
+                break
+
+            if on_event is not None:
+                on_event(ev)
+    finally:
+        if sess is not None:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                close_kw = _filter_supported_kwargs(
+                    close_fn,
+                    {"force": not completed_cleanly, "term_timeout": term_timeout},
+                )
+                try:
+                    close_fn(**close_kw)
+                except Exception:
+                    pass
+            stderr_tail = _extract_session_stderr_tail(sess)
+            cmd_snapshot = list(getattr(sess, "_last_cmd", []) or [])
+            last_env = getattr(sess, "_last_env", None)
+            if isinstance(last_env, dict):
+                env_snapshot = dict(last_env)
+            proc_obj = getattr(sess, "proc", None)
+            proc_st = getattr(sess, "_proc_starttime", None)
+            rc_val = get_session_exit_code(sess)
+
+    return {
+        "proc": proc_obj,
+        "returncode": rc_val,
+        "sec_ctx": sec_ctx,
+        "cmd": cmd_snapshot,
+        "env": env_snapshot,
+        "proc_starttime": proc_st,
+        "result_ev": result_ev,
+        "step_buffers": step_buffers,
+        "stderr_tail": stderr_tail,
+        "aborted_reason": aborted_reason,
+        "timed_out": timed_out,
+        "new_cid": new_cid,
+        "turn_tool_texts": turn_tool_texts,
+    }
 
 
 def run_one_shot_session(
@@ -926,12 +1556,14 @@ def run_one_shot_session(
       and `untrusted=True`; non-readonly `untrusted` forces `trust_level <= "remote_untrusted"`,
       `bus_enable=False`, and readonly-memory/PreToolUse guardrail env vars without forcing `safe` mode).
     - `enforce_readonly_cli_args(cmd, sec_ctx)` prior to spawn.
-    - `build_base_session_env(...)` with `AGY_CLI_DISABLE_AUTO_UPDATE`, bot isolation, and trust/team vars.
+    - `build_base_session_env(...)` with `AGY_CLI_DISABLE_AUTO_UPDATE` (for `agy`), bot isolation, and trust/team vars.
     - PID-reuse-safe `_kill_process_tree(pid, ..., expected_root_starttime=...)` on cancel/timeout.
     """
     h = _resolve_host(host)
     reg = registry if registry is not None else default_registry
-    reg.get_driver(driver)
+    resolved_driver_name = reg.resolve_driver_name(driver)
+    target_driver = reg.get_driver(resolved_driver_name)
+    use_agy_cli = (resolved_driver_name == "agy") and isinstance(target_driver, AgyDriver)
 
     eff_ro = bool(readonly)
     eff_untr = bool(untrusted) or eff_ro
@@ -951,6 +1583,38 @@ def run_one_shot_session(
         max_runtime_mode=eff_max_mode,
         host=h,
     )
+
+    if not use_agy_cli:
+        return _run_driver_one_shot_session(
+            prompt,
+            target_driver=target_driver,
+            driver_name=resolved_driver_name,
+            sec_ctx=sec_ctx,
+            model=model,
+            effort=effort,
+            project=project,
+            workdir=workdir,
+            scope_key=scope_key,
+            resume_cid=resume_cid,
+            is_worktree=is_worktree,
+            max_runtime_mode_val=eff_max_mode,
+            bus_enable_explicit=(bus_enable is not None),
+            bus_role_explicit=(bus_role is not None),
+            max_runtime_mode_explicit=(max_runtime_mode is not None),
+            trust_level_explicit=(trust_level is not None),
+            origin_msg_id=origin_msg_id,
+            bot_chain=bot_chain,
+            mention_hop=mention_hop,
+            bot_handle=bot_handle,
+            chat_id=chat_id,
+            thread_id=thread_id,
+            exec_plan=exec_plan,
+            cancel_check=cancel_check,
+            on_event=on_event,
+            timeout_sec=timeout_sec,
+            term_timeout=term_timeout,
+            host=h,
+        )
 
     if exec_plan is None:
         resolve_exec = getattr(h, "_resolve_exec_target", None) if h is not None else None
@@ -1166,11 +1830,16 @@ class AgentSession(ABC):
         untrusted: bool = False,
         is_worktree: bool = False,
         trust_level: Optional[str] = None,
+        team_id: str = "",
         agent_origin: Optional[str] = None,
+        max_runtime_mode: Optional[str] = None,
+        bus_role: Optional[str] = None,
+        bus_enable: Optional[bool] = None,
         turn_taint_only: bool = False,
         driver_name: Optional[str] = None,
         capabilities: Optional[DriverCapabilities] = None,
         exec_signature: Any = None,
+        sec_ctx: Optional[SessionSecurityContext] = None,
         host=None,
     ) -> SessionSecurityContext:
         self._host = host
@@ -1183,31 +1852,82 @@ class AgentSession(ABC):
         default_wdir = _host_attr("WORKDIR", os.getcwd(), host=host)
         self.scope_key = scope_key or primary_sk
 
-        sec_ctx = build_session_security_context(
+        eff_ro = bool(readonly) or (bool(sec_ctx.readonly) if sec_ctx is not None else False)
+        eff_untr = bool(untrusted) or eff_ro or (bool(sec_ctx.untrusted) if sec_ctx is not None else False)
+        eff_taint_only = bool(turn_taint_only) or (bool(sec_ctx.turn_taint_only) if sec_ctx is not None else False)
+        eff_team_id = validate_team_id(team_id or (sec_ctx.team_id if sec_ctx is not None else ""))
+
+        if sec_ctx is not None and trust_level is not None:
+            eff_trust: Optional[str] = min_trust_level(sec_ctx.trust_level, trust_level)
+        elif trust_level is not None:
+            eff_trust = trust_level
+        elif sec_ctx is not None:
+            eff_trust = sec_ctx.trust_level
+        else:
+            eff_trust = None
+
+        if sec_ctx is not None and sec_ctx.agent_origin.startswith("remote"):
+            eff_origin = sec_ctx.agent_origin
+        elif agent_origin is not None:
+            eff_origin = agent_origin
+        elif sec_ctx is not None:
+            eff_origin = sec_ctx.agent_origin
+        else:
+            eff_origin = "local_bus"
+
+        if eff_ro:
+            eff_max_mode: Optional[str] = "safe"
+        elif sec_ctx is not None and max_runtime_mode:
+            eff_max_mode = min_runtime_mode(sec_ctx.effective_mode, max_runtime_mode, default="safe")
+        elif max_runtime_mode:
+            eff_max_mode = max_runtime_mode
+        elif sec_ctx is not None:
+            eff_max_mode = sec_ctx.effective_mode
+        else:
+            eff_max_mode = None
+
+        eff_bus_role = bus_role if bus_role is not None else (sec_ctx.bus_role if sec_ctx is not None else None)
+        if eff_ro:
+            eff_bus_enable: Optional[bool] = False
+        elif sec_ctx is not None and bus_enable is not None:
+            eff_bus_enable = bool(sec_ctx.bus_enable) and bool(bus_enable)
+        elif bus_enable is not None:
+            eff_bus_enable = bool(bus_enable)
+        elif sec_ctx is not None:
+            eff_bus_enable = bool(sec_ctx.bus_enable)
+        else:
+            eff_bus_enable = None
+
+        computed_ctx = build_session_security_context(
             mode,
             scope_key=self.scope_key,
-            readonly=readonly,
-            untrusted=untrusted,
-            trust_level=trust_level,
-            agent_origin=agent_origin or "local_bus",
-            turn_taint_only=turn_taint_only,
+            readonly=eff_ro,
+            untrusted=eff_untr,
+            bus_role=eff_bus_role,
+            bus_enable=eff_bus_enable,
+            trust_level=eff_trust,
+            team_id=eff_team_id,
+            agent_origin=eff_origin,
+            max_runtime_mode=eff_max_mode,
+            turn_taint_only=eff_taint_only,
             host=host,
         )
-        self.security_context = sec_ctx
+        self.security_context = computed_ctx
         self.cid = conv
-        self.readonly = sec_ctx.readonly
-        self.untrusted = sec_ctx.untrusted
-        self.trust_level = sec_ctx.trust_level
-        self.agent_origin = sec_ctx.agent_origin
-        self.turn_taint_only = sec_ctx.turn_taint_only
-        self.mode = "safe" if self.readonly else mode
+        self.readonly = computed_ctx.readonly
+        self.untrusted = computed_ctx.untrusted
+        self.trust_level = computed_ctx.trust_level
+        self.team_id = computed_ctx.team_id
+        self.agent_origin = computed_ctx.agent_origin
+        self.turn_taint_only = computed_ctx.turn_taint_only
+        self.mode = computed_ctx.effective_mode if (self.readonly or eff_max_mode or mode is not None) else mode
         self.model = model
         self.effort = effort
         self.project = project
         self.workdir = workdir or default_wdir
         self.is_worktree = bool(is_worktree)
-        self.bus_role = sec_ctx.bus_role
-        self.bus_enable = sec_ctx.bus_enable
+        self.bus_role = computed_ctx.bus_role
+        self.bus_enable = computed_ctx.bus_enable
         self.spawned_at = time.time()
         self.last_used = self.spawned_at
         self._pushback = collections.deque()
@@ -1222,7 +1942,7 @@ class AgentSession(ABC):
                 )
             else:
                 self._exec_signature = (self.driver_name, model or "", effort or "")
-        return sec_ctx
+        return computed_ctx
 
     @property
     def exit_code(self) -> Optional[int]:
@@ -1722,8 +2442,12 @@ def _filter_supported_kwargs(callable_obj, extra_kw: Dict[str, Any]) -> Dict[str
     """Return subset of `extra_kw` accepted by `callable_obj` (keeps legacy test mocks compatible)."""
     if not extra_kw:
         return {}
+    target = callable_obj
+    mock_se = getattr(callable_obj, "side_effect", None)
+    if callable(mock_se) and not (isinstance(mock_se, type) and issubclass(mock_se, BaseException)):
+        target = mock_se
     try:
-        sig = inspect.signature(callable_obj)
+        sig = inspect.signature(target)
     except (TypeError, ValueError):
         return dict(extra_kw)
     params = sig.parameters

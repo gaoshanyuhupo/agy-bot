@@ -909,6 +909,17 @@ class PiSession(agent_driver.AgentSession):
         trust_level: Optional[str] = None,
         team_id: str = "",
         agent_origin: Optional[str] = None,
+        max_runtime_mode: Optional[str] = None,
+        bus_role: Optional[str] = None,
+        bus_enable: Optional[bool] = None,
+        sec_ctx: Optional[agent_driver.SessionSecurityContext] = None,
+        exec_plan: Optional[Dict[str, Any]] = None,
+        origin_msg_id: int = 0,
+        bot_chain: Optional[Sequence[str]] = None,
+        mention_hop: int = 0,
+        bot_handle: Optional[str] = None,
+        chat_id: Optional[int] = None,
+        thread_id: Optional[int] = None,
         turn_taint_only: bool = False,
         pi_bin: Optional[str] = None,
         allowed_bins: Optional[Sequence[str]] = None,
@@ -928,6 +939,7 @@ class PiSession(agent_driver.AgentSession):
         self.session_dir = session_dir
         self.agent_dir = agent_dir
         self.no_session = bool(no_session)
+        self._exec_plan: Optional[Dict[str, Any]] = dict(exec_plan) if isinstance(exec_plan, dict) else None
 
         sec_ctx = self._init_common_state(
             clean_conv or None,
@@ -941,30 +953,31 @@ class PiSession(agent_driver.AgentSession):
             untrusted=untrusted,
             is_worktree=is_worktree,
             trust_level=trust_level,
-            agent_origin=agent_origin or "local_bus",
+            team_id=self.team_id,
+            agent_origin=agent_origin,
+            max_runtime_mode=max_runtime_mode,
+            bus_role=bus_role,
+            bus_enable=bus_enable,
             turn_taint_only=turn_taint_only,
             driver_name="pi",
             capabilities=PI_CAPABILITIES,
+            exec_signature=(self._exec_plan.get("signature") if self._exec_plan is not None else None),
+            sec_ctx=sec_ctx,
             host=host,
         )
-        if self.team_id and sec_ctx.team_id != self.team_id:
-            self.security_context = agent_driver.build_session_security_context(
-                mode,
-                scope_key=self.scope_key,
-                readonly=readonly,
-                untrusted=untrusted,
-                trust_level=trust_level,
-                team_id=self.team_id,
-                agent_origin=agent_origin or "local_bus",
-                turn_taint_only=turn_taint_only,
-                host=host,
-            )
-            sec_ctx = self.security_context
 
         # Build child environment before validating binary/paths so untrusted/readonly/non-admin contexts stay fail-closed.
         env = agent_driver.build_base_session_env(
             sec_ctx,
             scope_key=self.scope_key,
+            exec_plan=self._exec_plan,
+            apply_agy_auto_update=False,
+            origin_msg_id=origin_msg_id,
+            bot_chain=bot_chain,
+            mention_hop=mention_hop,
+            bot_handle=bot_handle,
+            chat_id=chat_id,
+            thread_id=thread_id,
             host=self._host,
         )
         bin_check_env = _build_pi_bin_check_env(sec_ctx, env, os.environ)
@@ -1136,7 +1149,13 @@ class PiSession(agent_driver.AgentSession):
 
         # Validate model (resolve "__follow_dm__" via host when available so CLI matches `_exec_signature`;
         # exact empty / "default" / unresolved "__follow_dm__" -> fall back to validated PI_MODEL env or Pi settings.json)
-        raw_model = self.model
+        if self.model is not None:
+            _validate_pi_cli_model(self.model, field_name="model")
+        raw_model = (
+            self._exec_plan.get("cli_model")
+            if (isinstance(self._exec_plan, dict) and "cli_model" in self._exec_plan)
+            else self.model
+        )
         if raw_model is not None:
             if not isinstance(raw_model, str):
                 raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid model type: {type(raw_model).__name__}")
@@ -1153,16 +1172,28 @@ class PiSession(agent_driver.AgentSession):
             cli_model = env_cli_model
 
         # Validate effort / thinking level
-        cli_thinking = ""
         if self.effort is not None:
-            if not isinstance(self.effort, str):
-                raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid effort type: {type(self.effort).__name__}")
-            clean_eff = _validate_pi_scalar(self.effort, field_name="effort")
+            raw_clean_eff = _validate_pi_scalar(self.effort, field_name="effort")
+            if raw_clean_eff and raw_clean_eff.lower() not in PI_VALID_THINKING_LEVELS:
+                raise ValueError(
+                    f"FORBIDDEN_CLI_FLAG: invalid Pi thinking level {self.effort!r} "
+                    f"(allowed: {sorted(PI_VALID_THINKING_LEVELS)})"
+                )
+        raw_effort = (
+            self._exec_plan.get("cli_effort")
+            if (isinstance(self._exec_plan, dict) and "cli_effort" in self._exec_plan)
+            else self.effort
+        )
+        cli_thinking = ""
+        if raw_effort is not None:
+            if not isinstance(raw_effort, str):
+                raise ValueError(f"FORBIDDEN_CLI_FLAG: invalid effort type: {type(raw_effort).__name__}")
+            clean_eff = _validate_pi_scalar(raw_effort, field_name="effort")
             if clean_eff:
                 eff_low = clean_eff.lower()
                 if eff_low not in PI_VALID_THINKING_LEVELS:
                     raise ValueError(
-                        f"FORBIDDEN_CLI_FLAG: invalid Pi thinking level {self.effort!r} "
+                        f"FORBIDDEN_CLI_FLAG: invalid Pi thinking level {raw_effort!r} "
                         f"(allowed: {sorted(PI_VALID_THINKING_LEVELS)})"
                     )
                 if not _model_has_thinking_suffix(cli_model):
@@ -2013,6 +2044,17 @@ class PiDriver(agent_driver.AgentDriver):
         trust_level=None,
         team_id: str = "",
         agent_origin=None,
+        max_runtime_mode: Optional[str] = None,
+        bus_role: Optional[str] = None,
+        bus_enable: Optional[bool] = None,
+        sec_ctx: Optional[agent_driver.SessionSecurityContext] = None,
+        exec_plan: Optional[Dict[str, Any]] = None,
+        origin_msg_id: int = 0,
+        bot_chain: Optional[Sequence[str]] = None,
+        mention_hop: int = 0,
+        bot_handle: Optional[str] = None,
+        chat_id: Optional[int] = None,
+        thread_id: Optional[int] = None,
         turn_taint_only=False,
         pi_bin: Optional[str] = None,
         allowed_bins: Optional[Sequence[str]] = None,
@@ -2036,6 +2078,17 @@ class PiDriver(agent_driver.AgentDriver):
             trust_level=trust_level,
             team_id=team_id,
             agent_origin=agent_origin,
+            max_runtime_mode=max_runtime_mode,
+            bus_role=bus_role,
+            bus_enable=bus_enable,
+            sec_ctx=sec_ctx,
+            exec_plan=exec_plan,
+            origin_msg_id=origin_msg_id,
+            bot_chain=bot_chain,
+            mention_hop=mention_hop,
+            bot_handle=bot_handle,
+            chat_id=chat_id,
+            thread_id=thread_id,
             turn_taint_only=turn_taint_only,
             pi_bin=pi_bin,
             allowed_bins=allowed_bins,

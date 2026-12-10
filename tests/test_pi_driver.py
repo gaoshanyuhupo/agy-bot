@@ -3354,5 +3354,322 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                         self.assertEqual("pi_alpha/pi-m-01", cfg_pi_ok["configured_model"])
 
 
+class TestPiDriverOneShotBP1ToBP6(unittest.TestCase):
+    """BP1/BP3/BP4/BP5 contract verification for `PiDriver` / `PiSession` under `run_one_shot_session`."""
+
+    def test_bp1_pi_session_receives_full_security_context_and_env_at_spawn_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pi = _write_fake_pi_script(
+                tmp,
+                "fake_pi_bp1",
+                (
+                    "import json, sys\n"
+                    "for line in sys.stdin.buffer:\n"
+                    "    req = json.loads(line.decode('utf-8'))\n"
+                    "    if req.get('type') == 'get_state':\n"
+                    "        sys.stdout.buffer.write(json.dumps({'id': req.get('id'), 'type': 'response', 'command': 'get_state', 'success': True, 'data': {'sessionId': 'pi-bp1'}}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.flush()\n"
+                    "    elif req.get('type') == 'prompt':\n"
+                    "        sys.stdout.buffer.write(json.dumps({'id': req.get('id'), 'type': 'response', 'command': 'prompt', 'success': True}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'agent_settled'}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.flush()\n"
+                ),
+            )
+            fake_host = types.SimpleNamespace(
+                WORKDIR=tmp,
+                HOME=tmp,
+                BOT_OUTBOX_DIR=os.path.join(tmp, "outbox"),
+                BOT_INSTANCE_ID="inst-pi-bp1",
+                _desired_bus_enable=lambda _sk: True,
+                _current_bot_role=lambda: "worker",
+                _current_bot_handle=lambda: "pi_bot",
+                parse_scope_key=lambda sk: (-1009, 7) if sk == "-1009:7" else (0, None),
+            )
+            spawn_records: list[dict] = []
+            orig_spawn = pi_driver.PiDriver.spawn_session
+
+            def _wrapped_spawn(drv_self, *args, **kwargs):
+                sess = orig_spawn(drv_self, *args, **kwargs)
+                spawn_records.append(
+                    {
+                        "mode": sess.mode,
+                        "readonly": sess.readonly,
+                        "untrusted": sess.untrusted,
+                        "trust_level": sess.trust_level,
+                        "team_id": sess.team_id,
+                        "agent_origin": sess.agent_origin,
+                        "scope_key": sess.scope_key,
+                        "bus_enable": sess.bus_enable,
+                        "bus_role": sess.bus_role,
+                        "sec_ctx": sess.security_context,
+                        "cmd": list(sess._last_cmd),
+                        "env": dict(sess._last_env),
+                    }
+                )
+                return sess
+
+            _wrapped_spawn.__signature__ = __import__("inspect").signature(orig_spawn)  # type: ignore[attr-defined]
+
+            reg = agent_driver.DriverRegistry(register_builtin=False)
+            pi_driver.register_pi_driver(reg)
+
+            with (
+                mock.patch.object(pi_driver, "_default_pi_allowed_bins", return_value=(fake_pi,)),
+                mock.patch.dict(os.environ, {"AGY_PI_BIN": fake_pi, "PI_MODEL": ""}),
+                mock.patch.object(pi_driver.PiDriver, "spawn_session", _wrapped_spawn),
+            ):
+                cases = [
+                    ("ro_auto_bus_true", {"mode": "auto", "readonly": True, "bus_enable": True}, True, True, "safe", "readonly", False, "readonly_guest"),
+                    ("guest_auto_bus_true", {"mode": "auto", "trust_level": "readonly_guest", "bus_enable": True}, True, True, "safe", "readonly", False, "readonly_guest"),
+                    ("untrusted_auto_bus_true", {"mode": "auto", "untrusted": True, "bus_enable": True}, False, True, "auto", "admin", False, "remote_untrusted"),
+                    ("max_safe_bus_false", {"mode": "auto", "max_runtime_mode": "safe", "bus_enable": False}, False, False, "safe", "admin", False, "local_admin"),
+                    (
+                        "explicit_bus_false_role_team_scope",
+                        {
+                            "mode": "auto",
+                            "bus_enable": False,
+                            "bus_role": "auditor",
+                            "team_id": "team-pi",
+                            "agent_origin": "remote_hub",
+                            "scope_key": "-1009:7",
+                        },
+                        False,
+                        True,
+                        "auto",
+                        "admin",
+                        False,
+                        "remote_untrusted",
+                    ),
+                ]
+                for label, kw, exp_ro, exp_untr, exp_mode, exp_rbac, exp_bus, exp_trust in cases:
+                    with self.subTest(case=label):
+                        spawn_records.clear()
+                        agent_driver.run_one_shot_session("ping", driver="pi", registry=reg, host=fake_host, **kw)
+                        self.assertEqual(1, len(spawn_records))
+                        rec = spawn_records[0]
+                        self.assertEqual(exp_ro, rec["readonly"])
+                        self.assertEqual(exp_untr, rec["untrusted"])
+                        self.assertEqual(exp_mode, rec["mode"])
+                        self.assertEqual(exp_rbac, rec["sec_ctx"].rbac_role)
+                        self.assertEqual(exp_bus, rec["bus_enable"])
+                        self.assertEqual(exp_trust, rec["trust_level"])
+                        self.assertEqual("1" if exp_bus else "0", rec["env"]["AGY_BOT_BUS_ENABLE"])
+                        self.assertEqual(exp_rbac, rec["env"]["AGY_RBAC_ROLE"])
+                        self.assertEqual(exp_trust, rec["env"]["AGY_TRUST_LEVEL"])
+                        if exp_ro or exp_untr or exp_mode == "safe":
+                            self.assertIn("--no-mcp", rec["cmd"])
+                            self.assertIn("--no-approve", rec["cmd"])
+                        if "bus_role" in kw:
+                            self.assertEqual("auditor", rec["bus_role"])
+                            self.assertEqual("auditor", rec["env"]["AGY_BOT_BUS_ROLE"])
+                            self.assertEqual("team-pi", rec["env"]["AGY_BOT_TEAM_ID"])
+                            self.assertEqual("remote_hub", rec["env"]["AGY_AGENT_ORIGIN"])
+                            self.assertEqual("-1009:7", rec["env"]["AGY_BOT_SCOPE_KEY"])
+
+    def test_bp3_pi_session_close_pid_starttime_guard_and_pipe_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pi = _write_fake_pi_script(tmp, "fake_pi_bp3", "import sys; sys.exit(0)")
+            kill_calls: list[tuple] = []
+
+            class _MockPipe:
+                def __init__(self, data: bytes = b""):
+                    self._buf = data
+                    self._pos = 0
+                    self.closed = False
+
+                def write(self, b):
+                    return len(b)
+
+                def flush(self):
+                    pass
+
+                def readline(self, *_a):
+                    if self._pos >= len(self._buf):
+                        return b""
+                    nl = self._buf.find(b"\n", self._pos)
+                    if nl < 0:
+                        chunk = self._buf[self._pos:]
+                        self._pos = len(self._buf)
+                        return chunk
+                    chunk = self._buf[self._pos:nl + 1]
+                    self._pos = nl + 1
+                    return chunk
+
+                def close(self):
+                    self.closed = True
+
+            class _MockProc:
+                pid = 66123
+                returncode = None
+
+                def __init__(self):
+                    self.stdin = _MockPipe()
+                    self.stdout = _MockPipe(b"")
+                    self.stderr = _MockPipe(b"")
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    if self.returncode is None:
+                        raise subprocess.TimeoutExpired("pi", timeout or 0)
+                    return self.returncode
+
+            mp = _MockProc()
+            fake_host = types.SimpleNamespace(
+                WORKDIR=tmp,
+                _read_proc_starttime=lambda _pid: "12345",
+                _kill_process_tree=lambda pid, **kw: (
+                    kill_calls.append((pid, kw.get("expected_root_starttime"))),
+                    setattr(mp, "returncode", -15),
+                ),
+            )
+            with (
+                mock.patch.object(pi_driver, "_default_pi_allowed_bins", return_value=(fake_pi,)),
+                mock.patch.dict(os.environ, {"AGY_PI_BIN": fake_pi}),
+                mock.patch("subprocess.Popen", return_value=mp),
+            ):
+                sess = pi_driver.PiSession(
+                    None, "safe", None, None, workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi], host=fake_host
+                )
+                sess.close(force=True, term_timeout=0.1)
+
+            self.assertEqual([(66123, "12345")], kill_calls)
+            self.assertTrue(mp.stdin.closed)
+            self.assertTrue(mp.stdout.closed)
+            self.assertTrue(mp.stderr.closed)
+
+            # Verify mismatched starttime fails closed (zero os.kill / os.killpg)
+            proc_root = Path(tmp) / "fake_proc"
+            pdir = proc_root / "66123"
+            pdir.mkdir(parents=True)
+            rest = ["S"] + ["0"] * 18 + ["67890"] + ["0", "0"]
+            (pdir / "stat").write_text("66123 (pi) " + " ".join(rest) + "\n", encoding="utf-8")
+            (pdir / "status").write_text(f"Name:\tpi\nUid:\t{os.geteuid()}\t{os.geteuid()}\t{os.geteuid()}\t{os.geteuid()}\n", encoding="utf-8")
+            with (
+                mock.patch("os.getpgid", return_value=66123),
+                mock.patch("os.kill") as m_kill,
+                mock.patch("os.killpg") as m_killpg,
+            ):
+                agent_driver._kill_process_tree(66123, proc_root=str(proc_root), expected_root_starttime="12345")
+            m_kill.assert_not_called()
+            m_killpg.assert_not_called()
+
+    def test_bp4_pi_driver_model_effort_exec_plan_and_no_agy_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pi = _write_fake_pi_script(
+                tmp,
+                "fake_pi_bp4",
+                (
+                    "import json, sys\n"
+                    "for line in sys.stdin.buffer:\n"
+                    "    req = json.loads(line.decode('utf-8'))\n"
+                    "    if req.get('type') == 'prompt':\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'agent_settled'}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.flush()\n"
+                ),
+            )
+            fake_host = types.SimpleNamespace(
+                WORKDIR=tmp,
+                HOME=tmp,
+                _resolve_exec_target=lambda m, e, driver=None: {
+                    "kind": "pi",
+                    "cli_model": m,
+                    "cli_effort": e,
+                    "env_set": {
+                        "AGY_BOT_BUS_ENABLE": "1",
+                        "AGY_TRUST_LEVEL": "local_admin",
+                        "AGY_RBAC_ROLE": "admin",
+                        "BP4_SENTINEL": "pi_ok",
+                    },
+                    "signature": ("pi", m or "", e or ""),
+                },
+            )
+            reg = agent_driver.DriverRegistry(register_builtin=False)
+            pi_driver.register_pi_driver(reg)
+            with (
+                mock.patch.object(pi_driver, "_default_pi_allowed_bins", return_value=(fake_pi,)),
+                mock.patch.dict(os.environ, {"AGY_PI_BIN": fake_pi, "PI_MODEL": ""}),
+            ):
+                res = agent_driver.run_one_shot_session(
+                    "run",
+                    mode="auto",
+                    model="cpa/team/gpt-6.1-sol",
+                    effort="low",
+                    readonly=True,
+                    driver="pi",
+                    registry=reg,
+                    host=fake_host,
+                )
+                cmd = res["cmd"]
+                self.assertIn("--model", cmd)
+                self.assertEqual("cpa/team/gpt-6.1-sol", cmd[cmd.index("--model") + 1])
+                self.assertIn("--thinking", cmd)
+                self.assertEqual("low", cmd[cmd.index("--thinking") + 1])
+                for agy_flag in ("--input-format", "--output-format", "--print-timeout", "--dangerously-skip-permissions", "--effort", "--project", "--conversation"):
+                    self.assertNotIn(agy_flag, cmd)
+                self.assertEqual("pi_ok", res["env"].get("BP4_SENTINEL"))
+                self.assertEqual("0", res["env"].get("AGY_BOT_BUS_ENABLE"))
+                self.assertEqual("readonly_guest", res["env"].get("AGY_TRUST_LEVEL"))
+                self.assertEqual("readonly", res["env"].get("AGY_RBAC_ROLE"))
+                self.assertNotIn("AGY_CLI_DISABLE_AUTO_UPDATE", res["env"])
+
+                for bad_kw in ({"model": "--yolo"}, {"effort": "--auto-approve"}, {"model": "cpa/m\n1"}):
+                    with self.assertRaises(ValueError):
+                        agent_driver.run_one_shot_session("x", driver="pi", registry=reg, host=fake_host, **bad_kw)
+
+    def test_bp5_pi_driver_one_shot_normalized_rpc_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pi = _write_fake_pi_script(
+                tmp,
+                "fake_pi_bp5",
+                (
+                    "import json, sys, time\n"
+                    "usage = {'input_tokens': 11, 'output_tokens': 7, 'cache_read_tokens': 3, 'cost': {'total': 0.012}}\n"
+                    "for line in sys.stdin.buffer:\n"
+                    "    req = json.loads(line.decode('utf-8'))\n"
+                    "    t = req.get('type')\n"
+                    "    if t == 'get_state':\n"
+                    "        sys.stdout.buffer.write(json.dumps({'id': req.get('id'), 'type': 'response', 'command': 'get_state', 'success': True, 'data': {'sessionId': 'pi-cid-bp5'}}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.flush()\n"
+                    "    elif t == 'prompt':\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'message_start', 'message': {'role': 'assistant'}}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'Pi '}}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'OK'}}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'tool_execution_start', 'toolCallId': 'tc1', 'toolName': 'read', 'args': {'path': 'README.md'}}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Pi OK'}], 'usage': usage}}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'agent_end', 'messages': [{'role': 'assistant', 'content': [{'type': 'text', 'text': 'Pi OK'}], 'usage': usage}]}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.write(json.dumps({'type': 'agent_settled'}).encode() + b'\\n')\n"
+                    "        sys.stdout.buffer.flush()\n"
+                    "        time.sleep(5)\n"
+                ),
+            )
+            reg = agent_driver.DriverRegistry(register_builtin=False)
+            pi_driver.register_pi_driver(reg)
+            seen_events: list[dict] = []
+            with (
+                mock.patch.object(pi_driver, "_default_pi_allowed_bins", return_value=(fake_pi,)),
+                mock.patch.dict(os.environ, {"AGY_PI_BIN": fake_pi, "PI_MODEL": ""}),
+            ):
+                res = agent_driver.run_one_shot_session(
+                    "inspect",
+                    mode="safe",
+                    driver="pi",
+                    registry=reg,
+                    workdir=tmp,
+                    on_event=seen_events.append,
+                    term_timeout=0.2,
+                )
+            self.assertEqual("pi-cid-bp5", res["new_cid"])
+            self.assertEqual("SUCCESS", res["result_ev"]["status"])
+            self.assertEqual("Pi OK", res["result_ev"]["response"])
+            self.assertEqual({1: "Pi OK"}, res["step_buffers"])
+            self.assertTrue(any("read" in txt for txt in res["turn_tool_texts"]))
+            self.assertEqual(11, res["result_ev"]["usage"]["input_tokens"])
+            self.assertEqual(7, res["result_ev"]["usage"]["output_tokens"])
+            self.assertEqual(3, res["result_ev"]["usage"]["cache_read_tokens"])
+            self.assertAlmostEqual(0.012, res["result_ev"]["usage"]["cost"]["total"], places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1739,11 +1739,8 @@ _BUILTIN_NATIVE_EFFORTS = {
 
 
 def _active_driver_name(driver=None) -> str:
-    """Return normalized active (or explicit) agent driver name (`agy`, `pi`, etc.)."""
-    try:
-        return agent_driver.resolve_driver_name(driver)
-    except Exception:
-        return "agy"
+    """Return normalized active (or explicit) agent driver name (`agy`, `pi`, etc.), fail-closed."""
+    return agent_driver.resolve_driver_name(driver)
 
 
 def _is_pi_driver_active(driver=None) -> bool:
@@ -9941,6 +9938,79 @@ def _summarize_conv_usage(cid, started_ts, skip_steps=0):
     return out
 
 
+def _safe_nonneg_int(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(f) or f <= 0:
+        return 0
+    return int(f)
+
+
+def _safe_nonneg_float(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or f < 0:
+        return None
+    return f
+
+
+def _summarize_driver_usage(result_ev, started_ts):
+    """Normalize driver `result_ev['usage']` into the Bus usage schema without touching AGY transcripts."""
+    dur = round(max(0.0, time.time() - float(started_ts or time.time())), 2)
+    out = {
+        "duration_s": dur,
+        "calls": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "usd": 0.0,
+    }
+    raw_usage = result_ev.get("usage") if isinstance(result_ev, dict) else None
+    if not isinstance(raw_usage, dict) or not raw_usage:
+        return out
+
+    inp = _safe_nonneg_int(
+        raw_usage.get("input_tokens") if raw_usage.get("input_tokens") is not None else raw_usage.get("input")
+    )
+    ca = _safe_nonneg_int(
+        raw_usage.get("cache_read_tokens")
+        if raw_usage.get("cache_read_tokens") is not None
+        else raw_usage.get("cacheRead")
+    )
+    ot = _safe_nonneg_int(
+        raw_usage.get("output_tokens") if raw_usage.get("output_tokens") is not None else raw_usage.get("output")
+    )
+
+    usd_val = _safe_nonneg_float(raw_usage.get("usd"))
+    if usd_val is None:
+        cost_obj = raw_usage.get("cost")
+        if isinstance(cost_obj, dict):
+            usd_val = _safe_nonneg_float(cost_obj.get("total"))
+    usd = round(usd_val, 5) if usd_val is not None else 0.0
+
+    tot_in = inp + ca
+    calls = _safe_nonneg_int(raw_usage.get("calls"))
+    if calls == 0 and (inp > 0 or ot > 0 or ca > 0 or usd > 0.0):
+        calls = 1
+
+    out["calls"] = calls
+    out["input_tokens"] = inp
+    out["cache_read_tokens"] = ca
+    out["output_tokens"] = ot
+    out["cache_hit_pct"] = round((ca * 100.0 / tot_in), 1) if tot_in > 0 else 0.0
+    out["usd"] = usd
+    return out
+
+
 def _extract_tool_step_error(su):
     """Extract a concise diagnostic string from a tool `step_update` error or hook denial."""
     if not isinstance(su, dict) or su.get("step_type") != "tool":
@@ -10059,12 +10129,16 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     resume_cid = (job.get("resume_cid") or "").strip()
     if not resume_cid and thread_key:
         resume_cid = bot_bus.thread_get(from_bot, my_handle, thread_key)
-    if resume_cid and not os.path.isdir(os.path.join(BRAIN_ROOT, resume_cid)):
+    try:
+        _pre_is_agy = (_active_driver_name() == "agy")
+    except Exception:
+        _pre_is_agy = False
+    if _pre_is_agy and resume_cid and not os.path.isdir(os.path.join(BRAIN_ROOT, resume_cid)):
         resume_cid = ""
 
-    pre_turn_tline = get_transcript_line_count(resume_cid) if resume_cid else 0
+    pre_turn_tline = get_transcript_line_count(resume_cid) if (_pre_is_agy and resume_cid) else 0
     skip_steps = 0
-    if resume_cid:
+    if _pre_is_agy and resume_cid:
         pre_tp = os.path.join(BRAIN_ROOT, resume_cid, ".system_generated", "logs", "transcript.jsonl")
         if os.path.isfile(pre_tp):
             try:
@@ -10135,6 +10209,9 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     started_ts = time.time()
     wt_info = None
     proc = None
+    result_ev = None
+    active_driver = ""
+    is_agy_driver = False
     final_status = "error"
     final_text = ""
     err_msg = ""
@@ -10147,6 +10224,10 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     job_tainted = bool(job.get("tainted", False)) or bool(job.get("untrusted", False)) or bool(job.get("readonly", False))
 
     try:
+        active_driver = _active_driver_name()
+        agent_driver.get_driver(active_driver)
+        is_agy_driver = (active_driver == "agy")
+
         # C5: Strict worktree isolation (fail-closed by default when worktree=True)
         wt_enabled = bool(job.get("worktree", False))
         wt_strict = bool(job.get("worktree_strict", True)) if wt_enabled else False
@@ -10257,7 +10338,11 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
         elif job_max_mode:
             exec_mode = agent_driver.min_runtime_mode(exec_mode, job_max_mode, default=exec_mode)
 
-        exec_plan = _resolve_exec_target(exec_model, exec_effort)
+        exec_plan = _resolve_exec_target(
+            exec_model,
+            exec_effort,
+            **agent_driver._filter_supported_kwargs(_resolve_exec_target, {"driver": active_driver}),
+        )
         _bus_eff_role = _current_bot_role()
         if job_readonly or job_untrusted:
             worker_skey = f"bus:{job_id}"
@@ -10309,7 +10394,11 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             final_status = "cancelled"
             err_msg = aborted_reason
             err_code = "CANCELLED_LOCAL" if aborted_reason == "cancelled_local" else "CANCELLED_BY_COORDINATOR"
-            usage = _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+            usage = (
+                _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+                if is_agy_driver
+                else _summarize_driver_usage(None, started_ts)
+            )
             return
 
         log("Starting Bus job %s (from=@%s, model=%s, cwd=%s, conv=%s)" % (
@@ -10393,6 +10482,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             cancel_check=_bus_cancel_check,
             on_event=_on_bus_event,
             timeout_sec=float(job.get("max_runtime_sec") or 0.0) or None,
+            driver=active_driver,
             host=sys.modules[__name__],
         )
         proc = run_res["proc"]
@@ -10435,7 +10525,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                 )
                 final_text = resp
             elif st == "SUCCESS":
-                if not resp and new_cid:
+                if not resp and new_cid and is_agy_driver:
                     bus_start_line = pre_turn_tline if (resume_cid and new_cid == resume_cid) else 0
                     resp = _recover_turn_reply_from_transcript(new_cid, bus_start_line)
                 if resp:
@@ -10451,11 +10541,15 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                     final_text = ""
             else:
                 raw_err = str(result_ev.get("error") or resp or f"status={st}")
-                rc = proc.returncode if proc else -1
+                rc = (
+                    run_res.get("returncode")
+                    if run_res.get("returncode") is not None
+                    else (getattr(proc, "returncode", None) if proc is not None else -1)
+                )
                 err_start_line = pre_turn_tline if (resume_cid and new_cid == resume_cid) else 0
                 recovered = False
                 recovered_text = ""
-                if st == "ERROR" and rc == 0:
+                if is_agy_driver and st == "ERROR" and rc == 0:
                     recovered, recovered_text = _inspect_recovered_attempt_error(
                         new_cid, err_start_line, raw_err
                     )
@@ -10483,8 +10577,12 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                     err_code = "AGENT_EXEC_ERROR"
                     final_text = resp
         else:
-            rc = proc.returncode if proc else -1
-            err_msg = f"agy exited ({rc}): {''.join(stderr_tail)[-600:]}"
+            rc = (
+                run_res.get("returncode")
+                if run_res.get("returncode") is not None
+                else (getattr(proc, "returncode", None) if proc is not None else -1)
+            )
+            err_msg = f"{active_driver or 'agent'} exited ({rc}): {''.join(stderr_tail)[-600:]}"
             final_status = "error"
             err_code = "AGENT_EXEC_ERROR"
 
@@ -10499,6 +10597,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
         bus_before_files.update(before_outbox)
         bus_allow_brain = bool(
             new_cid
+            and is_agy_driver
             and str((exec_plan or {}).get("driver") or "agy_cli").strip().lower() == "agy_cli"
         )
         cur_files = snapshot_workspace_files(workdir=exec_workdir)
@@ -10532,26 +10631,42 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             if md_rp not in artifacts:
                 artifacts.append(md_rp)
         artifacts.sort()
-        usage = _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+        usage = (
+            _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+            if is_agy_driver
+            else _summarize_driver_usage(None if (timed_out or aborted_reason) else result_ev, started_ts)
+        )
 
     except agent_driver.UnknownDriverError as ude:
         log("Bus job %s unknown driver: %r" % (job_id, ude))
         final_status = "error"
         err_msg = repr(ude)
         err_code = "UNKNOWN_DRIVER"
-        usage = _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+        usage = (
+            _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+            if is_agy_driver
+            else _summarize_driver_usage(None, started_ts)
+        )
     except OSError as ose:
         log("Bus job %s spawn/OS error: %r" % (job_id, ose))
         final_status = "error"
         err_msg = repr(ose)
         err_code = "DRIVER_SPAWN_FAILED"
-        usage = _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+        usage = (
+            _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+            if is_agy_driver
+            else _summarize_driver_usage(None, started_ts)
+        )
     except Exception as e:
         log("Bus job %s exception: %r" % (job_id, e))
         final_status = "error"
         err_msg = repr(e)
         err_code = "AGENT_EXEC_ERROR"
-        usage = _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+        usage = (
+            _summarize_conv_usage(new_cid, started_ts, skip_steps=skip_steps)
+            if is_agy_driver
+            else _summarize_driver_usage(None, started_ts)
+        )
     finally:
         with session_lock:
             if claimed_turn_gen is None or turn_gen == claimed_turn_gen:
