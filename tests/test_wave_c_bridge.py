@@ -12,13 +12,37 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "bridge")]
-from scripts.verify_gate import install_no_real_browser_hook
-install_no_real_browser_hook()
+from scripts.verify_gate import NoRealBrowserFinder, install_no_real_browser_hook
 import bridge as host
 import bot_bus
 import job_queue
 import studio_ipc_handlers
 import team_mirror_runtime as runtime
+
+
+_owned_browser_finder = None
+
+
+def setUpModule():
+    """Guard test execution without leaking a finder during discovery imports."""
+    global _owned_browser_finder
+    if any(finder is _owned_browser_finder for finder in sys.meta_path):
+        return
+    _owned_browser_finder = None
+    already_installed = any(isinstance(finder, NoRealBrowserFinder) for finder in sys.meta_path)
+    if not already_installed:
+        _owned_browser_finder = install_no_real_browser_hook()
+
+
+def tearDownModule():
+    """Remove only the exact finder installed by this module, never an outer guard."""
+    global _owned_browser_finder
+    if _owned_browser_finder is not None:
+        for index, finder in enumerate(sys.meta_path):
+            if finder is _owned_browser_finder:
+                del sys.meta_path[index]
+                break
+        _owned_browser_finder = None
 
 
 class WaveCBridge(unittest.TestCase):

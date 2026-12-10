@@ -9,13 +9,37 @@ from pathlib import Path
 import sys
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
-from scripts.verify_gate import install_no_real_browser_hook
-install_no_real_browser_hook()
+from scripts.verify_gate import NoRealBrowserFinder, install_no_real_browser_hook
 from tests.test_studio_webui_wave6 import _Wave6StudioBase, TEST_PASS_ADMIN, TEST_PASS_RO
 from studio.server import EVENT_HUB_KEY, ROOM_SERVICE_KEY, FEDERATION_SERVICE_KEY
 from studio.team_mirror_service import load_policy, safe_projects
 from studio.room_service import StudioRoomService
 from aiohttp.test_utils import make_mocked_request
+
+
+_owned_browser_finder = None
+
+
+def setUpModule():
+    """Guard test execution without leaking a finder during discovery imports."""
+    global _owned_browser_finder
+    if any(finder is _owned_browser_finder for finder in sys.meta_path):
+        return
+    _owned_browser_finder = None
+    already_installed = any(isinstance(finder, NoRealBrowserFinder) for finder in sys.meta_path)
+    if not already_installed:
+        _owned_browser_finder = install_no_real_browser_hook()
+
+
+def tearDownModule():
+    """Remove only the exact finder installed by this module, never an outer guard."""
+    global _owned_browser_finder
+    if _owned_browser_finder is not None:
+        for index, finder in enumerate(sys.meta_path):
+            if finder is _owned_browser_finder:
+                del sys.meta_path[index]
+                break
+        _owned_browser_finder = None
 
 
 class TestWaveCStudio(_Wave6StudioBase):

@@ -17,8 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bridge"), str(ROOT)]
-from scripts.verify_gate import install_no_real_browser_hook
-install_no_real_browser_hook()
+from scripts.verify_gate import NoRealBrowserFinder, install_no_real_browser_hook
 import bridge as host
 import bot_bus
 import job_queue
@@ -27,6 +26,31 @@ from studio.data_sources import StudioDataSources
 from studio.event_hub import StudioEventHub
 from studio.room_service import StudioRoomService
 from studio.team_mirror_service import load_policy, read_team_history
+
+
+_owned_browser_finder = None
+
+
+def setUpModule():
+    """Guard test execution without leaking a finder during discovery imports."""
+    global _owned_browser_finder
+    if any(finder is _owned_browser_finder for finder in sys.meta_path):
+        return
+    _owned_browser_finder = None
+    already_installed = any(isinstance(finder, NoRealBrowserFinder) for finder in sys.meta_path)
+    if not already_installed:
+        _owned_browser_finder = install_no_real_browser_hook()
+
+
+def tearDownModule():
+    """Remove only the exact finder installed by this module, never an outer guard."""
+    global _owned_browser_finder
+    if _owned_browser_finder is not None:
+        for index, finder in enumerate(sys.meta_path):
+            if finder is _owned_browser_finder:
+                del sys.meta_path[index]
+                break
+        _owned_browser_finder = None
 
 
 class WaveCAdversarialTests(unittest.TestCase):
@@ -272,14 +296,68 @@ class WaveCAdversarialTests(unittest.TestCase):
         legacy.assert_not_called()
 
     def test_wc8_runpy_entry_installs_no_real_browser_guard(self):
-        # A fresh interpreter ensures an already-imported browser cannot mask a missing hook.
-        source = ("import importlib,runpy,sys; "
-            "runpy.run_path(sys.argv[1],run_name='wave_c_guard_probe'); "
-            "importlib.import_module('camoufox')")
-        result = subprocess.run([sys.executable, "-B", "-c", source, str(Path(__file__))],
-            capture_output=True, text=True, cwd=ROOT, timeout=30)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("NoRealBrowser hook", result.stderr)
+        # Fresh interpreters cover both entry paths without cached browser imports.
+        source = """
+import importlib
+import runpy
+import sys
+from scripts.verify_gate import (
+    NoRealBrowserFinder, _UNITTEST_NO_REAL_BROWSER_RUNNER, install_no_real_browser_hook,
+)
+
+before = tuple(sys.meta_path)
+if sys.argv[1] == 'import':
+    module = vars(importlib.import_module('tests.test_wave_c_adversarial'))
+else:
+    module = runpy.run_path(sys.argv[2], run_name='wave_c_guard_probe')
+assert tuple(sys.meta_path) == before, 'module import leaked a browser guard'
+assert 'camoufox' not in sys.modules, 'cached browser would mask a missing guard'
+
+for preinstalled in ('none', 'installer', 'runner'):
+    external = None
+    if preinstalled == 'installer':
+        external = install_no_real_browser_hook()
+    elif preinstalled == 'runner':
+        # The gate runner defines a separate class, not the installer's finder type.
+        exec(_UNITTEST_NO_REAL_BROWSER_RUNNER.split('unittest.main(')[0], {})
+        external = sys.meta_path[0]
+    baseline = tuple(sys.meta_path)
+    module['setUpModule']()
+    module['setUpModule']()
+    try:
+        guards = [finder for finder in sys.meta_path if isinstance(finder, NoRealBrowserFinder)]
+        assert len(guards) == 1, 'module setup duplicated the browser guard'
+        if preinstalled == 'installer':
+            assert guards[0] is external, 'module setup replaced an external guard'
+        try:
+            importlib.import_module('camoufox')
+        except ImportError as exc:
+            assert 'NoRealBrowser hook' in str(exc), str(exc)
+        else:
+            raise AssertionError('module setup did not block real browser imports')
+    finally:
+        module['tearDownModule']()
+    assert tuple(sys.meta_path) == baseline, 'module teardown changed unrelated guards'
+    module['tearDownModule']()
+    assert tuple(sys.meta_path) == baseline, 'repeated teardown changed unrelated guards'
+    if external is not None:
+        assert any(finder is external for finder in sys.meta_path), 'external guard removed'
+        try:
+            importlib.import_module('camoufox')
+        except ImportError as exc:
+            assert 'NoRealBrowser hook' in str(exc), str(exc)
+        else:
+            raise AssertionError('teardown disabled the external browser guard')
+        sys.meta_path.remove(external)
+assert tuple(sys.meta_path) == before, 'browser guard lifecycle leaked state'
+"""
+        for entry in ("import", "runpy"):
+            with self.subTest(entry=entry):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", source, entry, str(Path(__file__))],
+                    capture_output=True, text=True, cwd=ROOT, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 
 if __name__ == "__main__":

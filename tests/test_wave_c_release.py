@@ -7,11 +7,35 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import verify_gate  # noqa: E402
 
-verify_gate.install_no_real_browser_hook()
 if (ROOT / "scripts" / "export_public.py").is_file():
     import export_public  # noqa: E402
 else:
     export_public = None
+
+
+_owned_browser_finder = None
+
+
+def setUpModule():
+    """Guard test execution without leaking a finder during discovery imports."""
+    global _owned_browser_finder
+    if any(finder is _owned_browser_finder for finder in sys.meta_path):
+        return
+    _owned_browser_finder = None
+    already_installed = any(isinstance(finder, verify_gate.NoRealBrowserFinder) for finder in sys.meta_path)
+    if not already_installed:
+        _owned_browser_finder = verify_gate.install_no_real_browser_hook()
+
+
+def tearDownModule():
+    """Remove only the exact finder installed by this module, never an outer guard."""
+    global _owned_browser_finder
+    if _owned_browser_finder is not None:
+        for index, finder in enumerate(sys.meta_path):
+            if finder is _owned_browser_finder:
+                del sys.meta_path[index]
+                break
+        _owned_browser_finder = None
 
 
 class WaveCReleaseTests(unittest.TestCase):
