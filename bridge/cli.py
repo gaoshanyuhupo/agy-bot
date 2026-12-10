@@ -33,6 +33,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "pi_driver.py",
     "external_drivers.py",
     "federation_registry.py",
+    "content_pipeline.py",
     "federation_hub.py",
     "federation_mcp_stdio.py",
     "federation_tg_bridge.py",

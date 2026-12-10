@@ -35,6 +35,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -574,22 +575,52 @@ def _atomic_write_json(path: str, payload: Any) -> None:
         raise
 
 
+_REGISTRY_LOCK_TLS = threading.local()
+
+
 @contextlib.contextmanager
 def _registry_lock(bus_dir: Optional[str] = None, *, shared: bool = False):
     fdir = federation_dir(bus_dir)
     _ensure_secure_dir(fdir)
     lpath = lock_file_path(bus_dir)
+    lock_key = os.path.realpath(lpath)
+    held = getattr(_REGISTRY_LOCK_TLS, "held", None)
+    if held is None:
+        held = {}
+        _REGISTRY_LOCK_TLS.held = held
+    existing = held.get(lock_key)
+    if existing is not None:
+        if existing["shared"] and not shared:
+            raise RuntimeError("Cannot upgrade shared federation registry lock to exclusive in the same thread")
+        existing["depth"] += 1
+        try:
+            yield
+        finally:
+            existing["depth"] -= 1
+        return
+
     fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
+    with os.fdopen(fd, "a+", encoding="utf-8") as lf:
         os.chmod(lpath, 0o600)
-        with os.fdopen(fd, "a+", encoding="utf-8") as lf:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-    except Exception:
-        raise
+        fcntl.flock(lf.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        held[lock_key] = {"depth": 1, "shared": bool(shared)}
+        try:
+            yield
+        finally:
+            held.pop(lock_key, None)
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def registry_commit_guard(bus_dir: Optional[str] = None, *, shared: bool = True):
+    """Hold the federation registry `flock` across an atomic commit boundary.
+
+    Mutually exclusive with exclusive registry mutations (`revoke_agent_token`,
+    `revoke_agent`, `update_agent`, `rotate_agent_token`, `delete_agent`), while
+    allowing reentrant shared token verification on the same thread without deadlock.
+    """
+    with _registry_lock(bus_dir, shared=shared):
+        yield
 
 
 def _load_agents_unlocked(bus_dir: Optional[str] = None) -> Dict[str, Any]:
@@ -689,13 +720,31 @@ def _normalize_capabilities(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         can_dispatch = bool(src.get("can_dispatch"))
     else:
         can_dispatch = coord_peer
-    return {
+    out: Dict[str, Any] = {
         "coordinator_peer": coord_peer,
         "host_server_invoke": bool(src.get("host_server_invoke", False)),
         "allowed_teams": allowed_teams,
         "can_dispatch": can_dispatch,
         "can_receive": bool(src.get("can_receive", True)),
     }
+    if "content_pipeline" in src and src.get("content_pipeline") is not None:
+        if not isinstance(src.get("content_pipeline"), bool):
+            raise ValueError("capabilities.content_pipeline must be a boolean")
+        out["content_pipeline"] = bool(src["content_pipeline"])
+    if "allowed_chats" in src and src.get("allowed_chats") is not None:
+        raw_chats = src.get("allowed_chats")
+        if not isinstance(raw_chats, (list, tuple, set)):
+            raise ValueError("capabilities.allowed_chats must be a list of chat_id integers")
+        norm_chats: List[int] = []
+        seen_c: set[int] = set()
+        for cid in raw_chats:
+            if isinstance(cid, bool) or not isinstance(cid, int):
+                raise ValueError("capabilities.allowed_chats items must be integers")
+            if cid not in seen_c:
+                seen_c.add(cid)
+                norm_chats.append(cid)
+        out["allowed_chats"] = norm_chats
+    return out
 
 
 def _default_driver_and_transport(kind: str) -> Tuple[str, str]:

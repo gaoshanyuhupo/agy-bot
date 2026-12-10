@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import contextlib
 import copy
 import fcntl
@@ -36,6 +37,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -48,6 +50,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 if __package__:
     from . import agent_driver  # type: ignore
     from . import bot_bus  # type: ignore
+    from . import content_pipeline  # type: ignore
     from . import external_drivers  # type: ignore
     from . import federation_registry  # type: ignore
 else:
@@ -56,6 +59,7 @@ else:
         sys.path.insert(0, _THIS_DIR)
     import agent_driver  # type: ignore
     import bot_bus  # type: ignore
+    import content_pipeline  # type: ignore
     import external_drivers  # type: ignore
     import federation_registry  # type: ignore
 
@@ -167,6 +171,12 @@ PRESENCE_FILENAME = "presence.json"
 MAX_PRESENCE_READ_BYTES = 1 * 1024 * 1024
 VALID_PRESENCE_ACTIONS = frozenset({"peek", "inbox", "claim", "result", "events_ack", "mcp"})
 _PRESENCE_ENTRY_ALLOWED_KEYS = frozenset({"last_seen_at", "last_action", "last_peek_at"})
+PIPELINE_ASSETS_PREFIX = "/api/v1/pipeline/assets/"
+PIPELINE_RETRY_ROUTE_RE = re.compile(r"^/api/v1/pipeline/topics/([^/]+)/retry$")
+DEFAULT_STREAM_CHUNK_BYTES = 65536
+DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 30.0
+_DECIMAL_CL_RE = re.compile(r"^[0-9]{1,20}$")
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c|00|25)", re.IGNORECASE)
 
 
 class HubError(Exception):
@@ -2049,6 +2059,17 @@ def _permitted_mcp_tools(auth: Dict[str, Any]) -> List[str]:
         tools.append("group_say")
     if _can_orchestrate(auth):
         tools.extend(["team_dispatch", "team_job", "team_broadcast"])
+    pipe_ok, _ = content_pipeline.check_pipeline_member_eligibility(auth)
+    if pipe_ok:
+        tools.extend(
+            [
+                "pipeline_list",
+                "pipeline_get",
+                "pipeline_claim",
+                "pipeline_submit_plan",
+                "pipeline_artifact",
+            ]
+        )
     host_ok, _ = check_host_server_eligibility(auth)
     if host_ok:
         tools.extend(["host_exec", "host_files", "host_services", "host_invoke_agent"])
@@ -2182,6 +2203,90 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "required": ["agent_id", "prompt"],
         },
     },
+    "pipeline_list": {
+        "name": "pipeline_list",
+        "description": (
+            "List content-pipeline topics visible to the authenticated member. "
+            f"Visibility policy: {content_pipeline.TOPIC_VISIBILITY_POLICY}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stage": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+        },
+    },
+    "pipeline_get": {
+        "name": "pipeline_get",
+        "description": (
+            "Inspect metadata and current stage/lease state of a content-pipeline topic. "
+            f"Visibility policy: {content_pipeline.TOPIC_VISIBILITY_POLICY}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic_id": {"type": "string"},
+            },
+            "required": ["topic_id"],
+        },
+    },
+    "pipeline_claim": {
+        "name": "pipeline_claim",
+        "description": (
+            "Atomically claim a content-pipeline topic with an explicit fenced lease (remote members cannot grant "
+            "approved_for_hark, approved_for_publish, or published). "
+            f"Visibility policy: {content_pipeline.TOPIC_VISIBILITY_POLICY}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic_id": {"type": "string"},
+                "expected_stage": {"type": "string"},
+                "target_stage": {"type": "string"},
+                "lease_sec": {"type": "integer"},
+            },
+            "required": ["topic_id"],
+        },
+    },
+    "pipeline_submit_plan": {
+        "name": "pipeline_submit_plan",
+        "description": (
+            "Submit web-plan.md and yt-storyboard.json under an active fenced lease, atomically advancing to planned "
+            "with optional group-authorized notification and async Drive sync. "
+            f"Visibility policy: {content_pipeline.TOPIC_VISIBILITY_POLICY}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "topic_id": {"type": "string"},
+                "lease_id": {"type": "string"},
+                "web_plan_md": {"type": "string"},
+                "yt_storyboard_json": {"type": ["object", "string"]},
+                "notify_chat_id": {"type": "integer"},
+                "notify_bot": {"type": "string"},
+            },
+            "required": ["topic_id", "lease_id", "web_plan_md", "yt_storyboard_json"],
+        },
+    },
+    "pipeline_artifact": {
+        "name": "pipeline_artifact",
+        "description": (
+            "List, read, or write UTF-8 text artifacts (<=512 KiB) inside whitelisted content-pipeline subdirectories. "
+            f"Visibility policy: {content_pipeline.TOPIC_VISIBILITY_POLICY}"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "read", "write"]},
+                "topic_id": {"type": "string"},
+                "rel_path": {"type": "string"},
+                "content": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["action", "topic_id"],
+        },
+    },
 }
 
 
@@ -2213,6 +2318,13 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         start_dispatcher: bool = False,
         dispatcher_poll_interval: float = 0.2,
         presence_flush_interval_sec: Optional[float] = None,
+        pipeline_dir: Optional[str] = None,
+        max_asset_bytes: int = content_pipeline.MAX_STREAM_ASSET_BYTES,
+        max_topic_bytes: int = content_pipeline.DEFAULT_MAX_TOPIC_BYTES,
+        min_free_bytes: int = content_pipeline.DEFAULT_MIN_FREE_BYTES,
+        stream_idle_timeout_sec: float = DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+        gdrive_sync_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+        enable_gdrive_sync: Optional[bool] = None,
         env: Optional[Mapping[str, str]] = None,
     ):
         e = os.environ if env is None else env
@@ -2264,6 +2376,26 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             reload_sentinel_dir=reload_sentinel_dir,
             audit_logger=self.audit,
         )
+        self.pipeline = content_pipeline.ContentPipeline(
+            root_dir=pipeline_dir,
+            max_topic_bytes=max_topic_bytes,
+            min_free_bytes=min_free_bytes,
+            max_stream_asset_bytes=max_asset_bytes,
+            env=e,
+        )
+        self.stream_idle_timeout_sec = max(0.2, float(stream_idle_timeout_sec or DEFAULT_STREAM_IDLE_TIMEOUT_SEC))
+        self._gdrive_sync_fn = gdrive_sync_fn
+        self.enable_gdrive_sync = (
+            bool(enable_gdrive_sync)
+            if enable_gdrive_sync is not None
+            else (gdrive_sync_fn is not None or str(e.get("AGY_GDRIVE_SYNC_ENABLED") or "").strip() == "1")
+        )
+        self._sync_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="agy-gdrive-sync",
+        )
+        self._sync_futures_lock = threading.Lock()
+        self._sync_futures: set[concurrent.futures.Future[Any]] = set()
         self.dispatcher: Optional[ExternalWorkerDispatcher] = None
         if start_dispatcher:
             self.dispatcher = ExternalWorkerDispatcher(
@@ -2286,6 +2418,10 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
     def close_hub(self) -> None:
         self.stop_background_dispatcher()
         try:
+            self._sync_executor.shutdown(wait=False, cancel_futures=False)
+        except Exception:
+            pass
+        try:
             self.shutdown()
         except Exception:
             pass
@@ -2293,6 +2429,15 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             self.server_close()
         except Exception:
             pass
+
+    def wait_for_sync_tasks(self, timeout: float = 5.0) -> bool:
+        """Wait for any currently queued background Drive sync tasks (primarily for tests)."""
+        with self._sync_futures_lock:
+            pending = list(self._sync_futures)
+        if not pending:
+            return True
+        done, not_done = concurrent.futures.wait(pending, timeout=timeout)
+        return len(not_done) == 0 and len(done) == len(pending)
 
     def record_presence(self, auth: Dict[str, Any], action: str) -> bool:
         if not isinstance(auth, dict):
@@ -2317,6 +2462,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
     # --- Domain action helpers shared by REST & MCP
     def op_me(self, auth: Dict[str, Any]) -> Dict[str, Any]:
         host_ok, _ = check_host_server_eligibility(auth)
+        pipe_ok, _ = content_pipeline.check_pipeline_member_eligibility(auth)
         return {
             "ok": True,
             "agent": auth.get("agent"),
@@ -2328,6 +2474,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             "led_teams": list(auth.get("led_teams") or []),
             "member_teams": list(auth.get("member_teams") or []),
             "host_server_eligible": host_ok,
+            "content_pipeline_eligible": pipe_ok,
             "permitted_tools": _permitted_mcp_tools(auth),
         }
 
@@ -3127,6 +3274,528 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         self.record_presence(auth, "result")
         return {"ok": True, "job": completed, "bus_synced": bus_synced}
 
+    def _scrub_pipeline_error(self, msg: str) -> str:
+        out = str(msg or "")
+        for p in (self.pipeline._configured_root, self.home_dir, self.bus_dir):
+            if p and len(p) > 1:
+                out = out.replace(p, "[pipeline]")
+        return out
+
+    def _raise_hub_from_pipeline(self, exc: content_pipeline.PipelineError) -> None:
+        raise HubError(
+            exc.http_status,
+            exc.error_code,
+            self._scrub_pipeline_error(exc.message),
+            rpc_code=exc.rpc_code,
+        ) from exc
+
+    def _run_gdrive_sync_now(self, topic_id: str) -> Dict[str, Any]:
+        if self._gdrive_sync_fn is not None:
+            return dict(self._gdrive_sync_fn(topic_id, self.pipeline.root_real))
+        scripts_dir = os.path.join(self.repo_root, "scripts")
+        for cand in (os.path.dirname(os.path.abspath(__file__)), scripts_dir):
+            if cand not in sys.path and os.path.isfile(os.path.join(cand, "gdrive_sync.py")):
+                sys.path.insert(0, cand)
+                break
+        import gdrive_sync  # type: ignore
+
+        return dict(gdrive_sync.sync_topic(topic_id, root_dir=self.pipeline.root_real))
+
+    def _schedule_gdrive_sync(
+        self,
+        topic_id: str,
+        *,
+        reason: str,
+        notify_status: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if not self.enable_gdrive_sync:
+            skipped = {
+                "ok": True,
+                "status": "skipped",
+                "reason": "gdrive_sync_disabled",
+                "retryable": True,
+            }
+            try:
+                self.pipeline.update_side_effects(topic_id, sync_status=skipped, notify_status=notify_status)
+            except Exception:
+                pass
+            return skipped
+
+        queued = {
+            "ok": True,
+            "status": "queued",
+            "reason": reason,
+            "retryable": True,
+            "updated_at": time.time(),
+        }
+        try:
+            self.pipeline.update_side_effects(topic_id, sync_status=queued, notify_status=notify_status)
+        except Exception:
+            pass
+
+        def _worker() -> Dict[str, Any]:
+            try:
+                res = self._run_gdrive_sync_now(topic_id)
+                sync_state = {
+                    "ok": bool(res.get("ok")),
+                    "status": str(res.get("status") or ("synced" if res.get("ok") else "failed")),
+                    "uploaded": list(res.get("uploaded") or []),
+                    "skipped_unchanged": list(res.get("skipped_unchanged") or []),
+                    "failed": list(res.get("failed") or []),
+                    "retryable": not bool(res.get("ok")),
+                    "reason": reason,
+                    "updated_at": time.time(),
+                }
+            except Exception as exc:
+                sync_state = {
+                    "ok": False,
+                    "status": "failed",
+                    "error": federation_registry.redact_secrets(self._scrub_pipeline_error(str(exc))),
+                    "retryable": True,
+                    "reason": reason,
+                    "updated_at": time.time(),
+                }
+            try:
+                self.pipeline.update_side_effects(topic_id, sync_status=sync_state)
+            except Exception:
+                pass
+            return sync_state
+
+        try:
+            fut = self._sync_executor.submit(_worker)
+            with self._sync_futures_lock:
+                self._sync_futures.add(fut)
+
+            def _cleanup(done_fut: concurrent.futures.Future[Any]) -> None:
+                with self._sync_futures_lock:
+                    self._sync_futures.discard(done_fut)
+
+            fut.add_done_callback(_cleanup)
+            return queued
+        except Exception as exc:
+            failed = {
+                "ok": False,
+                "status": "failed",
+                "reason": reason,
+                "retryable": True,
+                "error": self._scrub_pipeline_error(str(exc)),
+            }
+            try:
+                self.pipeline.update_side_effects(topic_id, sync_status=failed)
+            except Exception:
+                pass
+            return failed
+
+    @staticmethod
+    def _extract_int_chat_set(raw: Any) -> set[int]:
+        out: set[int] = set()
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if not isinstance(item, bool) and isinstance(item, int) and item < 0:
+                    out.add(item)
+        elif not isinstance(raw, bool) and isinstance(raw, int) and raw < 0:
+            out.add(raw)
+        return out
+
+    def _authorize_pipeline_notify_chat(
+        self,
+        auth: Dict[str, Any],
+        raw_chat_id: Any,
+        *,
+        topic_obj: Mapping[str, Any],
+        notify_bot: str = "",
+    ) -> Dict[str, Any]:
+        if isinstance(raw_chat_id, bool) or not isinstance(raw_chat_id, int):
+            raise HubError(
+                400,
+                "INVALID_CHAT_ID",
+                "notify_chat_id must be a negative group integer",
+                rpc_code=-32602,
+            )
+        chat_id = int(raw_chat_id)
+        if chat_id >= 0:
+            raise HubError(
+                400,
+                "INVALID_CHAT_ID",
+                "notify_chat_id must be a negative group chat_id",
+                rpc_code=-32602,
+            )
+
+        actor = str(auth.get("actor_id") or "").strip().lower()
+        agent = auth.get("agent") if isinstance(auth.get("agent"), dict) else {}
+        if str(agent.get("trust_level") or "").strip().lower() == "readonly_guest":
+            raise HubError(403, "NOTIFY_CHAT_FORBIDDEN", "readonly_guest cannot send group notifications", rpc_code=-32003)
+
+        explicit_bot = str(notify_bot or "").strip().lstrip("@").lower()
+        if explicit_bot:
+            try:
+                explicit_bot = federation_registry.validate_agent_id(explicit_bot)
+            except ValueError as exc:
+                raise HubError(400, "INVALID_BOT", str(exc), rpc_code=-32602) from exc
+            if explicit_bot != actor and not _can_orchestrate(auth):
+                raise HubError(
+                    403,
+                    "NOTIFY_CHAT_FORBIDDEN",
+                    "Non-orchestrator cannot specify another notify_bot",
+                    rpc_code=-32003,
+                )
+
+        agent_caps = agent.get("capabilities") if isinstance(agent.get("capabilities"), dict) else {}
+        agent_meta = agent.get("metadata") if isinstance(agent.get("metadata"), dict) else {}
+        agent_chats = self._extract_int_chat_set(agent_caps.get("allowed_chats")) | self._extract_int_chat_set(
+            agent_meta.get("allowed_chats")
+        )
+
+        teams = _filter_teams_for_auth(federation_registry.list_teams(bus_dir=self.bus_dir), auth)
+        topic_team = str(topic_obj.get("team_id") or "").strip()
+        team_chats: set[int] = set()
+        for t in teams:
+            if not isinstance(t, dict):
+                continue
+            if topic_team and str(t.get("team_id") or "") != topic_team:
+                continue
+            tmeta = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
+            team_chats |= self._extract_int_chat_set(tmeta.get("allowed_chats"))
+            team_chats |= self._extract_int_chat_set(tmeta.get("notify_chat_ids"))
+            team_chats |= self._extract_int_chat_set(tmeta.get("chat_id"))
+
+        with _with_bot_bus_dir(self.bus_dir):
+            roster_raw = bot_bus._read_json(bot_bus._roster_file(), {"bots": {}})
+            cfg_raw = bot_bus._load_team_config_unlocked()
+        r_bots = roster_raw.get("bots") if isinstance(roster_raw.get("bots"), dict) else {}
+        c_bots = cfg_raw.get("bots") if isinstance(cfg_raw.get("bots"), dict) else {}
+        mirror_cfg = cfg_raw.get("mirror") if isinstance(cfg_raw.get("mirror"), dict) else {}
+        mirror_chat = mirror_cfg.get("chat_id")
+        mirror_chats = {int(mirror_chat)} if isinstance(mirror_chat, int) and not isinstance(mirror_chat, bool) and mirror_chat < 0 else set()
+
+        if explicit_bot:
+            target_bot = explicit_bot
+        elif actor in r_bots or actor in c_bots:
+            target_bot = actor
+        else:
+            coord_bots = [
+                h
+                for h, entry in sorted(c_bots.items())
+                if isinstance(entry, dict) and str(entry.get("role") or "").strip().lower() == "coordinator"
+            ]
+            target_bot = coord_bots[0] if coord_bots else actor
+
+        actor_bus_chats = self._extract_int_chat_set((r_bots.get(actor) or {}).get("allowed_chats")) | self._extract_int_chat_set(
+            (c_bots.get(actor) or {}).get("allowed_chats")
+        )
+        target_bus_chats = self._extract_int_chat_set((r_bots.get(target_bot) or {}).get("allowed_chats")) | self._extract_int_chat_set(
+            (c_bots.get(target_bot) or {}).get("allowed_chats")
+        )
+
+        # Enforce all configured allowlists strictly (fail-closed if none grant this chat_id).
+        if agent_chats and chat_id not in agent_chats:
+            raise HubError(403, "NOTIFY_CHAT_FORBIDDEN", f"Chat {chat_id} is outside caller allowed_chats", rpc_code=-32003)
+        if team_chats and chat_id not in team_chats:
+            raise HubError(403, "NOTIFY_CHAT_FORBIDDEN", f"Chat {chat_id} is outside team allowed_chats", rpc_code=-32003)
+        if actor_bus_chats and chat_id not in actor_bus_chats:
+            raise HubError(403, "NOTIFY_CHAT_FORBIDDEN", f"Chat {chat_id} is outside actor bot allowed_chats", rpc_code=-32003)
+        if target_bus_chats and chat_id not in target_bus_chats:
+            raise HubError(403, "NOTIFY_CHAT_FORBIDDEN", f"Chat {chat_id} is outside target bot allowed_chats", rpc_code=-32003)
+
+        known_allowed = agent_chats | team_chats | actor_bus_chats | target_bus_chats | mirror_chats
+        if chat_id not in known_allowed:
+            raise HubError(
+                403,
+                "NOTIFY_CHAT_FORBIDDEN",
+                f"Chat {chat_id} is not authorized for pipeline notifications",
+                rpc_code=-32003,
+            )
+
+        return {
+            "chat_id": chat_id,
+            "target_bot": target_bot,
+            "use_group_say": (target_bot == actor),
+        }
+
+    def _dispatch_pipeline_notify(
+        self,
+        *,
+        actor: str,
+        chat_id: int,
+        target_bot: str,
+        use_group_say: bool,
+        topic_id: str,
+        message: str,
+    ) -> Dict[str, Any]:
+        try:
+            with _with_bot_bus_dir(self.bus_dir):
+                if use_group_say:
+                    bot_bus.enqueue_group_say(actor, chat_id, message)
+                else:
+                    bot_bus.enqueue_broadcast(target_bot, chat_id, message, from_bot=actor)
+            return {
+                "requested": True,
+                "ok": True,
+                "status": "sent",
+                "chat_id": chat_id,
+                "target_bot": target_bot,
+                "retryable": False,
+            }
+        except Exception as exc:
+            return {
+                "requested": True,
+                "ok": False,
+                "status": "failed",
+                "chat_id": chat_id,
+                "target_bot": target_bot,
+                "retryable": True,
+                "error": federation_registry.redact_secrets(self._scrub_pipeline_error(str(exc))),
+            }
+
+    def op_pipeline_list(self, auth: Dict[str, Any], args: Dict[str, Any], *, raw_token: str = "") -> Dict[str, Any]:
+        extra_sec = [raw_token] if raw_token else []
+        try:
+            res = self.pipeline.list_topics(
+                auth=auth,
+                stage=args.get("stage"),
+                limit=args.get("limit", content_pipeline.DEFAULT_LIST_LIMIT),
+            )
+            return res
+        except content_pipeline.PipelineError as exc:
+            self.audit.record(
+                "pipeline",
+                actor_id=str(auth.get("actor_id") or ""),
+                action="pipeline_list",
+                outcome="denied" if exc.http_status in (401, 403) else "error",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                extra_secrets=extra_sec,
+            )
+            self._raise_hub_from_pipeline(exc)
+
+    def op_pipeline_get(self, auth: Dict[str, Any], args: Dict[str, Any], *, raw_token: str = "") -> Dict[str, Any]:
+        extra_sec = [raw_token] if raw_token else []
+        try:
+            return self.pipeline.get_topic(args.get("topic_id"), auth=auth)
+        except content_pipeline.PipelineError as exc:
+            self.audit.record(
+                "pipeline",
+                actor_id=str(auth.get("actor_id") or ""),
+                action="pipeline_get",
+                outcome="denied" if exc.http_status in (401, 403) else "error",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                extra_secrets=extra_sec,
+            )
+            self._raise_hub_from_pipeline(exc)
+
+    def op_pipeline_claim(self, auth: Dict[str, Any], args: Dict[str, Any], *, raw_token: str = "") -> Dict[str, Any]:
+        actor = str(auth.get("actor_id") or "")
+        extra_sec = [raw_token] if raw_token else []
+        try:
+            res = self.pipeline.claim_topic(
+                args.get("topic_id"),
+                actor_id=actor,
+                expected_stage=args.get("expected_stage", "approved_for_hark"),
+                target_stage=args.get("target_stage", "planning_in_progress"),
+                lease_sec=args.get("lease_sec", content_pipeline.DEFAULT_LEASE_SEC),
+                auth=auth,
+                is_remote=True,
+            )
+            self.audit.record(
+                "pipeline",
+                actor_id=actor,
+                action="pipeline_claim",
+                outcome="allowed",
+                http_status=200,
+                detail={"topic_id": res["topic_id"], "lease_gen": res["lease_gen"]},
+                extra_secrets=extra_sec,
+            )
+            return res
+        except content_pipeline.PipelineError as exc:
+            self.audit.record(
+                "pipeline",
+                actor_id=actor,
+                action="pipeline_claim",
+                outcome="denied" if exc.http_status in (401, 403) else "error",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                extra_secrets=extra_sec,
+            )
+            self._raise_hub_from_pipeline(exc)
+
+    def op_pipeline_submit_plan(self, auth: Dict[str, Any], args: Dict[str, Any], *, raw_token: str = "") -> Dict[str, Any]:
+        actor = str(auth.get("actor_id") or "")
+        extra_sec = [raw_token] if raw_token else []
+        try:
+            ok, reason = content_pipeline.check_pipeline_member_eligibility(auth)
+            if not ok:
+                raise content_pipeline.PipelineError(403, "PIPELINE_FORBIDDEN", reason, rpc_code=-32003)
+            topic_id = content_pipeline.validate_topic_id(args.get("topic_id"))
+            topic_info = self.pipeline.get_topic(topic_id, auth=auth)["topic"]
+
+            notify_plan: Optional[Dict[str, Any]] = None
+            if args.get("notify_chat_id") is not None:
+                notify_plan = self._authorize_pipeline_notify_chat(
+                    auth,
+                    args.get("notify_chat_id"),
+                    topic_obj=topic_info,
+                    notify_bot=str(args.get("notify_bot") or ""),
+                )
+
+            commit_res = self.pipeline.submit_plan(
+                topic_id,
+                actor_id=actor,
+                lease_id=args.get("lease_id"),
+                web_plan_md=args.get("web_plan_md"),
+                yt_storyboard_json=args.get("yt_storyboard_json"),
+                auth=auth,
+            )
+        except content_pipeline.PipelineError as exc:
+            self.audit.record(
+                "pipeline",
+                actor_id=actor,
+                action="pipeline_submit_plan",
+                outcome="denied" if exc.http_status in (401, 403) else "error",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                extra_secrets=extra_sec,
+            )
+            self._raise_hub_from_pipeline(exc)
+        except HubError as exc:
+            self.audit.record(
+                "pipeline",
+                actor_id=actor,
+                action="pipeline_submit_plan",
+                outcome="denied" if exc.http_status in (401, 403) else "error",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                extra_secrets=extra_sec,
+            )
+            raise
+
+        if notify_plan is not None:
+            msg = f"[content-pipeline] Topic {topic_id} plan committed (stage=planned) by @{actor}."
+            notify_state = self._dispatch_pipeline_notify(
+                actor=actor,
+                chat_id=notify_plan["chat_id"],
+                target_bot=notify_plan["target_bot"],
+                use_group_say=notify_plan["use_group_say"],
+                topic_id=topic_id,
+                message=msg,
+            )
+        else:
+            notify_state = {"requested": False, "ok": True, "status": "skipped", "retryable": False}
+
+        sync_state = self._schedule_gdrive_sync(topic_id, reason="submit_plan", notify_status=notify_state)
+
+        self.audit.record(
+            "pipeline",
+            actor_id=actor,
+            action="pipeline_submit_plan",
+            outcome="allowed",
+            http_status=200,
+            detail={
+                "topic_id": topic_id,
+                "stage": commit_res["stage"],
+                "sync_status": sync_state.get("status"),
+                "notify_status": notify_state.get("status"),
+            },
+            extra_secrets=extra_sec,
+        )
+        return {
+            "ok": True,
+            "plan_committed": True,
+            "topic_id": commit_res["topic_id"],
+            "stage": commit_res["stage"],
+            "lease_gen": commit_res["lease_gen"],
+            "plan_files": commit_res["plan_files"],
+            "sync": sync_state,
+            "notify": notify_state,
+        }
+
+    def op_pipeline_retry(
+        self,
+        auth: Dict[str, Any],
+        topic_id: str,
+        body: Dict[str, Any],
+        *,
+        raw_token: str = "",
+    ) -> Dict[str, Any]:
+        actor = str(auth.get("actor_id") or "")
+        extra_sec = [raw_token] if raw_token else []
+        try:
+            topic_obj = self.pipeline.get_topic(topic_id, auth=auth)["topic"]
+        except content_pipeline.PipelineError as exc:
+            self._raise_hub_from_pipeline(exc)
+
+        retry_sync = bool(body.get("sync", True))
+        retry_notify = bool(body.get("notify", False))
+        out: Dict[str, Any] = {"ok": True, "topic_id": topic_obj["topic_id"]}
+
+        if retry_notify:
+            chat_id = body.get("notify_chat_id")
+            if chat_id is None:
+                prev_notify = (topic_obj.get("side_effects") or {}).get("notify") or {}
+                chat_id = prev_notify.get("chat_id")
+            if chat_id is None:
+                raise HubError(400, "INVALID_CHAT_ID", "notify_chat_id is required to retry notification")
+            notify_plan = self._authorize_pipeline_notify_chat(
+                auth,
+                chat_id,
+                topic_obj=topic_obj,
+                notify_bot=str(body.get("notify_bot") or ""),
+            )
+            msg = f"[content-pipeline] Topic {topic_obj['topic_id']} plan committed (stage={topic_obj.get('stage')}) by @{actor}."
+            notify_state = self._dispatch_pipeline_notify(
+                actor=actor,
+                chat_id=notify_plan["chat_id"],
+                target_bot=notify_plan["target_bot"],
+                use_group_say=notify_plan["use_group_say"],
+                topic_id=topic_obj["topic_id"],
+                message=msg,
+            )
+            self.pipeline.update_side_effects(topic_obj["topic_id"], notify_status=notify_state)
+            out["notify"] = notify_state
+            if not notify_state.get("ok"):
+                out["ok"] = False
+
+        if retry_sync:
+            sync_state = self._schedule_gdrive_sync(topic_obj["topic_id"], reason="manual_retry")
+            out["sync"] = sync_state
+
+        self.audit.record(
+            "pipeline",
+            actor_id=actor,
+            action="pipeline_retry",
+            outcome="allowed",
+            http_status=200,
+            detail={"topic_id": topic_obj["topic_id"], "sync": retry_sync, "notify": retry_notify},
+            extra_secrets=extra_sec,
+        )
+        return out
+
+    def op_pipeline_artifact(self, auth: Dict[str, Any], args: Dict[str, Any], *, raw_token: str = "") -> Dict[str, Any]:
+        actor = str(auth.get("actor_id") or "")
+        extra_sec = [raw_token] if raw_token else []
+        try:
+            res = self.pipeline.artifact(
+                action=str(args.get("action") or ""),
+                topic_id=args.get("topic_id"),
+                rel_path=args.get("rel_path", ""),
+                content=args.get("content"),
+                limit=args.get("limit", content_pipeline.DEFAULT_LIST_LIMIT),
+                actor_id=actor,
+                auth=auth,
+            )
+            return res
+        except content_pipeline.PipelineError as exc:
+            self.audit.record(
+                "pipeline",
+                actor_id=actor,
+                action=f"pipeline_artifact.{args.get('action')}",
+                outcome="denied" if exc.http_status in (401, 403) else "error",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                extra_secrets=extra_sec,
+            )
+            self._raise_hub_from_pipeline(exc)
+
     def op_mcp(self, auth: Dict[str, Any], payload: Dict[str, Any], *, raw_token: str) -> Tuple[int, Dict[str, Any]]:
         code, resp = self._execute_mcp(auth, payload, raw_token=raw_token)
         if code in (200, 202):
@@ -3227,6 +3896,16 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                     res = self.host_bridge.host_services(auth, targs, raw_token=raw_token)
                 elif tname == "host_invoke_agent":
                     res = self.host_bridge.host_invoke_agent(auth, targs, raw_token=raw_token)
+                elif tname == "pipeline_list":
+                    res = self.op_pipeline_list(auth, targs, raw_token=raw_token)
+                elif tname == "pipeline_get":
+                    res = self.op_pipeline_get(auth, targs, raw_token=raw_token)
+                elif tname == "pipeline_claim":
+                    res = self.op_pipeline_claim(auth, targs, raw_token=raw_token)
+                elif tname == "pipeline_submit_plan":
+                    res = self.op_pipeline_submit_plan(auth, targs, raw_token=raw_token)
+                elif tname == "pipeline_artifact":
+                    res = self.op_pipeline_artifact(auth, targs, raw_token=raw_token)
                 else:
                     raise HubError(404, "UNKNOWN_TOOL", f"Unknown tool: {tname}", rpc_code=-32602)
             except HubError as exc:
@@ -3658,13 +4337,385 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             raise HubError(400, "INVALID_JSON", "JSON request body must be an object")
         return parsed
 
+    def _revalidate_pipeline_stream_auth(
+        self,
+        raw_token: str,
+        *,
+        topic_id: str,
+        action: str,
+        check_topic_visibility: bool = True,
+    ) -> Dict[str, Any]:
+        """Real-time token, revocation, capability, and topic-visibility check during streaming."""
+        verified_agent = federation_registry.verify_agent_token(
+            raw_token,
+            bus_dir=self.server.bus_dir,
+            allowed_scopes=(federation_registry.TOKEN_SCOPE_FULL,),
+        )
+        if verified_agent is None:
+            self.server.audit.record(
+                "pipeline_asset",
+                action=action,
+                outcome="denied",
+                http_status=401,
+                reason="INVALID_OR_REVOKED_TOKEN",
+                extra_secrets=([raw_token] if raw_token else ()),
+            )
+            raise content_pipeline.PipelineError(401, "UNAUTHORIZED", "Invalid, expired, or revoked federation token")
+
+        aid = str(verified_agent["agent_id"])
+        auth = federation_registry.resolve_actor_authority(
+            aid,
+            bus_dir=self.server.bus_dir,
+            auth_token=raw_token,
+            allowed_scopes=(federation_registry.TOKEN_SCOPE_FULL,),
+            env={},
+        )
+        if not auth.get("authorized") or not auth.get("token_verified"):
+            self.server.audit.record(
+                "pipeline_asset",
+                actor_id=aid,
+                action=action,
+                outcome="denied",
+                http_status=401,
+                reason=str(auth.get("reason") or "UNAUTHORIZED"),
+                extra_secrets=([raw_token] if raw_token else ()),
+            )
+            raise content_pipeline.PipelineError(401, "UNAUTHORIZED", "Agent is disabled, revoked, or unauthorized")
+
+        ok, reason = content_pipeline.check_pipeline_member_eligibility(auth)
+        if not ok:
+            self.server.audit.record(
+                "pipeline_asset",
+                actor_id=aid,
+                action=action,
+                outcome="denied",
+                http_status=403,
+                reason="PIPELINE_FORBIDDEN",
+                extra_secrets=([raw_token] if raw_token else ()),
+            )
+            raise content_pipeline.PipelineError(403, "PIPELINE_FORBIDDEN", reason)
+
+        if check_topic_visibility:
+            try:
+                self.server.pipeline._load_topic_unlocked(topic_id, auth=auth)
+            except content_pipeline.PipelineError as exc:
+                self.server.audit.record(
+                    "pipeline_asset",
+                    actor_id=aid,
+                    action=action,
+                    outcome="denied" if exc.http_status in (401, 403) else "error",
+                    http_status=exc.http_status,
+                    reason=exc.error_code,
+                    extra_secrets=([raw_token] if raw_token else ()),
+                )
+                raise
+        return auth
+
+    def _handle_pipeline_asset(self, split: Any) -> str:
+        """Handle streaming `PUT` / `GET` for `/api/v1/pipeline/assets/{topic_id}/{rel_path}`."""
+        raw_token = ""
+        is_put = self.command == "PUT"
+        err_hdrs = {"Connection": "close"} if is_put else None
+        if self.command not in ("GET", "PUT"):
+            raise HubError(405, "METHOD_NOT_ALLOWED", "Only GET and PUT are allowed", headers={"Allow": "GET, PUT", "Connection": "close"})
+
+        raw_rest = split.path[len(PIPELINE_ASSETS_PREFIX) :]
+        if not raw_rest or _ENCODED_TRAVERSAL_RE.search(raw_rest) or "\\" in raw_rest or "\x00" in raw_rest or "/" not in raw_rest:
+            raise HubError(400, "INVALID_PATH", "Invalid or unsafe pipeline asset path", headers=err_hdrs)
+        topic_seg, rel_seg = raw_rest.split("/", 1)
+        topic_id = unquote(topic_seg)
+        rel_path = unquote(rel_seg)
+
+        auth, raw_token = self._authenticate(split.path, b"")
+        ok, reason = content_pipeline.check_pipeline_member_eligibility(auth)
+        if not ok:
+            self.server.audit.record(
+                "pipeline_asset",
+                actor_id=str(auth.get("actor_id") or ""),
+                action=f"{self.command} {split.path}",
+                outcome="denied",
+                http_status=403,
+                reason="PIPELINE_FORBIDDEN",
+                extra_secrets=([raw_token] if raw_token else ()),
+            )
+            raise HubError(403, "PIPELINE_FORBIDDEN", reason, headers=err_hdrs)
+
+        actor = str(auth.get("actor_id") or "")
+        extra_sec = [raw_token] if raw_token else []
+
+        if is_put:
+            te_headers = self.headers.get_all("Transfer-Encoding") or []
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if te_headers and cl_headers:
+                raise HubError(
+                    400,
+                    "CONFLICTING_FRAMING",
+                    "Conflicting Transfer-Encoding and Content-Length headers rejected",
+                    headers={"Connection": "close"},
+                )
+            if te_headers:
+                raise HubError(
+                    400,
+                    "UNSUPPORTED_TRANSFER_ENCODING",
+                    "Transfer-Encoding is not supported for streaming upload; provide Content-Length",
+                    headers={"Connection": "close"},
+                )
+            if not cl_headers:
+                raise HubError(
+                    411,
+                    "LENGTH_REQUIRED",
+                    "Content-Length header is required",
+                    headers={"Connection": "close"},
+                )
+            if len(cl_headers) > 1:
+                raise HubError(
+                    400,
+                    "DUPLICATE_CONTENT_LENGTH",
+                    "Multiple Content-Length headers rejected",
+                    headers={"Connection": "close"},
+                )
+            raw_cl = cl_headers[0].strip()
+            if not _DECIMAL_CL_RE.fullmatch(raw_cl):
+                raise HubError(
+                    400,
+                    "INVALID_CONTENT_LENGTH",
+                    "Malformed Content-Length header",
+                    headers={"Connection": "close"},
+                )
+            content_length = int(raw_cl)
+            if content_length > self.server.pipeline.max_stream_asset_bytes:
+                raise HubError(
+                    413,
+                    "PAYLOAD_TOO_LARGE",
+                    f"Content-Length exceeds maximum ({self.server.pipeline.max_stream_asset_bytes} bytes)",
+                    headers={"Connection": "close"},
+                )
+
+            try:
+                prep = self.server.pipeline.prepare_stream_upload(
+                    topic_id,
+                    rel_path,
+                    auth=auth,
+                    content_length=content_length,
+                )
+            except content_pipeline.PipelineError as exc:
+                self.server.audit.record(
+                    "pipeline_asset",
+                    actor_id=actor,
+                    action="PUT",
+                    outcome="denied" if exc.http_status in (401, 403) else "error",
+                    http_status=exc.http_status,
+                    reason=exc.error_code,
+                    extra_secrets=extra_sec,
+                )
+                raise HubError(
+                    exc.http_status,
+                    exc.error_code,
+                    self.server._scrub_pipeline_error(exc.message),
+                    headers={"Connection": "close"},
+                ) from exc
+
+            parent_fd = int(prep["parent_fd"])
+            tmp_fd = int(prep["tmp_fd"])
+            tmp_name = str(prep["tmp_name"])
+            old_timeout = None
+            try:
+                try:
+                    old_timeout = self.connection.gettimeout()
+                    self.connection.settimeout(self.server.stream_idle_timeout_sec)
+                except OSError:
+                    old_timeout = None
+
+                hasher = hashlib.sha256()
+                total = 0
+                remaining = content_length
+                while remaining > 0:
+                    to_read = min(DEFAULT_STREAM_CHUNK_BYTES, remaining)
+                    try:
+                        chunk = self.rfile.read(to_read)
+                    except (socket.timeout, TimeoutError) as exc:
+                        raise HubError(
+                            408,
+                            "UPLOAD_TIMEOUT",
+                            "Streaming upload timed out",
+                            headers={"Connection": "close"},
+                        ) from exc
+                    except OSError as exc:
+                        raise HubError(
+                            400,
+                            "INCOMPLETE_UPLOAD",
+                            "Connection interrupted during streaming upload",
+                            headers={"Connection": "close"},
+                        ) from exc
+                    if not chunk:
+                        raise HubError(
+                            400,
+                            "INCOMPLETE_UPLOAD",
+                            "Client disconnected before Content-Length completed",
+                            headers={"Connection": "close"},
+                        )
+                    total += len(chunk)
+                    if total > self.server.pipeline.max_stream_asset_bytes:
+                        raise HubError(
+                            413,
+                            "PAYLOAD_TOO_LARGE",
+                            f"Streamed upload exceeds maximum ({self.server.pipeline.max_stream_asset_bytes} bytes)",
+                            headers={"Connection": "close"},
+                        )
+                    self._revalidate_pipeline_stream_auth(
+                        raw_token,
+                        topic_id=prep["topic_id"],
+                        action="PUT",
+                        check_topic_visibility=True,
+                    )
+                    view = memoryview(chunk)
+                    written = 0
+                    while written < len(chunk):
+                        n = os.write(tmp_fd, view[written:])
+                        if n <= 0:
+                            raise HubError(500, "WRITE_ERROR", "Short write during upload", headers={"Connection": "close"})
+                        written += n
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+
+                os.fsync(tmp_fd)
+                os.close(tmp_fd)
+                tmp_fd = -1
+
+                commit_res = self.server.pipeline.commit_stream_upload(
+                    topic_id=prep["topic_id"],
+                    rel_path=prep["rel_path"],
+                    parts=prep["parts"],
+                    leaf=prep["leaf"],
+                    parent_fd=parent_fd,
+                    tmp_name=tmp_name,
+                    size=total,
+                    sha256_hex=hasher.hexdigest(),
+                    actor_id=actor,
+                    auth=auth,
+                    auth_revalidator=lambda: self._revalidate_pipeline_stream_auth(
+                        raw_token,
+                        topic_id=prep["topic_id"],
+                        action="PUT",
+                        check_topic_visibility=False,
+                    ),
+                    commit_guard=lambda: federation_registry.registry_commit_guard(self.server.bus_dir),
+                )
+                os.close(parent_fd)
+                parent_fd = -1
+            except HubError:
+                self.server.pipeline.abort_stream_upload(parent_fd, tmp_name, tmp_fd)
+                raise
+            except content_pipeline.PipelineError as exc:
+                self.server.pipeline.abort_stream_upload(parent_fd, tmp_name, tmp_fd)
+                raise HubError(
+                    exc.http_status,
+                    exc.error_code,
+                    self.server._scrub_pipeline_error(exc.message),
+                    headers={"Connection": "close"},
+                ) from exc
+            except Exception as exc:
+                self.server.pipeline.abort_stream_upload(parent_fd, tmp_name, tmp_fd)
+                raise HubError(
+                    500,
+                    "UPLOAD_FAILED",
+                    self.server._scrub_pipeline_error(str(exc)),
+                    headers={"Connection": "close"},
+                ) from exc
+            finally:
+                if old_timeout is not None:
+                    try:
+                        self.connection.settimeout(old_timeout)
+                    except OSError:
+                        pass
+
+            sync_state = self.server._schedule_gdrive_sync(commit_res["topic_id"], reason="asset_upload")
+            commit_res["sync"] = sync_state
+            self.server.audit.record(
+                "pipeline_asset",
+                actor_id=actor,
+                action="PUT",
+                outcome="allowed",
+                http_status=200,
+                detail={"topic_id": commit_res["topic_id"], "rel_path": commit_res["rel_path"], "size": commit_res["size"]},
+                extra_secrets=extra_sec,
+            )
+            self._send_json(200, commit_res, extra_secrets=extra_sec)
+            return raw_token
+
+        # GET download
+        try:
+            dl = self.server.pipeline.open_stream_download(topic_id, rel_path, auth=auth)
+        except content_pipeline.PipelineError as exc:
+            self.server.audit.record(
+                "pipeline_asset",
+                actor_id=actor,
+                action="GET",
+                outcome="denied" if exc.http_status in (401, 403) else "error",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                extra_secrets=extra_sec,
+            )
+            self.server._raise_hub_from_pipeline(exc)
+
+        fd = int(dl["fd"])
+        size = int(dl["size"])
+        aborted = False
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+            self.send_header("Content-Disposition", f'attachment; filename="{dl["filename"]}"')
+            self.end_headers()
+            remaining = size
+            while remaining > 0:
+                try:
+                    self._revalidate_pipeline_stream_auth(
+                        raw_token,
+                        topic_id=topic_id,
+                        action="GET",
+                        check_topic_visibility=True,
+                    )
+                except content_pipeline.PipelineError:
+                    self.close_connection = True
+                    aborted = True
+                    break
+                chunk = os.read(fd, min(DEFAULT_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    self.close_connection = True
+                    aborted = True
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except OSError:
+                    self.close_connection = True
+                    aborted = True
+                    break
+                remaining -= len(chunk)
+            if not aborted:
+                self.wfile.flush()
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return raw_token
+
     def _dispatch_request(self) -> None:
         raw_token = ""
+        path_only = "/"
         try:
             split = urlsplit(self.path)
             path_only = split.path or "/"
             self._check_query_tokens(split.query)
             self._check_host_and_origin()
+            if path_only.startswith(PIPELINE_ASSETS_PREFIX):
+                raw_token = self._handle_pipeline_asset(split)
+                return
             raw_body = self._read_request_body()
 
             if self.command == "GET" and path_only == "/hub/v1/health":
@@ -3761,26 +4812,44 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 if path_only == "/hub/v1/host/invoke_agent":
                     self._send_json(200, self.server.host_bridge.host_invoke_agent(auth, body, raw_token=raw_token), extra_secrets=[raw_token])
                     return
+                m_pipe_retry = PIPELINE_RETRY_ROUTE_RE.fullmatch(path_only)
+                if m_pipe_retry:
+                    tid_seg = unquote(m_pipe_retry.group(1))
+                    self._send_json(
+                        200,
+                        self.server.op_pipeline_retry(auth, tid_seg, body, raw_token=raw_token),
+                        extra_secrets=[raw_token],
+                    )
+                    return
 
             raise HubError(404, "NOT_FOUND", f"Endpoint not found: {self.command} {path_only}")
         except HubError as exc:
-            close_conn = exc.http_status == 413 or exc.headers.get("Connection", "").lower() == "close"
+            close_conn = (
+                exc.http_status == 413
+                or exc.headers.get("Connection", "").lower() == "close"
+                or (self.command == "PUT" and path_only.startswith(PIPELINE_ASSETS_PREFIX))
+            )
             extra_h = {k: v for k, v in exc.headers.items() if k.lower() != "connection"}
+            safe_msg = federation_registry.redact_secrets(
+                self.server._scrub_pipeline_error(exc.message),
+                extra_secrets=([raw_token] if raw_token else ()),
+            )
             self._send_json(
                 exc.http_status,
-                {"ok": False, "error": exc.error_code, "message": exc.message},
+                {"ok": False, "error": exc.error_code, "message": safe_msg},
                 extra_headers=extra_h,
                 close_conn=close_conn,
                 extra_secrets=([raw_token] if raw_token else ()),
             )
         except Exception as exc:
             safe_err = federation_registry.redact_secrets(
-                str(exc),
+                self.server._scrub_pipeline_error(str(exc)),
                 extra_secrets=([raw_token] if raw_token else ()),
             )
             self._send_json(
                 500,
                 {"ok": False, "error": "INTERNAL_ERROR", "message": safe_err},
+                close_conn=(self.command == "PUT" and path_only.startswith(PIPELINE_ASSETS_PREFIX)),
                 extra_secrets=([raw_token] if raw_token else ()),
             )
 
