@@ -92,6 +92,7 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_agy_model_discovery.py",
     "tests/test_cost_model_regressions.py",
     "tests/test_provider_reply_gate.py",
+    "tests/test_job_queue_priority.py",
     "tests/test_queue_persistence_and_rollback.py",
     "tests/test_scheduler.py",
     "tests/test_memory_guard_and_dream.py",

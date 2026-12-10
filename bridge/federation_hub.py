@@ -2113,6 +2113,8 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "prompt": {"type": "string"},
                 "assignments": {"type": "array", "items": {"type": "object"}},
                 "team_id": {"type": "string"},
+                "priority": {"type": "string", "enum": ["high", "normal", "low"], "default": "normal"},
+                "requires_browser": {"type": "boolean"},
                 "mode": {"type": "string"},
                 "wait": {"type": "boolean"},
             },
@@ -2557,6 +2559,10 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 "model": str(body.get("model") or ""),
                 "effort": str(body.get("effort") or ""),
             }
+            if "priority" in body:
+                ent["priority"] = body["priority"]
+            if "requires_browser" in body and body["requires_browser"] is not None:
+                ent["requires_browser"] = body["requires_browser"]
             assignments.append(ent)
 
         try:

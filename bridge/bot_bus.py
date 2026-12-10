@@ -14,6 +14,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -62,6 +63,7 @@ LOOP_GUARD_FILE = os.path.join(BUS_DIR, "loop_guard.json")
 MENTION_CHAINS_FILE = os.path.join(BUS_DIR, "mention_chains.json")
 ORIGIN_CTX_FILE = os.path.join(BUS_DIR, "origin_context.json")
 DISPATCH_WINDOW_FILE = os.path.join(BUS_DIR, "dispatch_window.json")
+BROWSER_SLOT_FILE = os.path.join(BUS_DIR, "browser_slot.json")
 
 _INITIAL_BUS_DIR = BUS_DIR
 _INITIAL_PATH_CONSTANTS: Dict[str, str] = {
@@ -76,6 +78,7 @@ _INITIAL_PATH_CONSTANTS: Dict[str, str] = {
     "MENTION_CHAINS_FILE": MENTION_CHAINS_FILE,
     "ORIGIN_CTX_FILE": ORIGIN_CTX_FILE,
     "DISPATCH_WINDOW_FILE": DISPATCH_WINDOW_FILE,
+    "BROWSER_SLOT_FILE": BROWSER_SLOT_FILE,
 }
 
 
@@ -160,6 +163,11 @@ def _origin_ctx_file() -> str:
 def _dispatch_window_file() -> str:
     return _bus_path("DISPATCH_WINDOW_FILE", "dispatch_window.json")
 
+
+def _browser_slot_file() -> str:
+    return _bus_path("BROWSER_SLOT_FILE", "browser_slot.json")
+
+
 VALID_ROLES = ("coordinator", "worker", "peer")
 MODEL_MODE_DEFAULT = "default"
 MODEL_MODE_FOLLOW = "follow"
@@ -171,6 +179,7 @@ JOB_ERROR_CODES = frozenset(
         "OK",
         "WORKTREE_PREPARE_FAILED",
         "WORKER_ZOMBIE_REAPED",
+        "BROWSER_SLOT_BUSY",
         "BUDGET_EXCEEDED",
         "RETRY_LIMIT_EXCEEDED",
         "TAINT_POLICY_DENIED",
@@ -183,6 +192,50 @@ JOB_ERROR_CODES = frozenset(
         "UNKNOWN_DRIVER",
     }
 )
+DISPATCH_PRIORITY_MAP: Dict[str, int] = {
+    "high": 1,
+    "normal": 2,
+    "low": 3,
+}
+DEFAULT_DISPATCH_PRIORITY = "normal"
+_FORBIDDEN_CONTROL_SENTINEL_PROMPTS = frozenset(
+    {
+        "__RELOAD__",
+        "__SHUTDOWN__",
+        "__CHAT_TURN__",
+        "__WEB_TURN__",
+        "__COMPACT__",
+        "__BUS_JOB__",
+        "__SCHEDULED__",
+        "__ROOM_TURN__",
+    }
+)
+_FORBIDDEN_DISPATCH_SPEC_KEYS = frozenset(
+    {
+        "priority_level",
+        "_priority",
+        "user_role",
+        "lb_takeover_kind",
+        "lb_session_gen",
+        "lb_takeover_gen",
+    }
+)
+
+
+def validate_dispatch_priority(raw: Any) -> Tuple[str, int]:
+    """Fail-closed whitelist validation for external dispatch priority (`high | normal | low`)."""
+    if type(raw) is not str or raw not in DISPATCH_PRIORITY_MAP:
+        raise ValueError(
+            f"INVALID_PRIORITY: priority must be exactly 'high', 'normal', or 'low'; got {raw!r}"
+        )
+    return raw, DISPATCH_PRIORITY_MAP[raw]
+
+
+def validate_job_priority_level(raw: Any, *, default: int = 2) -> int:
+    """Safely validate a stored job's internal priority level (`1 | 2 | 3`, never `0`)."""
+    if type(raw) is int and raw in (1, 2, 3):
+        return raw
+    return default
 DEFAULT_BATCH_MAX_USD = 2.5
 DEFAULT_BATCH_MAX_JOBS = 8
 DEFAULT_MAX_RETRIES = 3
@@ -594,6 +647,11 @@ def heartbeat_bot(info: Dict[str, Any]) -> Dict[str, Any]:
     entry = dict(info)
     entry["handle"] = norm
     entry["last_seen"] = now
+    raw_rp = entry.get("running_priority")
+    if bool(entry.get("busy")) and type(raw_rp) is int and raw_rp in (0, 1, 2, 3):
+        entry["running_priority"] = raw_rp
+    else:
+        entry["running_priority"] = None
 
     with _bus_lock():
         roster_file = _roster_file()
@@ -641,6 +699,13 @@ def _merge_bot_view(handle: str, raw_roster: Dict[str, Any], raw_cfg: Dict[str, 
     else:
         effective_model = env_default_model
 
+    raw_rp = r.get("running_priority")
+    running_prio = (
+        raw_rp
+        if (online and bool(r.get("busy")) and type(raw_rp) is int and raw_rp in (0, 1, 2, 3))
+        else None
+    )
+
     return {
         "handle": handle,
         "display_name": r.get("display_name") or handle,
@@ -650,6 +715,7 @@ def _merge_bot_view(handle: str, raw_roster: Dict[str, Any], raw_cfg: Dict[str, 
         "driver": str(cfg.get("driver") or r.get("driver") or "agy").strip().lower() or "agy",
         "online": online,
         "busy": bool(r.get("busy")) if online else False,
+        "running_priority": running_prio,
         "current_job": r.get("current_job") if online else None,
         "queue_depth": int(r.get("queue_depth") or 0) if online else 0,
         "specialty": cfg.get("specialty") if cfg.get("specialty") is not None else (r.get("specialty") or ""),
@@ -719,6 +785,7 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
             if aid in by_handle:
                 by_handle[aid]["online"] = False
                 by_handle[aid]["busy"] = False
+                by_handle[aid]["running_priority"] = None
                 by_handle[aid]["enabled"] = False
                 if not include_offline:
                     by_handle.pop(aid, None)
@@ -745,6 +812,7 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
             if not fitem.get("online"):
                 existing["online"] = False
                 existing["busy"] = False
+                existing["running_priority"] = None
         else:
             by_handle[h] = dict(fitem)
     merged = list(by_handle.values())
@@ -1406,11 +1474,28 @@ def dispatch_assignments(
         for idx, spec in enumerate(assignments):
             if not isinstance(spec, dict):
                 raise ValueError(f"Assignment #{idx + 1} must be an object")
+            bad_spec_keys = _FORBIDDEN_DISPATCH_SPEC_KEYS.intersection(spec.keys())
+            if bad_spec_keys:
+                raise PermissionError(
+                    f"PRIVILEGE_ESCALATION_DENIED: forbidden dispatch field(s): {sorted(bad_spec_keys)}"
+                )
             target_q = str(spec.get("bot") or "").strip()
             _reject_unsafe_actor_id(target_q, field="target_bot")
-            prompt = str(spec.get("prompt") or "").strip()
+            raw_prompt = spec.get("prompt")
+            if type(raw_prompt) is not str:
+                raise ValueError(f"Assignment #{idx + 1} prompt must be a string")
+            prompt = raw_prompt.strip()
             if not prompt:
                 raise ValueError(f"Assignment #{idx + 1} prompt cannot be empty")
+            if prompt in _FORBIDDEN_CONTROL_SENTINEL_PROMPTS:
+                raise PermissionError(
+                    f"PRIVILEGE_ESCALATION_DENIED: forged control sentinel {prompt!r} rejected"
+                )
+            if "priority" in spec:
+                validate_dispatch_priority(spec["priority"])
+            if "requires_browser" in spec and spec["requires_browser"] is not None:
+                if not isinstance(spec["requires_browser"], bool):
+                    raise ValueError(f"Assignment #{idx + 1} requires_browser must be a boolean")
             raw_spec_team = validate_team_id(spec.get("team_id") or "")
             if clean_team_id and raw_spec_team and raw_spec_team != clean_team_id:
                 raise PermissionError(
@@ -1586,6 +1671,12 @@ def dispatch_assignments(
 
             child_retryable = bool(spec.get("retryable", True))
             job_max_rt = float(spec.get("max_runtime_sec") or DEFAULT_JOB_MAX_RUNTIME_SEC)
+            if "priority" in spec:
+                prio_name, prio_level = validate_dispatch_priority(spec["priority"])
+            else:
+                prio_name = DEFAULT_DISPATCH_PRIORITY
+                prio_level = DISPATCH_PRIORITY_MAP[DEFAULT_DISPATCH_PRIORITY]
+            req_browser = bool(spec.get("requires_browser", False))
 
             job = {
                 "job_id": jid,
@@ -1600,6 +1691,9 @@ def dispatch_assignments(
                 "batch_acked_at": 0.0,
                 "batch_replay_count": 0,
                 "label": str(spec.get("label") or "")[:120],
+                "priority": prio_name,
+                "priority_level": prio_level,
+                "requires_browser": req_browser,
                 "from_bot": sender,
                 "target_bot": target["handle"],
                 "prompt": prompt_str,
@@ -1661,6 +1755,9 @@ def dispatch_assignments(
                     "type": "job",
                     "job_id": jid,
                     "from_bot": sender,
+                    "priority": prio_name,
+                    "priority_level": prio_level,
+                    "requires_browser": req_browser,
                     "team_id": spec_team,
                     "agent_origin": child_origin,
                     "trust_level": child_trust,
@@ -1836,6 +1933,310 @@ def reap_zombie_jobs(
             reaped.append(str(job.get("job_id") or fn[:-5]))
 
     return reaped
+
+
+def defer_claimed_job(
+    job_id: str,
+    worker_handle: str,
+    *,
+    reason: str = "browser_slot_busy",
+    defer_count: Optional[int] = None,
+) -> bool:
+    """Release a claimed `running` job back to `queued` for bounded non-preemptive backoff."""
+    norm = normalize_handle(worker_handle)
+    fp = _job_path(job_id)
+    with _bus_lock():
+        job = _read_json(fp, None)
+        if not isinstance(job, dict):
+            return False
+        if job.get("target_bot") != norm or job.get("status") != "running":
+            return False
+        if job.get("cancel_requested"):
+            return False
+        job["status"] = "queued"
+        job["started_at"] = 0.0
+        job["worker_pid"] = 0
+        job["worker_starttime"] = ""
+        job["worker_euid"] = -1
+        job["progress"] = str(reason or "deferred")[:200]
+        if defer_count is not None:
+            job["browser_defer_count"] = max(0, int(defer_count))
+        _atomic_write_json(fp, job)
+        return True
+
+
+def _is_browser_lease_active_unlocked(
+    lease: Any,
+    *,
+    now: float,
+    proc_root: str = "/proc",
+) -> bool:
+    if not isinstance(lease, dict):
+        return False
+    if not lease.get("lease_id") or not lease.get("owner_bot"):
+        return False
+    raw_exp = lease.get("expires_at")
+    if isinstance(raw_exp, bool) or raw_exp is None:
+        return False
+    try:
+        expires_at = float(raw_exp)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(expires_at):
+        return False
+
+    try:
+        raw_pid = lease.get("owner_pid") or 0
+        pid = 0 if isinstance(raw_pid, bool) else int(raw_pid)
+    except (TypeError, ValueError):
+        pid = 0
+    rec_st = str(lease.get("owner_starttime") or "").strip()
+    pid_verified_alive = False
+    if pid > 1:
+        state, cur_st = _read_proc_stat_info(pid, proc_root=proc_root)
+        if cur_st is None or state in ("Z", "X"):
+            return False
+        if rec_st and str(cur_st) != rec_st:
+            return False
+        if rec_st and str(cur_st) == rec_st:
+            pid_verified_alive = True
+
+    jid = str(lease.get("job_id") or "").strip()
+    if jid and re.fullmatch(r"[A-Za-z0-9._-]+", jid) and ".." not in jid and jid not in (".", ".."):
+        try:
+            jp = _job_path(jid)
+        except ValueError:
+            jp = ""
+        if jp and os.path.isfile(jp):
+            try:
+                with open(jp, "r", encoding="utf-8") as jfh:
+                    job_doc = json.load(jfh)
+            except Exception:
+                job_doc = None
+            if isinstance(job_doc, dict) and job_doc.get("status") != "running":
+                return False
+
+    if expires_at > now:
+        return True
+    return pid > 1 and pid_verified_alive
+
+
+def inspect_browser_slot_lease(
+    *,
+    now: Optional[float] = None,
+    proc_root: str = "/proc",
+) -> Optional[Dict[str, Any]]:
+    """Return active cross-process browser single-slot lease snapshot, or `None` if idle/expired."""
+    eff_now = time.time() if now is None else float(now)
+    with _bus_lock():
+        lease = _read_json(_browser_slot_file(), None)
+        if not _is_browser_lease_active_unlocked(lease, now=eff_now, proc_root=proc_root):
+            return None
+        return dict(lease)
+
+
+def acquire_browser_slot_lease(
+    owner_bot: str,
+    *,
+    job_id: str = "",
+    pid: Optional[int] = None,
+    ttl_sec: float = 600.0,
+    now: Optional[float] = None,
+    proc_root: str = "/proc",
+    owner_starttime: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically acquire the exclusive cross-process browser slot lease without preempting active holders."""
+    _reject_unsafe_actor_id(owner_bot, field="owner_bot")
+    norm_owner = normalize_handle(owner_bot)
+    if not norm_owner:
+        raise ValueError("owner_bot is required")
+    eff_pid = int(pid if pid is not None else os.getpid())
+    eff_ttl = max(0.01, float(ttl_sec or 600.0))
+    if not math.isfinite(eff_ttl):
+        eff_ttl = 600.0
+    eff_now = time.time() if now is None else float(now)
+    clean_job = str(job_id or "").strip()
+
+    with _bus_lock():
+        slot_path = _browser_slot_file()
+        cur = _read_json(slot_path, None)
+        if _is_browser_lease_active_unlocked(cur, now=eff_now, proc_root=proc_root):
+            cur_owner = normalize_handle(str(cur.get("owner_bot") or ""))
+            cur_pid = int(cur.get("owner_pid") or 0)
+            cur_job = str(cur.get("job_id") or "")
+            if cur_owner == norm_owner and cur_pid == eff_pid and (not clean_job or cur_job == clean_job):
+                try:
+                    existing_exp = float(cur.get("expires_at") or 0.0)
+                except (TypeError, ValueError):
+                    existing_exp = 0.0
+                if not math.isfinite(existing_exp):
+                    existing_exp = 0.0
+                cur["expires_at"] = max(existing_exp, eff_now + eff_ttl)
+                _atomic_write_json(slot_path, cur)
+                return {
+                    "acquired": True,
+                    "reused": True,
+                    "lease_id": str(cur["lease_id"]),
+                    "owner_bot": cur_owner,
+                    "owner_pid": cur_pid,
+                    "job_id": cur_job,
+                    "expires_at": cur["expires_at"],
+                }
+            return {
+                "acquired": False,
+                "reason": "slot_lease_busy",
+                "holder": {
+                    "owner_bot": cur_owner,
+                    "owner_pid": cur_pid,
+                    "job_id": cur_job,
+                    "expires_at": float(cur.get("expires_at") or 0.0),
+                },
+            }
+
+        eff_st = owner_starttime
+        if eff_st is None and eff_pid > 1:
+            _state, eff_st = _read_proc_stat_info(eff_pid, proc_root=proc_root)
+        lease_id = f"bslot-{uuid.uuid4().hex[:12]}"
+        new_lease = {
+            "version": 1,
+            "lease_id": lease_id,
+            "owner_bot": norm_owner,
+            "owner_pid": eff_pid,
+            "owner_starttime": str(eff_st or ""),
+            "job_id": clean_job,
+            "acquired_at": eff_now,
+            "expires_at": eff_now + eff_ttl,
+        }
+        _atomic_write_json(slot_path, new_lease)
+        return {
+            "acquired": True,
+            "reused": False,
+            "lease_id": lease_id,
+            "owner_bot": norm_owner,
+            "owner_pid": eff_pid,
+            "job_id": clean_job,
+            "expires_at": new_lease["expires_at"],
+        }
+
+
+def renew_browser_slot_lease(
+    lease_id: str,
+    owner_bot: str,
+    *,
+    job_id: str = "",
+    ttl_sec: float = 600.0,
+    now: Optional[float] = None,
+    proc_root: str = "/proc",
+) -> Dict[str, Any]:
+    """Atomically renew an active browser slot lease ONLY if holder identity and live PID match."""
+    clean_lid = str(lease_id or "").strip()
+    norm_owner = normalize_handle(owner_bot)
+    clean_job = str(job_id or "").strip()
+    if not clean_lid or not norm_owner:
+        return {"renewed": False, "reason": "invalid_arguments"}
+    if isinstance(ttl_sec, bool):
+        return {"renewed": False, "reason": "invalid_ttl"}
+    try:
+        eff_ttl = float(600.0 if ttl_sec is None else ttl_sec)
+    except (TypeError, ValueError):
+        return {"renewed": False, "reason": "invalid_ttl"}
+    if not math.isfinite(eff_ttl) or eff_ttl <= 0.0:
+        return {"renewed": False, "reason": "invalid_ttl"}
+    eff_now = time.time() if now is None else float(now)
+    if not math.isfinite(eff_now):
+        return {"renewed": False, "reason": "invalid_now"}
+
+    with _bus_lock():
+        slot_path = _browser_slot_file()
+        cur = _read_json(slot_path, None)
+        if not isinstance(cur, dict) or not cur.get("lease_id"):
+            return {"renewed": False, "reason": "lease_missing"}
+        if str(cur.get("lease_id") or "") != clean_lid:
+            return {"renewed": False, "reason": "lease_id_mismatch"}
+        if normalize_handle(str(cur.get("owner_bot") or "")) != norm_owner:
+            return {"renewed": False, "reason": "owner_bot_mismatch"}
+        if clean_job and str(cur.get("job_id") or "") != clean_job:
+            return {"renewed": False, "reason": "job_id_mismatch"}
+
+        try:
+            raw_pid = cur.get("owner_pid") or 0
+            pid = 0 if isinstance(raw_pid, bool) else int(raw_pid)
+        except (TypeError, ValueError):
+            pid = 0
+        rec_st = str(cur.get("owner_starttime") or "").strip()
+        if pid <= 1 or not rec_st:
+            return {"renewed": False, "reason": "holder_pid_unverifiable"}
+        state, cur_st = _read_proc_stat_info(pid, proc_root=proc_root)
+        if cur_st is None or state in ("Z", "X"):
+            return {"renewed": False, "reason": "holder_pid_dead"}
+        if str(cur_st) != rec_st:
+            return {"renewed": False, "reason": "holder_pid_reused"}
+
+        cur_jid = str(cur.get("job_id") or "").strip()
+        if cur_jid and re.fullmatch(r"[A-Za-z0-9._-]+", cur_jid) and ".." not in cur_jid and cur_jid not in (".", ".."):
+            try:
+                jp = _job_path(cur_jid)
+            except ValueError:
+                jp = ""
+            if jp and os.path.isfile(jp):
+                try:
+                    with open(jp, "r", encoding="utf-8") as jfh:
+                        job_doc = json.load(jfh)
+                except Exception:
+                    job_doc = None
+                if isinstance(job_doc, dict) and job_doc.get("status") != "running":
+                    return {"renewed": False, "reason": "job_not_running"}
+
+        try:
+            existing_exp = float(cur.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            existing_exp = 0.0
+        if not math.isfinite(existing_exp):
+            existing_exp = 0.0
+
+        new_expires_at = max(existing_exp, eff_now + eff_ttl)
+        cur["expires_at"] = new_expires_at
+        cur["renewed_at"] = eff_now
+        _atomic_write_json(slot_path, cur)
+        return {
+            "renewed": True,
+            "lease_id": clean_lid,
+            "owner_bot": norm_owner,
+            "owner_pid": pid,
+            "job_id": str(cur.get("job_id") or ""),
+            "expires_at": new_expires_at,
+            "renewed_at": eff_now,
+        }
+
+
+def release_browser_slot_lease(
+    lease_id: str,
+    owner_bot: str,
+    *,
+    job_id: str = "",
+) -> bool:
+    """Release the cross-process browser slot lease ONLY if caller is the verified active holder."""
+    clean_lid = str(lease_id or "").strip()
+    norm_owner = normalize_handle(owner_bot)
+    clean_job = str(job_id or "").strip()
+    if not clean_lid or not norm_owner:
+        return False
+    with _bus_lock():
+        slot_path = _browser_slot_file()
+        cur = _read_json(slot_path, None)
+        if not isinstance(cur, dict):
+            return False
+        if str(cur.get("lease_id") or "") != clean_lid:
+            return False
+        if normalize_handle(str(cur.get("owner_bot") or "")) != norm_owner:
+            return False
+        if clean_job and str(cur.get("job_id") or "") != clean_job:
+            return False
+        try:
+            os.remove(slot_path)
+        except FileNotFoundError:
+            pass
+        return True
 
 
 def update_job(job_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
@@ -2622,10 +3023,18 @@ def retry_job(
     wt_enabled = bool(prev.get("worktree"))
     wt_strict = bool(prev.get("worktree_strict", wt_enabled))
 
+    raw_prev_prio = prev.get("priority")
+    try:
+        prev_prio, _ = validate_dispatch_priority(raw_prev_prio)
+    except ValueError:
+        prev_prio = DEFAULT_DISPATCH_PRIORITY
+
     spec = {
         "bot": prev.get("target_bot"),
         "prompt": prompt_override.strip() or prev.get("prompt") or "",
         "label": prev.get("label") or f"retry:{job_id}",
+        "priority": prev_prio,
+        "requires_browser": bool(prev.get("requires_browser", False)),
         "project": prev.get("project") or "",
         "workdir": prev.get("workdir") or "",
         "model": prev.get("model") or "",
@@ -4520,10 +4929,18 @@ def summarize_job_brief(job: Dict[str, Any]) -> Dict[str, Any]:
         "job_id": job.get("job_id"),
         "bot": f"@{job.get('target_bot')}",
         "label": job.get("label") or "",
+        "priority": (
+            job.get("priority")
+            if job.get("priority") in DISPATCH_PRIORITY_MAP
+            else DEFAULT_DISPATCH_PRIORITY
+        ),
+        "priority_level": validate_job_priority_level(job.get("priority_level")),
         "status": job.get("status"),
         "duration_s": dur,
         "group_delivered": bool(job.get("group_delivered")),
     }
+    if job.get("requires_browser"):
+        out["requires_browser"] = True
     if job.get("worker_cid"):
         out["worker_cid"] = job["worker_cid"]
     if job.get("progress") and job.get("status") == "running":

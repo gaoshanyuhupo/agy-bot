@@ -234,13 +234,23 @@ def _tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "assignments": {
                         "type": "array",
-                        "description": "Parallel fan-out list (each item: {bot, prompt, label?, project?, workdir?, model?, effort?, mode?, thread_key?, worktree?}).",
+                        "description": "Parallel fan-out list (each item: {bot, prompt, label?, priority?, requires_browser?, project?, workdir?, model?, effort?, mode?, thread_key?, worktree?}).",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "bot": {"type": "string"},
                                 "prompt": {"type": "string"},
                                 "label": {"type": "string"},
+                                "priority": {
+                                    "type": "string",
+                                    "enum": ["high", "normal", "low"],
+                                    "default": "normal",
+                                    "description": "Optional dispatch priority ('high'=P1, 'normal'=P2, 'low'=P3; default 'normal').",
+                                },
+                                "requires_browser": {
+                                    "type": "boolean",
+                                    "description": "Optional flag indicating the task requires the exclusive single-slot live browser (default false).",
+                                },
                                 "project": {"type": "string"},
                                 "workdir": {"type": "string"},
                                 "model": {"type": "string"},
@@ -256,6 +266,16 @@ def _tool_schemas() -> List[Dict[str, Any]]:
                         },
                     },
                     "label": {"type": "string", "description": "Short task title for tracking cards."},
+                    "priority": {
+                        "type": "string",
+                        "enum": ["high", "normal", "low"],
+                        "default": "normal",
+                        "description": "Optional dispatch priority ('high'=P1, 'normal'=P2, 'low'=P3; default 'normal'). P0 is reserved for owner interactive turns and control sentinels.",
+                    },
+                    "requires_browser": {
+                        "type": "boolean",
+                        "description": "Optional flag indicating the task requires the exclusive single-slot live browser (default false).",
+                    },
                     "project": {"type": "string", "description": "Optional Antigravity project override."},
                     "workdir": {"type": "string", "description": "Optional workspace path override."},
                     "model": {"type": "string", "description": "Optional model slug override."},
@@ -630,6 +650,13 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
         )
         if args.get(k) not in (None, "")
     }
+    if "priority" in args:
+        bot_bus.validate_dispatch_priority(args["priority"])
+        shared_defaults["priority"] = args["priority"]
+    if "requires_browser" in args and args["requires_browser"] is not None:
+        if not isinstance(args["requires_browser"], bool):
+            raise ValueError("requires_browser must be a boolean")
+        shared_defaults["requires_browser"] = args["requires_browser"]
     _enforce_bound_dispatch_fields(
         shared_defaults,
         env_team_id=env_team_id,
@@ -641,7 +668,14 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not isinstance(item, dict):
                 raise ValueError("Each entry in `assignments` must be an object")
             merged = dict(shared_defaults)
-            merged.update({k: v for k, v in item.items() if v not in (None, "")})
+            merged.update({k: v for k, v in item.items() if k not in ("priority", "requires_browser") and v not in (None, "")})
+            if "priority" in item:
+                bot_bus.validate_dispatch_priority(item["priority"])
+                merged["priority"] = item["priority"]
+            if "requires_browser" in item and item["requires_browser"] is not None:
+                if not isinstance(item["requires_browser"], bool):
+                    raise ValueError("requires_browser must be a boolean")
+                merged["requires_browser"] = item["requires_browser"]
             _enforce_bound_dispatch_fields(
                 merged,
                 env_team_id=env_team_id,
@@ -651,7 +685,10 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
         return out
 
     bot_arg = str(args.get("bot") or "").strip()
-    prompt = str(args.get("prompt") or "").strip()
+    raw_prompt = args.get("prompt")
+    if type(raw_prompt) is not str:
+        raise ValueError("Provide either `assignments` list OR both `bot` and string `prompt`.")
+    prompt = raw_prompt.strip()
     if not bot_arg or not prompt:
         raise ValueError("Provide either `assignments` list OR both `bot` and `prompt`.")
 

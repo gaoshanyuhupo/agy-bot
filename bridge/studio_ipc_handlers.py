@@ -47,6 +47,11 @@ except ImportError:
     from bridge import scheduler as _default_scheduler  # type: ignore[no-redef]
 
 try:
+    import job_queue as _default_job_queue
+except ImportError:
+    from bridge import job_queue as _default_job_queue  # type: ignore[no-redef]
+
+try:
     import studio_ipc as _default_studio_ipc
 except ImportError:
     from bridge import studio_ipc as _default_studio_ipc  # type: ignore[no-redef]
@@ -588,10 +593,12 @@ def _studio_ipc_enqueue_turn(req):
 
     # Put urgent/interrupt turn at the head of the queue BEFORE interrupting the running turn,
     # so the worker picks up this turn immediately after the interrupted turn exits cleanly.
-    if priority == "urgent" or interrupt_current:
-        new_qid = h.job_q.put_front((0, None, scope_key, ("__WEB_TURN__", web_req)))
-    else:
-        new_qid = h.job_q.put((0, None, scope_key, ("__WEB_TURN__", web_req)))
+    jq = _mod("job_queue", _default_job_queue, host=h)
+    with jq.enqueue_priority(jq.PRIORITY_P0):
+        if priority == "urgent" or interrupt_current:
+            new_qid = h.job_q.put_front((0, None, scope_key, ("__WEB_TURN__", web_req)))
+        else:
+            new_qid = h.job_q.put((0, None, scope_key, ("__WEB_TURN__", web_req)))
 
     interrupted_turn_id = None
     if interrupt_current and target_abort_tid:
@@ -766,7 +773,9 @@ def _studio_ipc_run_schedule(schedule_id, user_id):
             deliv["target_chat_id"] = target_chat
 
     skey = h.scope_key_for(target_chat or 0, target_thread)
-    h.job_q.put((target_chat or 0, target_thread, skey, ("__SCHEDULED__", task_copy)))
+    jq = _mod("job_queue", _default_job_queue, host=h)
+    with jq.enqueue_priority(jq.PRIORITY_P3):
+        h.job_q.put((target_chat or 0, target_thread, skey, ("__SCHEDULED__", task_copy)))
     return 202, {
         "ok": True,
         "queued": True,
@@ -1660,6 +1669,7 @@ def _studio_ipc_get_bot_config():
     default_effort = str(sc.get("effort") or cfg.get("default_effort") or h.ENV_BOT_EFFORT or "").strip().lower()
     with h.session_lock:
         busy = bool(h.turn_running)
+        run_prio = getattr(h, "turn_running_priority", None) if busy else None
     return {
         "handle": h._current_bot_handle(),
         "display_name": _redact_ipc_text(h.BOT_META.get("first_name") or h._current_bot_handle(), max_len=64),
@@ -1679,6 +1689,7 @@ def _studio_ipc_get_bot_config():
         "skills": _collect_sanitized_skills_list(),
         "mcp_servers": _collect_sanitized_mcp_list(),
         "busy": busy,
+        "running_priority": run_prio,
         "queue_depth": h.job_q.qsize(),
     }
 
@@ -1985,7 +1996,9 @@ def _schedule_ipc_hot_reload(delay_sec=0.25):
         except OSError as exc:
             h.log("Failed to touch RELOAD_TRIGGER: %r" % exc)
         try:
-            h.job_q.put((0, None, h.PRIMARY_SCOPE_KEY, "__RELOAD__"))
+            jq = _mod("job_queue", _default_job_queue, host=h)
+            with jq.enqueue_priority(jq.PRIORITY_P0):
+                h.job_q.put((0, None, h.PRIMARY_SCOPE_KEY, "__RELOAD__"))
         except Exception as exc:
             h.log("Failed to enqueue __RELOAD__: %r" % exc)
 
@@ -2376,22 +2389,24 @@ def _studio_ipc_tg_group_send(req):
                 "override_workdir": override_workdir,
             },
         )
-        if interrupt_current:
-            new_qid, marked_dispatched = h.job_q.put_front_and_mark_dispatched_preempt(
-                (int(mirror_chat_id), mirror_thread_id, skey, item_payload),
-                skey,
-            )
-            preempted_active, _other_scope_busy, to_kill, _preempted_gen = h._preempt_active_turn_for_scope(
-                skey,
-                exclude_qid=new_qid,
-            )
-            if to_kill is not None:
-                h.close_session_async(to_kill, force=True)
-            interrupted_current = bool(preempted_active or marked_dispatched > 0)
-        elif priority == "urgent":
-            h.job_q.put_front((int(mirror_chat_id), mirror_thread_id, skey, item_payload))
-        else:
-            h.job_q.put((int(mirror_chat_id), mirror_thread_id, skey, item_payload))
+        jq = _mod("job_queue", _default_job_queue, host=h)
+        with jq.enqueue_priority(jq.PRIORITY_P0):
+            if interrupt_current:
+                new_qid, marked_dispatched = h.job_q.put_front_and_mark_dispatched_preempt(
+                    (int(mirror_chat_id), mirror_thread_id, skey, item_payload),
+                    skey,
+                )
+                preempted_active, _other_scope_busy, to_kill, _preempted_gen = h._preempt_active_turn_for_scope(
+                    skey,
+                    exclude_qid=new_qid,
+                )
+                if to_kill is not None:
+                    h.close_session_async(to_kill, force=True)
+                interrupted_current = bool(preempted_active or marked_dispatched > 0)
+            elif priority == "urgent":
+                h.job_q.put_front((int(mirror_chat_id), mirror_thread_id, skey, item_payload))
+            else:
+                h.job_q.put((int(mirror_chat_id), mirror_thread_id, skey, item_payload))
         queued_turn = True
 
     entry_payload = None
@@ -2461,22 +2476,25 @@ def _studio_ipc_room_turn(req):
         "result_box": result_box,
     }
     interrupted_current = False
-    if interrupt_current:
-        new_qid, marked_dispatched = h.job_q.put_front_and_mark_dispatched_preempt(
-            (0, None, scope_key, ("__ROOM_TURN__", room_req)),
-            scope_key,
-        )
-        preempted_active, _other_scope_busy, to_kill, _preempted_gen = h._preempt_active_turn_for_scope(
-            scope_key,
-            exclude_qid=new_qid,
-        )
-        if to_kill is not None:
-            h.close_session_async(to_kill, force=True)
-        interrupted_current = bool(preempted_active or marked_dispatched > 0)
-    elif priority == "urgent":
-        h.job_q.put_front((0, None, scope_key, ("__ROOM_TURN__", room_req)))
-    else:
-        h.job_q.put((0, None, scope_key, ("__ROOM_TURN__", room_req)))
+    jq = _mod("job_queue", _default_job_queue, host=h)
+    room_prio = jq.PRIORITY_P2 if (room_req["readonly"] or room_req["untrusted"]) else jq.PRIORITY_P0
+    with jq.enqueue_priority(room_prio):
+        if interrupt_current:
+            new_qid, marked_dispatched = h.job_q.put_front_and_mark_dispatched_preempt(
+                (0, None, scope_key, ("__ROOM_TURN__", room_req)),
+                scope_key,
+            )
+            preempted_active, _other_scope_busy, to_kill, _preempted_gen = h._preempt_active_turn_for_scope(
+                scope_key,
+                exclude_qid=new_qid,
+            )
+            if to_kill is not None:
+                h.close_session_async(to_kill, force=True)
+            interrupted_current = bool(preempted_active or marked_dispatched > 0)
+        elif priority == "urgent":
+            h.job_q.put_front((0, None, scope_key, ("__ROOM_TURN__", room_req)))
+        else:
+            h.job_q.put((0, None, scope_key, ("__ROOM_TURN__", room_req)))
     if not done_ev.wait(timeout=120.0):
         return 504, {"ok": False, "error": "群聊室 Bot 回复超时", "bot": h._current_bot_handle()}
     if result_box.get("status") != "done":

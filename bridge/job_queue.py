@@ -9,8 +9,12 @@ callbacks (`QUEUE_FILE`, `QUEUE_TTL_SEC`, `scope_key_for`, `log`, `send`,
 from __future__ import annotations
 
 import collections
+import contextlib
+import contextvars
 import fcntl
 import json
+import logging
+import math
 import os
 import threading
 import time
@@ -20,6 +24,21 @@ try:
     import bot_bus as _default_bot_bus
 except ImportError:
     from bridge import bot_bus as _default_bot_bus  # type: ignore[no-redef]
+
+_log = logging.getLogger(__name__)
+
+PRIORITY_P0 = 0
+PRIORITY_P1 = 1
+PRIORITY_P2 = 2
+PRIORITY_P3 = 3
+VALID_PRIORITIES = frozenset({PRIORITY_P0, PRIORITY_P1, PRIORITY_P2, PRIORITY_P3})
+DEFAULT_P2_AGING_SEC = 600.0
+DEFAULT_P3_AGING_SEC = 1800.0
+
+_CONTROL_SENTINEL_TAGS = frozenset({"__RELOAD__", "__SHUTDOWN__"})
+_ENQUEUE_PRIORITY_CTX: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "agy_job_queue_enqueue_priority", default=None
+)
 
 _host = None
 
@@ -56,6 +75,93 @@ def _host_log(msg, *, host=None):
         fn(msg)
 
 
+def _host_warn(msg, *, host=None):
+    _log.warning("%s", msg)
+    _host_log(f"WARNING: {msg}", host=host)
+
+
+def validate_priority(raw, *, field="priority"):
+    """Validate internal 4-level integer priority (`0 | 1 | 2 | 3`, rejecting bools/strings/out-of-range)."""
+    if isinstance(raw, bool) or type(raw) is not int or raw not in VALID_PRIORITIES:
+        raise ValueError(f"Invalid {field}: {raw!r} (expected integer 0..3)")
+    return raw
+
+
+@contextlib.contextmanager
+def enqueue_priority(priority):
+    """Bind an internal enqueue priority for `job_q.put(...)` calls without altering 1-arg signatures."""
+    validated = validate_priority(priority)
+    token = _ENQUEUE_PRIORITY_CTX.set(validated)
+    try:
+        yield validated
+    finally:
+        _ENQUEUE_PRIORITY_CTX.reset(token)
+
+
+def _extract_item_payload(item):
+    if isinstance(item, tuple):
+        if len(item) >= 4:
+            return item[3]
+        if len(item) == 2:
+            return item[1]
+    return item
+
+
+def _is_trusted_owner_chat_turn_meta(meta):
+    if not isinstance(meta, dict):
+        return False
+    role = str(meta.get("user_role") or "admin").strip().lower()
+    if role != "admin":
+        return False
+    if bool(meta.get("untrusted", False)):
+        return False
+    origin = str(meta.get("agent_origin") or "").strip().lower()
+    if origin and origin not in ("local_tg", "local_web"):
+        return False
+    trust = str(meta.get("trust_level") or "").strip().lower()
+    if trust and trust != "local_admin":
+        return False
+    return True
+
+
+def _is_item_p0_eligible(item):
+    """Return True iff `item` is allowed to hold P0 (control sentinels or authorized owner interactive turns)."""
+    if _JobQueue._is_control_sentinel(item):
+        return True
+    payload = _extract_item_payload(item)
+    if isinstance(payload, tuple) and len(payload) == 2:
+        tag, val = payload
+        if tag in ("__BUS_JOB__", "__SCHEDULED__"):
+            return False
+        if tag in ("__WEB_TURN__", "__COMPACT__"):
+            return True
+        if tag == "__CHAT_TURN__":
+            return _is_trusted_owner_chat_turn_meta(val)
+        if tag == "__ROOM_TURN__":
+            if isinstance(val, dict) and (
+                bool(val.get("readonly", False))
+                or bool(val.get("untrusted", False))
+                or str(val.get("trust_level") or "").strip().lower() in ("readonly_guest", "remote_untrusted")
+            ):
+                return False
+            return True
+        return False
+    if isinstance(payload, str):
+        return True
+    return False
+
+
+def _infer_legacy_record_priority(rec):
+    """Infer safe priority for legacy queue JSON records missing the `priority` field."""
+    kind = rec.get("kind")
+    raw_payload = rec.get("payload")
+    if kind == "scheduled":
+        return PRIORITY_P3
+    if kind == "chat_turn" and _is_trusted_owner_chat_turn_meta(raw_payload):
+        return PRIORITY_P0
+    return PRIORITY_P2
+
+
 def _host_bot_bus(*, host=None):
     h = _resolve_host(host)
     bb = getattr(h, "bot_bus", None) if h is not None else None
@@ -72,16 +178,32 @@ def _is_same_scope_or_readonly_child(active_scope, target_scope):
 
 
 class _JobQueue:
-    """Thread-safe FIFO job queue with atomic disk persistence, scope inspection, and selective cancellation."""
+    """Thread-safe 4-level priority job queue with finite aging, atomic disk persistence, and selective cancellation."""
 
-    def __init__(self, persist_path=None, *, use_global_queue_file=False, host=None):
+    def __init__(
+        self,
+        persist_path=None,
+        *,
+        use_global_queue_file=False,
+        host=None,
+        clock=None,
+        p2_aging_sec=DEFAULT_P2_AGING_SEC,
+        p3_aging_sec=DEFAULT_P3_AGING_SEC,
+    ):
         self._cond = threading.Condition()
-        self._entries = collections.deque()     # pending items: {"qid": str, "enqueued_at": float, "item": Any}
+        self._entries = collections.deque()     # pending items: {"qid", "enqueued_at", "mono_enqueued_at", "priority", "seq", "not_before", "defer_count", "item"}
         self._dispatched = collections.deque()  # currently executing items until task_done()
         self._dispatched_cancel_flags = {}      # qid -> "cancel" | "preempt" (for dequeue->run_agy window)
+        self._dispatched_priorities = {}        # qid -> int (0..3)
         self._persist_path = persist_path
         self._use_global_queue_file = bool(use_global_queue_file)
         self._host = host
+        self._has_custom_clock = callable(clock)
+        self._clock = clock if self._has_custom_clock else time.monotonic
+        self._p2_aging_sec = float(p2_aging_sec)
+        self._p3_aging_sec = float(p3_aging_sec)
+        self._seq = 0
+        self._front_seq = 0
 
     def _get_host(self):
         return self._host if self._host is not None else _host
@@ -104,13 +226,71 @@ class _JobQueue:
 
     @staticmethod
     def _is_control_sentinel(item):
-        if item == "__RELOAD__":
+        if isinstance(item, str) and item in _CONTROL_SENTINEL_TAGS:
             return True
         if isinstance(item, tuple) and len(item) >= 2:
             payload = item[3] if len(item) >= 4 else item[1]
-            if payload == "__RELOAD__":
+            if isinstance(payload, str) and payload in _CONTROL_SENTINEL_TAGS:
                 return True
         return False
+
+    def _next_seq_locked(self):
+        self._seq += 1
+        return self._seq
+
+    def _next_front_seq_locked(self):
+        self._front_seq -= 1
+        return self._front_seq
+
+    def _resolve_enqueue_priority(self, item, explicit_priority=None, *, for_front=False):
+        payload = _extract_item_payload(item)
+        if explicit_priority is not None:
+            prio = validate_priority(explicit_priority)
+            if prio == PRIORITY_P0 and not _is_item_p0_eligible(item):
+                raise ValueError("PRIVILEGE_ESCALATION_DENIED: P0 priority is restricted to control sentinels and owner interactive turns")
+            return prio
+
+        ctx_prio = _ENQUEUE_PRIORITY_CTX.get()
+        if ctx_prio is not None:
+            prio = validate_priority(ctx_prio)
+            if prio == PRIORITY_P0 and not _is_item_p0_eligible(item):
+                raise ValueError("PRIVILEGE_ESCALATION_DENIED: P0 priority is restricted to control sentinels and owner interactive turns")
+            return prio
+
+        if isinstance(payload, tuple) and len(payload) == 2:
+            tag, val = payload
+            if tag == "__SCHEDULED__":
+                return PRIORITY_P3
+            if tag == "__BUS_JOB__":
+                return PRIORITY_P2
+            if tag == "__WEB_TURN__":
+                return PRIORITY_P0
+            if tag == "__CHAT_TURN__":
+                return PRIORITY_P0 if _is_trusted_owner_chat_turn_meta(val) else PRIORITY_P2
+            if tag == "__ROOM_TURN__":
+                if isinstance(val, dict) and (bool(val.get("readonly", False)) or bool(val.get("untrusted", False))):
+                    return PRIORITY_P2
+                return PRIORITY_P0
+        if for_front:
+            return PRIORITY_P0 if _is_item_p0_eligible(item) else PRIORITY_P2
+        return PRIORITY_P2
+
+    def _effective_priority(self, entry, now_mono):
+        base = int(entry.get("priority", PRIORITY_P2))
+        if base <= PRIORITY_P0:
+            return PRIORITY_P0
+        if base == PRIORITY_P1:
+            return PRIORITY_P1
+        waited = max(0.0, float(now_mono) - float(entry.get("mono_enqueued_at", now_mono)))
+        if base == PRIORITY_P2:
+            if self._p2_aging_sec > 0 and waited > self._p2_aging_sec:
+                return PRIORITY_P1
+            return PRIORITY_P2
+        if base == PRIORITY_P3:
+            if self._p3_aging_sec > 0 and waited > self._p3_aging_sec:
+                return PRIORITY_P2
+            return PRIORITY_P3
+        return PRIORITY_P2
 
     @classmethod
     def _serialize_entry(cls, entry, status="pending", *, host=None):
@@ -159,7 +339,7 @@ class _JobQueue:
         else:
             return None
 
-        return {
+        out = {
             "qid": entry["qid"],
             "enqueued_at": float(entry["enqueued_at"]),
             "status": status,
@@ -168,7 +348,12 @@ class _JobQueue:
             "scope_key": skey,
             "kind": kind,
             "payload": ser_payload,
+            "priority": int(entry.get("priority", PRIORITY_P2)),
+            "seq": int(entry.get("seq", 0)),
         }
+        if entry.get("defer_count"):
+            out["defer_count"] = int(entry["defer_count"])
+        return out
 
     @staticmethod
     def _deserialize_record(rec, *, host=None):
@@ -181,7 +366,7 @@ class _JobQueue:
         raw_payload = rec.get("payload")
 
         if kind == "text" and isinstance(raw_payload, str):
-            if raw_payload == "__RELOAD__":
+            if raw_payload in _CONTROL_SENTINEL_TAGS:
                 return None
             payload = raw_payload
         elif kind == "chat_turn" and isinstance(raw_payload, dict):
@@ -257,42 +442,115 @@ class _JobQueue:
         except Exception as e:
             _host_log("queue persist error: %r" % e, host=h)
 
-    def put(self, item, *, _persist=True, _enqueued_at=None, _qid=None):
-        entry = {
+    def _build_entry_locked(
+        self,
+        item,
+        *,
+        priority=None,
+        for_front=False,
+        _enqueued_at=None,
+        _qid=None,
+        _mono_enqueued_at=None,
+        not_before=0.0,
+        defer_count=0,
+    ):
+        prio = self._resolve_enqueue_priority(item, explicit_priority=priority, for_front=for_front)
+        now_wall = float(_enqueued_at if _enqueued_at is not None else time.time())
+        now_mono = float(_mono_enqueued_at if _mono_enqueued_at is not None else self._clock())
+        seq_val = self._next_front_seq_locked() if for_front else self._next_seq_locked()
+        return {
             "qid": _qid or uuid.uuid4().hex[:12],
-            "enqueued_at": float(_enqueued_at if _enqueued_at is not None else time.time()),
+            "enqueued_at": now_wall,
+            "mono_enqueued_at": now_mono,
+            "priority": prio,
+            "seq": seq_val,
+            "not_before": float(not_before or 0.0),
+            "defer_count": int(defer_count or 0),
             "item": item,
         }
+
+    def put(self, item, *, priority=None, _persist=True, _enqueued_at=None, _qid=None, _mono_enqueued_at=None):
         with self._cond:
+            entry = self._build_entry_locked(
+                item,
+                priority=priority,
+                for_front=False,
+                _enqueued_at=_enqueued_at,
+                _qid=_qid,
+                _mono_enqueued_at=_mono_enqueued_at,
+            )
             self._entries.append(entry)
             if _persist and not self._is_control_sentinel(item):
                 self._persist_locked()
-            self._cond.notify()
+            self._cond.notify_all()
         return entry["qid"]
 
-    def put_front(self, item, *, _persist=True, _enqueued_at=None, _qid=None):
-        """Atomically insert an urgent item at the head of the queue (ahead of all normal pending items)."""
-        entry = {
-            "qid": _qid or uuid.uuid4().hex[:12],
-            "enqueued_at": float(_enqueued_at if _enqueued_at is not None else time.time()),
-            "item": item,
-        }
+    def defer_item(
+        self,
+        item,
+        *,
+        priority=None,
+        delay_sec=1.0,
+        enqueued_at=None,
+        mono_enqueued_at=None,
+        defer_count=0,
+        _persist=True,
+        _qid=None,
+    ):
+        """Re-enqueue a deferred item with non-blocking monotonic `not_before` backoff."""
+        delay = max(0.0, float(delay_sec or 0.0))
         with self._cond:
+            now_mono = float(self._clock())
+            entry = self._build_entry_locked(
+                item,
+                priority=priority,
+                for_front=False,
+                _enqueued_at=enqueued_at,
+                _qid=_qid,
+                _mono_enqueued_at=mono_enqueued_at if mono_enqueued_at is not None else now_mono,
+                not_before=now_mono + delay,
+                defer_count=int(defer_count or 0),
+            )
+            self._entries.append(entry)
+            if _persist and not self._is_control_sentinel(item):
+                self._persist_locked()
+            self._cond.notify_all()
+        return entry["qid"]
+
+    def wake(self):
+        """Wake any consumer waiting on deferred `not_before` timers."""
+        with self._cond:
+            self._cond.notify_all()
+
+    def put_front(self, item, *, priority=None, _persist=True, _enqueued_at=None, _qid=None, _mono_enqueued_at=None):
+        """Atomically insert an urgent item at the head of the queue (ahead of all normal pending items)."""
+        with self._cond:
+            entry = self._build_entry_locked(
+                item,
+                priority=priority,
+                for_front=True,
+                _enqueued_at=_enqueued_at,
+                _qid=_qid,
+                _mono_enqueued_at=_mono_enqueued_at,
+            )
             self._entries.appendleft(entry)
             if _persist and not self._is_control_sentinel(item):
                 self._persist_locked()
-            self._cond.notify()
+            self._cond.notify_all()
         return entry["qid"]
 
-    def put_front_and_mark_dispatched_preempt(self, item, scope_key, *, _persist=True, _enqueued_at=None, _qid=None):
+    def put_front_and_mark_dispatched_preempt(self, item, scope_key, *, priority=None, _persist=True, _enqueued_at=None, _qid=None, _mono_enqueued_at=None):
         """Atomically insert an urgent item at queue head and mark any same-scope dispatched item as preempted."""
-        entry = {
-            "qid": _qid or uuid.uuid4().hex[:12],
-            "enqueued_at": float(_enqueued_at if _enqueued_at is not None else time.time()),
-            "item": item,
-        }
         marked_dispatched = 0
         with self._cond:
+            entry = self._build_entry_locked(
+                item,
+                priority=priority,
+                for_front=True,
+                _enqueued_at=_enqueued_at,
+                _qid=_qid,
+                _mono_enqueued_at=_mono_enqueued_at,
+            )
             self._entries.appendleft(entry)
             for dent in self._dispatched:
                 if dent["qid"] != entry["qid"] and _is_same_scope_or_readonly_child(
@@ -302,7 +560,7 @@ class _JobQueue:
                     marked_dispatched += 1
             if _persist and not self._is_control_sentinel(item):
                 self._persist_locked()
-            self._cond.notify()
+            self._cond.notify_all()
         return entry["qid"], marked_dispatched
 
     def promote_to_front(self, qid, scope_key, *, _persist=True):
@@ -351,6 +609,7 @@ class _JobQueue:
                 del self._entries[target_idx]
                 self._entries.appendleft(target_ent)
                 moved = True
+            target_ent["seq"] = self._next_front_seq_locked()
             if mark_dispatched:
                 for dent in self._dispatched:
                     if dent["qid"] != target_qid and _is_same_scope_or_readonly_child(
@@ -360,7 +619,7 @@ class _JobQueue:
                         marked_dispatched += 1
             if moved and _persist and not self._is_control_sentinel(target_ent["item"]):
                 self._persist_locked()
-            self._cond.notify()
+            self._cond.notify_all()
         return True, marked_dispatched, "ok"
 
     def consume_dispatched_cancel(self, qid):
@@ -372,13 +631,42 @@ class _JobQueue:
 
     def get_entry(self):
         with self._cond:
-            while not self._entries:
-                self._cond.wait()
-            entry = self._entries.popleft()
-            if not self._is_control_sentinel(entry["item"]):
-                self._dispatched.append(entry)
-                self._persist_locked()
-            return entry["qid"], entry["item"]
+            while True:
+                while not self._entries:
+                    self._cond.wait()
+                now_mono = float(self._clock())
+                best_idx = None
+                best_key = None
+                earliest_nb = None
+                for idx, ent in enumerate(self._entries):
+                    nb = float(ent.get("not_before") or 0.0)
+                    if nb > now_mono:
+                        if earliest_nb is None or nb < earliest_nb:
+                            earliest_nb = nb
+                        continue
+                    key = (self._effective_priority(ent, now_mono), int(ent.get("seq", 0)))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_idx = idx
+                if best_idx is not None:
+                    entry = self._entries[best_idx]
+                    del self._entries[best_idx]
+                    if not self._is_control_sentinel(entry["item"]):
+                        self._dispatched.append(entry)
+                        self._dispatched_priorities[entry["qid"]] = int(entry.get("priority", PRIORITY_P2))
+                        self._persist_locked()
+                    return entry["qid"], entry["item"]
+                wait_s = max(0.001, (earliest_nb - now_mono) if earliest_nb is not None else 0.05)
+                if self._has_custom_clock:
+                    wait_s = min(wait_s, 0.05)
+                self._cond.wait(timeout=wait_s)
+
+    def get_dispatched_priority(self, qid):
+        """Return the base priority (`0..3`) recorded for an active dispatched `qid`, or `None`."""
+        if not qid:
+            return None
+        with self._cond:
+            return self._dispatched_priorities.get(qid)
 
     def get(self):
         return self.get_entry()[1]
@@ -399,6 +687,7 @@ class _JobQueue:
         with self._cond:
             if qid is not None:
                 self._dispatched_cancel_flags.pop(qid, None)
+                self._dispatched_priorities.pop(qid, None)
                 for idx, ent in enumerate(self._dispatched):
                     if ent["qid"] == qid:
                         del self._dispatched[idx]
@@ -407,6 +696,7 @@ class _JobQueue:
             if self._dispatched:
                 popped = self._dispatched.popleft()
                 self._dispatched_cancel_flags.pop(popped["qid"], None)
+                self._dispatched_priorities.pop(popped["qid"], None)
                 self._persist_locked()
 
     def count_scope(self, scope_key):
@@ -612,11 +902,18 @@ class _JobQueue:
         routes = {}  # (chat_id, thread_id) -> count
 
         with self._cond:
+            now_mono = float(self._clock())
             for rec in raw_items:
                 if not isinstance(rec, dict):
                     dropped_invalid += 1
                     continue
-                enq_at = float(rec.get("enqueued_at") or 0.0)
+                raw_enq = rec.get("enqueued_at")
+                try:
+                    enq_at = float(raw_enq or 0.0) if not isinstance(raw_enq, bool) else 0.0
+                except (TypeError, ValueError):
+                    enq_at = 0.0
+                if not math.isfinite(enq_at):
+                    enq_at = 0.0
                 if effective_ttl > 0 and (now - enq_at) > effective_ttl:
                     dropped_expired += 1
                     continue
@@ -644,21 +941,69 @@ class _JobQueue:
                             dropped_dedup += 1
                             continue
 
+                bus_job = None
                 if rec.get("kind") == "bus_job":
                     jid = str(rec.get("payload") or "")
-                    job = bb.get_job(jid) if jid else None
+                    bus_job = bb.get_job(jid) if jid else None
                     if (
-                        not isinstance(job, dict)
-                        or job.get("status") != "queued"
-                        or bool(job.get("cancel_requested"))
+                        not isinstance(bus_job, dict)
+                        or bus_job.get("status") != "queued"
+                        or bool(bus_job.get("cancel_requested"))
                     ):
                         dropped_invalid += 1
                         continue
 
+                kind = rec.get("kind")
+                safe_fallback = PRIORITY_P3 if kind == "scheduled" else PRIORITY_P2
+                if "priority" not in rec:
+                    restored_prio = _infer_legacy_record_priority(rec)
+                    if kind == "bus_job" and isinstance(bus_job, dict):
+                        raw_job_pl = bus_job.get("priority_level")
+                        if type(raw_job_pl) is int and raw_job_pl in (PRIORITY_P1, PRIORITY_P2, PRIORITY_P3):
+                            restored_prio = raw_job_pl
+                else:
+                    raw_prio = rec.get("priority")
+                    if type(raw_prio) is int and raw_prio in VALID_PRIORITIES:
+                        if raw_prio == PRIORITY_P0 and not _is_item_p0_eligible(item):
+                            _host_warn(
+                                f"Persisted queue record {rec.get('qid')!r} ({kind}) attempted P0 escalation; degraded to P{safe_fallback}",
+                                host=h,
+                            )
+                            restored_prio = safe_fallback
+                        else:
+                            restored_prio = raw_prio
+                    else:
+                        _host_warn(
+                            f"Persisted queue record {rec.get('qid')!r} ({kind}) has invalid priority {raw_prio!r}; degraded to P{safe_fallback}",
+                            host=h,
+                        )
+                        restored_prio = safe_fallback
+
+                raw_seq = rec.get("seq")
+                if "seq" in rec and type(raw_seq) is int:
+                    restored_seq = raw_seq
+                    if restored_seq > self._seq:
+                        self._seq = restored_seq
+                    if restored_seq < self._front_seq:
+                        self._front_seq = restored_seq
+                else:
+                    restored_seq = self._next_seq_locked()
+
+                eff_enq_at = enq_at or now
+                elapsed = max(0.0, now - eff_enq_at) if enq_at > 0 else 0.0
+                mono_enq = now_mono - elapsed
+                raw_defer = rec.get("defer_count")
+                defer_cnt = raw_defer if (type(raw_defer) is int and raw_defer >= 0) else 0
+
                 self._entries.append(
                     {
                         "qid": str(rec.get("qid") or uuid.uuid4().hex[:12]),
-                        "enqueued_at": enq_at or now,
+                        "enqueued_at": eff_enq_at,
+                        "mono_enqueued_at": mono_enq,
+                        "priority": restored_prio,
+                        "seq": restored_seq,
+                        "not_before": 0.0,
+                        "defer_count": defer_cnt,
                         "item": item,
                     }
                 )

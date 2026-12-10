@@ -16,6 +16,7 @@ Key Real-Time Architecture:
 """
 from collections import deque
 import codecs
+import contextvars
 import datetime
 import fcntl
 import hashlib
@@ -513,6 +514,7 @@ alloc_draft_pair = live_streamer.alloc_draft_pair
 session_lock = threading.Lock()
 _session_pool = {}          # scope_key -> warm AgySession instance
 turn_running = False        # True ONLY while run_agy / run_compact is executing a turn
+turn_running_priority = None  # None | 0 | 1 | 2 | 3 (read-only observation of active turn priority)
 turn_running_scope = None   # scope_key of currently executing interactive turn
 turn_running_chat = None    # chat_id of currently executing interactive turn
 turn_running_web_id = None  # turn_id if currently executing turn is a Web Studio IPC turn
@@ -6371,7 +6373,7 @@ def _maybe_post_turn_auto_compact(
 
 def run_compact(chat_id, instruction="", thread_id=None, scope_key=None, claimed_turn_gen=None, claimed_qid=None):
     """Execute explicit `/compact` job requested by user via command or button."""
-    global turn_running, turn_running_scope, turn_running_chat, turn_running_qid
+    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_qid
     global turn_gen, turn_preempted_gen, cancel_requested
 
     skey = scope_key or scope_key_for(chat_id, thread_id)
@@ -6402,6 +6404,7 @@ def run_compact(chat_id, instruction="", thread_id=None, scope_key=None, claimed
             turn_gen += 1
             my_turn_gen = turn_gen
             turn_running = True
+            turn_running_priority = None
             turn_running_scope = skey
             turn_running_chat = chat_id
             turn_running_qid = claimed_qid
@@ -6413,6 +6416,7 @@ def run_compact(chat_id, instruction="", thread_id=None, scope_key=None, claimed
         with session_lock:
             if turn_gen == my_turn_gen:
                 turn_running = False
+                turn_running_priority = None
                 turn_running_scope = None
                 turn_running_chat = None
                 turn_running_qid = None
@@ -6444,6 +6448,7 @@ def run_compact(chat_id, instruction="", thread_id=None, scope_key=None, claimed
             was_preempted = (turn_preempted_gen == my_turn_gen)
             if turn_gen == my_turn_gen:
                 turn_running = False
+                turn_running_priority = None
                 turn_running_scope = None
                 turn_running_chat = None
                 turn_running_qid = None
@@ -6995,7 +7000,7 @@ def run_agy(
     untrusted=False,
     agent_origin=None,
 ):
-    global turn_running, turn_running_scope, turn_running_chat, turn_running_web_id, turn_running_cid, turn_running_worktree_id, turn_running_qid
+    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_web_id, turn_running_cid, turn_running_worktree_id, turn_running_qid
     global turn_gen, turn_waiting_bg, turn_waiting_bg_since, turn_preempted_gen, cancel_requested
 
     is_web_turn = event_sink is not None
@@ -7368,6 +7373,7 @@ def run_agy(
             turn_gen += 1
             my_turn_gen = turn_gen
             turn_running = True
+            turn_running_priority = None
             turn_running_scope = exec_skey
             turn_running_chat = chat_id
             turn_running_web_id = web_turn_id
@@ -7385,6 +7391,7 @@ def run_agy(
         with session_lock:
             if turn_gen == my_turn_gen:
                 turn_running = False
+                turn_running_priority = None
                 turn_running_scope = None
                 turn_running_chat = None
                 turn_running_web_id = None
@@ -8916,6 +8923,7 @@ def run_agy(
             was_cancelled_finally = bool(cancel_requested)
             if turn_gen == my_turn_gen:
                 turn_running = False
+                turn_running_priority = None
                 turn_running_scope = None
                 turn_running_chat = None
                 turn_running_web_id = None
@@ -9885,7 +9893,8 @@ def scheduler_loop():
                 if target_chat:
                     skey = scope_key_for(target_chat, target_thread)
                     log("Enqueuing scheduled task %s (%s) for scope %s" % (task["id"], task.get("name"), skey))
-                    job_q.put((target_chat, target_thread, skey, ("__SCHEDULED__", task)))
+                    with job_queue.enqueue_priority(job_queue.PRIORITY_P3):
+                        job_q.put((target_chat, target_thread, skey, ("__SCHEDULED__", task)))
         except Exception as e:
             log("scheduler_loop error: %r" % e)
         time.sleep(20)
@@ -10084,12 +10093,162 @@ def _format_headless_bus_failure_diag(kind, exec_mode, denied_actions, finished_
     return "; ".join(parts)
 
 
+BROWSER_SLOT_BACKOFF_BASE_SEC = 2.0
+BROWSER_SLOT_BACKOFF_MAX_SEC = 16.0
+BROWSER_SLOT_MAX_DEFER_ATTEMPTS = 5
+BROWSER_SLOT_LEASE_TTL_SEC = 600.0
+try:
+    _env_lease_renew = os.environ.get("AGY_BROWSER_SLOT_LEASE_RENEW_INTERVAL_SEC", "").strip()
+    BROWSER_SLOT_LEASE_RENEW_INTERVAL_SEC = (
+        float(_env_lease_renew) if _env_lease_renew else min(120.0, BROWSER_SLOT_LEASE_TTL_SEC / 3.0)
+    )
+except (TypeError, ValueError):
+    BROWSER_SLOT_LEASE_RENEW_INTERVAL_SEC = min(120.0, BROWSER_SLOT_LEASE_TTL_SEC / 3.0)
+
+
+def _start_browser_lease_heartbeat(lease_id, owner_bot, job_id):
+    """Start a lightweight daemon heartbeat thread that renews the browser slot lease until stopped."""
+    stop_event = threading.Event()
+    ttl_sec = max(0.01, float(BROWSER_SLOT_LEASE_TTL_SEC))
+    raw_interval = BROWSER_SLOT_LEASE_RENEW_INTERVAL_SEC
+    if raw_interval is None:
+        interval = max(0.01, min(120.0, ttl_sec / 3.0))
+    else:
+        try:
+            interval = float(raw_interval)
+        except (TypeError, ValueError):
+            interval = max(0.01, min(120.0, ttl_sec / 3.0))
+        if interval <= 0.0 or interval >= ttl_sec:
+            interval = max(0.01, min(120.0, ttl_sec / 3.0))
+        else:
+            interval = max(0.01, interval)
+
+    ctx = contextvars.copy_context()
+
+    def _beat():
+        while not stop_event.wait(interval):
+            if shutting_down or stop_event.is_set():
+                break
+            try:
+                cur_ttl = max(0.01, float(BROWSER_SLOT_LEASE_TTL_SEC))
+                res = bot_bus.renew_browser_slot_lease(
+                    lease_id,
+                    owner_bot,
+                    job_id=job_id,
+                    ttl_sec=cur_ttl,
+                )
+                if not res.get("renewed"):
+                    log(
+                        "Bus job %s browser slot lease renewal stopped (%s)"
+                        % (job_id, res.get("reason") or "unknown")
+                    )
+                    break
+            except Exception as exc:
+                log("Bus job %s browser slot lease renewal error: %r" % (job_id, exc))
+
+    t = threading.Thread(
+        target=ctx.run,
+        args=(_beat,),
+        name=f"browser-lease-renew-{str(job_id)[:16]}",
+        daemon=True,
+    )
+    t.start()
+    return stop_event, t
+
+
+def _probe_live_browser_slot_busy(my_handle):
+    """Read-only probe of live-browser single-slot state; never stops or overrides active owners."""
+    try:
+        ok_st, st_data = _live_browser_request("GET", "/internal/status", timeout=(1.5, 3.0))
+    except Exception:
+        return False, None
+    if ok_st and isinstance(st_data, dict):
+        running = bool(st_data.get("running"))
+        takeover = bool(st_data.get("takeover"))
+        ai_busy = bool(st_data.get("ai_busy"))
+        owner_bot = bot_bus.normalize_handle(str(st_data.get("owner_bot") or ""))
+        my_norm = bot_bus.normalize_handle(my_handle or "")
+        if running and (takeover or ai_busy or (owner_bot and owner_bot != my_norm)):
+            return True, f"live_browser_busy(owner={owner_bot or 'unknown'}, takeover={takeover}, ai_busy={ai_busy})"
+        return False, None
+    err_s = str(st_data or "").lower()
+    if any(tok in err_s for tok in ("http 409", "409", "conflict", "takeover", "busy")):
+        return True, str(st_data)
+    return False, None
+
+
+def _acquire_browser_slot_for_job(job_id, job, my_handle):
+    """Try non-preemptive acquisition of the cross-process browser single-slot lease."""
+    busy, busy_reason = _probe_live_browser_slot_busy(my_handle)
+    if busy:
+        return {"acquired": False, "reason": busy_reason or "live_browser_busy"}
+    res = bot_bus.acquire_browser_slot_lease(
+        my_handle,
+        job_id=job_id,
+        pid=os.getpid(),
+        ttl_sec=float(BROWSER_SLOT_LEASE_TTL_SEC),
+    )
+    if not res.get("acquired"):
+        return res
+    busy2, busy_reason2 = _probe_live_browser_slot_busy(my_handle)
+    if busy2:
+        bot_bus.release_browser_slot_lease(str(res.get("lease_id") or ""), my_handle, job_id=job_id)
+        return {"acquired": False, "reason": busy_reason2 or "live_browser_busy"}
+    return res
+
+
 def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
-    global turn_running, turn_running_scope, turn_running_chat, turn_running_qid, cancel_requested, _active_bus_job_id
+    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_qid, cancel_requested, _active_bus_job_id
     my_handle = _current_bot_handle()
     job = bot_bus.claim_job(job_id, my_handle, os.getpid())
     if not job:
         return
+
+    browser_lease_id = None
+    browser_slot_err = None
+    lease_stop_event = None
+    lease_renew_thread = None
+    if bool(job.get("requires_browser", False)):
+        slot_res = _acquire_browser_slot_for_job(job_id, job, my_handle)
+        if not slot_res.get("acquired"):
+            attempt = int(job.get("browser_defer_count") or 0)
+            max_attempts = max(0, int(BROWSER_SLOT_MAX_DEFER_ATTEMPTS))
+            reason = str(slot_res.get("reason") or "browser_slot_busy")
+            if (
+                attempt < max_attempts
+                and not shutting_down
+                and not cancel_requested
+                and not bot_bus.is_job_cancelled(job_id)
+            ):
+                next_attempt = attempt + 1
+                delay_s = min(
+                    float(BROWSER_SLOT_BACKOFF_MAX_SEC),
+                    float(BROWSER_SLOT_BACKOFF_BASE_SEC) * (2 ** attempt),
+                )
+                if bot_bus.defer_claimed_job(
+                    job_id,
+                    my_handle,
+                    reason=f"waiting browser slot: {reason}",
+                    defer_count=next_attempt,
+                ):
+                    job_prio = bot_bus.validate_job_priority_level(
+                        job.get("priority_level"),
+                        default=job_queue.PRIORITY_P2,
+                    )
+                    job_q.defer_item(
+                        (PRIMARY_CHAT_ID or 0, None, f"bus:{job_id}", ("__BUS_JOB__", job_id)),
+                        priority=job_prio,
+                        delay_sec=delay_s,
+                        defer_count=next_attempt,
+                    )
+                    log(
+                        "Bus job %s deferred on busy browser slot (attempt=%d/%d, delay=%.2fs, reason=%s)"
+                        % (job_id, next_attempt, max_attempts, delay_s, reason)
+                    )
+                    return
+            browser_slot_err = f"BROWSER_SLOT_BUSY: {reason} (attempts={attempt})"
+        else:
+            browser_lease_id = str(slot_res.get("lease_id") or "")
 
     cfg = _current_bot_cfg()
     sc = get_scope_state(PRIMARY_SCOPE_KEY)
@@ -10158,7 +10317,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
 
     mirror_msg_id = None
     label = job.get("label") or (job.get("prompt") or "")[:36]
-    if mirror_chat:
+    if mirror_chat and not browser_slot_err:
         if BUS_CHAT_MODE == "conversational":
             receipt_html = (
                 f"👋 收到来自 <code>@{html_mod.escape(from_bot)}</code> 的派单，我开始处理："
@@ -10213,6 +10372,16 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     job_tainted = bool(job.get("tainted", False)) or bool(job.get("untrusted", False)) or bool(job.get("readonly", False))
 
     try:
+        if browser_slot_err:
+            final_status = "error"
+            err_code = "BROWSER_SLOT_BUSY"
+            err_msg = browser_slot_err
+            usage = _summarize_driver_usage(None, started_ts)
+            return
+        if browser_lease_id:
+            lease_stop_event, lease_renew_thread = _start_browser_lease_heartbeat(
+                browser_lease_id, my_handle, job_id
+            )
         active_driver = _active_driver_name()
         agent_driver.get_driver(active_driver)
         is_agy_driver = (active_driver == "agy")
@@ -10657,9 +10826,22 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             else _summarize_driver_usage(None, started_ts)
         )
     finally:
+        if lease_stop_event is not None:
+            lease_stop_event.set()
+        if lease_renew_thread is not None and lease_renew_thread.is_alive():
+            try:
+                lease_renew_thread.join(timeout=2.0)
+            except Exception:
+                pass
+        if browser_lease_id:
+            try:
+                bot_bus.release_browser_slot_lease(browser_lease_id, my_handle, job_id=job_id)
+            except Exception as b_rel_err:
+                log("Bus job %s browser slot lease release error: %r" % (job_id, b_rel_err))
         with session_lock:
             if claimed_turn_gen is None or turn_gen == claimed_turn_gen:
                 turn_running = False
+                turn_running_priority = None
                 turn_running_scope = None
                 turn_running_chat = None
                 turn_running_qid = None
@@ -10795,6 +10977,7 @@ def _publish_bot_heartbeat():
         with session_lock:
             busy = turn_running
             cur_job = _active_bus_job_id
+            run_prio = turn_running_priority if busy else None
         bot_bus.heartbeat_bot({
             "handle": _current_bot_handle(),
             "display_name": BOT_META.get("first_name") or _current_bot_handle(),
@@ -10816,6 +10999,7 @@ def _publish_bot_heartbeat():
             "allowed_chats": sorted(ALLOWED),
             "ipc_sock": _studio_ipc_sock_path(),
             "busy": busy,
+            "running_priority": run_prio,
             "current_job": cur_job,
             "queue_depth": job_q.qsize(),
         })
@@ -11273,27 +11457,28 @@ def _handle_live_browser_takeover_event(pkt):
             readonly_standby=readonly_standby,
             engine_mode=engine_mode,
         )
-        job_q.put(
-            (
-                owner_uid,
-                None,
-                dm_skey,
+        with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
+            job_q.put(
                 (
-                    "__CHAT_TURN__",
-                    {
-                        "prompt": wake_prompt,
-                        "origin_msg_id": 0,
-                        "mention_hop": 0,
-                        "chain_id": "",
-                        "user_role": "admin",
-                        "user_id": owner_uid,
-                        "lb_takeover_kind": "takeover_ack",
-                        "lb_session_gen": sgen,
-                        "lb_takeover_gen": tgen,
-                    },
-                ),
+                    owner_uid,
+                    None,
+                    dm_skey,
+                    (
+                        "__CHAT_TURN__",
+                        {
+                            "prompt": wake_prompt,
+                            "origin_msg_id": 0,
+                            "mention_hop": 0,
+                            "chain_id": "",
+                            "user_role": "admin",
+                            "user_id": owner_uid,
+                            "lb_takeover_kind": "takeover_ack",
+                            "lb_session_gen": sgen,
+                            "lb_takeover_gen": tgen,
+                        },
+                    ),
+                )
             )
-        )
         return True
 
     # active == False (human handed back to AI)
@@ -11328,27 +11513,28 @@ def _handle_live_browser_takeover_event(pkt):
         handback_note=clean_note,
         engine_mode=engine_mode,
     )
-    job_q.put(
-        (
-            owner_uid,
-            None,
-            dm_skey,
+    with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
+        job_q.put(
             (
-                "__CHAT_TURN__",
-                {
-                    "prompt": wake_prompt,
-                    "origin_msg_id": 0,
-                    "mention_hop": 0,
-                    "chain_id": "",
-                    "user_role": "admin",
-                    "user_id": owner_uid,
-                    "lb_takeover_kind": "handback",
-                    "lb_session_gen": sgen,
-                    "lb_takeover_gen": tgen,
-                },
-            ),
+                owner_uid,
+                None,
+                dm_skey,
+                (
+                    "__CHAT_TURN__",
+                    {
+                        "prompt": wake_prompt,
+                        "origin_msg_id": 0,
+                        "mention_hop": 0,
+                        "chain_id": "",
+                        "user_role": "admin",
+                        "user_id": owner_uid,
+                        "lb_takeover_kind": "handback",
+                        "lb_session_gen": sgen,
+                        "lb_takeover_gen": tgen,
+                    },
+                ),
+            )
         )
-    )
     return True
 
 
@@ -11601,7 +11787,11 @@ def _handle_bot_bus_packet(pkt):
     elif ptype == "job":
         jid = pkt.get("job_id")
         if jid and not bot_bus.is_job_cancelled(jid):
-            job_q.put((PRIMARY_CHAT_ID or 0, None, f"bus:{jid}", ("__BUS_JOB__", jid)))
+            job_rec = bot_bus.get_job(jid)
+            raw_pl = job_rec.get("priority_level") if isinstance(job_rec, dict) else None
+            job_prio = bot_bus.validate_job_priority_level(raw_pl, default=job_queue.PRIORITY_P2)
+            with job_queue.enqueue_priority(job_prio):
+                job_q.put((PRIMARY_CHAT_ID or 0, None, f"bus:{jid}", ("__BUS_JOB__", jid)))
     elif ptype == "batch_done":
         c_id = int(pkt.get("origin_chat_id") or PRIMARY_CHAT_ID or 0)
         t_id = _normalize_thread_id(pkt.get("origin_thread_id"))
@@ -11680,7 +11870,8 @@ def _handle_bot_bus_packet(pkt):
                 )
             else:
                 wake_item = wake_prompt
-            job_q.put((c_id, t_id, skey, wake_item))
+            with job_queue.enqueue_priority(job_queue.PRIORITY_P2):
+                job_q.put((c_id, t_id, skey, wake_item))
         elif jids:
             try:
                 bot_bus.mark_batch_wakeup_acked(jids)
@@ -11831,12 +12022,34 @@ _studio_ipc_attention_notify = studio_ipc_handlers._studio_ipc_attention_notify
 _studio_ipc_tg_group_send = studio_ipc_handlers._studio_ipc_tg_group_send
 _studio_ipc_room_turn = studio_ipc_handlers._studio_ipc_room_turn
 
+def _infer_worker_item_priority(item):
+    if job_q._is_control_sentinel(item):
+        return job_queue.PRIORITY_P0
+    payload = job_queue._extract_item_payload(item)
+    if isinstance(payload, tuple) and len(payload) == 2:
+        tag, val = payload
+        if tag == "__SCHEDULED__":
+            return job_queue.PRIORITY_P3
+        if tag in ("__WEB_TURN__", "__COMPACT__"):
+            return job_queue.PRIORITY_P0
+        if tag == "__CHAT_TURN__":
+            return job_queue.PRIORITY_P0 if job_queue._is_trusted_owner_chat_turn_meta(val) else job_queue.PRIORITY_P2
+        if tag == "__ROOM_TURN__":
+            if isinstance(val, dict) and (bool(val.get("readonly", False)) or bool(val.get("untrusted", False))):
+                return job_queue.PRIORITY_P2
+            return job_queue.PRIORITY_P0
+    return job_queue.PRIORITY_P2
+
+
 def worker():
-    global turn_running, turn_running_scope, turn_running_chat, turn_running_web_id, turn_running_cid, turn_running_worktree_id, turn_running_qid, turn_running_lb_kind
+    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_web_id, turn_running_cid, turn_running_worktree_id, turn_running_qid, turn_running_lb_kind
     global turn_gen, turn_waiting_bg, turn_waiting_bg_since, turn_preempted_gen, cancel_requested
 
     while True:
         qid, item = job_q.get_entry()
+        item_priority = job_q.get_dispatched_priority(qid)
+        if item_priority is None:
+            item_priority = _infer_worker_item_priority(item)
         if isinstance(item, tuple) and len(item) == 4:
             chat_id, thread_id, skey, prompt = item
         else:
@@ -11882,6 +12095,7 @@ def worker():
             turn_gen += 1
             claimed_turn_gen = turn_gen
             turn_running = True
+            turn_running_priority = item_priority
             turn_running_scope = claim_scope
             turn_running_chat = chat_id
             turn_running_web_id = claim_web_id
@@ -12036,6 +12250,7 @@ def worker():
             with session_lock:
                 if claimed_turn_gen is not None and turn_gen == claimed_turn_gen:
                     turn_running = False
+                    turn_running_priority = None
                     turn_running_scope = None
                     turn_running_chat = None
                     turn_running_web_id = None
@@ -13710,7 +13925,8 @@ def enqueue_compact(chat_id, instruction="", thread_id=None, scope_key=None):
         busy = turn_running
     if pending or busy:
         send(chat_id, "📋 已加入压缩队列（排在当前任务之后立即执行）", thread_id=norm_tid)
-    job_q.put((chat_id, norm_tid, skey, ("__COMPACT__", instruction)))
+    with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
+        job_q.put((chat_id, norm_tid, skey, ("__COMPACT__", instruction)))
 
 
 def build_context_panel(scope_key=None):
@@ -14565,7 +14781,8 @@ def cmd_schedule(chat_id, raw_rest="", thread_id=None, scope_key=None):
              parse_mode="HTML", thread_id=norm_tid)
         t_chat = t.get("delivery", {}).get("target_chat_id") or chat_id
         t_thread = _normalize_thread_id(t.get("delivery", {}).get("target_thread_id"))
-        job_q.put((t_chat, t_thread, scope_key_for(t_chat, t_thread), ("__SCHEDULED__", t)))
+        with job_queue.enqueue_priority(job_queue.PRIORITY_P3):
+            job_q.put((t_chat, t_thread, scope_key_for(t_chat, t_thread), ("__SCHEDULED__", t)))
         return
 
     if subcmd in ("cost", "bill"):
@@ -17629,7 +17846,8 @@ def handle_callback(cb):
                 tg("answerCallbackQuery", callback_query_id=cb_id, text="已加入执行队列")
                 t_chat = t.get("delivery", {}).get("target_chat_id") or chat_id
                 t_thread = _normalize_thread_id(t.get("delivery", {}).get("target_thread_id"))
-                job_q.put((t_chat, t_thread, scope_key_for(t_chat, t_thread), ("__SCHEDULED__", t)))
+                with job_queue.enqueue_priority(job_queue.PRIORITY_P3):
+                    job_q.put((t_chat, t_thread, scope_key_for(t_chat, t_thread), ("__SCHEDULED__", t)))
             else:
                 tg("answerCallbackQuery", callback_query_id=cb_id, text="任务不存在", show_alert=True)
         elif sub == "preset":
@@ -17751,7 +17969,8 @@ def handle_callback(cb):
             busy = turn_running
         if busy:
             send(chat_id, "⏳ 当前有任务正在运行，将在任务完成后自动热重载...", thread_id=thread_id)
-            job_q.put((chat_id, thread_id, skey, "__RELOAD__"))
+            with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
+                job_q.put((chat_id, thread_id, skey, "__RELOAD__"))
         else:
             perform_hot_reload(notify_chat_id=chat_id, notify_thread_id=thread_id)
 
@@ -18660,7 +18879,8 @@ def handle_message(msg):
                 busy = turn_running
             if busy:
                 send(chat_id, "⏳ 当前有任务正在运行，将在任务完成后自动热重载...", thread_id=thread_id)
-                job_q.put((chat_id, thread_id, skey, "__RELOAD__"))
+                with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
+                    job_q.put((chat_id, thread_id, skey, "__RELOAD__"))
             else:
                 perform_hot_reload(notify_chat_id=chat_id, notify_thread_id=thread_id)
         elif cmd == "/urgent":
@@ -18857,10 +19077,11 @@ def enqueue_urgent(
     else:
         item_payload = prompt
 
-    urgent_qid, marked_dispatched = job_q.put_front_and_mark_dispatched_preempt(
-        (chat_id, norm_tid, skey, item_payload),
-        skey,
-    )
+    with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
+        urgent_qid, marked_dispatched = job_q.put_front_and_mark_dispatched_preempt(
+            (chat_id, norm_tid, skey, item_payload),
+            skey,
+        )
 
     preempted_active, other_scope_busy, to_kill, preempted_gen_val = _preempt_active_turn_for_scope(
         skey,
@@ -18890,6 +19111,23 @@ def enqueue_urgent(
             reply_to_message_id=origin_msg_id or None,
         )
     return urgent_qid
+
+
+def _is_owner_interactive_enqueue(*, user_role, untrusted, trust_level, agent_origin):
+    if str(user_role or "admin").strip().lower() != "admin":
+        return False
+    if untrusted:
+        return False
+    if memory_guard.is_external_agent_origin(agent_origin):
+        return False
+    norm_origin = str(agent_origin or "").strip().lower()
+    if norm_origin and norm_origin not in ("local_tg", "local_web"):
+        return False
+    if trust_level is not None:
+        norm_trust = str(trust_level).strip().lower()
+        if norm_trust and norm_trust != "local_admin":
+            return False
+    return True
 
 
 def enqueue(
@@ -18978,7 +19216,18 @@ def enqueue(
         else:
             item_payload = enq_prompt
         # Enqueue M2 BEFORE network I/O (`send`) so concurrent `_flush_album` or hot-reload cannot overtake/drop it.
-        job_q.put((chat_id, norm_tid, skey, item_payload))
+        enq_prio = (
+            job_queue.PRIORITY_P0
+            if _is_owner_interactive_enqueue(
+                user_role=user_role,
+                untrusted=untrusted,
+                trust_level=trust_level,
+                agent_origin=agent_origin,
+            )
+            else job_queue.PRIORITY_P2
+        )
+        with job_queue.enqueue_priority(enq_prio):
+            job_q.put((chat_id, norm_tid, skey, item_payload))
         if preempt_kill_sess is not None:
             close_session_async(preempt_kill_sess, force=True)
         send(
@@ -19052,7 +19301,18 @@ def enqueue(
 
         # Put into job_q BEFORE sending the queued notice so we have a real `qid`
         # for the `action:preempt:<qid>` inline button (admin-only, <= 64 bytes).
-        qid = job_q.put((chat_id, norm_tid, skey, item_payload))
+        enq_prio = (
+            job_queue.PRIORITY_P0
+            if _is_owner_interactive_enqueue(
+                user_role=user_role,
+                untrusted=untrusted,
+                trust_level=trust_level,
+                agent_origin=agent_origin,
+            )
+            else job_queue.PRIORITY_P2
+        )
+        with job_queue.enqueue_priority(enq_prio):
+            qid = job_q.put((chat_id, norm_tid, skey, item_payload))
 
         if pending or busy:
             queue_kb = None

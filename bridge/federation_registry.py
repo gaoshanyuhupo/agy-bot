@@ -1979,6 +1979,7 @@ def list_effective_roster(
                 "federated": True,
                 "online": is_enabled,
                 "busy": False,
+                "running_priority": None,
                 "trust_level": ag.get("trust_level") or "remote_trusted",
                 "coordinator_peer": bool(caps.get("coordinator_peer")),
                 "host_server_invoke": bool(caps.get("host_server_invoke")),
