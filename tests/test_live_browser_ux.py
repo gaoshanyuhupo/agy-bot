@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -12124,6 +12125,108 @@ class TestTakeoverClickStabilityContractC3ToC6(unittest.TestCase):
                     self.assertEqual([], page_a.mouse.events)
                     self.assertEqual([], page_b.mouse.events)
                     await hub._cancel_and_await_bg_tasks()
+
+        asyncio.run(_scenario())
+
+
+class TestLiveBrowserMaxDownloadLimit(unittest.TestCase):
+    """Verify AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB strict parsing, fail-closed defaults & TG cap invariance."""
+
+    def test_unset_and_empty_default_to_50_mib(self) -> None:
+        clean_env = dict(os.environ)
+        clean_env.pop("AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB", None)
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with self.assertNoLogs(srv.log, level="WARNING"):
+                self.assertEqual(50 * 1024 * 1024, srv._parse_max_download_bytes())
+                self.assertEqual(50 * 1024 * 1024, srv._parse_max_download_bytes(""))
+                self.assertEqual(50 * 1024 * 1024, srv._parse_max_download_bytes("   "))
+            with mock.patch.dict(os.environ, {"AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB": ""}):
+                with self.assertNoLogs(srv.log, level="WARNING"):
+                    self.assertEqual(50 * 1024 * 1024, srv._parse_max_download_bytes())
+
+    def test_valid_boundary_and_mid_values(self) -> None:
+        for mb_str, expected_mb in (("10", 10), ("50", 50), ("250", 250), ("500", 500), (" 250 ", 250)):
+            with self.subTest(mb_str=mb_str):
+                with self.assertNoLogs(srv.log, level="WARNING"):
+                    self.assertEqual(expected_mb * 1024 * 1024, srv._parse_max_download_bytes(mb_str))
+                with mock.patch.dict(os.environ, {"AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB": mb_str}):
+                    with self.assertNoLogs(srv.log, level="WARNING"):
+                        self.assertEqual(expected_mb * 1024 * 1024, srv._parse_max_download_bytes())
+
+    def test_invalid_and_out_of_range_values_fail_closed_to_50_mib(self) -> None:
+        bad_values: tuple[Any, ...] = (
+            "0",
+            "-1",
+            "9",
+            "501",
+            "9999",
+            "abc",
+            "50.5",
+            "True",
+            True,
+            50.5,
+            "100;rm",
+            "+50",
+            "1e2",
+            "100M",
+            "100_0",
+            "050",
+            "x100",
+        )
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                with self.assertLogs(srv.log, level="WARNING") as cm:
+                    self.assertEqual(50 * 1024 * 1024, srv._parse_max_download_bytes(bad))
+                self.assertTrue(any("50 MiB" in msg for msg in cm.output))
+                if isinstance(bad, str):
+                    with mock.patch.dict(os.environ, {"AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB": bad}):
+                        with self.assertLogs(srv.log, level="WARNING"):
+                            self.assertEqual(50 * 1024 * 1024, srv._parse_max_download_bytes())
+
+    def test_tg_download_limit_unchanged_and_dynamic_toast_message(self) -> None:
+        self.assertEqual(20 * 1024 * 1024, srv.MAX_TG_DOWNLOAD_BYTES)
+        # Verify configuring 250 MiB via env does NOT relax MAX_TG_DOWNLOAD_BYTES
+        self.assertEqual(250 * 1024 * 1024, srv._parse_max_download_bytes("250"))
+        self.assertEqual(20 * 1024 * 1024, srv.MAX_TG_DOWNLOAD_BYTES)
+
+        async def _scenario() -> None:
+            hub = srv.LiveBrowserHub({"host": "127.0.0.1", "port": 18795, "public_url": ""}, "tok")
+            hub.session_gen = 9
+            hub.session_owner = ("main", 111)
+            toasts: list[dict[str, Any]] = []
+
+            async def _capture_broadcast(payload: dict[str, Any], **_kw: Any) -> None:
+                toasts.append(payload)
+
+            hub.broadcast_json_to_owners = _capture_broadcast  # type: ignore[method-assign]
+
+            dl_cancelled = False
+            save_as_called = False
+
+            class _Over250MiBDownload:
+                suggested_filename = "video.mp4"
+                content_length = 251 * 1024 * 1024
+
+                async def cancel(self) -> None:
+                    nonlocal dl_cancelled
+                    dl_cancelled = True
+
+                async def save_as(self, _p: str) -> None:
+                    nonlocal save_as_called
+                    save_as_called = True
+
+            with mock.patch.object(srv, "MAX_DOWNLOAD_BYTES", srv._parse_max_download_bytes("250")):
+                await hub._handle_page_download(
+                    _Over250MiBDownload(),
+                    session_gen=9,
+                    owner_bot="main",
+                    owner_uid=111,
+                )
+
+            self.assertTrue(dl_cancelled)
+            self.assertFalse(save_as_called)
+            self.assertTrue(any("250 MiB" in str(t.get("message", "")) for t in toasts))
+            await hub._cancel_and_await_bg_tasks()
 
         asyncio.run(_scenario())
 

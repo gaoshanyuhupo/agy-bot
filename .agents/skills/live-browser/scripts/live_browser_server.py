@@ -258,7 +258,49 @@ MAX_UPLOAD_NONFILE_TOTAL_BYTES = 32 * 1024  # 32 KiB combined non-file fields bu
 MAX_UPLOAD_FILES = 10
 MAX_UPLOAD_PARTS = 16
 MAX_UPLOAD_CONCURRENCY = 2
-MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB max cached download size
+DEFAULT_MAX_DOWNLOAD_MB = 50
+MIN_MAX_DOWNLOAD_MB = 10
+MAX_MAX_DOWNLOAD_MB = 500
+_MAX_DOWNLOAD_MB_RE = re.compile(r"^[1-9][0-9]*$")
+
+
+def _parse_max_download_bytes(raw_val: str | None = None) -> int:
+    """Parse AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB strictly within [10, 500] MiB (fail-closed default: 50 MiB)."""
+    default_bytes = DEFAULT_MAX_DOWNLOAD_MB * 1024 * 1024
+    candidate = os.environ.get("AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB", "") if raw_val is None else raw_val
+    if not isinstance(candidate, str):
+        log.warning(
+            "Invalid AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB=%r (expected decimal integer string); falling back to %d MiB",
+            candidate,
+            DEFAULT_MAX_DOWNLOAD_MB,
+        )
+        return default_bytes
+    s = candidate.strip()
+    if not s:
+        return default_bytes
+    if not _MAX_DOWNLOAD_MB_RE.fullmatch(s) or len(s) > 6:
+        log.warning(
+            "Invalid AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB=%r (must be decimal integer in [%d, %d]); falling back to %d MiB",
+            candidate,
+            MIN_MAX_DOWNLOAD_MB,
+            MAX_MAX_DOWNLOAD_MB,
+            DEFAULT_MAX_DOWNLOAD_MB,
+        )
+        return default_bytes
+    mb = int(s)
+    if mb < MIN_MAX_DOWNLOAD_MB or mb > MAX_MAX_DOWNLOAD_MB:
+        log.warning(
+            "Out-of-range AGY_LIVE_BROWSER_MAX_DOWNLOAD_MB=%d (allowed [%d, %d]); falling back to %d MiB",
+            mb,
+            MIN_MAX_DOWNLOAD_MB,
+            MAX_MAX_DOWNLOAD_MB,
+            DEFAULT_MAX_DOWNLOAD_MB,
+        )
+        return default_bytes
+    return mb * 1024 * 1024
+
+
+MAX_DOWNLOAD_BYTES = _parse_max_download_bytes()  # Configurable [10, 500] MiB cached download cap (default 50 MiB)
 MAX_TG_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MiB auto-push to TG DM
 TRANSFER_TTL_SECONDS = 1800.0  # 30 minutes temp file retention
 DIALOG_TIMEOUT_SECONDS = 120.0
