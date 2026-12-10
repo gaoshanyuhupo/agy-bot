@@ -1811,7 +1811,7 @@ class TestWorkbenchW3TraversalAntiSymlinkAndZeroSideEffects(_FederationTestBase)
             headers=admin_hdrs,
             data=json.dumps({"agent_id": "wb_sym", "kind": "pull_worker"}),
         )
-        self.assertEqual(r_reg.status, 200)
+        self.assertEqual(r_reg.status, 200, await r_reg.text())
 
         fed_dir = self.bus_dir / "federation"
         pq_dir = fed_dir / "pull_queue"
@@ -2045,7 +2045,7 @@ class TestWorkbenchW4RedactionLeaderSummaryAndFrontendXSS(_FederationTestBase):
             headers=headers,
             data=json.dumps({"agent_id": "wb_redact", "kind": "pull_worker", "mint_token": True}),
         )
-        self.assertEqual(r_reg.status, 200)
+        self.assertEqual(r_reg.status, 200, await r_reg.text())
         minted_tok = (await r_reg.json())["token"]
 
         # Plant dirty pull_queue job & leader_event on disk with secrets, hashes, host paths, and XSS payloads
@@ -4017,6 +4017,9 @@ class _DummyJobQ:
         return len(self.items), 0
 
 
+_DUMMY_GROUP_HISTORY_LOCK = threading.Lock()
+
+
 class _DummyBridgeHost:
     def __init__(self, bus_dir: Path, handle: str, *, allowed: set[int], authorized: bool = True) -> None:
         self.bus_dir = bus_dir
@@ -4024,12 +4027,21 @@ class _DummyBridgeHost:
         self.ALLOWED = set(allowed)
         self._authorized = authorized
         self.job_q = _DummyJobQ()
+        self._lock = threading.Lock()
         self.sent_calls: list[dict[str, object]] = []
         self.recorded_entries: list[dict[str, object]] = []
         self.human_activity_calls: list[dict[str, object]] = []
         self._seq = 0
         self._msg_id = 100
         self.bot_bus = self._make_bus_proxy()
+
+    def snapshot_sent_calls(self) -> list[dict[str, object]]:
+        with self._lock:
+            return list(self.sent_calls)
+
+    def snapshot_recorded_entries(self) -> list[dict[str, object]]:
+        with self._lock:
+            return list(self.recorded_entries)
 
     def _make_bus_proxy(self):
         host = self
@@ -4063,32 +4075,52 @@ class _DummyBridgeHost:
                 ts: float | None = None,
                 source: str = "tg",
             ) -> dict[str, object]:
-                host._seq += 1
-                entry = {
-                    "seq": host._seq,
-                    "msg_id": msg_id,
-                    "ts": float(ts or time.time()),
-                    "thread_id": thread_id,
-                    "sender_handle": sender_handle,
-                    "sender_role": sender_role,
-                    "is_bot": bool(is_bot),
-                    "full_text": text,
-                    "text_excerpt": text[:500],
-                    "truncated": False,
-                    "source": source,
-                }
-                host.recorded_entries.append({"chat_id": chat_id, **entry})
                 gh_dir = host.bus_dir / "group_history"
-                gh_dir.mkdir(parents=True, exist_ok=True)
-                gh_file = gh_dir / f"{chat_id}.json"
-                doc = (
-                    json.loads(gh_file.read_text(encoding="utf-8"))
-                    if gh_file.is_file()
-                    else {"version": 1, "next_seq": 1, "entries": [], "cursors": {}}
-                )
-                doc["entries"].append(entry)
-                doc["next_seq"] = host._seq + 1
-                gh_file.write_text(json.dumps(doc), encoding="utf-8")
+                with _DUMMY_GROUP_HISTORY_LOCK:
+                    gh_dir.mkdir(parents=True, exist_ok=True)
+                    gh_file = gh_dir / f"{chat_id}.json"
+                    doc = (
+                        json.loads(gh_file.read_text(encoding="utf-8"))
+                        if gh_file.is_file()
+                        else {"version": 1, "next_seq": 1, "entries": [], "cursors": {}}
+                    )
+                    entries = list(doc.get("entries") or [])
+                    with host._lock:
+                        host._seq += 1
+                        seq_val = max(host._seq, int(doc.get("next_seq") or (len(entries) + 1)))
+                        host._seq = seq_val
+                        entry = {
+                            "seq": seq_val,
+                            "msg_id": msg_id,
+                            "ts": float(ts or time.time()),
+                            "thread_id": thread_id,
+                            "sender_handle": sender_handle,
+                            "sender_role": sender_role,
+                            "is_bot": bool(is_bot),
+                            "full_text": text,
+                            "text_excerpt": text[:500],
+                            "truncated": False,
+                            "source": source,
+                        }
+                        host.recorded_entries.append({"chat_id": chat_id, **entry})
+                    entries.append(entry)
+                    doc["entries"] = entries
+                    doc["next_seq"] = seq_val + 1
+                    tmp_fd, tmp_name = tempfile.mkstemp(
+                        prefix=f".{chat_id}.",
+                        suffix=".tmp",
+                        dir=str(gh_dir),
+                    )
+                    try:
+                        with os.fdopen(tmp_fd, "w", encoding="utf-8") as tf:
+                            json.dump(doc, tf)
+                        os.replace(tmp_name, gh_file)
+                    except BaseException:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
                 return dict(entry)
 
             @staticmethod
@@ -4097,9 +4129,10 @@ class _DummyBridgeHost:
                 thread_id: int | None = None,
                 msg_id: int = 0,
             ) -> str:
-                host.human_activity_calls.append(
-                    {"chat_id": chat_id, "thread_id": thread_id, "msg_id": msg_id}
-                )
+                with host._lock:
+                    host.human_activity_calls.append(
+                        {"chat_id": chat_id, "thread_id": thread_id, "msg_id": msg_id}
+                    )
                 return f"chain-{msg_id}"
 
         return _BusProxy()
@@ -4136,21 +4169,24 @@ class _DummyBridgeHost:
         thread_id: int | None = None,
         disable_web_page_preview: bool = True,
     ) -> int:
-        self._msg_id += 1
-        self.sent_calls.append(
-            {
-                "chat_id": int(chat_id),
-                "text": text,
-                "thread_id": thread_id,
-                "disable_web_page_preview": disable_web_page_preview,
-            }
-        )
-        return self._msg_id
+        with self._lock:
+            self._msg_id += 1
+            msg_id = self._msg_id
+            self.sent_calls.append(
+                {
+                    "chat_id": int(chat_id),
+                    "text": text,
+                    "thread_id": thread_id,
+                    "disable_web_page_preview": disable_web_page_preview,
+                }
+            )
+            return msg_id
 
 
 class TestFederationChatroomFC1ToFC7(_FederationTestBase):
     """Comprehensive Prod-Release self-verification for FC1..FC7 (Standalone Federation Chatroom TG Mirror)."""
 
+    _IPC_HOST_BIND_LOCK = threading.Lock()
     FED_CHAT_ID = GROUP_CHAT_ID - 10
     TEAM_CHAT_ID = GROUP_CHAT_ID - 20
 
@@ -4186,12 +4222,13 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
         import studio_ipc_handlers as handlers
 
         def _tg_send(req: dict[str, object]) -> tuple[int, dict[str, object]]:
-            prev = handlers._host
-            handlers.bind_host(host)
-            try:
-                return handlers._studio_ipc_tg_group_send(req)
-            finally:
-                handlers._host = prev
+            with self._IPC_HOST_BIND_LOCK:
+                prev = handlers._host
+                handlers.bind_host(host)
+                try:
+                    return handlers._studio_ipc_tg_group_send(req)
+                finally:
+                    handlers._host = prev
 
         srv = sipc.StudioIPCServer(
             bus_dir=self.bus_dir,
@@ -4829,7 +4866,7 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
             headers=admin_hdrs,
             data=json.dumps({"agent_id": "muse-f01", "kind": "pull_worker"}),
         )
-        self.assertEqual(r_reg.status, 200)
+        self.assertEqual(r_reg.status, 200, await r_reg.text())
         self._write_team_config(fed_mirror={"chat_id": self.FED_CHAT_ID, "title": "联邦群"})
 
         # Seed polluted history entries (forged control tag, Bearer token, host path, .sock, real group ID)
@@ -4891,14 +4928,30 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
             )
             pj_path.write_text(json.dumps(pj_doc), encoding="utf-8")
 
-            # Wait for background relay to deliver once
+            # Wait for background relay to finish delivery, ledger persistence, and _relay_tasks cleanup
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                if any(str(c["text"]).startswith("🤖 [muse-f01]") for c in coord_host.sent_calls):
+                sent_snap = coord_host.snapshot_sent_calls()
+                rec_snap = coord_host.snapshot_recorded_entries()
+                has_sent = any(str(c["text"]).startswith("🤖 [muse-f01]") for c in sent_snap)
+                has_recorded = any(
+                    e.get("source") == "federation" and e.get("sender_handle") == "muse-f01"
+                    for e in rec_snap
+                )
+                if has_sent and has_recorded and jid not in self.fed_svc._relay_tasks:
                     break
                 await asyncio.sleep(0.05)
 
-            relay_sends = [c for c in coord_host.sent_calls if str(c["text"]).startswith("🤖 [muse-f01]")]
+            self.assertNotIn(
+                jid,
+                self.fed_svc._relay_tasks,
+                "Background relay task did not finish and clean up before deadline",
+            )
+            relay_sends = [
+                c
+                for c in coord_host.snapshot_sent_calls()
+                if str(c["text"]).startswith("🤖 [muse-f01]")
+            ]
             self.assertEqual(len(relay_sends), 1, f"Expected exactly 1 relay post, got {len(relay_sends)}")
             rel_txt = str(relay_sends[0]["text"])
             self.assertNotIn("[ACB_TEAM_DELEGATION", rel_txt)
@@ -4906,6 +4959,60 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
             self.assertNotIn(SYNTH_HOST_PATH, rel_txt)
             self.assertNotIn(str(self.FED_CHAT_ID), rel_txt)
             self.assertLessEqual(len(rel_txt.encode("utf-8")), 13 * 1024)
+
+            relay_recorded = [
+                e
+                for e in coord_host.snapshot_recorded_entries()
+                if e.get("source") == "federation" and e.get("sender_handle") == "muse-f01"
+            ]
+            self.assertEqual(
+                len(relay_recorded),
+                1,
+                (
+                    "Expected exactly 1 federation relay ledger entry in snapshot, "
+                    f"got {len(relay_recorded)}: {relay_recorded}"
+                ),
+            )
+            rec_txt = str(relay_recorded[0].get("full_text") or "")
+            self.assertTrue(rec_txt, "Expected non-empty full_text in recorded federation relay entry")
+            for forbidden in (
+                "[ACB_TEAM_DELEGATION",
+                fake_ghp,
+                SYNTH_HOST_PATH,
+                str(self.FED_CHAT_ID),
+            ):
+                self.assertNotIn(forbidden, rec_txt)
+            self.assertLessEqual(len(rec_txt.encode("utf-8")), 13 * 1024)
+
+            gh_path = self.bus_dir / "group_history" / f"{self.FED_CHAT_ID}.json"
+            self.assertTrue(gh_path.is_file(), f"Expected persisted group_history file at {gh_path}")
+            gh_doc = json.loads(gh_path.read_text(encoding="utf-8"))
+            disk_relay_entries = [
+                e
+                for e in (gh_doc.get("entries") or [])
+                if isinstance(e, dict)
+                and e.get("source") == "federation"
+                and e.get("sender_handle") == "muse-f01"
+            ]
+            self.assertEqual(
+                len(disk_relay_entries),
+                1,
+                (
+                    f"Expected exactly 1 persisted federation relay entry in {gh_path}, "
+                    f"got {len(disk_relay_entries)}: {disk_relay_entries}"
+                ),
+            )
+            disk_txt = str(disk_relay_entries[0].get("full_text") or "")
+            self.assertEqual(disk_txt, rec_txt)
+            disk_entry_raw = json.dumps(disk_relay_entries[0], ensure_ascii=False)
+            for forbidden in (
+                "[ACB_TEAM_DELEGATION",
+                fake_ghp,
+                SYNTH_HOST_PATH,
+                str(self.FED_CHAT_ID),
+            ):
+                self.assertNotIn(forbidden, disk_entry_raw)
+            self.assertLessEqual(len(disk_txt.encode("utf-8")), 13 * 1024)
 
             # Idempotent dedup: attempting to spawn relay for same terminal job_id returns False and never re-posts
             spawned_dup = self.fed_svc._spawn_external_relay(
@@ -4930,15 +5037,15 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
                 headers=admin_hdrs,
                 data=json.dumps({"content": f"{self._at('muse-f01')} task 2"}),
             )
-            self.assertEqual(r_c1.status, 200)
-            self.assertEqual(r_c2.status, 200)
+            self.assertEqual(r_c1.status, 200, await r_c1.text())
+            self.assertEqual(r_c2.status, 200, await r_c2.text())
             self.assertEqual(len(self.fed_svc._relay_tasks), 2)
             r_c3 = await self.client.post(
                 "/api/federation/workbench/chatroom/messages",
                 headers=admin_hdrs,
                 data=json.dumps({"content": f"{self._at('muse-f01')} task 3"}),
             )
-            self.assertEqual(r_c3.status, 429)
+            self.assertEqual(r_c3.status, 429, await r_c3.text())
             self.assertTrue(r_c3.headers.get("Retry-After", "").isdigit())
 
             # Graceful cleanup via close_all() cancels all in-flight relay tasks with zero residuals
@@ -5166,7 +5273,7 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
             headers=admin_hdrs,
             data=json.dumps({"agent_id": "muse-f01", "kind": "pull_worker", "display_name": "Muse Node"}),
         )
-        self.assertEqual(r_reg.status, 200)
+        self.assertEqual(r_reg.status, 200, await r_reg.text())
         self._write_team_config(fed_mirror={"chat_id": self.FED_CHAT_ID, "title": "联邦群"})
         coord_host, coord_srv, _, worker_srv = self._setup_online_coord_and_worker()
         assert worker_srv is not None
@@ -5246,6 +5353,120 @@ class TestFederationChatroomFC1ToFC7(_FederationTestBase):
             self.assertEqual(r_ok.status, 200, await r_ok.text())
             self.assertEqual(self.fed_svc._relay_reserved, 0)
             self.assertEqual(len(self.fed_svc._relay_tasks), 1)
+        finally:
+            await self.fed_svc.close_all()
+            coord_srv.stop()
+            worker_srv.stop()
+
+    async def test_fc_concurrent_record_group_message_and_tg_send_isolation(self) -> None:
+        """Stress: Concurrent record_group_message atomic writes and concurrent _tg_send _host isolation (zero JSONDecodeError / 500)."""
+        from concurrent.futures import ThreadPoolExecutor
+        import studio_ipc_handlers as handlers
+
+        self._write_team_config(fed_mirror={"chat_id": self.FED_CHAT_ID, "title": "联邦群"})
+        coord_host, coord_srv, worker_host, worker_srv = self._setup_online_coord_and_worker()
+        assert worker_host is not None and worker_srv is not None
+        orig_host = handlers._host
+        try:
+            # Part 1: Concurrent threads writing & reading group_history/<cid>.json (atomic os.replace + lock)
+            gh_file = self.bus_dir / "group_history" / f"{self.FED_CHAT_ID}.json"
+            errors: list[BaseException] = []
+            errors_lock = threading.Lock()
+            stop_readers = threading.Event()
+
+            def _writer(tid: int) -> None:
+                try:
+                    for idx in range(15):
+                        host_obj = coord_host if tid % 2 == 0 else worker_host
+                        host_obj.bot_bus.record_group_message(
+                            self.FED_CHAT_ID,
+                            msg_id=90000 + tid * 100 + idx,
+                            sender_handle=f"u{tid}",
+                            sender_role="human",
+                            is_bot=False,
+                            text=f"concurrent-w-{tid}-{idx}",
+                            source="tg",
+                        )
+                except BaseException as exc:
+                    with errors_lock:
+                        errors.append(exc)
+
+            def _reader() -> None:
+                try:
+                    while not stop_readers.is_set():
+                        if gh_file.is_file():
+                            parsed = json.loads(gh_file.read_text(encoding="utf-8"))
+                            self.assertIsInstance(parsed, dict)
+                            self.sources.read_federation_tg_mirror_history(limit=50)
+                except BaseException as exc:
+                    with errors_lock:
+                        errors.append(exc)
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                reader_futs = [pool.submit(_reader) for _ in range(4)]
+                writer_futs = [pool.submit(_writer, tid) for tid in range(8)]
+                for wf in writer_futs:
+                    wf.result(timeout=15.0)
+                stop_readers.set()
+                for rf in reader_futs:
+                    rf.result(timeout=5.0)
+
+            self.assertEqual(errors, [], f"Concurrent R/W raised errors: {errors}")
+            doc_after_rw = json.loads(gh_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc_after_rw["entries"]), 120)
+            seqs_rw = [int(e["seq"]) for e in doc_after_rw["entries"]]
+            self.assertEqual(seqs_rw, list(range(1, 121)))
+            leftover_tmps = list((self.bus_dir / "group_history").glob("*.tmp"))
+            self.assertEqual(leftover_tmps, [])
+
+            # Part 2: Concurrent _tg_send IPC hitting coord_srv & worker_srv simultaneously (zero _host cross-talk / 500)
+            tasks = []
+            for idx in range(12):
+                tasks.append(
+                    self._post_uds_ipc(
+                        coord_srv.sock_path,
+                        coord_srv.token,
+                        {
+                            "user_id": ADMIN_UID,
+                            "content": f"coord-stress-{idx}",
+                            "channel": "federation_mirror",
+                            "dispatch_turn": False,
+                            "mirror_human_to_tg": True,
+                        },
+                    )
+                )
+                tasks.append(
+                    self._post_uds_ipc(
+                        worker_srv.sock_path,
+                        worker_srv.token,
+                        {
+                            "user_id": ADMIN_UID,
+                            "content": f"worker-stress-{idx}",
+                            "channel": "federation_mirror",
+                            "dispatch_turn": False,
+                            "mirror_human_to_tg": True,
+                        },
+                    )
+                )
+
+            results = await asyncio.gather(*tasks)
+            for sc, data in results:
+                self.assertEqual(sc, 202, f"Unexpected IPC status {sc}: {data}")
+                self.assertTrue(data.get("ok"), data)
+
+            coord_sends = coord_host.snapshot_sent_calls()
+            worker_sends = worker_host.snapshot_sent_calls()
+            self.assertEqual(len(coord_sends), 12)
+            self.assertEqual(len(worker_sends), 12)
+            self.assertTrue(all("coord-stress-" in str(c["text"]) for c in coord_sends))
+            self.assertTrue(all("worker-stress-" in str(c["text"]) for c in worker_sends))
+            self.assertIs(handlers._host, orig_host)
+
+            doc_final = json.loads(gh_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc_final["entries"]), 144)
+            seqs_final = [int(e["seq"]) for e in doc_final["entries"]]
+            self.assertEqual(len(set(seqs_final)), 144)
+            self.assertEqual(seqs_final, sorted(seqs_final))
         finally:
             await self.fed_svc.close_all()
             coord_srv.stop()
