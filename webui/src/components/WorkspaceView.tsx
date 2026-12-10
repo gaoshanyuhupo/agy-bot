@@ -2,6 +2,14 @@ import { createChatTurnRecovery, takeQueuedChatTurn, type ChatTurnCompletion } f
 import { replaceAssistantSnapshot } from "../chatSnapshot";
 import { ResumableStream } from "../resumableStream";
 import {
+  SingleFlightCoalescedRefresher,
+  selectInitialRosterBot,
+} from "../botEventScheduler";
+import {
+  WorkspaceMetaRefreshCoordinator,
+  type ProjectsLoadStatus,
+} from "../workspaceMetaRefresh";
+import {
   type ReactNode,
   useCallback,
   useEffect,
@@ -938,6 +946,8 @@ export function ChatPane({
   );
   const [selectedBot, setSelectedBot] = useState<string>(initialBot || TEAM_TARGET_ID);
   const [meta, setMeta] = useState<ModelsResponse | null>(null);
+  const [projectsStatus, setProjectsStatus] = useState<ProjectsLoadStatus>("idle");
+  const [metaError, setMetaError] = useState<string | null>(null);
   const [selectedProject, setSelectedProject] = useState<string>(initialProject || "");
   const [selectedProvider, setSelectedProvider] = useState<string>(ALL_PROVIDERS_ID);
   const [selectedModel, setSelectedModel] = useState<string>("");
@@ -1166,9 +1176,13 @@ export function ChatPane({
   const lastSyncVerRef = useRef<number>(0);
   const historyLoadSeqRef = useRef<number>(0);
   const sessionsSeqRef = useRef<number>(0);
-  const modelsSeqRef = useRef<number>(0);
-  const botsSeqRef = useRef<number>(0);
-  const fedOverviewSeqRef = useRef<number>(0);
+  const metaCoordinatorRef = useRef<WorkspaceMetaRefreshCoordinator | null>(null);
+  const rosterRefresherRef = useRef<SingleFlightCoalescedRefresher | null>(null);
+  const fedOverviewRefresherRef = useRef<SingleFlightCoalescedRefresher | null>(null);
+  const lastMetaEventsRef = useRef<{ bots: number; gw: number }>({
+    bots: botsEventVer,
+    gw: gatewaysEventVer,
+  });
   const lastExternalTargetVerRef = useRef<number>(0);
   const consumedQuoteIdRef = useRef<number>(0);
   const degradePollRef = useRef<number | null>(null);
@@ -1277,7 +1291,8 @@ export function ChatPane({
     isFederationModeRef.current = nextIsFed;
     selectedBotRef.current = nextTarget;
     genRef.current += 1;
-    modelsSeqRef.current += 1;
+    botConfigPatchSeqRef.current += 1;
+    metaCoordinatorRef.current?.invalidatePendingPatch();
     attachInFlightRef.current = null;
     clearPendingQueue();
     resetStreamState();
@@ -1295,6 +1310,12 @@ export function ChatPane({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      metaCoordinatorRef.current?.dispose();
+      metaCoordinatorRef.current = null;
+      rosterRefresherRef.current?.dispose();
+      rosterRefresherRef.current = null;
+      fedOverviewRefresherRef.current?.dispose();
+      fedOverviewRefresherRef.current = null;
       closeEventSourceRef.current();
     };
   }, []);
@@ -1323,179 +1344,168 @@ export function ChatPane({
     },
     [onSessionRevoked],
   );
+  const handleApiAuthErrorRef = useRef(handleApiAuthError);
+  handleApiAuthErrorRef.current = handleApiAuthError;
 
-  useEffect(() => {
-    const seq = ++botsSeqRef.current;
-    void fetchBots()
-      .then((res) => {
-        if (!mountedRef.current || botsSeqRef.current !== seq) return;
-        const roster = res.bots || [];
-        setBots(roster);
-        setSelectedBot((cur) => {
-          if (cur && !(preferSingleBotOnRosterLoadRef.current && isSpecialTarget(cur))) {
-            return cur;
+  const getMetaCoordinator = useCallback(() => {
+    if (!metaCoordinatorRef.current) {
+      metaCoordinatorRef.current = new WorkspaceMetaRefreshCoordinator({
+        fetchModels,
+        fetchBotConfig,
+        updateBotConfig,
+        onAuthError: (err) => handleApiAuthErrorRef.current(err),
+        onStateChange: (st) => {
+          if (!mountedRef.current) return;
+          setMeta(st.meta);
+          setProjectsStatus(st.projectsStatus);
+          setMetaError(st.metaError);
+          setBotConfigCanEdit(st.botConfigCanEdit);
+          setSavingBotConfig(st.savingBotConfig);
+        },
+        onModelEcho: (echo) => {
+          if (!mountedRef.current) return;
+          // Authoritative passive echo from server (C8): ALWAYS sync top bar to target Bot's server
+          // effective_model & default_effort without triggering any reverse PATCH writeback loop.
+          setSelectedModel(echo.effectiveModel);
+          setSelectedEffort(echo.defaultEffort);
+          const parsed = echo.models.map(parseModelOption);
+          if (!userChoseAllProvidersRef.current) {
+            const matched = parsed.find((m) => m.id === echo.effectiveModel);
+            setSelectedProvider(matched ? matched.provider : ALL_PROVIDERS_ID);
           }
-          const onlineCoord = roster.find((b) => b.online && b.role === "coordinator");
-          const fallbackSingle =
-            onlineCoord?.handle ||
-            roster.find((b) => b.role === "coordinator")?.handle ||
-            roster.find((b) => b.online)?.handle ||
-            roster[0]?.handle ||
-            "";
-          const pick = preferSingleBotOnRosterLoadRef.current
-            ? fallbackSingle
-            : TEAM_TARGET_ID;
-          preferSingleBotOnRosterLoadRef.current = false;
-          if (pick) onBotChangeRef.current?.(pick);
-          return pick;
-        });
-      })
-      .catch((err) => {
-        if (mountedRef.current && botsSeqRef.current === seq) {
-          handleApiAuthError(err);
-        }
+          setSelectedProject((cur) => {
+            const hiddenSet = hiddenProjectIdSetRef.current;
+            if (cur && !hiddenSet.has(cur)) return cur;
+            const visibleBackendProjects = echo.projects.filter(
+              (p) =>
+                p.id &&
+                !hiddenSet.has(p.id) &&
+                !isTempProjectName((p.name || p.id).trim()) &&
+                !isTempProjectName(p.id),
+            );
+            const candidate =
+              (echo.defaultProject && !hiddenSet.has(echo.defaultProject)
+                ? echo.defaultProject
+                : "") ||
+              visibleBackendProjects[0]?.id ||
+              customProjectsRef.current[0]?.id ||
+              "";
+            if (candidate !== cur) {
+              onProjectChangeRef.current?.(candidate);
+            }
+            return candidate;
+          });
+        },
+        onPatchSuccess: (res) => {
+          if (!mountedRef.current) return;
+          const canonicalModel =
+            res.effective_model && res.effective_model !== "default" ? res.effective_model : "";
+          const canonicalEffort = (res.default_effort || "").trim().toLowerCase();
+          setSelectedModel(canonicalModel);
+          setSelectedEffort(canonicalEffort);
+          if (!userChoseAllProvidersRef.current) {
+            const parsed = (res.models || []).map(parseModelOption);
+            const matched = parsed.find((m) => m.id === canonicalModel);
+            setSelectedProvider(matched ? matched.provider : ALL_PROVIDERS_ID);
+          }
+          setStatusNotice("已同步写入 TG 默认模型/思考强度配置");
+        },
+        onPatchError: (err, rollback) => {
+          if (!mountedRef.current) return;
+          setSelectedModel(rollback.model);
+          setSelectedEffort(rollback.effort);
+          setSelectedProvider(rollback.provider);
+          if (!handleApiAuthErrorRef.current(err)) {
+            setErrorBanner(err instanceof Error ? err.message : "同步 Bot 默认配置失败");
+          }
+        },
       });
-  }, [botsEventVer, gatewaysEventVer, handleApiAuthError]);
+    }
+    return metaCoordinatorRef.current;
+  }, []);
 
   useEffect(() => {
-    const seq = ++fedOverviewSeqRef.current;
-    void fetchFederationOverview()
-      .then((res) => {
-        if (!mountedRef.current || fedOverviewSeqRef.current !== seq) return;
-        setFedAgents(res.agents || []);
-        setFedTeams(res.teams || []);
-      })
-      .catch((err) => {
-        if (mountedRef.current && fedOverviewSeqRef.current === seq) {
-          handleApiAuthError(err);
-        }
+    if (!rosterRefresherRef.current) {
+      rosterRefresherRef.current = new SingleFlightCoalescedRefresher({
+        run: async () => {
+          try {
+            const res = await fetchBots();
+            if (!mountedRef.current) return;
+            const roster = res.bots || [];
+            setBots(roster);
+            setSelectedBot((cur) => {
+              const sel = selectInitialRosterBot(
+                roster,
+                cur,
+                preferSingleBotOnRosterLoadRef.current,
+                isSpecialTarget,
+                TEAM_TARGET_ID,
+              );
+              preferSingleBotOnRosterLoadRef.current = sel.consumedPreferSingleBot;
+              if (sel.pickedNew && sel.nextBot) {
+                onBotChangeRef.current?.(sel.nextBot);
+              }
+              return sel.nextBot;
+            });
+          } catch (err) {
+            if (mountedRef.current) {
+              handleApiAuthErrorRef.current(err);
+            }
+          }
+        },
       });
-  }, [federationEventVer, botsEventVer, handleApiAuthError]);
+    }
+    rosterRefresherRef.current.trigger();
+  }, [botsEventVer, gatewaysEventVer]);
 
   useEffect(() => {
-    const seq = ++modelsSeqRef.current;
+    if (!fedOverviewRefresherRef.current) {
+      fedOverviewRefresherRef.current = new SingleFlightCoalescedRefresher({
+        run: async () => {
+          try {
+            const res = await fetchFederationOverview();
+            if (!mountedRef.current) return;
+            setFedAgents(res.agents || []);
+            setFedTeams(res.teams || []);
+          } catch (err) {
+            if (mountedRef.current) {
+              handleApiAuthErrorRef.current(err);
+            }
+          }
+        },
+      });
+    }
+    fedOverviewRefresherRef.current.trigger();
+  }, [federationEventVer, botsEventVer]);
+
+  useEffect(() => {
+    const reqBot =
+      !isFederationMode && effectiveBot && !isSpecialTarget(effectiveBot) ? effectiveBot : "";
     if (isFederationMode) {
       prevLoadedBotRef.current = "";
       botConfigPatchSeqRef.current += 1;
-      setSavingBotConfig(false);
-      setBotConfigCanEdit(false);
-      return;
-    }
-    const reqBot = effectiveBot && !isSpecialTarget(effectiveBot) ? effectiveBot : "";
-    const botSwitched = prevLoadedBotRef.current !== reqBot;
-    if (botSwitched) {
+    } else if (prevLoadedBotRef.current !== reqBot) {
       prevLoadedBotRef.current = reqBot;
       userChoseAllProvidersRef.current = false;
       botConfigPatchSeqRef.current += 1;
-      setSavingBotConfig(false);
     }
-
-    const modelsPromise = fetchModels(reqBot || undefined);
-    const configPromise = reqBot ? fetchBotConfig(reqBot) : Promise.resolve(null);
-
-    void Promise.allSettled([modelsPromise, configPromise]).then(([modelsSettled, cfgSettled]) => {
-      if (
-        !mountedRef.current ||
-        isFederationModeRef.current ||
-        modelsSeqRef.current !== seq ||
-        effectiveBotRef.current !== reqBot
-      ) {
-        return;
-      }
-
-      if (modelsSettled.status === "rejected" && cfgSettled.status === "rejected") {
-        handleApiAuthError(modelsSettled.reason);
-        handleApiAuthError(cfgSettled.reason);
-        setBotConfigCanEdit(false);
-        return;
-      }
-      if (modelsSettled.status === "rejected") {
-        handleApiAuthError(modelsSettled.reason);
-      }
-      if (cfgSettled.status === "rejected") {
-        handleApiAuthError(cfgSettled.reason);
-      }
-
-      const modelsRes = modelsSettled.status === "fulfilled" ? modelsSettled.value : null;
-      const cfgRes = cfgSettled.status === "fulfilled" ? cfgSettled.value : null;
-
-      const mergedModels =
-        cfgRes && cfgRes.models.length > 0 ? cfgRes.models : modelsRes?.models || [];
-      const mergedEfforts =
-        cfgRes && cfgRes.efforts.length > 0
-          ? cfgRes.efforts
-          : modelsRes?.efforts || ["low", "medium", "high", "xhigh", "max"];
-      const mergedProjects =
-        modelsRes && modelsRes.projects.length > 0 ? modelsRes.projects : cfgRes?.projects || [];
-
-      const rawServerModel =
-        (cfgRes?.effective_model && cfgRes.effective_model !== "default"
-          ? cfgRes.effective_model
-          : "") ||
-        (modelsRes?.effective_model && modelsRes.effective_model !== "default"
-          ? modelsRes.effective_model
-          : "") ||
-        (modelsRes?.active_model && modelsRes.active_model !== "default"
-          ? modelsRes.active_model
-          : "");
-      const serverEffort = (cfgRes?.default_effort ?? modelsRes?.default_effort ?? "")
-        .trim()
-        .toLowerCase();
-      const serverDefaultProject =
-        modelsRes?.default_project || cfgRes?.default_project || "";
-      const ipcOnline = Boolean(cfgRes ? cfgRes.ipc_online : modelsRes?.ipc_online);
-
-      setMeta({
-        ok: true,
-        bot: cfgRes?.handle || modelsRes?.bot || reqBot,
-        active_model: rawServerModel,
-        effective_model: rawServerModel,
-        model_mode: cfgRes?.model_mode || modelsRes?.model_mode,
-        default_effort: serverEffort,
-        default_project: serverDefaultProject,
-        efforts: mergedEfforts,
-        models: mergedModels,
-        projects: mergedProjects,
-        ipc_online: ipcOnline,
-      });
-
-      setBotConfigCanEdit(!isReadonly && Boolean(reqBot) && (cfgRes ? cfgRes.can_edit : ipcOnline));
-
-      // Authoritative passive echo from server (C8): ALWAYS sync top bar to target Bot's server
-      // effective_model & default_effort without triggering any reverse PATCH writeback loop.
-      setSelectedModel(rawServerModel);
-      setSelectedEffort(serverEffort);
-
-      const parsed = mergedModels.map(parseModelOption);
-      if (!userChoseAllProvidersRef.current) {
-        const matched = parsed.find((m) => m.id === rawServerModel);
-        setSelectedProvider(matched ? matched.provider : ALL_PROVIDERS_ID);
-      }
-
-      setSelectedProject((cur) => {
-        const hiddenSet = hiddenProjectIdSetRef.current;
-        if (cur && !hiddenSet.has(cur)) return cur;
-        const visibleBackendProjects = mergedProjects.filter(
-          (p) =>
-            p.id &&
-            !hiddenSet.has(p.id) &&
-            !isTempProjectName((p.name || p.id).trim()) &&
-            !isTempProjectName(p.id),
-        );
-        const candidate =
-          (serverDefaultProject && !hiddenSet.has(serverDefaultProject)
-            ? serverDefaultProject
-            : "") ||
-          visibleBackendProjects[0]?.id ||
-          customProjectsRef.current[0]?.id ||
-          "";
-        if (candidate !== cur) {
-          onProjectChangeRef.current?.(candidate);
-        }
-        return candidate;
-      });
+    getMetaCoordinator().setContext({
+      bot: reqBot,
+      isFederationMode,
+      isReadonly,
     });
-  }, [isFederationMode, effectiveBot, botsEventVer, gatewaysEventVer, isReadonly, handleApiAuthError]);
+  }, [isFederationMode, effectiveBot, isReadonly, getMetaCoordinator]);
+
+  useEffect(() => {
+    if (
+      lastMetaEventsRef.current.bots === botsEventVer &&
+      lastMetaEventsRef.current.gw === gatewaysEventVer
+    ) {
+      return;
+    }
+    lastMetaEventsRef.current = { bots: botsEventVer, gw: gatewaysEventVer };
+    metaCoordinatorRef.current?.notifyEvent();
+  }, [botsEventVer, gatewaysEventVer]);
 
   const parsedModels = useMemo<ParsedModelOption[]>(
     () => (meta?.models || []).map(parseModelOption),
@@ -1548,70 +1558,11 @@ export function ChatPane({
       ) {
         return;
       }
-      const patchSeq = ++botConfigPatchSeqRef.current;
-      // Supersede any older in-flight GET so stale config snapshots cannot overwrite this user change
-      modelsSeqRef.current += 1;
-      setSavingBotConfig(true);
+      botConfigPatchSeqRef.current += 1;
       setErrorBanner(null);
-
-      void updateBotConfig(targetBot, patch)
-        .then((res) => {
-          if (
-            !mountedRef.current ||
-            botConfigPatchSeqRef.current !== patchSeq ||
-            effectiveBotRef.current !== targetBot
-          ) {
-            return;
-          }
-          const canonicalModel =
-            res.effective_model && res.effective_model !== "default" ? res.effective_model : "";
-          const canonicalEffort = (res.default_effort || "").trim().toLowerCase();
-          setSelectedModel(canonicalModel);
-          setSelectedEffort(canonicalEffort);
-          setBotConfigCanEdit(Boolean(res.can_edit));
-          setMeta((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  active_model: canonicalModel,
-                  effective_model: canonicalModel,
-                  model_mode: res.model_mode,
-                  default_effort: canonicalEffort,
-                  efforts: res.efforts.length > 0 ? res.efforts : prev.efforts,
-                  models: res.models.length > 0 ? res.models : prev.models,
-                  ipc_online: res.ipc_online,
-                }
-              : prev,
-          );
-          if (!userChoseAllProvidersRef.current) {
-            const parsed = (res.models || []).map(parseModelOption);
-            const matched = parsed.find((m) => m.id === canonicalModel);
-            setSelectedProvider(matched ? matched.provider : ALL_PROVIDERS_ID);
-          }
-          setStatusNotice("已同步写入 TG 默认模型/思考强度配置");
-        })
-        .catch((err) => {
-          if (
-            !mountedRef.current ||
-            botConfigPatchSeqRef.current !== patchSeq ||
-            effectiveBotRef.current !== targetBot
-          ) {
-            return;
-          }
-          setSelectedModel(rollback.model);
-          setSelectedEffort(rollback.effort);
-          setSelectedProvider(rollback.provider);
-          if (!handleApiAuthError(err)) {
-            setErrorBanner(err instanceof Error ? err.message : "同步 Bot 默认配置失败");
-          }
-        })
-        .finally(() => {
-          if (mountedRef.current && botConfigPatchSeqRef.current === patchSeq) {
-            setSavingBotConfig(false);
-          }
-        });
+      getMetaCoordinator().patchBotConfig(targetBot, patch, rollback);
     },
-    [handleApiAuthError, isReadonly],
+    [getMetaCoordinator, isReadonly],
   );
 
   const handleModelChange = useCallback(
@@ -3556,15 +3507,38 @@ export function ChatPane({
             }}
             className="flex-1 min-h-0 overflow-y-auto px-1.5 py-2 space-y-1"
           >
+            {metaError && projectGroups.length > 0 && (
+              <div className="mx-1 mb-1 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300 flex items-center justify-between gap-2">
+                <span className="truncate">刷新受阻，已保留当前项目：{metaError}</span>
+                <button
+                  type="button"
+                  onClick={() => metaCoordinatorRef.current?.retry()}
+                  className="shrink-0 text-cyan-300 hover:text-cyan-200 underline cursor-pointer"
+                >
+                  重试
+                </button>
+              </div>
+            )}
             {projectGroups.length === 0 ? (
               <div className="px-3 py-6 text-center text-xs text-slate-500 space-y-2">
                 <div>
-                  {sessionsLoading
+                  {sessionsLoading || projectsStatus === "loading"
                     ? "加载项目与会话中…"
-                    : hasNarrowFilter
-                      ? "当前筛选条件下暂无对话"
-                      : "暂无项目或可恢复会话"}
+                    : projectsStatus === "error"
+                      ? `项目列表未加载（${metaError || "暂时不可用"}）`
+                      : hasNarrowFilter
+                        ? "当前筛选条件下暂无对话"
+                        : "暂无项目或可恢复会话"}
                 </div>
+                {projectsStatus === "error" && (
+                  <button
+                    type="button"
+                    onClick={() => metaCoordinatorRef.current?.retry()}
+                    className="text-[11px] text-cyan-400 hover:text-cyan-300 underline cursor-pointer"
+                  >
+                    重新加载项目
+                  </button>
+                )}
                 {hasNarrowFilter && (
                   <button
                     type="button"
@@ -3994,7 +3968,8 @@ export function ChatPane({
                 isFederationModeRef.current = nextIsFed;
                 selectedBotRef.current = next;
                 genRef.current += 1;
-                modelsSeqRef.current += 1;
+                botConfigPatchSeqRef.current += 1;
+                metaCoordinatorRef.current?.invalidatePendingPatch();
                 attachInFlightRef.current = null;
                 clearPendingQueue();
                 resetStreamState();

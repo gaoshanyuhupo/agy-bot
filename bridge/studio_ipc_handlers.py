@@ -17,6 +17,7 @@ from __future__ import annotations
 import collections
 import datetime
 import difflib
+import inspect
 import json
 import os
 import re
@@ -1682,6 +1683,20 @@ def _studio_ipc_get_bot_config():
     }
 
 
+def _call_subset_catalog_fn(fn, subset, **kwargs):
+    """Invoke a gateway catalog reader/prober with ``authoritative=False`` when supported."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if "authoritative" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["authoritative"] = False
+    except (TypeError, ValueError):
+        pass
+    return fn(subset, **kwargs)
+
+
 def _is_allowed_bot_config_model(clean_model):
     """Hot-validate a native or external gateway model slug against current catalog & gateways.json."""
     h = _h()
@@ -1696,15 +1711,6 @@ def _is_allowed_bot_config_model(clean_model):
     ):
         return False
 
-    try:
-        catalog = h.agy_models(include_gateways=True, force_refresh=False) or []
-    except Exception:
-        catalog = []
-    allowed_models = {str(slug) for slug, _ in catalog}
-    if clean_model in allowed_models:
-        return True
-
-    # Support explicit `gw:<gw_id>:<upstream_model>` even when upstream_model is unique across gateways
     explicit = gwa.parse_gateway_model_ref(clean_model)
     if explicit is not None:
         gid, upstream = explicit
@@ -1717,17 +1723,37 @@ def _is_allowed_bot_config_model(clean_model):
             return False
         if not gwa.model_matches_filters(upstream, gw.include_models, gw.exclude_models):
             return False
+        for static_m in gw.models:
+            if static_m == upstream:
+                return True
+        cached_fn = getattr(h, "_cached_gateway_catalogs", None)
+        if callable(cached_fn):
+            try:
+                cached_exposed = list(
+                    (_call_subset_catalog_fn(cached_fn, {gid: gw}) or {}).get(gid) or ()
+                )
+            except Exception:
+                cached_exposed = []
+            if upstream in cached_exposed:
+                return True
+        if gw.static_models_only:
+            return False
         try:
-            gw_catalogs = h._get_gateway_catalogs({gid: gw}, force_refresh=False)
-            exposed = list(gw_catalogs.get(gid) or ())
+            gw_catalogs = _call_subset_catalog_fn(
+                h._get_gateway_catalogs, {gid: gw}, force_refresh=False
+            )
+            exposed = list((gw_catalogs or {}).get(gid) or ())
         except Exception:
             exposed = []
-        for static_m in gw.models:
-            if static_m not in exposed and gwa.model_matches_filters(
-                static_m, gw.include_models, gw.exclude_models
-            ):
-                exposed.append(static_m)
         return upstream in exposed
+
+    try:
+        catalog = h.agy_models(include_gateways=True, force_refresh=False) or []
+    except Exception:
+        catalog = []
+    allowed_models = {str(slug) for slug, _ in catalog}
+    if clean_model in allowed_models:
+        return True
 
     return False
 

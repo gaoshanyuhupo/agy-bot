@@ -1524,6 +1524,12 @@ _native_models_lock = threading.Lock()
 _native_models_cache = {}  # private owner/lifecycle + source time + sanitized listing
 _NATIVE_MODELS_TTL_SEC = 10800.0
 _NATIVE_MODELS_MAX_STALE_SEC = 86400.0
+_native_refresh_lock = threading.Lock()
+_native_refresh_inflight = False
+_native_refresh_inflight_count = 0
+_native_refresh_owner_key = None
+_native_refresh_last_attempt_mono = None
+_NATIVE_REFRESH_COOLDOWN_S = 15.0
 _MODEL_CB_MAP = {}  # (driver, "ms:<12hex>") -> model_id
 _PI_PROVIDER_CB_MAP = {}  # "<10hex>" -> pi provider_id
 _TEAM_BOT_CB_MAP = {}  # "<8hex>" -> normalized bot handle
@@ -1695,35 +1701,18 @@ def _model_listing_metadata(slug):
     return {"provenance": "unknown", "entitlement": "unknown"}
 
 
-def _get_gateway_catalogs(gateways, force_refresh=False):
-    catalogs = {}
-    for gid, gw in (gateways or {}).items():
-        if not gw.enabled:
-            continue
-        catalogs[gid] = _gateway_runtime.list_gateway_models(
-            gw,
-            force_refresh=force_refresh,
-            timeout_s=3.5,
-        )
-    return catalogs
+def _get_gateway_catalogs(gateways, force_refresh=False, non_blocking=False):
+    return _gateway_runtime.refresh_gateway_catalogs(
+        gateways,
+        force_refresh=force_refresh,
+        non_blocking=non_blocking,
+        timeout_s=3.5,
+    )
 
 
 def _cached_gateway_catalogs(gateways):
     """Return cached or static gateway model lists without blocking on network probes."""
-    catalogs = {}
-    for gid, gw in (gateways or {}).items():
-        if not gw.enabled:
-            continue
-        with _gateway_runtime._lock:
-            cached = _gateway_runtime._catalog_cache.get(gid)
-        if cached and cached[1]:
-            catalogs[gid] = list(cached[1])
-        else:
-            catalogs[gid] = [
-                m for m in gw.models
-                if gateway_adapter.model_matches_filters(m, gw.include_models, gw.exclude_models)
-            ]
-    return catalogs
+    return _gateway_runtime.get_cached_gateway_catalogs(gateways)
 
 
 # Built-in baseline effort map for cold-cache resolution before `agy models` populates `_native_models_cache`.
@@ -12070,13 +12059,89 @@ def worker():
 
 
 # ---------------------------------------------------------------- helpers
-def agy_native_models(use_cache=True):
+_NATIVE_BLOCKED_OUTCOMES = frozenset(
+    ("auth_required", "permission_denied", "eligibility_blocked", "verification_required")
+)
+
+
+def _owner_cache_key(owner):
+    if not isinstance(owner, dict):
+        return None
+    return (owner.get("account_id"), owner.get("lifecycle_generation"))
+
+
+def _schedule_native_models_refresh(owner):
+    """Schedule at most one background native `agy models` discovery per owner + cooldown."""
+    global _native_refresh_inflight, _native_refresh_inflight_count
+    global _native_refresh_owner_key, _native_refresh_last_attempt_mono
+    owner_key = _owner_cache_key(owner)
+    if owner_key is None:
+        return False
+    now_mono = time.monotonic()
+    with _native_refresh_lock:
+        if _native_refresh_inflight and _native_refresh_owner_key == owner_key:
+            return False
+        if _native_refresh_inflight_count >= 2:
+            return False
+        if (
+            _native_refresh_last_attempt_mono is not None
+            and _native_refresh_owner_key == owner_key
+            and (now_mono - _native_refresh_last_attempt_mono) < _NATIVE_REFRESH_COOLDOWN_S
+        ):
+            return False
+        _native_refresh_inflight = True
+        _native_refresh_inflight_count += 1
+        _native_refresh_owner_key = owner_key
+        _native_refresh_last_attempt_mono = now_mono
+
+    def _bg_collect():
+        global _native_refresh_inflight, _native_refresh_inflight_count, _native_refresh_last_attempt_mono
+        try:
+            if _owner_cache_key(_active_google_cache_owner()) != owner_key:
+                return
+            agy_native_models(use_cache=False)
+        except Exception as exc:
+            log("Background native model refresh failed: %s" % type(exc).__name__)
+        finally:
+            with _native_refresh_lock:
+                _native_refresh_inflight_count = max(0, _native_refresh_inflight_count - 1)
+                if _native_refresh_owner_key == owner_key:
+                    _native_refresh_inflight = False
+                    _native_refresh_last_attempt_mono = time.monotonic()
+
+    t = threading.Thread(target=_bg_collect, daemon=True)
+    t.start()
+    return True
+
+
+def _read_native_models_nonblocking():
+    """Return cached native models immediately without blocking on CLI discovery."""
+    owner = _active_google_cache_owner()
+    if owner is None:
+        _invalidate_native_models_cache()
+        return []
+    snap = _native_models_snapshot()
+    if snap and snap.get("outcome") in _NATIVE_BLOCKED_OUTCOMES:
+        return []
+    freshness = snap.get("freshness") if snap else "never"
+    if snap and freshness in ("fresh", "stale"):
+        models = [(entry["id"], entry["label"]) for entry in snap.get("models", [])]
+    else:
+        models = []
+    if freshness != "fresh":
+        _schedule_native_models_refresh(owner)
+    return models
+
+
+def agy_native_models(use_cache=True, non_blocking=False):
     """List only the current active account, fencing the result across switches.
 
     The existing native invocation is retained (no per-account extra probes).
     Unknown ownership and failed schemas are observable unknown listings, never
     authorized-empty catalogs or permission to reuse a previous account's rows.
     """
+    if non_blocking and use_cache:
+        return _read_native_models_nonblocking()
     owner = _active_google_cache_owner()
     if owner is None:
         _invalidate_native_models_cache()
@@ -12093,6 +12158,23 @@ def agy_native_models(use_cache=True):
     except Exception:
         log("agy_models failed: native_models_collection_failed")
         return []
+
+
+_DEFAULT_AGY_NATIVE_MODELS = agy_native_models
+
+
+def _call_native_models(*, use_cache=True, non_blocking=False):
+    """Invoke `agy_native_models` while preserving compatibility with test monkeypatches."""
+    fn = agy_native_models
+    if fn is _DEFAULT_AGY_NATIVE_MODELS:
+        return fn(use_cache=use_cache, non_blocking=non_blocking)
+    try:
+        return fn(use_cache=use_cache, non_blocking=non_blocking)
+    except TypeError:
+        try:
+            return fn(use_cache=use_cache)
+        except TypeError:
+            return fn()
 
 
 def _collect_native_models(owner, mgr):
@@ -12170,14 +12252,14 @@ def _resolve_model_cb_token(tok, driver=None):
                     if slug:
                         _model_callback_data(slug, driver=drv)
         except Exception as e:
-            log("_resolve_model_cb_token provider refresh failed: %r" % e)
+            log("_resolve_model_cb_token provider refresh failed: %s" % type(e).__name__)
         resolved = _MODEL_CB_MAP.get(map_key)
     if resolved is None and drv != "pi" and not _is_pi_driver_active():
         try:
             for slug, _desc in (agy_models() or ()):
                 _model_callback_data(slug, driver=drv)
         except Exception as e:
-            log("_resolve_model_cb_token refresh failed: %r" % e)
+            log("_resolve_model_cb_token refresh failed: %s" % type(e).__name__)
         resolved = _MODEL_CB_MAP.get(map_key)
     return resolved
 
@@ -12201,7 +12283,7 @@ def _get_pi_providers_catalog():
     try:
         provs = pi_driver.list_pi_providers()
     except Exception as e:
-        log("_get_pi_providers_catalog failed: %r" % e)
+        log("_get_pi_providers_catalog failed: %s" % type(e).__name__)
         provs = []
     for p in provs:
         pid = p.get("id")
@@ -12217,10 +12299,11 @@ def _get_pi_providers_catalog():
 def _get_agy_providers_catalog(force_refresh=False):
     """Return unified provider groups for `agy` mode: Native group (`native`) + enabled gateways."""
     provs = []
+    non_blocking = not force_refresh
     try:
-        native = agy_native_models(use_cache=not force_refresh)
+        native = _call_native_models(use_cache=not force_refresh, non_blocking=non_blocking)
     except Exception as e:
-        log("_get_agy_providers_catalog native fetch failed: %r" % e)
+        log("_get_agy_providers_catalog native fetch failed: %s" % type(e).__name__)
         native = []
 
     if native:
@@ -12251,7 +12334,9 @@ def _get_agy_providers_catalog(force_refresh=False):
         gws = _get_gateways_map()
         enabled_gws = {gid: gw for gid, gw in (gws or {}).items() if gw.enabled}
         if enabled_gws:
-            catalogs = _get_gateway_catalogs(enabled_gws, force_refresh=force_refresh)
+            catalogs = _get_gateway_catalogs(
+                enabled_gws, force_refresh=force_refresh, non_blocking=non_blocking
+            )
             for gid, gw in enabled_gws.items():
                 mids = catalogs.get(gid) or []
                 gw_entries = []
@@ -12277,7 +12362,7 @@ def _get_agy_providers_catalog(force_refresh=False):
                     "models": gw_entries,
                 })
     except Exception as e:
-        log("_get_agy_providers_catalog gateway fetch failed: %r" % e)
+        log("_get_agy_providers_catalog gateway fetch failed: %s" % type(e).__name__)
 
     return provs
 
@@ -12369,15 +12454,16 @@ def agy_models(include_gateways=True, force_refresh=False):
         try:
             combined = pi_driver.list_pi_models()
         except Exception as e:
-            log("agy_models pi catalog fetch failed: %r" % e)
+            log("agy_models pi catalog fetch failed: %s" % type(e).__name__)
             combined = []
         for slug, _desc in combined:
             _model_callback_data(slug, driver="pi")
-        return combined
+        return list(combined)
+    non_blocking = not force_refresh
     try:
-        native = agy_native_models(use_cache=not force_refresh)
+        native = _call_native_models(use_cache=not force_refresh, non_blocking=non_blocking)
     except Exception as e:
-        log("agy_models native fetch failed: %r" % e)
+        log("agy_models native fetch failed: %s" % type(e).__name__)
         native = []
     combined = list(native)
     if include_gateways:
@@ -12385,7 +12471,9 @@ def agy_models(include_gateways=True, force_refresh=False):
             gws = _get_gateways_map()
             enabled_gws = {gid: gw for gid, gw in gws.items() if gw.enabled}
             if enabled_gws:
-                catalogs = _get_gateway_catalogs(enabled_gws, force_refresh=force_refresh)
+                catalogs = _get_gateway_catalogs(
+                    enabled_gws, force_refresh=force_refresh, non_blocking=non_blocking
+                )
                 native_slugs = {slug for slug, _ in native}
                 counts = {}
                 for gid, mids in catalogs.items():
@@ -12399,7 +12487,7 @@ def agy_models(include_gateways=True, force_refresh=False):
                         desc = f"[{gw_label}] {mid}"
                         combined.append((slug, desc))
         except Exception as e:
-            log("agy_models gateway catalog fetch failed: %r" % e)
+            log("agy_models gateway catalog fetch failed: %s" % type(e).__name__)
     for slug, _desc in combined:
         _model_callback_data(slug, driver="agy")
     return combined
@@ -12417,7 +12505,7 @@ def _warmup_models_cache():
         models = agy_models(include_gateways=True, force_refresh=False)
         log("Model catalog pre-warmed (%d provider(s), %d model(s))" % (len(provs), len(models)))
     except Exception as e:
-        log("Model catalog pre-warm failed: %r" % e)
+        log("Model catalog pre-warm failed: %s" % type(e).__name__)
 
 
 def _resolve_model_slug_input(cand_raw, models=None, driver=None):
@@ -12455,7 +12543,7 @@ def _resolve_model_slug_input(cand_raw, models=None, driver=None):
     try:
         all_models = agy_models() if models is None else list(models)
     except Exception as e:
-        log("_resolve_model_slug_input catalog lookup failed: %r" % e)
+        log("_resolve_model_slug_input catalog lookup failed: %s" % type(e).__name__)
         all_models = []
     exact = [s for s, _ in all_models if s == raw]
     if exact:
@@ -12752,7 +12840,7 @@ def make_model_keyboard(cur_model, page=0, page_size=10, models=None, include_fo
         try:
             all_models = agy_models()
         except Exception as e:
-            log("make_model_keyboard agy_models failed: %r" % e)
+            log("make_model_keyboard agy_models failed: %s" % type(e).__name__)
             all_models = []
     else:
         all_models = list(models)

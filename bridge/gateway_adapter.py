@@ -18,7 +18,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import copy
 import dataclasses
 import fnmatch
@@ -38,7 +38,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlparse
 
 import requests
@@ -2578,17 +2578,78 @@ def _gateway_runtime_fingerprint(gateway: GatewayConfig) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
 
+DEFAULT_CATALOG_MAX_WORKERS = 4
+DEFAULT_CATALOG_MAX_QUEUE_SIZE = 32
+DEFAULT_CATALOG_BATCH_DEADLINE_S = 15.0
+DEFAULT_CATALOG_COOLDOWN_S = 10.0
+
+
+@dataclasses.dataclass
+class _CatalogRefreshBatch:
+    """Single-flight batch state for bounded parallel gateway catalog discovery."""
+
+    generation: int
+    force: bool
+    started_mono: float
+    deadline_mono: float
+    target_gids: Set[str] = dataclasses.field(default_factory=set)
+    done_event: threading.Event = dataclasses.field(default_factory=threading.Event)
+    probed_gids: Set[str] = dataclasses.field(default_factory=set)
+    failed_gids: Set[str] = dataclasses.field(default_factory=set)
+    remaining_tasks: int = 0
+    timed_out: bool = False
+
+
+@dataclasses.dataclass
+class _CatalogProbeTask:
+    """Bounded-queue probe task executed by the runtime-global worker pool."""
+
+    batch: _CatalogRefreshBatch
+    gid: str
+    gateway: GatewayConfig
+    cfg_hash: str
+    timeout_s: float
+    http_get: Optional[Callable[..., Any]]
+    use_list_override: bool
+
+
 class GatewayRuntimeState:
     """Thread-safe secret cache, learned quirk table, and model catalog cache."""
 
-    def __init__(self, *, catalog_ttl_s: float = 90.0, key_ttl_s: float = 300.0) -> None:
+    def __init__(
+        self,
+        *,
+        catalog_ttl_s: float = 90.0,
+        key_ttl_s: float = 300.0,
+        max_catalog_workers: int = DEFAULT_CATALOG_MAX_WORKERS,
+        max_catalog_queue_size: int = DEFAULT_CATALOG_MAX_QUEUE_SIZE,
+        catalog_batch_deadline_s: float = DEFAULT_CATALOG_BATCH_DEADLINE_S,
+        catalog_refresh_cooldown_s: float = DEFAULT_CATALOG_COOLDOWN_S,
+    ) -> None:
         self._lock = threading.Lock()
+        self._worker_cv = threading.Condition(self._lock)
         self._key_cache: Dict[str, Tuple[float, str]] = {}
         self._quirks: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._catalog_cache: Dict[str, Tuple[float, List[str]]] = {}
+        self._catalog_hashes: Dict[str, str] = {}
         self._config_hashes: Dict[str, str] = {}
+        self._gateway_enabled: Dict[str, bool] = {}
+        self._config_generation: int = 0
+        self._inflight_batches: Dict[int, _CatalogRefreshBatch] = {}
+        self._last_batch_attempt_mono: Dict[int, float] = {}
+        self._last_batch_had_error: Dict[int, bool] = {}
+        self._last_gid_attempt_mono: Dict[str, Tuple[int, float]] = {}
+        self._pending_tasks: deque[_CatalogProbeTask] = deque()
+        self._worker_threads: Set[threading.Thread] = set()
+        self._active_workers: int = 0
+        self._idle_workers: int = 0
+        self._worker_seq: int = 0
         self.catalog_ttl_s = catalog_ttl_s
         self.key_ttl_s = key_ttl_s
+        self.max_catalog_workers = max(1, int(max_catalog_workers))
+        self.max_catalog_queue_size = max(self.max_catalog_workers, int(max_catalog_queue_size))
+        self.catalog_batch_deadline_s = max(0.1, float(catalog_batch_deadline_s))
+        self.catalog_refresh_cooldown_s = max(0.0, float(catalog_refresh_cooldown_s))
 
     def _evict_quirks_for_gid_locked(self, gid: str) -> None:
         for k in [key for key in self._quirks.keys() if key[0] == gid]:
@@ -2610,25 +2671,69 @@ class GatewayRuntimeState:
     def _ensure_gateway_fresh_locked(self, gateway: GatewayConfig) -> str:
         cfg_hash = _gateway_runtime_fingerprint(gateway)
         prev_hash = self._config_hashes.get(gateway.id)
-        if prev_hash is not None and prev_hash != cfg_hash:
+        prev_enabled = self._gateway_enabled.get(gateway.id)
+        cur_enabled = bool(gateway.enabled)
+        if prev_hash is None:
+            self._config_generation += 1
+        elif prev_hash != cfg_hash or prev_enabled != cur_enabled:
             self._evict_quirks_for_gid_locked(gateway.id)
             self._key_cache.pop(gateway.id, None)
             self._catalog_cache.pop(gateway.id, None)
+            self._catalog_hashes.pop(gateway.id, None)
+            self._config_generation += 1
         self._config_hashes[gateway.id] = cfg_hash
+        self._gateway_enabled[gateway.id] = cur_enabled
         return cfg_hash
 
-    def sync_gateways(self, gateways: Dict[str, GatewayConfig]) -> None:
-        """Invalidate cached quirks, keys, and catalogs for changed or removed gateways."""
+    def sync_gateways(
+        self,
+        gateways: Dict[str, GatewayConfig],
+        *,
+        authoritative: bool = True,
+    ) -> None:
+        """Sync gateway configs.
+
+        When ``authoritative=True`` (full config reload), missing gateway IDs are treated as
+        deleted and their cached catalogs, keys, and quirks are evicted. When
+        ``authoritative=False`` (subset read/probe), only the supplied gateways are registered
+        or refreshed; omitted gateways and ongoing global refresh generations remain untouched.
+        """
         gws = gateways or {}
         with self._lock:
-            for gid in list(self._config_hashes.keys()):
-                if gid not in gws:
-                    self._config_hashes.pop(gid, None)
-                    self._evict_quirks_for_gid_locked(gid)
-                    self._key_cache.pop(gid, None)
-                    self._catalog_cache.pop(gid, None)
+            if authoritative:
+                for gid in list(self._config_hashes.keys()):
+                    if gid not in gws:
+                        self._config_hashes.pop(gid, None)
+                        self._gateway_enabled.pop(gid, None)
+                        self._evict_quirks_for_gid_locked(gid)
+                        self._key_cache.pop(gid, None)
+                        self._catalog_cache.pop(gid, None)
+                        self._catalog_hashes.pop(gid, None)
+                        self._last_gid_attempt_mono.pop(gid, None)
+                        self._config_generation += 1
             for gw in gws.values():
                 self._ensure_gateway_fresh_locked(gw)
+            if authoritative:
+                min_keep_gen = self._config_generation - 64
+                for stale_gen in [g for g in self._last_batch_attempt_mono if g < min_keep_gen]:
+                    self._last_batch_attempt_mono.pop(stale_gen, None)
+                    self._last_batch_had_error.pop(stale_gen, None)
+
+    def catalog_worker_stats(self) -> Dict[str, int]:
+        """Return runtime-global worker pool and bounded queue metrics."""
+        with self._lock:
+            return {
+                "active_workers": self._active_workers,
+                "worker_threads": len(self._worker_threads),
+                "pending_tasks": len(self._pending_tasks),
+                "max_workers": self.max_catalog_workers,
+                "max_queue_size": self.max_catalog_queue_size,
+            }
+
+    @property
+    def config_generation(self) -> int:
+        with self._lock:
+            return self._config_generation
 
     def get_quirks(
         self,
@@ -2737,46 +2842,83 @@ class GatewayRuntimeState:
                     self._key_cache[gateway.id] = (now, secret_val)
         return secret_val
 
-    def list_gateway_models(
+    @staticmethod
+    def _filtered_static_models(gateway: GatewayConfig) -> List[str]:
+        filtered_static: List[str] = []
+        seen_static = set()
+        for mid in gateway.models:
+            if mid not in seen_static and model_matches_filters(
+                mid, gateway.include_models, gateway.exclude_models
+            ):
+                seen_static.add(mid)
+                filtered_static.append(mid)
+        return filtered_static
+
+    def _publish_catalog_locked(
+        self,
+        gid: str,
+        cfg_hash: str,
+        expected_gen: Optional[int],
+        ts_mono: float,
+        models: Sequence[str],
+    ) -> bool:
+        if expected_gen is not None and self._config_generation != expected_gen:
+            return False
+        if self._config_hashes.get(gid) != cfg_hash:
+            return False
+        if not self._gateway_enabled.get(gid, False):
+            return False
+        self._catalog_cache[gid] = (ts_mono, list(models))
+        self._catalog_hashes[gid] = cfg_hash
+        return True
+
+    def _read_cached_catalogs_locked(self, gateways: Dict[str, GatewayConfig]) -> Dict[str, List[str]]:
+        catalogs: Dict[str, List[str]] = {}
+        for gid, gw in (gateways or {}).items():
+            if not gw.enabled:
+                continue
+            cfg_hash = self._config_hashes.get(gid)
+            cached = self._catalog_cache.get(gid)
+            cached_hash = self._catalog_hashes.get(gid)
+            if cached is not None and cached_hash == cfg_hash:
+                catalogs[gid] = [
+                    m for m in cached[1]
+                    if model_matches_filters(m, gw.include_models, gw.exclude_models)
+                ]
+            else:
+                catalogs[gid] = self._filtered_static_models(gw)
+        return catalogs
+
+    def get_cached_gateway_catalogs(
+        self,
+        gateways: Dict[str, GatewayConfig],
+        *,
+        authoritative: bool = False,
+    ) -> Dict[str, List[str]]:
+        """Return defensive copies of cached or static gateway model lists with zero network/CLI I/O."""
+        gws = gateways or {}
+        self.sync_gateways(gws, authoritative=authoritative)
+        with self._lock:
+            return self._read_cached_catalogs_locked(gws)
+
+    def _probe_gateway_models_network(
         self,
         gateway: GatewayConfig,
         *,
-        force_refresh: bool = False,
         timeout_s: float = 4.0,
         http_get: Optional[Callable[..., Any]] = None,
-    ) -> List[str]:
-        if not gateway.enabled:
-            return []
-        now = time.time()
-        with self._lock:
-            self._ensure_gateway_fresh_locked(gateway)
-            cached = self._catalog_cache.get(gateway.id)
-            if not force_refresh and cached and (now - cached[0]) < self.catalog_ttl_s:
-                return list(cached[1])
-
-        # Fast static short-circuit BEFORE resolve_api_key() / HTTP probe (0 subprocesses, 0 HTTP)
-        if gateway.static_models_only:
-            filtered_static: List[str] = []
-            seen_static = set()
-            for mid in gateway.models:
-                if mid not in seen_static and model_matches_filters(
-                    mid, gateway.include_models, gateway.exclude_models
-                ):
-                    seen_static.add(mid)
-                    filtered_static.append(mid)
-            with self._lock:
-                self._catalog_cache[gateway.id] = (now, list(filtered_static))
-            return filtered_static
-
+    ) -> Tuple[List[str], bool]:
+        """Probe upstream `/models` outside `_lock`. Returns `(filtered_models, probe_succeeded)`."""
         raw_ids: List[str] = []
         url = build_upstream_url(gateway.base_url, "/models")
         headers = {"Accept": "application/json", **gateway.extra_headers}
-        api_key = self.resolve_api_key(gateway)
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        getter = http_get or requests.get
+        probe_ok = False
         try:
+            api_key = self.resolve_api_key(gateway)
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            getter = http_get or requests.get
             if http_get is None:
                 resp = requests.get(url, headers=headers, timeout=timeout_s, allow_redirects=False)
             else:
@@ -2800,13 +2942,11 @@ class GatewayRuntimeState:
                         raw_ids.append(str(ent["id"]).strip())
                     elif isinstance(ent, str) and ent.strip():
                         raw_ids.append(ent.strip())
+                probe_ok = True
             else:
                 logger.warning("Gateway %s /models probe returned HTTP %s", gateway.id, status_code)
         except Exception as exc:
             logger.warning("Gateway %s /models probe failed (%s)", gateway.id, type(exc).__name__)
-            with self._lock:
-                if cached:
-                    return list(cached[1])
 
         for static_m in gateway.models:
             if static_m not in raw_ids:
@@ -2818,10 +2958,435 @@ class GatewayRuntimeState:
             if mid not in seen and model_matches_filters(mid, gateway.include_models, gateway.exclude_models):
                 seen.add(mid)
                 filtered.append(mid)
+        return filtered, probe_ok
+
+    def list_gateway_models(
+        self,
+        gateway: GatewayConfig,
+        *,
+        force_refresh: bool = False,
+        timeout_s: float = 4.0,
+        http_get: Optional[Callable[..., Any]] = None,
+    ) -> List[str]:
+        if not gateway.enabled:
+            return []
+        now = time.monotonic()
+        with self._lock:
+            cfg_hash = self._ensure_gateway_fresh_locked(gateway)
+            gen_at_start = self._config_generation
+            cached = self._catalog_cache.get(gateway.id)
+            cached_hash = self._catalog_hashes.get(gateway.id)
+            if (
+                not force_refresh
+                and cached is not None
+                and cached_hash == cfg_hash
+                and (now - cached[0]) < self.catalog_ttl_s
+            ):
+                return list(cached[1])
+
+        # Fast static short-circuit BEFORE resolve_api_key() / HTTP probe (0 subprocesses, 0 HTTP)
+        if gateway.static_models_only:
+            filtered_static = self._filtered_static_models(gateway)
+            with self._lock:
+                self._publish_catalog_locked(
+                    gateway.id, cfg_hash, gen_at_start, time.monotonic(), filtered_static
+                )
+            return list(filtered_static)
+
+        filtered, probe_ok = self._probe_gateway_models_network(
+            gateway, timeout_s=timeout_s, http_get=http_get
+        )
+        if probe_ok:
+            with self._lock:
+                self._publish_catalog_locked(
+                    gateway.id, cfg_hash, gen_at_start, time.monotonic(), filtered
+                )
+            return list(filtered)
 
         with self._lock:
-            self._catalog_cache[gateway.id] = (now, list(filtered))
-        return filtered
+            cur_cached = self._catalog_cache.get(gateway.id)
+            if (
+                cur_cached is not None
+                and self._config_hashes.get(gateway.id) == cfg_hash
+                and self._gateway_enabled.get(gateway.id, False)
+            ):
+                return list(cur_cached[1])
+        return self._filtered_static_models(gateway)
+
+    def _needs_refresh_locked(
+        self,
+        gid: str,
+        gw: GatewayConfig,
+        now_mono: float,
+        *,
+        force_refresh: bool,
+    ) -> bool:
+        if not gw.enabled:
+            return False
+        cfg_hash = self._config_hashes.get(gid)
+        if cfg_hash is None:
+            return False
+        cached = self._catalog_cache.get(gid)
+        cached_hash = self._catalog_hashes.get(gid)
+        if gw.static_models_only:
+            if cached is None or cached_hash != cfg_hash:
+                self._publish_catalog_locked(
+                    gid, cfg_hash, self._config_generation, now_mono, self._filtered_static_models(gw)
+                )
+            return False
+        if force_refresh:
+            return True
+        if cached is None or cached_hash != cfg_hash:
+            return True
+        return (now_mono - cached[0]) >= self.catalog_ttl_s
+
+    def _gid_in_cooldown_locked(self, gid: str, gen: int, now_mono: float) -> bool:
+        entry = self._last_gid_attempt_mono.get(gid)
+        if entry is None or entry[0] != gen:
+            return False
+        return (now_mono - entry[1]) < self.catalog_refresh_cooldown_s
+
+    def _finalize_batch_locked(self, batch: _CatalogRefreshBatch, now_mono: float) -> None:
+        if batch.done_event.is_set():
+            return
+        if self._inflight_batches.get(batch.generation) is batch:
+            self._inflight_batches.pop(batch.generation, None)
+        self._last_batch_attempt_mono[batch.generation] = now_mono
+        self._last_batch_had_error[batch.generation] = bool(batch.failed_gids or batch.timed_out)
+        batch.done_event.set()
+
+    def _prune_pending_tasks_locked(
+        self,
+        now_mono: float,
+        *,
+        replace_gen: Optional[int] = None,
+        replace_gids: Optional[Set[str]] = None,
+    ) -> None:
+        if not self._pending_tasks:
+            return
+        kept: deque[_CatalogProbeTask] = deque()
+        while self._pending_tasks:
+            task = self._pending_tasks.popleft()
+            batch = task.batch
+            expired = now_mono >= batch.deadline_mono
+            stale = (
+                self._config_generation != task.batch.generation
+                or self._config_hashes.get(task.gid) != task.cfg_hash
+                or not self._gateway_enabled.get(task.gid, False)
+            )
+            superseded = (
+                replace_gen is not None
+                and replace_gids is not None
+                and task.batch.generation == replace_gen
+                and task.gid in replace_gids
+            )
+            if expired or stale or superseded:
+                if expired:
+                    batch.timed_out = True
+                batch.remaining_tasks = max(0, batch.remaining_tasks - 1)
+                if batch.remaining_tasks == 0:
+                    self._finalize_batch_locked(batch, now_mono)
+                continue
+            kept.append(task)
+        self._pending_tasks = kept
+
+    def _pop_next_valid_task_locked(self) -> Optional[_CatalogProbeTask]:
+        now_mono = time.monotonic()
+        while self._pending_tasks:
+            task = self._pending_tasks.popleft()
+            batch = task.batch
+            expired = now_mono >= batch.deadline_mono
+            stale = (
+                self._config_generation != task.batch.generation
+                or self._config_hashes.get(task.gid) != task.cfg_hash
+                or not self._gateway_enabled.get(task.gid, False)
+            )
+            if expired or stale:
+                if expired:
+                    batch.timed_out = True
+                batch.remaining_tasks = max(0, batch.remaining_tasks - 1)
+                if batch.remaining_tasks == 0:
+                    self._finalize_batch_locked(batch, now_mono)
+                continue
+            return task
+        return None
+
+    def _execute_probe_task(self, task: _CatalogProbeTask) -> Tuple[List[str], bool]:
+        gw = task.gateway
+        if task.use_list_override:
+            raw_models = (
+                self.list_gateway_models(
+                    gw, force_refresh=True, timeout_s=task.timeout_s, http_get=task.http_get
+                )
+                if task.http_get is not None
+                else self.list_gateway_models(
+                    gw, force_refresh=True, timeout_s=task.timeout_s
+                )
+            )
+            filtered: List[str] = []
+            seen_m: Set[str] = set()
+            for m in raw_models or ():
+                if m not in seen_m and model_matches_filters(
+                    m, gw.include_models, gw.exclude_models
+                ):
+                    seen_m.add(m)
+                    filtered.append(m)
+            return filtered, True
+        return self._probe_gateway_models_network(
+            gw, timeout_s=task.timeout_s, http_get=task.http_get
+        )
+
+    def _catalog_worker_loop(self) -> None:
+        cur_thread = threading.current_thread()
+        while True:
+            with self._lock:
+                task = self._pop_next_valid_task_locked()
+                while task is None:
+                    self._idle_workers += 1
+                    try:
+                        self._worker_cv.wait(timeout=5.0)
+                    finally:
+                        self._idle_workers = max(0, self._idle_workers - 1)
+                    task = self._pop_next_valid_task_locked()
+                    if task is None:
+                        self._worker_threads.discard(cur_thread)
+                        return
+                self._active_workers += 1
+
+            probe_ok = False
+            filtered: List[str] = []
+            try:
+                filtered, probe_ok = self._execute_probe_task(task)
+            except Exception as exc:
+                logger.warning(
+                    "Gateway %s catalog probe failed (%s)", task.gid, type(exc).__name__
+                )
+                filtered = []
+                probe_ok = False
+            finally:
+                now_done = time.monotonic()
+                with self._lock:
+                    self._active_workers = max(0, self._active_workers - 1)
+                    batch = task.batch
+                    if now_done <= batch.deadline_mono:
+                        batch.probed_gids.add(task.gid)
+                        if probe_ok:
+                            self._publish_catalog_locked(
+                                task.gid,
+                                task.cfg_hash,
+                                batch.generation,
+                                now_done,
+                                filtered,
+                            )
+                        else:
+                            batch.failed_gids.add(task.gid)
+                    else:
+                        batch.timed_out = True
+                    self._last_gid_attempt_mono[task.gid] = (batch.generation, now_done)
+                    batch.remaining_tasks = max(0, batch.remaining_tasks - 1)
+                    if batch.remaining_tasks == 0:
+                        self._finalize_batch_locked(batch, now_done)
+
+    def _enqueue_refresh_batch_locked(
+        self,
+        batch: _CatalogRefreshBatch,
+        targets: List[Tuple[str, GatewayConfig, str]],
+        *,
+        timeout_s: float,
+        http_get: Optional[Callable[..., Any]],
+        use_list_override: bool,
+        now_mono: float,
+    ) -> None:
+        replace_gids = {gid for gid, _, _ in targets}
+        self._prune_pending_tasks_locked(
+            now_mono,
+            replace_gen=batch.generation,
+            replace_gids=replace_gids,
+        )
+        for gid, gw, cfg_hash in targets:
+            self._last_gid_attempt_mono[gid] = (batch.generation, now_mono)
+            if len(self._pending_tasks) >= self.max_catalog_queue_size:
+                batch.failed_gids.add(gid)
+                continue
+            self._pending_tasks.append(
+                _CatalogProbeTask(
+                    batch=batch,
+                    gid=gid,
+                    gateway=gw,
+                    cfg_hash=cfg_hash,
+                    timeout_s=timeout_s,
+                    http_get=http_get,
+                    use_list_override=use_list_override,
+                )
+            )
+            batch.remaining_tasks += 1
+
+        if batch.remaining_tasks == 0:
+            self._finalize_batch_locked(batch, now_mono)
+            return
+
+        desired_workers = min(
+            self.max_catalog_workers,
+            self._active_workers + len(self._pending_tasks),
+        )
+        while len(self._worker_threads) < desired_workers:
+            self._worker_seq += 1
+            t = threading.Thread(
+                target=self._catalog_worker_loop,
+                name=f"gw-cat-probe-{self._worker_seq}",
+                daemon=True,
+            )
+            self._worker_threads.add(t)
+            t.start()
+        self._worker_cv.notify_all()
+
+    def refresh_gateway_catalogs(
+        self,
+        gateways: Dict[str, GatewayConfig],
+        *,
+        force_refresh: bool = False,
+        non_blocking: bool = False,
+        timeout_s: float = 3.5,
+        max_deadline_s: Optional[float] = None,
+        max_workers: Optional[int] = None,
+        http_get: Optional[Callable[..., Any]] = None,
+        authoritative: bool = False,
+    ) -> Dict[str, List[str]]:
+        """Single-flight, globally bounded-concurrency gateway catalog read/refresh."""
+        del max_workers  # Global pool enforces runtime-wide max_catalog_workers <= K across batches.
+        gws = gateways or {}
+        self.sync_gateways(gws, authoritative=authoritative)
+        enabled_items = [(gid, gw) for gid, gw in gws.items() if gw.enabled]
+        if not enabled_items:
+            return {}
+
+        deadline_s = (
+            self.catalog_batch_deadline_s
+            if max_deadline_s is None
+            else max(0.05, float(max_deadline_s))
+        )
+        use_list_override = "list_gateway_models" in self.__dict__
+
+        if non_blocking and not force_refresh:
+            with self._lock:
+                now = time.monotonic()
+                gen = self._config_generation
+                existing_batch = self._inflight_batches.get(gen)
+                if existing_batch is not None and now >= existing_batch.deadline_mono:
+                    existing_batch.timed_out = True
+                    self._finalize_batch_locked(existing_batch, now)
+                    existing_batch = None
+                targets = [
+                    (gid, gw, self._config_hashes[gid])
+                    for gid, gw in enabled_items
+                    if self._needs_refresh_locked(gid, gw, now, force_refresh=False)
+                    and not self._gid_in_cooldown_locked(gid, gen, now)
+                ]
+                if targets and existing_batch is None:
+                    batch_to_run = _CatalogRefreshBatch(
+                        generation=gen,
+                        force=False,
+                        started_mono=now,
+                        deadline_mono=now + deadline_s,
+                        target_gids={gid for gid, _, _ in targets},
+                    )
+                    self._inflight_batches[gen] = batch_to_run
+                    self._last_batch_attempt_mono[gen] = now
+                    self._enqueue_refresh_batch_locked(
+                        batch_to_run,
+                        targets,
+                        timeout_s=timeout_s,
+                        http_get=http_get,
+                        use_list_override=use_list_override,
+                        now_mono=now,
+                    )
+                return self._read_cached_catalogs_locked(gws)
+
+        req_start_mono = time.monotonic()
+        req_deadline_mono = req_start_mono + deadline_s
+        probed_in_joined: Set[str] = set()
+        for _ in range(2):
+            existing_batch: Optional[_CatalogRefreshBatch] = None
+            new_batch: Optional[_CatalogRefreshBatch] = None
+            targets: List[Tuple[str, GatewayConfig, str]] = []
+            with self._lock:
+                now = time.monotonic()
+                gen = self._config_generation
+                existing_batch = self._inflight_batches.get(gen)
+                if existing_batch is not None and now >= existing_batch.deadline_mono:
+                    existing_batch.timed_out = True
+                    self._finalize_batch_locked(existing_batch, now)
+                    existing_batch = None
+                if existing_batch is None:
+                    for gid, gw in enabled_items:
+                        if gid in probed_in_joined:
+                            continue
+                        if not self._needs_refresh_locked(gid, gw, now, force_refresh=force_refresh):
+                            continue
+                        if not force_refresh and self._gid_in_cooldown_locked(gid, gen, now):
+                            continue
+                        targets.append((gid, gw, self._config_hashes[gid]))
+                    if not targets:
+                        return self._read_cached_catalogs_locked(gws)
+                    rem_s = req_deadline_mono - now
+                    if rem_s <= 0:
+                        return self._read_cached_catalogs_locked(gws)
+                    new_batch = _CatalogRefreshBatch(
+                        generation=gen,
+                        force=force_refresh,
+                        started_mono=now,
+                        deadline_mono=min(now + deadline_s, req_deadline_mono),
+                        target_gids={gid for gid, _, _ in targets},
+                    )
+                    self._inflight_batches[gen] = new_batch
+                    self._last_batch_attempt_mono[gen] = now
+                    self._enqueue_refresh_batch_locked(
+                        new_batch,
+                        targets,
+                        timeout_s=timeout_s,
+                        http_get=http_get,
+                        use_list_override=use_list_override,
+                        now_mono=now,
+                    )
+
+            if existing_batch is not None:
+                while not existing_batch.done_event.is_set():
+                    rem = min(req_deadline_mono, existing_batch.deadline_mono) - time.monotonic()
+                    if rem <= 0:
+                        break
+                    existing_batch.done_event.wait(timeout=min(rem, 0.05))
+                with self._lock:
+                    now_after_wait = time.monotonic()
+                    if now_after_wait >= existing_batch.deadline_mono and not existing_batch.done_event.is_set():
+                        existing_batch.timed_out = True
+                        self._finalize_batch_locked(existing_batch, now_after_wait)
+                    probed_in_joined.update(existing_batch.probed_gids)
+                    covered_all = all(
+                        gid in existing_batch.target_gids for gid, _ in enabled_items
+                    )
+                if time.monotonic() >= req_deadline_mono:
+                    break
+                if not force_refresh and covered_all:
+                    break
+                continue
+
+            if new_batch is not None:
+                while not new_batch.done_event.is_set():
+                    rem = min(req_deadline_mono, new_batch.deadline_mono) - time.monotonic()
+                    if rem <= 0:
+                        break
+                    new_batch.done_event.wait(timeout=min(rem, 0.05))
+                with self._lock:
+                    now_after_batch = time.monotonic()
+                    if now_after_batch >= new_batch.deadline_mono and not new_batch.done_event.is_set():
+                        new_batch.timed_out = True
+                        self._finalize_batch_locked(new_batch, now_after_batch)
+                    # Prune any queued-not-started tasks belonging to expired batch immediately.
+                    self._prune_pending_tasks_locked(now_after_batch)
+                break
+
+        with self._lock:
+            return self._read_cached_catalogs_locked(gws)
 
 
 _PI_API_TO_DIALECT: Dict[str, str] = {

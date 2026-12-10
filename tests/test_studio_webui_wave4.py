@@ -104,11 +104,17 @@ class TestWave4UnifiedWorkspaceContracts(unittest.TestCase):
         # 1) effectiveBot & selectedBotObj
         self.assertIn("if (isFederationMode) return \"\";", ws_src)
         self.assertIn("isTeamMode || isFederationMode", ws_src)
-        # 2) fetchModels / fetchBotConfig
+        # 2) fetchModels / fetchBotConfig guard via WorkspaceMetaRefreshCoordinator
         self.assertRegex(
             ws_src,
-            r"const seq = \+\+modelsSeqRef\.current;\s*if \(isFederationMode\)",
+            r"const reqBot =\s*!isFederationMode && effectiveBot && !isSpecialTarget\(effectiveBot\)\s*\?\s*effectiveBot\s*:\s*\"\";",
         )
+        self.assertIn("getMetaCoordinator().setContext", ws_src)
+        meta_refresh_src = (REPO_ROOT / "webui" / "src" / "workspaceMetaRefresh.ts").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("if (ctx.isFederationMode)", meta_refresh_src)
+        self.assertIn("if (!this.mounted || this.isFederationMode", meta_refresh_src)
         # 3) probeAndAttachActiveTurn preserves exact line 1 & guards isFederationModeRef on next line
         self.assertIn(
             "if (isReadonly || !cid || streamingRef.current) return;\n      if (isFederationModeRef.current) return;",

@@ -39,6 +39,7 @@ import { MobileMoreSheet } from "./components/MobileMoreSheet";
 import { SettingsView } from "./components/SettingsView";
 import { useTheme } from "./theme";
 import { NAV_COLLAPSED_KEY, readNavCollapsed, writeLayoutPreference } from "./splitLayout";
+import { routeStudioBotSseEvent } from "./botEventScheduler";
 import { SplitHandle, useLayoutMeasure, useLayoutWidth } from "./components/SplitHandle";
 import { OpenBaoConfigView } from "./components/OpenBaoConfigView";
 import { OverviewView, type OverviewNavigateOptions } from "./components/OverviewView";
@@ -617,24 +618,36 @@ export function App() {
         } else if (ev.type === "schedule_updated") {
           setSchedulesEventVer((n) => n + 1);
           setOverviewEventVer((n) => n + 1);
-        } else if (ev.type === "bots_updated") {
+        } else if (
+          ev.type === "bots_updated" ||
+          ev.type === "federation_updated" ||
+          ev.type === "gateways_updated" ||
+          ev.type === "workbench_state_updated"
+        ) {
           const d = ev.data || {};
-          setBotsEventVer((n) => n + 1);
-          setOverviewEventVer((n) => n + 1);
-          pushRoomEvent({
-            type: "bots_updated",
-            room_id: "lobby",
-            ts: typeof d.ts === "number" ? d.ts : Math.floor(Date.now() / 1000),
+          routeStudioBotSseEvent(ev, {
+            onBotsUpdated: () => {
+              setBotsEventVer((n) => n + 1);
+              setOverviewEventVer((n) => n + 1);
+              pushRoomEvent({
+                type: "bots_updated",
+                room_id: "lobby",
+                ts: typeof d.ts === "number" ? d.ts : Math.floor(Date.now() / 1000),
+              });
+            },
+            onFederationUpdated: () => {
+              setFederationEventVer((n) => n + 1);
+            },
+            onGatewaysUpdated: () => {
+              setGatewaysEventVer((n) => n + 1);
+            },
+            onWorkbenchStateUpdated: () => {
+              setWorkbenchStateEventVer((n) => n + 1);
+            },
           });
-        } else if (ev.type === "federation_updated") {
-          setFederationEventVer((n) => n + 1);
-        } else if (ev.type === "gateways_updated") {
-          setGatewaysEventVer((n) => n + 1);
         } else if (ev.type === "accounts_updated") {
           setAccountsEventVer((n) => n + 1);
           setOverviewEventVer((n) => n + 1);
-        } else if (ev.type === "workbench_state_updated") {
-          setWorkbenchStateEventVer((n) => n + 1);
         } else if (ev.type === "session_updated") {
           const d = ev.data || {};
           setSessionSyncEvent((prev) => ({
