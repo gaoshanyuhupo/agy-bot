@@ -85,6 +85,7 @@ class LiveDraftStreamer:
         enable_transcript_probe=True,
     ):
         self._host = host
+        self._team_context = _team_runtime.current()
         h = self._get_host()
         norm_tid_fn = _host_attr("_normalize_thread_id", _default_normalize_thread_id, host=h)
         alloc_fn = _host_attr("alloc_draft_pair", alloc_draft_pair, host=h)
@@ -145,13 +146,15 @@ class LiveDraftStreamer:
     def _tg(self, method, **kwargs):
         fn = _host_attr("tg", None, host=self._get_host())
         if callable(fn):
-            return fn(method, **kwargs)
+            with _team_runtime.activate(self._team_context), _team_runtime.effect(self._get_host(), ctx=self._team_context):
+                return fn(method, **kwargs)
         return None
 
     def _tg_send_in_route(self, method, chat_id, *, thread_id=None, **kwargs):
         fn = _host_attr("tg_send_in_route", None, host=self._get_host())
         if callable(fn):
-            return fn(method, chat_id, thread_id=thread_id, **kwargs)
+            with _team_runtime.activate(self._team_context), _team_runtime.effect(self._get_host(), ctx=self._team_context):
+                return fn(method, chat_id, thread_id=thread_id, **kwargs)
         return self._tg(method, chat_id=chat_id, **kwargs)
 
     def _tg_flood_remaining(self, chat_id):
@@ -415,10 +418,11 @@ class LiveDraftStreamer:
         # Deliver permanent response FIRST (with 429 wait + multi-chunk pacing + rescue) BEFORE deleting fallback bubble!
         send_rich_fn = _host_attr("send_rich", None, host=h)
         if callable(send_rich_fn):
-            last_mid, last_html = send_rich_fn(
-                self.chat_id, final_text, header_html=header_html,
-                footer_str=footer_str, reply_markup=reply_markup, thread_id=self.thread_id,
-            )
+            with _team_runtime.activate(self._team_context), _team_runtime.effect(h, ctx=self._team_context, chat_id=self.chat_id, thread_id=self.thread_id):
+                last_mid, last_html = send_rich_fn(
+                    self.chat_id, final_text, header_html=header_html,
+                    footer_str=footer_str, reply_markup=reply_markup, thread_id=self.thread_id,
+                )
         else:
             last_mid, last_html = None, None
 
@@ -834,3 +838,9 @@ class _NoOpStreamer:
 
     def start_next_segment(self, start_line=0):
         self.start_line = start_line
+
+
+try:
+    import team_mirror_runtime as _team_runtime
+except ImportError:
+    from bridge import team_mirror_runtime as _team_runtime

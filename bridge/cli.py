@@ -29,6 +29,8 @@ REPO_ROOT_DIR = BRIDGE_PKG_DIR.parent
 RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "bridge.py",
     "job_queue.py",
+    "team_mirrors.py",
+    "team_mirror_runtime.py",
     "agent_driver.py",
     "pi_driver.py",
     "external_drivers.py",

@@ -1837,6 +1837,8 @@ def claim_job(
         job = _read_json(fp, None)
         if not isinstance(job, dict):
             return None
+        if job.get("team_context"):
+            return None  # Team external drivers are not yet context/revocation safe.
         if job.get("target_bot") != norm:
             return None
         if job.get("status") != "queued":
@@ -2669,6 +2671,7 @@ def dispatch_jobs_in_dir(
                     "batch_acked": False,
                     "batch_acked_at": 0.0,
                     "batch_replay_count": 0,
+                    "team_context": spec.get("_team_context"),
                     "label": str(spec.get("label") or "")[:120],
                     "from_bot": sender,
                     "target_bot": th,
@@ -3445,6 +3448,12 @@ def record_group_message(
     else:
         sender = re.sub(r"\s+", " ", (sender_handle or "").strip().lstrip("@"))[:32] or "user"
         role = "human"
+    try:
+        import team_mirror_runtime as _tmr
+    except ImportError:
+        from bridge import team_mirror_runtime as _tmr
+    team_ctx = _tmr.current()
+    team_tag = (team_ctx["team_id"], team_ctx["binding_generation"]) if team_ctx else None
     fp = hashlib.sha1(f"{norm_tid}|{sender}|{excerpt[:120]}".encode("utf-8", errors="replace")).hexdigest()[:12]
 
     path = _group_history_path(cid)
@@ -3455,9 +3464,11 @@ def record_group_message(
         entries = list(data.get("entries") or [])
         if mid > 0:
             for existing in entries:
-                if int(existing.get("msg_id") or 0) == mid:
+                existing_tag = (existing.get("team_id"), existing.get("binding_generation")) if existing.get("team_id") else None
+                if (int(existing.get("msg_id") or 0) == mid and _norm_tid(existing.get("thread_id")) == norm_tid
+                        and existing_tag == team_tag):
                     return None
-        else:
+        elif not team_ctx:
             for existing in entries[-5:]:
                 if existing.get("fingerprint") == fp and abs(now - float(existing.get("ts") or 0)) < 5.0:
                     return None
@@ -3477,6 +3488,9 @@ def record_group_message(
             "source": src_norm,
             "fingerprint": fp,
         }
+        if team_ctx:
+            entry["team_id"] = team_ctx["team_id"]
+            entry["binding_generation"] = team_ctx["binding_generation"]
         entries.append(entry)
         if len(entries) > GROUP_HISTORY_LIMIT:
             entries = entries[-GROUP_HISTORY_LIMIT:]
@@ -3515,7 +3529,14 @@ def get_unseen_group_history(
         ckey = _cursor_key(norm_bot, norm_tid)
         cursor = int(cursors.get(ckey) or 0)
 
-        thread_entries = [e for e in entries if _norm_tid(e.get("thread_id")) == norm_tid]
+        try:
+            import team_mirror_runtime as _tmr
+        except ImportError:
+            from bridge import team_mirror_runtime as _tmr
+        ctx = _tmr.current()
+        thread_entries = [e for e in entries if _norm_tid(e.get("thread_id")) == norm_tid
+                          and (not ctx or (e.get("team_id") == ctx["team_id"]
+                               and e.get("binding_generation") == ctx["binding_generation"]))]
         if not thread_entries:
             return []
 

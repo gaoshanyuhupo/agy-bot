@@ -318,6 +318,9 @@ class _JobQueue:
                     "user_role": str(val.get("user_role") or "admin"),
                     "user_id": val.get("user_id"),
                 }
+                for key in ("override_project", "override_workdir", "team_context"):
+                    if key in val:
+                        ser_payload[key] = val[key]
                 if val.get("lb_takeover_kind"):
                     ser_payload["lb_takeover_kind"] = str(val.get("lb_takeover_kind"))
                     ser_payload["lb_session_gen"] = int(val.get("lb_session_gen") or 0)
@@ -378,6 +381,17 @@ class _JobQueue:
                 "user_role": str(raw_payload.get("user_role") or "admin"),
                 "user_id": raw_payload.get("user_id"),
             }
+            for key in ("override_project", "override_workdir", "team_context"):
+                if key in raw_payload:
+                    turn_meta[key] = raw_payload[key]
+            if str(skey).startswith("team_mirror:") and not turn_meta.get("team_context"):
+                return None
+            if turn_meta.get("team_context") and host is not None:
+                try:
+                    with _team_runtime.guard(host, turn_meta["team_context"]):
+                        pass
+                except _team_runtime.TeamAccessRevoked:
+                    return None
             if raw_payload.get("lb_takeover_kind"):
                 turn_meta["lb_takeover_kind"] = str(raw_payload.get("lb_takeover_kind"))
                 turn_meta["lb_session_gen"] = int(raw_payload.get("lb_session_gen") or 0)
@@ -392,6 +406,11 @@ class _JobQueue:
         else:
             return None
 
+        if host is not None and hasattr(host, "list_agy_projects"):
+            snap = _team_runtime.snapshot(host)
+            if (chat_id, thread_id) in snap.configured_pairs:
+                if not (isinstance(payload, tuple) and payload[0] == "__CHAT_TURN__" and payload[1].get("team_context")):
+                    return None
         return (chat_id, thread_id, skey, payload)
 
     @staticmethod
@@ -1047,6 +1066,10 @@ def restore_persisted_queue(ttl_sec=None, recovered_in_flight=None, notify=True,
         for (chat_id, thread_id), cnt in summary["routes"].items():
             if not chat_id:
                 continue
+            if h is not None and hasattr(h, "list_agy_projects"):
+                snap = _team_runtime.snapshot(h)
+                if (chat_id, thread_id) in snap.configured_pairs:
+                    continue
             try:
                 send_fn(
                     chat_id,
@@ -1057,3 +1080,14 @@ def restore_persisted_queue(ttl_sec=None, recovered_in_flight=None, notify=True,
             except Exception as e:
                 _host_log("restore_persisted_queue notify failed (%s): %r" % (chat_id, e), host=h)
     return summary
+
+
+try:
+    import team_mirror_runtime as _team_runtime
+except ImportError:
+    from bridge import team_mirror_runtime as _team_runtime
+
+_JobQueue.put = _team_runtime.wrap_queue(_JobQueue.put)
+_JobQueue.put_front = _team_runtime.wrap_queue(_JobQueue.put_front)
+_JobQueue.put_front_and_mark_dispatched_preempt = _team_runtime.wrap_queue(_JobQueue.put_front_and_mark_dispatched_preempt)
+_JobQueue.defer_item = _team_runtime.wrap_queue(_JobQueue.defer_item)

@@ -33,6 +33,7 @@ from .control_plane import StudioControlPlane
 from .data_sources import StudioDataSources
 from .egress_pool_service import StudioEgressPoolService
 from .event_hub import StudioEventHub
+from .team_mirror_service import load_policy, team_allowed, room_team_id
 from .federation_service import StudioFederationService
 from .gateway_service import GatewayService
 from .stt_service import STTService
@@ -351,8 +352,49 @@ def create_app(
         os.environ.get("AGY_STUDIO_DIST_DIR", str(DEFAULT_STATIC_DIST_DIR))
     )
 
+    async def team_policy_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+        # Authorization before Team lookup, body parsing, or audit means denied users cannot
+        # distinguish a deleted Team or harvest metadata from error messages.
+        path = request.path
+        if path.startswith("/api/rooms") or path.startswith("/api/federation"):
+            policy = load_policy(sources)
+            if not policy.readable or policy.namespace_present:
+                ok, sess, err, sc = await auth.authenticate_request(request)
+                if not ok or not sess:
+                    return studio_auth_error(err, status=sc)
+                if not policy.readable:
+                    if (path == "/api/rooms" and request.method == "GET"
+                            and getattr(policy, "activation_known", True) is False):
+                        # Compatibility is presentation-only: never inspect room/Team files,
+                        # restore authorization, or make a legacy send/history fallback.
+                        return web.json_response({"ok": True, "rooms": [{
+                            "room_id": "lobby", "title": "大厅 Lobby", "topic": "多 Bot 协作频道",
+                            "mode": "web_room", "mirror_bound": False, "default_bot": "",
+                            "message_count": 0, "last_seq": 0}], "total": 1})
+                    if path == "/api/federation/workbench/chatroom/messages":
+                        return web.json_response({"ok": False, "source": "studio_api",
+                            "code": "SECURITY_SYMLINK_REJECTED", "error": "资源不可访问"}, status=403)
+                allowed = policy.readable
+                if path.startswith("/api/rooms/"):
+                    rid = request.match_info.get("room_id", "")
+                    tid = room_team_id(rid, sources)
+                    if tid:
+                        allowed = allowed and team_allowed(sources, tid, sess,
+                            "read" if request.method in ("GET", "HEAD") else "write", policy=policy)
+                elif path.startswith("/api/federation"):
+                    tid = request.match_info.get("team_id", "")
+                    if tid:
+                        action = "read" if request.method in ("GET", "HEAD") else "admin"
+                        allowed = allowed and policy.allows(tid, str(sess.get("bot") or ""),
+                            sess.get("user_id"), action=action)
+                    elif path != "/api/federation/teams" or request.method != "GET":
+                        allowed = allowed and policy.global_admin(str(sess.get("bot") or ""), sess.get("user_id"))
+                if not allowed:
+                    return studio_auth_error("资源不可访问", status=403)
+        return await handler(request)
+
     app = web.Application(
-        middlewares=[web.middleware(security_headers_middleware)],
+        middlewares=[web.middleware(security_headers_middleware), web.middleware(team_policy_middleware)],
         client_max_size=28 * 1024 * 1024,
     )
     app[AUTH_MGR_KEY] = auth

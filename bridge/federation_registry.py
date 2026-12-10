@@ -2605,3 +2605,38 @@ def cancel_pull_job(
 
 def get_pull_job(job_id: str, *, bus_dir: Optional[str] = None) -> Optional[Dict[str, Any]]:
     return PullWorkerQueue(bus_dir).get(job_id)
+
+
+def _serialize_team_policy_mutation(fn):
+    import functools
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            import team_mirrors
+        except ImportError:
+            from bridge import team_mirrors
+        bus_dir = _resolve_bus_dir(kwargs.get("bus_dir"))
+        with team_mirrors.policy_lock(bus_dir):
+            # Match the wrapped function's owner gate *before* any revision
+            # mutation, so denied requests cannot revoke another user's work.
+            assert_owner_auth(kwargs.get("owner_auth"), action=fn.__name__,
+                              bus_dir=bus_dir, env=kwargs.get("env"))
+            if fn.__name__ in ("update_agent", "delete_agent", "revoke_agent"):
+                actor = args[0] if args else kwargs.get("agent_id", "")
+                affected = []
+                for team in list_teams(bus_dir=bus_dir):
+                    members = list(team.get("members") or []) + list(team.get("co_leaders") or []) + [team.get("leader_agent_id")]
+                    if actor in members:
+                        affected.append(team.get("team_id"))
+            else:
+                affected = [args[0] if args else kwargs.get("team_id", "")]
+            # Bump before the registry commit: an interrupted mutation can only
+            # revoke conservatively, never revive pre-mutation queued work.
+            for tid in affected:
+                if tid:
+                    team_mirrors.bump_team_mirror_revision(bus_dir, tid)
+            return fn(*args, **kwargs)
+    return wrapped
+
+for _team_mutation_name in ("create_team", "update_team", "set_team_leader", "add_team_member", "remove_team_member", "delete_team", "update_agent", "delete_agent", "revoke_agent"):
+    globals()[_team_mutation_name] = _serialize_team_policy_mutation(globals()[_team_mutation_name])

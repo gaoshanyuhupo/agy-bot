@@ -32,6 +32,7 @@ from typing import Any
 
 from aiohttp import web
 
+from .team_mirror_service import load_policy, team_allowed, read_team_history
 from .auth import StudioAuthManager, studio_auth_error
 from .data_sources import (
     SecuritySymlinkError,
@@ -72,6 +73,10 @@ _FORBIDDEN_EVENT_KEYS = frozenset({
     "origin_chat_id",
     "origin_thread_id",
     "origin_msg_id",
+    "binding_generation",
+    "default_workdir",
+    "default_project",
+    "bot_key",
     "scope_key",
     "turn_id",
     "owner_user_id",
@@ -157,6 +162,8 @@ class StudioEventHub:
         self.max_streams_per_session = max(1, int(max_streams_per_session))
         self.max_streams_global = max(1, int(max_streams_global))
 
+        self._team_mirror_seen: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
+        self._team_event_context: dict[int, list[tuple[str, str]]] = {}
         self._events: deque[tuple[int, str, dict[str, Any]]] = deque()
         self.epoch = secrets.token_hex(16)
         self._next_seq: int = 1
@@ -313,6 +320,16 @@ class StudioEventHub:
         else:
             updated_at = round(time.time(), 3)
 
+        policy = load_policy(self.data_sources)
+        if policy.namespace_present:
+            context = doc.get("team_context") if isinstance(doc.get("team_context"), dict) else doc
+            team_id = str(context.get("team_id") or "")
+            binding = policy.for_team(team_id) if team_id else None
+            if binding is not None and context.get("binding_generation") == binding.generation:
+                self.publish("room_activity", {"room_id": f"team_{team_id}", "team_id": team_id,
+                    "source": "chat_sync", "bot": bot_slug, "busy": status_raw == "running",
+                    "phase": "thinking" if status_raw == "running" else "idle", "updated_at": updated_at})
+            return
         # Emit sanitized room_activity (ZERO cid/chat_id/paths) before session exclusion check
         # so group/delegation turns still drive live Thinking/Running indicators in Team panel.
         if bot_slug:
@@ -507,6 +524,78 @@ class StudioEventHub:
             return False
         return self._mirror_bot_reply_seq.get(bot_key, 0) > seq_i
 
+    @staticmethod
+    def _event_team_ids(payload: dict[str, Any]) -> set[str]:
+        out: set[str] = set()
+        def visit(value: Any) -> None:
+            if isinstance(value, dict):
+                tid = value.get("team_id")
+                rid = value.get("room_id")
+                if isinstance(tid, str) and tid:
+                    out.add(tid)
+                if isinstance(rid, str) and rid.startswith("team_"):
+                    out.add(rid[5:])
+                for child in value.values():
+                    visit(child)
+            elif isinstance(value, list):
+                for child in value:
+                    visit(child)
+        visit(payload)
+        return out
+
+    def _event_allowed(self, seq: int, event_type: str, data: dict[str, Any], sess: dict[str, Any]) -> bool:
+        policy = load_policy(self.data_sources)
+        if not policy.readable:
+            return False
+        if not policy.namespace_present:
+            # A formerly scoped event never becomes public when namespace disappears.
+            return not self._team_event_context.get(seq)
+        contexts = self._team_event_context.get(seq, [])
+        tids = self._event_team_ids(data)
+        for tid in tids:
+            if not team_allowed(self.data_sources, tid, sess, "read", policy=policy):
+                return False
+        for tid, generation in contexts:
+            binding = policy.for_team(tid)
+            if binding is None or binding.generation != generation or not policy.allows(
+                    tid, str(sess.get("bot") or ""), sess.get("user_id"), action="read"):
+                return False
+        # Unscoped federated/job/session telemetry cannot be attributed safely to a Team.
+        # Keep independent legacy lobby/mirror notifications, but no global identifier-bearing feed.
+        if not tids and not contexts and (event_type == "room_activity" or event_type in {
+                "federation_updated", "session_updated", "job_updated", "jobs_updated",
+                "attention_updated", "approvals_updated"}):
+            return policy.global_admin(str(sess.get("bot") or ""), sess.get("user_id"))
+        return True
+
+    def _poll_team_mirror_history(self, *, bootstrap: bool = False) -> None:
+        policy = load_policy(self.data_sources)
+        active = set()
+        for tid, binding in policy.bindings.items():
+            key = (tid, binding.generation, binding.chat_id, binding.thread_id)
+            active.add(key)
+            messages, _ = read_team_history(self.data_sources, binding, "lobby" if tid == policy.default_team_id else f"team_{tid}")
+            first_seen = key not in self._team_mirror_seen
+            seen = self._team_mirror_seen.setdefault(key, set())
+            for msg in messages:
+                identity = (msg["msg_id"],)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                if first_seen and bootstrap:
+                    continue
+                # Revalidate immediately before event publication; no stale rebind messages.
+                fresh = load_policy(self.data_sources).for_team(tid)
+                if fresh is None or fresh.generation != binding.generation:
+                    break
+                payload = {k: v for k, v in msg.items() if k != "content"}
+                payload.update(team_id=tid, text=msg["content"])
+                self.publish("room_message", payload)
+            # History is bounded; retain only currently stored identities.
+            self._team_mirror_seen[key] = {(m["msg_id"],) for m in messages}
+        for stale in set(self._team_mirror_seen) - active:
+            del self._team_mirror_seen[stale]
+
     def _poll_tg_mirror_history(self, *, bootstrap: bool = False) -> None:
         """Incrementally watch `group_history/<chat_id>.json` and emit `room_message` SSE events (strictly read-only)."""
         mirror = self.data_sources.resolve_tg_mirror()
@@ -664,6 +753,7 @@ class StudioEventHub:
                         except Exception:
                             pass
                         try:
+                            self._poll_team_mirror_history(bootstrap=True)
                             self._poll_tg_mirror_history(bootstrap=True)
                         except asyncio.CancelledError:
                             raise
@@ -842,6 +932,7 @@ class StudioEventHub:
                         except Exception as exc:
                             _warn_throttled("chat_sync", exc)
                     try:
+                        self._poll_team_mirror_history()
                         self._poll_tg_mirror_history(bootstrap=False)
                     except asyncio.CancelledError:
                         raise
@@ -943,8 +1034,15 @@ class StudioEventHub:
         seq = self._next_seq
         self._next_seq += 1
         self._events.append((seq, clean_type, sanitized))
+        tids = self._event_team_ids(payload if isinstance(payload, dict) else {})
+        if tids:
+            policy = load_policy(self.data_sources)
+            for tid in tids:
+                binding = policy.for_team(tid)
+                self._team_event_context.setdefault(seq, []).append((tid, binding.generation if binding else ""))
         while len(self._events) > self.max_events:
             old_seq, _old_type, _old_data = self._events.popleft()
+            self._team_event_context.pop(old_seq, None)
             self._dropped_before_seq = max(self._dropped_before_seq, old_seq)
 
         for entry in list(self._active_streams.values()):
@@ -1234,7 +1332,7 @@ class StudioEventHub:
                     return False
                 return True
 
-            async def _safe_write_frame(frame: bytes) -> bool:
+            async def _safe_write_frame(frame: bytes, event: tuple[int, str, dict[str, Any]] | None = None) -> bool:
                 nonlocal last_write_ts
                 if entry.get("closing"):
                     return False
@@ -1242,6 +1340,8 @@ class StudioEventHub:
                     return False
                 if entry.get("closing"):
                     return False
+                if event is not None and not self._event_allowed(event[0], event[1], event[2], entry):
+                    return True
                 try:
                     await sse_resp.write(frame)
                     last_write_ts = time.monotonic()
@@ -1286,7 +1386,7 @@ class StudioEventHub:
                         ):
                             return sse_resp
                     for s, t, d in replay_batch:
-                        if not await _safe_write_frame(self._format_sse_frame(t, d, seq=s)):
+                        if not await _safe_write_frame(self._format_sse_frame(t, d, seq=s), (s, t, d)):
                             return sse_resp
                         cursor = s
             else:
@@ -1329,7 +1429,7 @@ class StudioEventHub:
                 pending_batch = [(s, t, d) for (s, t, d) in list(self._events) if s > cursor]
                 if pending_batch:
                     for s, t, d in pending_batch:
-                        if not await _safe_write_frame(self._format_sse_frame(t, d, seq=s)):
+                        if not await _safe_write_frame(self._format_sse_frame(t, d, seq=s), (s, t, d)):
                             return sse_resp
                         cursor = s
                     continue

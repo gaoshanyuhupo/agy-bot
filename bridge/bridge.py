@@ -573,6 +573,10 @@ def _normalize_thread_id(tid):
         val = int(tid)
     except (TypeError, ValueError):
         return None
+    runtime = globals().get("team_mirror_runtime")
+    ctx = runtime.current() if runtime else None
+    if ctx and val == ctx.get("thread_id") and val > 0:
+        return val
     return val if val > 1 else None
 
 
@@ -593,6 +597,12 @@ def scope_key_for(chat_id, thread_id=None):
     """Canonical persistence/routing key for a chat or Telegram Topic."""
     if chat_id is None:
         return PRIMARY_SCOPE_KEY
+    runtime = globals().get("team_mirror_runtime")
+    ctx = runtime.current() if runtime else None
+    if ctx:
+        if chat_id != ctx["chat_id"] or thread_id != ctx["thread_id"]:
+            raise runtime.TeamAccessRevoked("Team scope mismatch")
+        return f"team_mirror:{ctx['team_id']}:{ctx['binding_generation']}"
     norm_tid = _normalize_thread_id(thread_id)
     if norm_tid is not None:
         return f"{int(chat_id)}:{norm_tid}"
@@ -802,12 +812,14 @@ def _scope_model_from_bot_config(cfg=None):
 
 
 def _ensure_scope_locked(scope_key=None):
-    skey = scope_key or PRIMARY_SCOPE_KEY
+    runtime = globals().get("team_mirror_runtime")
+    ctx = runtime.current() if runtime else None
+    skey = f"team_mirror:{ctx['team_id']}:{ctx['binding_generation']}" if ctx else (scope_key or PRIMARY_SCOPE_KEY)
     scopes = state.setdefault("scopes", {})
     sc = scopes.get(skey)
     if not isinstance(sc, dict):
         prim = scopes.get(state.get("primary_scope") or PRIMARY_SCOPE_KEY) or state
-        cid, _tid = parse_scope_key(skey)
+        cid, _tid = (None, None) if skey.startswith("team_mirror:") else parse_scope_key(skey)
         is_group = bool(cid is not None and int(cid) < 0)
         if is_group:
             parent_key = str(int(cid))
@@ -819,7 +831,7 @@ def _ensure_scope_locked(scope_key=None):
             else:
                 sc["model"] = _scope_model_from_bot_config()
         else:
-            sc = _default_scope_state(prefs_source=prim)
+            sc = _default_scope_state(prefs_source=None if skey.startswith("team_mirror:") else prim)
         scopes[skey] = sc
     else:
         defaults = _default_scope_state()
@@ -1029,6 +1041,8 @@ def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=
 
 
 def current_workdir(scope_key=None):
+    if team_mirror_runtime.current():
+        return team_mirror_runtime.workspace_root(_BRIDGE_HOST)
     with state_lock:
         sc = _ensure_scope_locked(scope_key)
         w = sc.get("workdir")
@@ -1040,6 +1054,9 @@ def current_workdir(scope_key=None):
 
 
 def current_project(scope_key=None):
+    if team_mirror_runtime.current():
+        team_mirror_runtime.workspace_root(_BRIDGE_HOST)
+        return team_mirror_runtime.current()["project"]
     with state_lock:
         sc = _ensure_scope_locked(scope_key)
         return sc.get("project") or None
@@ -2032,6 +2049,12 @@ def check_and_recover_in_flight():
             if thread_id is None:
                 thread_id = parsed_tid
         prompt = inflight.get("prompt", "")
+        if str(sk).startswith("team_mirror:") or inflight.get("team_context"):
+            # Never synthesize a new binding or replay an uncertain pre-crash send.
+            # Owner reconciliation is required; stale output is not automatically delivered.
+            update_scope_state(sk, in_flight=None)
+            recovered_sigs.append((sk, prompt))
+            continue
         recovered_sigs.append((sk, prompt))
         target_conv = inflight.get("conv") or sc_conv
         already_delivered = (inflight.get("last_delivered_text") or "").strip()
@@ -7128,7 +7151,15 @@ def run_agy(
             else None
         )
     )
-    workdir = WORKDIR
+    team_ctx = team_mirror_runtime.current()
+    if team_ctx:
+        with team_mirror_runtime.guard(_BRIDGE_HOST, team_ctx):
+            if not team_ctx.get("workdir") or not team_ctx.get("project"):
+                raise team_mirror_runtime.TeamAccessRevoked("Team defaults unavailable")
+            wdir_raw = team_ctx["workdir"]
+            project = team_ctx["project"]
+            active_wt_info = None
+    workdir = team_ctx["workdir"] if team_ctx else WORKDIR
     wt_dir_valid = False
     if active_wt_info:
         raw_wt_path = str(active_wt_info.get("path") or "").strip()
@@ -7425,6 +7456,7 @@ def run_agy(
             "started_at": int(started),
             "conv": conv,
             "last_delivered_text": None,
+            "team_context": team_mirror_runtime.current(),
         },
         last_turn={
             "prompt": base_prompt,
@@ -7439,7 +7471,8 @@ def run_agy(
 
     def _write_chat_sync_safe(cid_val, status_val):
         nonlocal chat_sync_running_cid
-        if session_readonly or is_internal_sync:
+        if session_readonly or is_internal_sync or team_mirror_runtime.current():
+            # Legacy global chat_sync has no Team audience and must not leak activity.
             return
         if not cid_val or not studio_ipc.is_valid_cid(cid_val):
             return
@@ -7596,10 +7629,11 @@ def run_agy(
                 acq_kw["agent_origin"] = str(agent_origin).strip().lower()
             if active_wt_id:
                 acq_kw["is_worktree"] = True
-            sess, reused_warm = _acquire_session(
-                exec_skey, conv, mode, active_model, effort, project, workdir,
-                **acq_kw,
-            )
+            with team_mirror_runtime.effect(_BRIDGE_HOST):
+                sess, reused_warm = _acquire_session(
+                    exec_skey, conv, mode, active_model, effort, project, workdir,
+                    **acq_kw,
+                )
             if cancel_requested or shutting_down or _is_my_turn_preempted():
                 with session_lock:
                     if _session_pool.get(exec_skey) is sess:
@@ -7653,7 +7687,8 @@ def run_agy(
             if cancel_requested or shutting_down or _is_my_turn_preempted():
                 break
             try:
-                sess.send_user_prompt(effective_prompt)
+                with team_mirror_runtime.effect(_BRIDGE_HOST):
+                    sess.send_user_prompt(effective_prompt)
             except Exception as e:
                 if cancel_requested or shutting_down or _is_my_turn_preempted():
                     log(
@@ -12206,6 +12241,7 @@ def worker():
                     trust_level=meta.get("trust_level"),
                     untrusted=bool(meta.get("untrusted", False)),
                     agent_origin=meta.get("agent_origin"),
+                    team_context=meta.get("team_context"),
                 )
             else:
                 if isinstance(prompt, str):
@@ -12227,6 +12263,9 @@ def worker():
                     {"error": f"bridge worker error: {type(e).__name__}", "status": "ERROR"},
                 )
             elif chat_id:
+                if is_chat_item and isinstance(prompt[1], dict) and prompt[1].get("team_context"):
+                    # A revoked Team failure must not emit an unguarded error to its old route.
+                    continue
                 err_text = "⚠️ bridge error: %r" % e
                 w_mid = _extract_sent_mid(send(chat_id, err_text, thread_id=thread_id))
                 if w_mid and int(chat_id) < 0:
@@ -12846,6 +12885,8 @@ def transcribe(src):
 
 
 def safe_workspace_path(name, scope_key=None):
+    if team_mirror_runtime.current():
+        return team_mirror_runtime.workspace_path(_BRIDGE_HOST, name)
     wdir = current_workdir(scope_key)
     p = os.path.realpath(os.path.join(wdir, name))
     if not p.startswith(wdir + os.sep) and p != wdir:
@@ -13841,7 +13882,7 @@ def cmd_files(chat_id, arg, thread_id=None, scope_key=None):
     skey = scope_key or scope_key_for(chat_id, thread_id)
     wdir = current_workdir(skey)
     entries = []
-    for root, dirs, files in os.walk(wdir):
+    for root, dirs, files in ([] if team_mirror_runtime.current() else os.walk(wdir)):
         dirs[:] = [d for d in dirs if d not in _SKIP_WALK_DIRS]
         depth = os.path.relpath(root, wdir).count(os.sep)
         if depth >= 2:
@@ -13854,6 +13895,8 @@ def cmd_files(chat_id, arg, thread_id=None, scope_key=None):
             except OSError:
                 continue
             entries.append((os.path.relpath(fp, wdir), sz))
+    if team_mirror_runtime.current():
+        entries = team_mirror_runtime.workspace_files(_BRIDGE_HOST)
     entries.sort()
     if arg:
         entries = [e for e in entries if arg.lower() in e[0].lower()]
@@ -13885,7 +13928,10 @@ def cmd_get(chat_id, arg, thread_id=None, scope_key=None):
     if not p or not os.path.isfile(p):
         send(chat_id, "File does not exist or is outside the workspace", thread_id=thread_id)
         return
-    r = send_file(chat_id, p, thread_id=thread_id)
+    file_kw = {}
+    if team_mirror_runtime.current():
+        file_kw["file_bytes"] = team_mirror_runtime.workspace_bytes(_BRIDGE_HOST, p)
+    r = send_file(chat_id, p, thread_id=thread_id, **file_kw)
     if r is None or not r.json().get("ok"):
         err = r.json().get("description") if r else "network error"
         send(chat_id, f"Send failed: {err}", thread_id=thread_id)
@@ -16614,6 +16660,8 @@ def _handle_group_callback(cb_id, chat_id, thread_id, skey, msg_id, data, from_u
 
 def cmd_delegate(chat_id, raw_rest="", thread_id=None, scope_key=None, origin_msg_id=None):
     """Directly dispatch `/delegate @bot1[,@bot2] <task>` over Bot Bus without waking Coordinator LLM first."""
+    if team_mirror_runtime.current():
+        return  # Team async delegation is unsupported until drivers carry revocable context.
     norm_tid = _normalize_thread_id(thread_id)
     skey = scope_key or scope_key_for(chat_id, norm_tid)
     raw = (raw_rest or "").strip()
@@ -17507,6 +17555,14 @@ def cmd_webui(chat_id, arg="", thread_id=None, scope_key=None, from_user=None):
 
 # ---------------------------------------------------------------- callback handling
 def handle_callback(cb):
+    try:
+        with team_mirror_runtime.callback_context(_BRIDGE_HOST, cb) as resolved:
+            return _handle_callback_resolved(resolved)
+    except team_mirror_runtime.TeamAccessRevoked:
+        return None
+
+
+def _handle_callback_resolved(cb):
     cb_id = cb.get("id")
     from_user = cb.get("from", {})
     msg = cb.get("message", {})
@@ -18491,7 +18547,17 @@ def _flush_album(akey):
 
     if shutting_down:
         return
+    ctx = entry.get("team_context")
+    if ctx:
+        try:
+            with team_mirror_runtime.activate(ctx), team_mirror_runtime.guard(_BRIDGE_HOST, ctx):
+                return _flush_team_album_entry(entry)
+        except team_mirror_runtime.TeamAccessRevoked:
+            return
+    return _flush_team_album_entry(entry)
 
+
+def _flush_team_album_entry(entry):
     chat_id = entry["chat_id"]
     thread_id = entry["thread_id"]
     skey = entry["scope_key"]
@@ -18581,6 +18647,7 @@ def _handle_album_item(msg, chat_id, thread_id, skey, mg_id):
                 "chat_id": chat_id,
                 "thread_id": thread_id,
                 "scope_key": skey,
+                "team_context": msg.get("_team_context") or team_mirror_runtime.current(),
                 "first_msg_id": msg_mid,
                 "sender_handle": msg_sender or "user",
                 "batch_pending": 0,
@@ -18601,6 +18668,8 @@ def _handle_album_item(msg, chat_id, thread_id, skey, mg_id):
             if t is not None:
                 t.cancel()
                 entry["timer"] = None
+        if msg.get("_team_context"):
+            entry["team_context"] = msg["_team_context"]
         if entry["batch_pending"] > 0:
             entry["batch_pending"] -= 1
         entry["downloading"] += 1
@@ -18766,6 +18835,12 @@ def _parse_slash_command(text, *, chat_id=None):
 
 
 def handle_message(msg):
+    if team_mirror_runtime.current():
+        parsed = _parse_slash_command(msg.get("text") or msg.get("caption") or "", chat_id=msg.get("chat", {}).get("id"))
+        if parsed and parsed[0] not in {"/files", "/get"}:
+            send(msg["chat"]["id"], "Team context: this command is not isolation-adapted and is unavailable.",
+                 thread_id=team_mirror_runtime.current()["thread_id"])
+            return
     chat_id = msg.get("chat", {}).get("id")
     from_user = msg.get("from")
     role = _get_user_role(chat_id, from_user=from_user)
@@ -19245,6 +19320,7 @@ def enqueue(
             and chat_id
             and int(chat_id) < 0
             and BUS_FAST_CHAT_ENABLED
+            and team_mirror_runtime.current() is None
             and not untrusted
             and trust_level is None
             and not memory_guard.is_external_agent_origin(agent_origin)
@@ -19658,6 +19734,25 @@ def main():
     log("Graceful shutdown complete. Exiting.")
     _release_instance_lock()
 
+
+try:
+    import team_mirror_runtime
+except ImportError:
+    from bridge import team_mirror_runtime
+
+run_agy = team_mirror_runtime.wrap_run(run_agy)
+enqueue = team_mirror_runtime.wrap_enqueue(enqueue)
+enqueue_urgent = team_mirror_runtime.wrap_enqueue(enqueue_urgent)
+handle_message = team_mirror_runtime.wrap_ingress(handle_message)
+handle_voice = team_mirror_runtime.wrap_ingress(handle_voice)
+handle_media = team_mirror_runtime.wrap_ingress(handle_media)
+for _team_command_name, _team_command_fn in list(globals().items()):
+    if _team_command_name.startswith("cmd_") and callable(_team_command_fn):
+        _team_command_wrapped = team_mirror_runtime.wrap_command(_team_command_fn, host=_BRIDGE_HOST)
+        globals()[_team_command_name] = _team_command_wrapped
+        if _team_command_name == "cmd_browser":
+            # Keep the owning module and bridge on the same guarded export.
+            browser_panel.cmd_browser = _team_command_wrapped
 
 if __name__ == "__main__":
     if "--self-check" in sys.argv[1:]:

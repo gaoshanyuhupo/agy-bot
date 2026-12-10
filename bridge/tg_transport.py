@@ -287,13 +287,19 @@ def _poll_backoff_seconds(streak):
 def tg(method, _timeout=None, _retry_429=True, _max_429_wait=12, **params):
     """Call Telegram Bot API with configurable timeout, interruptible 429 retry, and shared cooldown."""
     h = _h()
+    if _team_runtime.current() and isinstance(params.get("reply_markup"), dict):
+        params["reply_markup"] = _team_runtime.bind_callback_markup(h, params["reply_markup"])
     to = _timeout or h.DEFAULT_TIMEOUT
     is_read_ctrl = h._is_tg_control_read_method(method)
     chat_id = params.get("chat_id")
+    expected_tid = params.get("message_thread_id")
+    if _team_runtime.current() and method.startswith(("editMessage", "deleteMessage")):
+        expected_tid = _team_runtime.current()["thread_id"]
     if not is_read_ctrl and h._tg_flood_remaining(chat_id) > 0:
         return None
     try:
-        r = h.http_session.post(h.API + "/" + method, json=params, timeout=to)
+        with _team_runtime.effect(h, chat_id=chat_id, thread_id=expected_tid):
+            r = h.http_session.post(h.API + "/" + method, json=params, timeout=to)
         slept = 0.0
         for _ in range(2):
             if not h._tg_is_429(r) or not _retry_429:
@@ -305,12 +311,17 @@ def tg(method, _timeout=None, _retry_429=True, _max_429_wait=12, **params):
             if not h._sleep_wait_429(wait_s + 0.25):
                 break
             slept += wait_s + 0.25
-            r = h.http_session.post(h.API + "/" + method, json=params, timeout=to)
+            with _team_runtime.effect(h, chat_id=chat_id, thread_id=expected_tid):
+                r = h.http_session.post(h.API + "/" + method, json=params, timeout=to)
         if not is_read_ctrl and h._tg_is_429(r):
             wait_s = h._tg_retry_after(r) or 2
             h._tg_record_flood_wait(wait_s, chat_id=chat_id, method=method, resp=r)
         return r
+    except (_team_runtime.TeamAccessRevoked, _team_runtime.SendOutcomeUnknown):
+        raise
     except Exception as e:
+        if _team_runtime.current():
+            raise _team_runtime.SendOutcomeUnknown("Telegram outcome unknown") from None
         h.log("tg %s failed: %s" % (method, h._sanitize_tg_log_text(e)))
         return None
 
@@ -336,7 +347,7 @@ def tg_send_in_route(method, chat_id, thread_id=None, _timeout=None, _retry_429=
         return r
     if norm_tid is not None and r is not None:
         j = h._tg_json(r)
-        if not j.get("ok") and "thread not found" in str(j.get("description", "")).lower():
+        if not _team_runtime.current() and not j.get("ok") and "thread not found" in str(j.get("description", "")).lower():
             h.log(
                 "tg_send_in_route %s thread_id=%s failed (%s); retrying without thread_id"
                 % (method, norm_tid, h._format_tg_err(r))
@@ -393,7 +404,7 @@ def send_file(chat_id, filepath, caption=None, thread_id=None, file_bytes: bytes
             payload_bytes = None
             if is_image and os.path.getsize(filepath) > 9.5 * 1024 * 1024:
                 method, field = "sendDocument", "document"
-        for attempt_tid in ((norm_tid, None) if norm_tid is not None else (None,)):
+        for attempt_tid in ((norm_tid,) if _team_runtime.current() else ((norm_tid, None) if norm_tid is not None else (None,))):
             data = {"chat_id": chat_id}
             if attempt_tid is not None:
                 data["message_thread_id"] = attempt_tid
@@ -413,10 +424,14 @@ def send_file(chat_id, filepath, caption=None, thread_id=None, file_bytes: bytes
                 return r
             if attempt_tid is not None and r is not None:
                 j = h._tg_json(r)
-                if not j.get("ok") and "thread not found" in str(j.get("description", "")).lower():
+                if not _team_runtime.current() and not j.get("ok") and "thread not found" in str(j.get("description", "")).lower():
                     continue
             return r
+    except (_team_runtime.TeamAccessRevoked, _team_runtime.SendOutcomeUnknown):
+        raise
     except Exception as e:
+        if _team_runtime.current():
+            raise _team_runtime.SendOutcomeUnknown("Telegram outcome unknown") from None
         h.log("send_file %s failed: %s" % (filepath, h._sanitize_tg_log_text(e)))
         return None
 
@@ -461,7 +476,7 @@ def send_media_group(chat_id, filepaths, caption=None, thread_id=None):
             j = h._tg_json(r)
             if j.get("ok"):
                 return True
-            if norm_tid is not None and "thread not found" in str(j.get("description", "")).lower():
+            if not _team_runtime.current() and norm_tid is not None and "thread not found" in str(j.get("description", "")).lower():
                 data.pop("message_thread_id", None)
                 for fobj in opened:
                     fobj.seek(0)
@@ -476,7 +491,11 @@ def send_media_group(chat_id, filepaths, caption=None, thread_id=None):
                 "sendMediaGroup rejected (%s); will fallback per-file"
                 % h._sanitize_tg_log_text(j.get("description", r.status_code))
             )
+    except (_team_runtime.TeamAccessRevoked, _team_runtime.SendOutcomeUnknown):
+        raise
     except Exception as e:
+        if _team_runtime.current():
+            raise _team_runtime.SendOutcomeUnknown("Telegram outcome unknown") from None
         h.log("sendMediaGroup error: %s" % h._sanitize_tg_log_text(e))
     finally:
         for fobj in opened:
@@ -911,3 +930,12 @@ def tg_download(file_id, dest):
     with open(dest, "wb") as f:
         f.write(data)
     return dest
+
+
+try:
+    import team_mirror_runtime as _team_runtime
+except ImportError:
+    from bridge import team_mirror_runtime as _team_runtime
+
+send_file = _team_runtime.wrap_transport(send_file)
+send_media_group = _team_runtime.wrap_transport(send_media_group)

@@ -2147,9 +2147,21 @@ def _read_team_config_no_symlink(bus_dir):
     """Anti-symlink/FIFO reader for `<BUS_DIR>/team_config.json` (zero creation, fail-closed on symlink/FIFO)."""
     if not bus_dir:
         return True, None, ""
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    # Open every ancestor relative to an already verified directory descriptor.
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        dir_fd = os.open(str(bus_dir), dir_flags)
+        parts = os.path.abspath(str(bus_dir)).split(os.sep)
+        dir_fd = os.open(os.sep, dir_flags)
+        try:
+            for part in parts:
+                if not part:
+                    continue
+                next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+        except BaseException:
+            os.close(dir_fd)
+            raise
     except FileNotFoundError:
         return True, None, ""
     except OSError:
@@ -2182,6 +2194,8 @@ def _read_team_config_no_symlink(bus_dir):
                     break
                 chunks.append(chunk)
                 remaining -= len(chunk)
+            if remaining == 0 and os.read(fd, 1):
+                return False, None, "invalid team configuration"
             raw = b"".join(chunks)
         finally:
             os.close(fd)
@@ -2190,8 +2204,10 @@ def _read_team_config_no_symlink(bus_dir):
     try:
         doc = json.loads(raw.decode("utf-8", errors="replace"))
     except Exception:
-        return True, None, ""
-    return True, doc if isinstance(doc, dict) else None, ""
+        return False, None, "invalid team configuration"
+    if not isinstance(doc, dict):
+        return False, None, "invalid team configuration"
+    return True, doc, ""
 
 
 def _resolve_studio_federation_mirror_target():
@@ -2238,6 +2254,14 @@ def _studio_ipc_tg_group_send(req):
     sipc = _mod("studio_ipc", _default_studio_ipc, host=h)
 
     raw_channel = req.get("channel", "team_mirror")
+    if isinstance(raw_channel, str) and raw_channel.startswith("team_mirror:"):
+        try:
+            import team_mirror_runtime as runtime
+        except ImportError:
+            from bridge import team_mirror_runtime as runtime
+        return runtime.ipc_send(h, req)
+    if any(key in req for key in ("team_id", "binding_generation", "bot_key")):
+        return 400, {"ok": False, "error": "Team context requires explicit Team selector"}
     if raw_channel is None:
         channel = "team_mirror"
     elif type(raw_channel) is not str or raw_channel not in ("team_mirror", "federation_mirror"):

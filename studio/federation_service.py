@@ -65,6 +65,7 @@ from .data_sources import (
     truncate_utf8_bytes,
 )
 from .event_hub import StudioEventHub
+from .team_mirror_service import load_policy, team_allowed, locked_team_dispatch
 
 log = logging.getLogger("agy-studio.federation")
 
@@ -161,6 +162,13 @@ _OUTPUT_FORBIDDEN_KEYS = frozenset(
 
 _FORBIDDEN_TEAM_CLIENT_KEYS = frozenset(
     {
+        "binding_generation",
+        "default_project",
+        "default_workdir",
+        "bot_key",
+        "acl",
+        "team_mirrors",
+        "team_mirror_admins",
         "room_id",
         "room_mode",
         "chat_id",
@@ -3301,6 +3309,14 @@ class StudioFederationService:
             )
             return False, None, studio_auth_error("只读权限（readonly）禁止执行写操作", status=403)
 
+        policy = load_policy(self.data_sources)
+        if not policy.readable:
+            return False, None, studio_auth_error("资源不可访问", status=403)
+        if policy.namespace_present:
+            tid = request.match_info.get("team_id", "")
+            permitted = policy.allows(tid, str(sess.get("bot") or ""), sess.get("user_id"), action="admin") if tid else policy.global_admin(str(sess.get("bot") or ""), sess.get("user_id"))
+            if not permitted:
+                return False, None, studio_auth_error("资源不可访问", status=403)
         return True, sess, None
 
     async def _parse_validated_body(
@@ -3606,6 +3622,7 @@ class StudioFederationService:
         ok_tm, teams, err_tm = await asyncio.to_thread(self.list_decorated_teams_sync)
         if not ok_tm:
             return _api_error(err_tm, status=403, code="SECURITY_SYMLINK_REJECTED")
+        teams = [t for t in teams if team_allowed(self.data_sources, str(t.get("team_id") or ""), sess, "read")]
         return web.json_response(
             {
                 "ok": True,
@@ -6531,8 +6548,22 @@ class StudioFederationService:
         user_content: str,
         recent_messages: Sequence[dict[str, Any]],
         sess: dict[str, Any],
+        original_generation: str | None = None,
     ) -> list[dict[str, Any]]:
         """Dispatch scrubbed Team-room prompt to external federated members via PullWorkerQueue or BotBus."""
+        policy = load_policy(self.data_sources)
+        binding = policy.for_team(team_id)
+        context = None
+        if policy.namespace_present:
+            if not team_allowed(self.data_sources, team_id, sess, "write", policy=policy) or binding is None:
+                raise PermissionError("Team access denied")
+            if original_generation != binding.generation:
+                raise PermissionError("Team binding changed")
+            context = {"team_id": team_id, "binding_generation": binding.generation,
+                "bot": str(sess.get("bot") or ""), "bot_key": str(sess.get("bot") or ""),
+                "user_id": sess.get("user_id"), "project": binding.default_project,
+                "workdir": binding.default_workdir, "chat_id": binding.chat_id,
+                "thread_id": binding.thread_id}
         actor_name = str(sess.get("username") or sess.get("user_id") or "admin").strip()
         actor_slug = _sanitize_slug(actor_name, max_len=64) or "admin"
         context_block, _ctx_cnt = _build_chatroom_context_block(recent_messages, bound_chat_id=None)
@@ -6549,6 +6580,13 @@ class StudioFederationService:
 
         created: list[dict[str, Any]] = []
         for ext in external_targets:
+            if context is not None:
+                live = load_policy(self.data_sources)
+                current = live.for_team(team_id)
+                if current is None or current.generation != context["binding_generation"] or not team_allowed(self.data_sources, team_id, sess, "write", policy=live):
+                    raise PermissionError("Team access revoked")
+                if str(ext.get("agent_id") or ext.get("id") or "") not in current.members:
+                    raise PermissionError("Team member revoked")
             aid_e = str(ext.get("agent_id") or ext.get("id") or "")
             dmode = str(ext.get("dispatch_mode") or "push")
             if dmode == "pull":
@@ -6560,6 +6598,7 @@ class StudioFederationService:
                     "origin_channel": f"team_room:{team_id}",
                     "team_id": team_id,
                     "room_id": room_id,
+                    "team_context": context,
                 }
                 rec = federation_registry.PullWorkerQueue(self.bus_dir).enqueue(
                     aid_e,
@@ -6571,6 +6610,7 @@ class StudioFederationService:
                 )
                 created.append(
                     {
+                        "team_context": context,
                         "agent_id": aid_e,
                         "job_id": str(rec["job_id"]),
                         "dispatch_mode": "pull",
@@ -6584,6 +6624,7 @@ class StudioFederationService:
                     assignments=[
                         {
                             "bot": aid_e,
+                            "_team_context": context,
                             "prompt": dispatched_prompt,
                             "label": safe_label,
                         }
@@ -6593,6 +6634,7 @@ class StudioFederationService:
                 if jobs_c and isinstance(jobs_c[0], dict):
                     created.append(
                         {
+                            "team_context": context,
                             "agent_id": aid_e,
                             "job_id": str(jobs_c[0]["job_id"]),
                             "dispatch_mode": dmode,
@@ -6600,6 +6642,8 @@ class StudioFederationService:
                         }
                     )
         return created
+
+    dispatch_team_external_agents_sync = locked_team_dispatch(dispatch_team_external_agents_sync)
 
     async def _relay_team_room_external_job_reply(
         self,
@@ -6611,10 +6655,18 @@ class StudioFederationService:
         dispatch_mode: str,
         chain_id: str,
         hop: int,
+        team_context: dict[str, Any] | None = None,
     ) -> None:
         deadline = time.monotonic() + self.relay_timeout_sec
         try:
             while not self._closed and time.monotonic() < deadline:
+                if team_context is not None:
+                    policy = load_policy(self.data_sources)
+                    live_binding = policy.for_team(team_id)
+                    if live_binding is None or live_binding.generation != team_context.get("binding_generation") or agent_id not in live_binding.members or not team_allowed(self.data_sources, team_id, team_context, "write", policy=policy):
+                        return
+                elif load_policy(self.data_sources).namespace_present:
+                    return
                 snap = await asyncio.to_thread(
                     self._read_external_job_status_sync, job_id, dispatch_mode
                 )
@@ -6642,6 +6694,25 @@ class StudioFederationService:
                         if not clean_reply:
                             return
 
+                        if team_context is not None and self.room_service is not None:
+                            policy = load_policy(self.data_sources)
+                            binding = policy.for_team(team_id)
+                            if binding is None or binding.generation != team_context.get("binding_generation") or agent_id not in binding.members or not team_allowed(self.data_sources, team_id, team_context, "write", policy=policy):
+                                return
+                            ok_t, team, _ = self.room_service._resolve_team_for_room(room_id)
+                            if not ok_t or team is None:
+                                return
+                            ok_m, _, local, _, _ = self.room_service._build_team_member_details(team)
+                            relay_bot = next((m for m in self.room_service._team_member_ordered_ids(team)
+                                if m in local and local[m].get("online") and local[m].get("ipc_online")), "") if ok_m else ""
+                            if not relay_bot:
+                                return
+                            await self.room_service._call_bot_tg_group_send(bot_handle=relay_bot,
+                                user_id=team_context["user_id"], actor_username="", content=clean_reply,
+                                project=binding.default_project, team_binding=binding,
+                                bot_key=team_context["bot"], dispatch_turn=False, relay_sender=agent_id)
+                            self.event_hub._poll_team_mirror_history()
+                            return
                         if self.room_service is not None:
                             relayed_msg = await asyncio.to_thread(
                                 self.room_service.append_federated_relay_message_if_alive,
@@ -6685,6 +6756,7 @@ class StudioFederationService:
         dispatch_mode: str,
         chain_id: str = "",
         hop: int = 0,
+        team_context: dict[str, Any] | None = None,
     ) -> bool:
         """Spawn a bounded, idempotent relay writing an external job result back to a Team `web_room`."""
         if self._closed:
@@ -6705,6 +6777,7 @@ class StudioFederationService:
                 dispatch_mode=dispatch_mode,
                 chain_id=chain_id,
                 hop=hop,
+                team_context=team_context,
             )
         )
         self._relay_tasks[job_id] = task

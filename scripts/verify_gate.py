@@ -100,6 +100,9 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_pi_driver.py",
     "tests/test_pretool_guard_defenses.py",
     "tests/test_taint_outbound_guard.py",
+    "tests/test_wave_c_config.py",
+    "tests/test_wave_c_bridge.py",
+    "tests/test_wave_c_adversarial.py",
 )
 
 SECURITY_TEST_FILES: Tuple[str, ...] = (
@@ -123,6 +126,11 @@ SECURITY_TEST_FILES: Tuple[str, ...] = (
     "tests/test_security_audit_webui.py",
     "tests/test_taint_outbound_guard.py",
     "tests/test_verify_gate.py",
+    "tests/test_wave_c_config.py",
+    "tests/test_wave_c_studio.py",
+    "tests/test_wave_c_bridge.py",
+    "tests/test_wave_c_adversarial.py",
+    "tests/test_wave_c_release.py",
 )
 
 SKIP_WALK_DIRS = frozenset(
@@ -279,7 +287,9 @@ def collect_scope_py_files(root: Path, scope: str) -> List[str]:
     files: List[str] = []
     if scope == "studio":
         files.extend(_iter_py_under(root, "studio"))
+        files.extend(_existing_rel_files(root, ["bridge/team_mirrors.py", "bridge/team_mirror_runtime.py"]))
         files.extend(_glob_existing_tests(root, "test_studio*.py"))
+        files.extend(_glob_existing_tests(root, "test_wave_c*.py"))
         files.extend(_existing_rel_files(root, ["tests/test_security_audit_webui.py"]))
     elif scope == "browser":
         files.extend(_iter_py_under(root, ".agents/skills/live-browser/scripts"))
@@ -316,6 +326,8 @@ def collect_scope_py_files(root: Path, scope: str) -> List[str]:
                     "scripts/calc_cycle_cost.py",
                     "scripts/gdrive_sync.py",
                     "bridge/content_pipeline.py",
+                    "bridge/team_mirrors.py",
+                    "bridge/team_mirror_runtime.py",
                     "bridge/cost_usage.py",
                     "scripts/verify_gate.py",
                     "scripts/sync_live.py",
@@ -355,6 +367,8 @@ def collect_scope_unittest_plan(
         if sc == "studio":
             studio_py = cf_py or sys_py
             for tf in _glob_existing_tests(root, "test_studio*.py"):
+                _add(studio_py, tf)
+            for tf in _glob_existing_tests(root, "test_wave_c*.py"):
                 _add(studio_py, tf)
             for tf in _existing_rel_files(root, ["tests/test_security_audit_webui.py"]):
                 _add(sys_py, tf)

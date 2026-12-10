@@ -28,6 +28,7 @@ import asyncio
 from collections import deque
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import logging
 import math
@@ -64,6 +65,7 @@ from .data_sources import (
     truncate_utf8_bytes,
 )
 from .event_hub import StudioEventHub
+from .team_mirror_service import load_policy, room_team_id, team_allowed, read_team_history, team_mirrors
 
 log = logging.getLogger("agy-studio.rooms")
 
@@ -110,7 +112,8 @@ _DEFAULT_LOBBY_WEB_TOPIC = "多 Bot 协作频道"
 _DEFAULT_LOBBY_MIRROR_TOPIC = "Telegram 工作群实时镜像 · 默认总指挥接单派活"
 
 _ALLOWED_CREATE_ROOM_KEYS = frozenset({"room_id", "title", "topic"})
-_ALLOWED_POST_MSG_KEYS = frozenset({"content", "project", "attachments", "context_files", "execution_mode"})
+_ALLOWED_POST_MSG_KEYS = frozenset({"content", "project", "attachments", "context_files", "execution_mode", "idempotency_key"})
+_IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _VALID_EXECUTION_MODES = frozenset({"queue", "interrupt"})
 _FORBIDDEN_ROOM_KEYS = frozenset({
     "chat_id",
@@ -124,6 +127,10 @@ _FORBIDDEN_ROOM_KEYS = frozenset({
     "origin_thread_id",
     "room_mode",
     "team_id",
+    "binding_generation",
+    "bot_key",
+    "default_project",
+    "default_workdir",
     "team_bound",
     "is_default",
     "builtin",
@@ -332,6 +339,235 @@ class StudioRoomService:
         self._active_web_room_turns: dict[tuple[str, str], dict[str, Any]] = {}
         self._closed = False
         self.federation_service: Any | None = None
+
+    def _room_access(self, room_id: str, sess: dict[str, Any], action: str) -> bool:
+        tid = room_team_id(room_id, self.data_sources)
+        return not tid or team_allowed(self.data_sources, tid, sess, action)
+
+    @contextmanager
+    def _team_requests_dir(self) -> Iterator[int]:
+        # Descriptor-relative nofollow traversal includes the bus directory's ancestors.
+        root = team_mirrors._open_dir(str(self.data_sources.bus_dir))
+        try:
+            try:
+                os.mkdir("studio_team_requests", 0o700, dir_fd=root)
+                os.fsync(root)
+            except FileExistsError:
+                pass
+            directory = os.open("studio_team_requests", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+            try:
+                os.fchmod(directory, 0o700)
+                yield directory
+            finally:
+                os.close(directory)
+        finally:
+            os.close(root)
+
+    @staticmethod
+    def _read_team_request(directory: int, name: str) -> dict[str, Any] | None:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 128 * 1024:
+                raise ValueError("unsafe request claim")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(128 * 1024 + 1)
+            if len(raw) > 128 * 1024:
+                raise ValueError("oversized request claim")
+            doc = json.loads(raw, object_pairs_hook=team_mirrors._no_duplicates)
+            if not isinstance(doc, dict):
+                raise ValueError("invalid request claim")
+            return doc
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _write_team_request(directory: int, name: str, doc: dict[str, Any]) -> None:
+        raw = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+        if len(raw) > 128 * 1024:
+            raise ValueError("oversized request receipt")
+        temporary = ".claim-" + secrets.token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)  # The claim must survive a crash before any IPC.
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
+    def _team_request(self, binding: Any, sess: dict[str, Any], room_id: str, key: str,
+                      *, claim: bool = False, receipt: web.Response | None = None,
+                      request_id: str | None = None) -> tuple[str, web.Response | None]:
+        identity = [binding.team_id, str(sess.get("bot") or ""), int(sess["user_id"]), room_id, key]
+        name = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest() + ".json"
+        try:
+            with team_mirrors.policy_lock(self.data_sources.bus_dir):
+                policy = load_policy(self.data_sources)
+                current = policy.for_team(binding.team_id)
+                if (current is None or current.generation != binding.generation or
+                        not team_allowed(self.data_sources, binding.team_id, sess, "write", policy=policy) or
+                        not team_allowed(self.data_sources, binding.team_id, sess, "read", policy=policy)):
+                    return "", studio_auth_error("频道不可访问", status=403)
+                with self._team_requests_dir() as directory:
+                    doc = self._read_team_request(directory, name)
+                    if doc is not None:
+                        rid = doc.get("request_id")
+                        if (doc.get("identity") != identity or doc.get("generation") != binding.generation or
+                                not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{32}", rid)):
+                            raise ValueError("invalid request claim")
+                        if receipt is not None:
+                            if doc.get("state") != "pending" or rid != request_id:
+                                raise ValueError("request claim changed")
+                            doc.update(state="complete", status=receipt.status, body=json.loads(receipt.body))
+                            self._write_team_request(directory, name, doc)
+                        if doc.get("state") == "complete":
+                            if type(doc.get("status")) is not int or not 200 <= doc["status"] <= 599 or not isinstance(doc.get("body"), dict):
+                                raise ValueError("invalid request receipt")
+                            return rid, web.json_response(doc["body"], status=doc["status"])
+                        if doc.get("state") != "pending":
+                            raise ValueError("invalid request state")
+                        # A prior process may have sent IPC and crashed before storing its receipt.
+                        return rid, web.json_response({"ok": False, "request_id": rid,
+                            "error": "消息状态需要核对", "reconciliation_required": True}, status=409)
+                    if receipt is not None:
+                        raise ValueError("missing request claim")
+                    if not claim:
+                        return "", None
+                    rid = uuid.uuid4().hex
+                    self._write_team_request(directory, name, {"identity": identity,
+                        "generation": binding.generation, "request_id": rid, "state": "pending"})
+                    return rid, None
+        except (OSError, ValueError, TypeError):
+            return "", web.json_response({"ok": False, "error": "消息状态不可用",
+                "reconciliation_required": True}, status=503)
+
+    async def _send_team_mirror(self, request: web.Request, sess: dict[str, Any],
+            room_id: str, binding: Any, raw_content: str, content: str,
+            project: str | None, execution_mode: str, idempotency_key: str | None = None) -> web.Response:
+        """Optional durable HTTP at-most-once admission; ambiguous claims never redispatch."""
+        request_id = uuid.uuid4().hex
+        if idempotency_key is not None:
+            request_id, previous = self._team_request(binding, sess, room_id, idempotency_key, claim=True)
+            if previous is not None:
+                return previous
+        response = await self._send_team_mirror_once(request, sess, room_id, binding,
+            raw_content, content, project, execution_mode, request_id=request_id)
+        payload = json.loads(response.body)
+        payload["request_id"] = request_id
+        response = web.json_response(payload, status=response.status)
+        if idempotency_key is not None:
+            _, completed = self._team_request(binding, sess, room_id, idempotency_key,
+                receipt=response, request_id=request_id)
+            assert completed is not None
+            return completed
+        return response
+
+    async def _send_team_mirror_once(self, request: web.Request, sess: dict[str, Any],
+            room_id: str, binding: Any, raw_content: str, content: str,
+            project: str | None, execution_mode: str, *, request_id: str) -> web.Response:
+        ok_t, team, _ = (self.federation_service.get_team_by_id_sync(binding.team_id)
+            if room_id == "lobby" and self.federation_service else self._resolve_team_for_room(room_id))
+        if not ok_t or team is None:
+            return studio_auth_error("频道不可访问", status=403)
+        ok_m, _details, local, external, _err = self._build_team_member_details(team)
+        if not ok_m:
+            return studio_auth_error("频道不可访问", status=403)
+        mentioned = extract_room_mentions(raw_content)
+        members = set(self._team_member_ordered_ids(team))
+        if any(m not in members for m in mentioned):
+            return web.json_response({"ok": False, "error": "成员不可访问"}, status=400)
+        ordered = self._team_member_ordered_ids(team)
+        targets = mentioned or [m for m in ordered if (m in local and local[m].get("online") and
+            local[m].get("ipc_online")) or (m in external and external[m].get("can_dispatch"))][:1]
+        if not targets or any(t not in local and t not in external for t in targets):
+            return web.json_response({"ok": False, "error": "成员暂不可用"}, status=503)
+        external_targets = [external[t] for t in targets if t in external]
+        local_targets = [t for t in targets if t in local]
+        if external_targets:
+            # External drivers do not yet offer a policy-guarded execution boundary.
+            # Fail closed rather than enqueue work that can survive Team revocation.
+            return web.json_response({"ok": False, "error": "Team external execution unavailable"}, status=503)
+        if any(not local[t].get("online") or not local[t].get("ipc_online") for t in local_targets) or any(
+                not ext.get("can_dispatch") for ext in external_targets):
+            return web.json_response({"ok": False, "error": "成员暂不可用"}, status=503)
+        relay_bot = next((m for m in ordered if m in local and local[m].get("online") and
+            local[m].get("ipc_online")), "")
+        if external_targets and (not relay_bot or self.federation_service is None):
+            return web.json_response({"ok": False, "error": "镜像中继暂不可用"}, status=503)
+        if external_targets:
+            ok_paths, _ = self.federation_service.preflight_external_targets_sync(external_targets)
+            if not ok_paths:
+                return studio_auth_error("频道不可访问", status=403)
+        if external_targets and not self.federation_service.reserve_relay_slots(len(external_targets)):
+            return web.json_response({"ok": False, "error": "中继繁忙"}, status=429)
+        reserved = len(external_targets)
+        try:
+            # Mirror-only carrier for an external-only dispatch never executes a local turn.
+            send_targets = local_targets or [relay_bot]
+            if self.event_hub is not None:
+                self.event_hub._poll_team_mirror_history(bootstrap=True)
+            # One human ledger row; secondary mentioned bots never mirror the human a second time.
+            origin_id = 0
+            dispatched = []
+            for idx, target in enumerate(send_targets):
+                live = load_policy(self.data_sources)
+                current = live.for_team(binding.team_id)
+                if current is None or current.generation != binding.generation or not self._room_access(room_id, sess, "write"):
+                    return studio_auth_error("频道不可访问", status=403)
+                sc, result = await self._call_bot_tg_group_send(bot_handle=target,
+                    user_id=int(sess["user_id"]), actor_username=str(sess.get("username") or ""),
+                    content=neutralize_control_tags(content), project=project,
+                    mirror_human_to_tg=idx == 0, origin_msg_id=origin_id,
+                    priority="urgent" if execution_mode == "interrupt" else "normal",
+                    interrupt_current=execution_mode == "interrupt", team_binding=current,
+                    bot_key=str(sess.get("bot") or ""), dispatch_turn=bool(local_targets), request_id=request_id)
+                if sc not in (200, 201, 202) or not result.get("ok"):
+                    return web.json_response({"ok": False, "error": "消息未确认投递",
+                        "reconciliation_required": sc == 504 or result.get("code") == "reconciliation_required" or bool(result.get("reconciliation_required"))},
+                        status=sc if sc in (400, 403, 409, 429, 503, 504) else 502)
+                origin_id = int(result.get("origin_msg_id") or origin_id or 0)
+
+                if local_targets:
+                    dispatched.append(target)
+            if external_targets:
+                try:
+                    jobs = await asyncio.to_thread(self.federation_service.dispatch_team_external_agents_sync,
+                        external_targets=external_targets, team_id=binding.team_id, room_id=room_id,
+                        user_content=content, recent_messages=[], sess=sess, original_generation=binding.generation)
+                    for job in jobs:
+                        self.federation_service.release_relay_slots(1)
+                        reserved -= 1
+                        self.federation_service.spawn_team_room_external_relay(
+                            team_id=binding.team_id, room_id=room_id, agent_id=job["agent_id"],
+                            job_id=job["job_id"], dispatch_mode=job["dispatch_mode"],
+                            team_context=job.get("team_context"))
+                    dispatched.extend(ext["agent_id"] for ext in external_targets)
+                except (PermissionError, ValueError):
+                    self.federation_service.release_relay_slots(reserved)
+                    reserved = 0
+                    return studio_auth_error("频道不可访问", status=403)
+            # The ledger watcher is the sole event publisher: HTTP receipt cannot race into duplicates.
+            if self.event_hub is not None:
+                self.event_hub._poll_team_mirror_history()
+            messages, _seq = read_team_history(self.data_sources, binding, room_id)
+            if not self._room_access(room_id, sess, "read"):
+                return studio_auth_error("频道不可访问", status=403)
+            return web.json_response({"ok": True, "mode": "team_tg_mirror", "mirror_bound": True,
+                "routed": True, "dispatched_bots": dispatched, "failed_bots": [],
+                "message": messages[-1] if messages else None}, status=201)
+        finally:
+            if reserved and self.federation_service is not None:
+                self.federation_service.release_relay_slots(reserved)
 
     def set_federation_service(self, federation_service: Any | None) -> None:
         self.federation_service = federation_service
@@ -1283,7 +1519,10 @@ class StudioRoomService:
                 ok_t, live_t, _err_t = self._resolve_team_for_room(rid)
                 team_rec = live_t if ok_t else None
             meta["mode"] = "web_room"
-            meta["mirror_bound"] = False
+            binding = load_policy(self.data_sources).for_team(team_id_from_rid)
+            if binding is not None:
+                meta["mode"] = "team_tg_mirror"
+            meta["mirror_bound"] = binding is not None
             meta["team_id"] = team_id_from_rid
             meta["team_bound"] = True
             if isinstance(team_rec, dict):
@@ -1386,6 +1625,11 @@ class StudioRoomService:
         origin_msg_id: int = 0,
         priority: str = "normal",
         interrupt_current: bool = False,
+        team_binding: Any | None = None,
+        bot_key: str = "",
+        dispatch_turn: bool = True,
+        relay_sender: str = "",
+        request_id: str = "",
     ) -> tuple[int, dict[str, Any]]:
         resolved = self._resolve_online_bot_ipc(bot_handle)
         if resolved is None:
@@ -1398,6 +1642,13 @@ class StudioRoomService:
             "mirror_human_to_tg": bool(mirror_human_to_tg),
             "origin_msg_id": max(0, int(origin_msg_id or 0)),
         }
+        if team_binding is not None:
+            base_payload.update(channel=f"team_mirror:{team_binding.team_id}",
+                team_id=team_binding.team_id, binding_generation=team_binding.generation,
+                request_id=request_id or uuid.uuid4().hex,
+                bot_key=bot_key, dispatch_turn=dispatch_turn)
+            if relay_sender:
+                base_payload["relay_sender"] = relay_sender
         if project:
             base_payload["project"] = project
 
@@ -1433,12 +1684,15 @@ class StudioRoomService:
             # Preview-period compatibility: older running Bridge instances reject unknown
             # `priority`/`interrupt_current` keys on /ipc/tg_group/send with HTTP 400.
             if (
-                send_urgent_fields
+                team_binding is None
+                and send_urgent_fields
                 and sc == 400
                 and "不支持的字段" in str(data.get("error") or "")
             ):
                 sc, data = await _post_once(base_payload)
             return sc, data
+        except (asyncio.TimeoutError, aiohttp.ServerTimeoutError):
+            return 504, {"ok": False, "error": "发送状态待核对", "reconciliation_required": True}
         except Exception as exc:
             log.warning("TG mirror IPC send to @%s failed: %s", bot_handle, type(exc).__name__)
             return 502, {"ok": False, "error": f"Bot @{bot_handle} IPC 调用失败"}
@@ -1862,6 +2116,8 @@ class StudioRoomService:
         for rid, r in idx["rooms"].items():
             if not isinstance(r, dict):
                 continue
+            if not self._room_access(rid, sess, "read"):
+                continue
             if self._extract_team_id_from_room_id(rid):
                 # Exclude orphaned team rooms whose team was deleted
                 if rid not in live_teams_by_rid:
@@ -1877,7 +2133,7 @@ class StudioRoomService:
 
         # Synthesize read-only room entries for custom teams not yet persisted in index.json
         for rid, team_rec in sorted(live_teams_by_rid.items()):
-            if rid in seen_rids or not is_valid_room_id(rid):
+            if rid in seen_rids or not is_valid_room_id(rid) or not self._room_access(rid, sess, "read"):
                 continue
             now_ts = float(team_rec.get("updated_at") or team_rec.get("created_at") or self.clock_fn())
             raw_synth = {
@@ -2065,6 +2321,8 @@ class StudioRoomService:
             return studio_auth_error(err, status=sc)
 
         room_id = str(request.match_info.get("room_id") or "").strip().lower()
+        if not self._room_access(room_id, sess, "read"):
+            return studio_auth_error("频道不可访问", status=403)
         if not is_valid_room_id(room_id):
             return web.json_response(
                 {"ok": False, "source": "studio_api", "error": "非法的 room_id 格式"},
@@ -2079,6 +2337,19 @@ class StudioRoomService:
             limit = max(1, min(MAX_ROOM_MESSAGES, int(request.query.get("limit") or "100")))
         except ValueError:
             limit = 100
+
+        policy = load_policy(self.data_sources)
+        tid = room_team_id(room_id, self.data_sources)
+        binding = policy.for_team(tid) if tid else None
+        if binding is not None:
+            messages, latest_seq = read_team_history(self.data_sources, binding, room_id)
+            if not self._room_access(room_id, sess, "read"):
+                return studio_auth_error("频道不可访问", status=403)
+            messages = [m for m in messages if m["seq"] > after_seq][-limit:]
+            return web.json_response({"ok": True, "room_id": room_id,
+                "room": {"room_id": room_id, "team_id": tid, "team_bound": True,
+                    "mode": "team_tg_mirror", "mirror_bound": True},
+                "latest_seq": latest_seq, "total": len(messages), "messages": messages})
 
         mirror = self.data_sources.resolve_tg_mirror()
         if room_id == "lobby" and mirror.get("bound"):
@@ -2209,11 +2480,24 @@ class StudioRoomService:
             return studio_auth_error(err, status=sc)
 
         room_id = str(request.match_info.get("room_id") or "").strip().lower()
+        if not self._room_access(room_id, sess, "read"):
+            return studio_auth_error("频道不可访问", status=403)
         if not is_valid_room_id(room_id):
             return web.json_response(
                 {"ok": False, "source": "studio_api", "error": "非法的 room_id 格式"},
                 status=400,
             )
+
+        policy = load_policy(self.data_sources)
+        tid = room_team_id(room_id, self.data_sources)
+        if policy.namespace_present and tid:
+            # Shared Bot chat_sync/busy state is not Team-scoped; never infer another Team's work.
+            binding = policy.for_team(tid)
+            if binding is None or not self._room_access(room_id, sess, "read"):
+                return studio_auth_error("频道不可访问", status=403)
+            return web.json_response({"ok": True, "room_id": room_id,
+                "mode": "team_tg_mirror", "mirror_bound": True, "server_ts": round(float(self.clock_fn()), 3),
+                "active_bots": [], "recent_jobs": [], "recent_dispatch": None})
 
         mirror = self.data_sources.resolve_tg_mirror()
         mirror_bound = room_id == "lobby" and bool(mirror.get("bound"))
@@ -2443,6 +2727,9 @@ class StudioRoomService:
         if not ok_gate or not sess:
             return err_resp  # type: ignore[return-value]
 
+        if not self._room_access(raw_room_id, sess, "write"):
+            return studio_auth_error("频道不可访问", status=403)
+
         if not is_valid_room_id(raw_room_id):
             self.audit.record(
                 action=action,
@@ -2501,6 +2788,15 @@ class StudioRoomService:
                 status=400,
             )
 
+        header_keys = request.headers.getall("Idempotency-Key", [])
+        body_has_key = "idempotency_key" in body
+        idempotency_key = body.get("idempotency_key") if body_has_key else (header_keys[0] if header_keys else None)
+        if (len(header_keys) > 1 or
+                (body_has_key and header_keys and body["idempotency_key"] != header_keys[0]) or
+                ((body_has_key or header_keys) and (not isinstance(idempotency_key, str) or
+                    _IDEMPOTENCY_KEY_RE.fullmatch(idempotency_key) is None))):
+            return web.json_response({"ok": False, "error": "非法的 Idempotency-Key"}, status=400)
+
         raw_exec_mode = body.get("execution_mode", "queue")
         if raw_exec_mode is None:
             execution_mode = "queue"
@@ -2554,7 +2850,12 @@ class StudioRoomService:
                 status=413,
             )
 
-        project_arg: str | None = None
+        policy = load_policy(self.data_sources)
+        bound_tid = room_team_id(raw_room_id, self.data_sources)
+        binding = policy.for_team(bound_tid) if bound_tid else None
+        if binding is not None and body.get("project") not in (None, "", binding.default_project):
+            return studio_auth_error("项目不可访问", status=403)
+        project_arg: str | None = binding.default_project if binding is not None else None
         if body.get("project") is not None and str(body.get("project")).strip():
             resolved_proj = self.data_sources.resolve_allowed_project(str(body.get("project")))
             if resolved_proj is None:
@@ -2629,6 +2930,13 @@ class StudioRoomService:
                 status=400,
             )
 
+        if idempotency_key is not None:
+            if binding is None:
+                return web.json_response({"ok": False, "error": "此频道不支持 Idempotency-Key"}, status=400)
+            _, previous = self._team_request(binding, sess, raw_room_id, idempotency_key)
+            if previous is not None:
+                return previous
+
         # Rate limiting (per session+room and global per session)
         rl_key = f"msg:{sess['session_hash']}:{raw_room_id}"
         rl_global_key = f"msg_global:{sess['session_hash']}"
@@ -2679,6 +2987,9 @@ class StudioRoomService:
             public_atts = []
             ctx_rel_list = []
             att_prompt_block = ""
+
+        if binding is not None:
+            return await self._send_team_mirror(request, sess, raw_room_id, binding, raw_content, cli_content, project_arg, execution_mode, idempotency_key)
 
         mirror = self.data_sources.resolve_tg_mirror()
         if raw_room_id == "lobby" and mirror.get("bound"):

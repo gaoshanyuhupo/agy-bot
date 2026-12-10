@@ -146,6 +146,9 @@ _FORBIDDEN_TG_GROUP_IPC_KEYS = frozenset({
     "mirror_chat_id",
     "mirror_thread_id",
     "scope_key",
+    "default_workdir",
+    "default_project",
+    "cwd",
     "owner_auth",
     "is_owner",
     "token",
@@ -173,8 +176,16 @@ _ALLOWED_TG_GROUP_IPC_KEYS = frozenset({
     "channel",
     "dispatch_turn",
     "relay_sender",
+    "team_id",
+    "binding_generation",
+    "request_id",
+    "bot_key",
 })
 _VALID_TG_GROUP_CHANNELS = frozenset({"team_mirror", "federation_mirror"})
+def is_team_mirror_channel(value):
+    return type(value) is str and re.fullmatch(r"team_mirror:[a-z0-9][a-z0-9_-]{0,63}", value) is not None
+
+
 _RELAY_SENDER_IPC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _FORBIDDEN_RELAY_SENDER_NAMES = frozenset({".", "..", "__proto__", "constructor", "prototype"})
 _FORBIDDEN_ACCOUNT_RECYCLE_IPC_KEYS = frozenset({
@@ -1539,7 +1550,7 @@ class _StudioIPCHandler(http.server.BaseHTTPRequestHandler):
                 channel_val = "team_mirror"
             else:
                 raw_channel = body["channel"]
-                if type(raw_channel) is not str or raw_channel not in _VALID_TG_GROUP_CHANNELS:
+                if type(raw_channel) is not str or raw_channel not in _VALID_TG_GROUP_CHANNELS and not is_team_mirror_channel(raw_channel):
                     self._send_json(400, {"ok": False, "error": "channel 必须为 team_mirror 或 federation_mirror"})
                     return
                 channel_val = raw_channel
@@ -1587,6 +1598,9 @@ class _StudioIPCHandler(http.server.BaseHTTPRequestHandler):
                 "dispatch_turn": dispatch_turn_val,
                 "relay_sender": relay_sender_val,
             }
+            for key in ("team_id", "binding_generation", "bot_key", "request_id"):
+                if key in body:
+                    req_tg[key] = body[key]
             try:
                 status_code, resp_payload = self.ipc.tg_group_send_fn(req_tg)
             except Exception as exc:
@@ -1946,7 +1960,7 @@ class _StudioIPCHandler(http.server.BaseHTTPRequestHandler):
                 or "/" in raw_team_id
                 or "\\" in raw_team_id
                 or "\x00" in raw_team_id
-                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,63}", raw_team_id)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", raw_team_id)
             ):
                 self._send_json(400, {"ok": False, "error": "非法的 team_id 格式"})
                 return
