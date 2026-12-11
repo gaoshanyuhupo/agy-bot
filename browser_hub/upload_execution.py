@@ -69,12 +69,16 @@ async def _checked(awaitable: Any, guard: Callable[[], None]) -> Any:
 
 async def execute_upload(page: Any, request: dict[str, Any], *, policy: Any,
                          guard: Callable[[], None], chooser_store: ChooserStore | None = None,
-                         binding: tuple[Any, ...] = (), timeout_ms: int = 10000) -> dict[str, Any]:
+                         binding: tuple[Any, ...] = (), timeout_ms: int = 10000,
+                         lease_manager: Any = None, lease_scope: tuple[Any, ...] = (),
+                         lease_ttl_seconds: float | None = None,
+                         lease_out: list[Any] | None = None) -> dict[str, Any]:
     """Set files on one verified input or consume exactly one native chooser.
 
     Never starts/stops a browser, switches tabs, releases takeover, interprets
     arbitrary scripts, or returns browser results (which may contain paths).
-    Snapshot paths exist only during the final set-files operation.
+    Staged snapshots are held under an explicit lease committed only after the
+    post-commit guard succeeds, and revoked immediately on any failure.
     """
     data = validate_upload_request(request)
     guard()
@@ -129,13 +133,35 @@ async def execute_upload(page: Any, request: dict[str, Any], *, policy: Any,
         # Flush dispatch before content reads (native chooser metadata may be
         # cached), then again after the synchronous snapshot copy before commit.
         await _checked(page.wait_for_timeout(0), guard)
-        with policy.snapshot(data["files"]) as paths:
-            await _checked(page.wait_for_timeout(0), guard)
-            if chooser is not None:
-                await _checked(chooser.set_files(paths, timeout=timeout_ms), guard)
-            else:
-                await _checked(target.set_input_files(paths, timeout=timeout_ms), guard)
-        guard()
+        if hasattr(policy, "acquire_lease"):
+            lease = policy.acquire_lease(
+                data["files"],
+                manager=lease_manager,
+                scope=lease_scope,
+                ttl_seconds=lease_ttl_seconds,
+            )
+            try:
+                paths = list(lease.paths)
+                await _checked(page.wait_for_timeout(0), guard)
+                if chooser is not None:
+                    await _checked(chooser.set_files(paths, timeout=timeout_ms), guard)
+                else:
+                    await _checked(target.set_input_files(paths, timeout=timeout_ms), guard)
+                guard()
+                lease.commit()
+                if lease_out is not None:
+                    lease_out.append(lease)
+            except BaseException:
+                lease.revoke()
+                raise
+        else:
+            with policy.snapshot(data["files"]) as paths:
+                await _checked(page.wait_for_timeout(0), guard)
+                if chooser is not None:
+                    await _checked(chooser.set_files(paths, timeout=timeout_ms), guard)
+                else:
+                    await _checked(target.set_input_files(paths, timeout=timeout_ms), guard)
+            guard()
         return {"ok": True, "count": len(data["files"])}
     except UploadError:
         raise
@@ -183,7 +209,10 @@ class SyncChooserStore:
 
 def execute_upload_sync(page: Any, request: dict[str, Any], *, policy: Any,
                         guard: Callable[[], None], chooser_store: SyncChooserStore | None = None,
-                        binding: tuple[Any, ...] = (), timeout_ms: int = 10000) -> dict[str, Any]:
+                        binding: tuple[Any, ...] = (), timeout_ms: int = 10000,
+                        lease_manager: Any = None, lease_scope: tuple[Any, ...] = (),
+                        lease_ttl_seconds: float | None = None,
+                        lease_out: list[Any] | None = None) -> dict[str, Any]:
     """Sync producer equivalent; never drives a new event loop or launches a browser."""
     data = validate_upload_request(request)
     if type(timeout_ms) is not int or not 1 <= timeout_ms <= 30000:
@@ -245,15 +274,39 @@ def execute_upload_sync(page: Any, request: dict[str, Any], *, policy: Any,
         # the dispatcher runs. Pump after metadata denial checks, before content.
         checked(lambda: page.wait_for_timeout(0))
         guard()
-        with policy.snapshot(data["files"]) as paths:
-            # Copying is synchronous; drain events that arrived during snapshot.
-            checked(lambda: page.wait_for_timeout(0))
+        if hasattr(policy, "acquire_lease"):
+            lease = policy.acquire_lease(
+                data["files"],
+                manager=lease_manager,
+                scope=lease_scope,
+                ttl_seconds=lease_ttl_seconds,
+            )
+            try:
+                paths = list(lease.paths)
+                # Copying is synchronous; drain events that arrived during snapshot.
+                checked(lambda: page.wait_for_timeout(0))
+                guard()
+                if chooser is not None:
+                    checked(lambda: chooser.set_files(paths, timeout=timeout_ms))
+                else:
+                    checked(lambda: target.set_input_files(paths, timeout=timeout_ms))
+                guard()
+                lease.commit()
+                if lease_out is not None:
+                    lease_out.append(lease)
+            except BaseException:
+                lease.revoke()
+                raise
+        else:
+            with policy.snapshot(data["files"]) as paths:
+                # Copying is synchronous; drain events that arrived during snapshot.
+                checked(lambda: page.wait_for_timeout(0))
+                guard()
+                if chooser is not None:
+                    checked(lambda: chooser.set_files(paths, timeout=timeout_ms))
+                else:
+                    checked(lambda: target.set_input_files(paths, timeout=timeout_ms))
             guard()
-            if chooser is not None:
-                checked(lambda: chooser.set_files(paths, timeout=timeout_ms))
-            else:
-                checked(lambda: target.set_input_files(paths, timeout=timeout_ms))
-        guard()
         return {"ok": True, "count": len(data["files"])}
     except UploadError:
         raise

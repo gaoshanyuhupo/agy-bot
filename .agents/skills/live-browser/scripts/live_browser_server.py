@@ -5784,6 +5784,12 @@ class LiveBrowserHub:
         self._chooser_claim_lock = asyncio.Lock()
         self.downloads: dict[str, dict[str, Any]] = {}
         self._transfer_dir: Path | None = None
+        from browser_hub.upload_policy import UploadStagingManager
+        self._upload_staging = UploadStagingManager.from_env(
+            manager_name="live_browser_hub",
+            auto_sweep=False,
+            auto_reap=True,
+        )
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._upload_sem = asyncio.Semaphore(MAX_UPLOAD_CONCURRENCY)
 
@@ -5855,6 +5861,9 @@ class LiveBrowserHub:
             self._bg_tasks.clear()
 
     async def startup(self) -> None:
+        staging = getattr(self, "_upload_staging", None)
+        if staging is not None:
+            staging.sweep_orphans()
         await self.tg.start()
         self._capture_task = asyncio.create_task(self._capture_loop())
         self._input_task = asyncio.create_task(self._input_loop())
@@ -5882,6 +5891,9 @@ class LiveBrowserHub:
         await self._cleanup_pending_dialogs()
         await self._cleanup_pending_filechoosers_async()
         self._cleanup_transfer_dir(force_all=True)
+        staging = getattr(self, "_upload_staging", None)
+        if staging is not None:
+            staging.close()
         for ws in list(self.viewers):
             await ws.close()
         self.viewer_meta.clear()
@@ -8032,6 +8044,7 @@ class LiveBrowserHub:
         pid = id(page)
         if pid in self._attached_pages:
             return
+        attached_session_gen = self.session_gen
         strict_guard = bool(require_nav_guard)
         if not strict_guard and self.engine_mode == "async_hosted" and not self._is_active_google_allowed():
             try:
@@ -8087,6 +8100,9 @@ class LiveBrowserHub:
             if not was_quarantined and self._explicit_close_tab_in_flight <= 0:
                 self._tab_select_rev += 1
             self._tabs_dirty = True
+            staging = getattr(self, "_upload_staging", None)
+            if staging is not None:
+                staging.revoke_scope(("async_hosted", attached_session_gen, pid))
             try:
                 loop = asyncio.get_running_loop()
                 self._track_bg_task(loop.create_task(self._cleanup_pending_filechoosers_async(page_id=pid)))
@@ -8899,6 +8915,9 @@ class LiveBrowserHub:
         self._drain_input_queue()
         self._clear_session_caches()
         self.ai_allowed_event.set()
+        staging = getattr(self, "_upload_staging", None)
+        if staging is not None:
+            staging.revoke_generation(old_gen)
 
         # 2. Release any held X11 & Playwright mouse buttons under a bounded execution barrier.
         #    Always wait for `_exec_lock` if locked or if an X11 display handle is active so in-flight
@@ -9335,6 +9354,9 @@ class LiveBrowserHub:
                 published = True
                 self._startup_guard_failed_ctx.discard(id(ctx))
                 self.session_gen += 1
+                staging = getattr(self, "_upload_staging", None)
+                if staging is not None:
+                    staging.revoke_other_generations(self.session_gen)
                 resolved_owner_bot = self.resolve_bot_key(bot_hint)
                 self.session_owner = (
                     (resolved_owner_bot, preferred_user_id) if resolved_owner_bot is not None else None
@@ -10277,8 +10299,17 @@ class LiveBrowserHub:
         self.session_gen += 1
         self.takeover_gen += 1
         self.sync_cmd_queue.clear()
+        for job in list(self._pending_sync_uploads.values()):
+            fut = job.get("future")
+            if fut is not None and not fut.done():
+                from browser_hub.upload_policy import UploadError
+                fut.set_exception(UploadError("UPLOAD_SESSION_CHANGED"))
+        self._pending_sync_uploads.clear()
         self._clear_session_caches()
         self.ai_allowed_event.set()
+        staging = getattr(self, "_upload_staging", None)
+        if staging is not None:
+            staging.revoke_generation(old_gen)
         return old_gen, final_jpeg
 
     async def _expire_sync_session_if_stale(self) -> bool:
@@ -10360,6 +10391,9 @@ class LiveBrowserHub:
                     self._cleanup_transfer_dir(force_all=False)
                     _cleanup_sync_screenshots()
                     await self._cleanup_pending_filechoosers_async(page_id=-1)
+                    staging = getattr(self, "_upload_staging", None)
+                    if staging is not None:
+                        staging.prune_expired()
                 await asyncio.sleep(1.2)
             except asyncio.CancelledError:
                 break
@@ -14491,11 +14525,25 @@ async def internal_upload(request: web.Request) -> web.Response:
         if (hub.session_gen != generation or hub.session_owner != initial_owner
                 or hub.owner_kind != initial_owner_kind or hub.owner_id != initial_owner_id):
             raise UploadError("UPLOAD_SESSION_CHANGED")
-        # Local CLI token alone must not impersonate a Telegram-bound session.
-        if hub._has_verified_session_owner() and not auth.get("is_tg"):
-            raise UploadError("UPLOAD_UNAUTHORIZED")
-        if initial_owner_id is not None and not auth.get("is_tg") and body.get("owner_id") != initial_owner_id:
-            raise UploadError("UPLOAD_UNAUTHORIZED")
+        # Decouple notification binding (`session_owner`) from execution ownership:
+        # only an authoritative `external_harness` session with a non-empty `owner_id`
+        # matching the request may upload without TG identity even when a TG notification card is bound.
+        if not auth.get("is_tg"):
+            if body.get("source") == "external_harness" and initial_owner_kind != "external_harness":
+                raise UploadError("UPLOAD_UNAUTHORIZED")
+            if initial_owner_kind == "external_harness":
+                if (
+                    body.get("bot") is not None
+                    or not isinstance(initial_owner_id, str)
+                    or not initial_owner_id
+                    or body.get("owner_id") != initial_owner_id
+                ):
+                    raise UploadError("UPLOAD_UNAUTHORIZED")
+            else:
+                if hub._has_verified_session_owner():
+                    raise UploadError("UPLOAD_UNAUTHORIZED")
+                if initial_owner_id is not None and body.get("owner_id") != initial_owner_id:
+                    raise UploadError("UPLOAD_UNAUTHORIZED")
         if body.get("owner_kind") is not None and body["owner_kind"] != initial_owner_kind:
             raise UploadError("UPLOAD_UNAUTHORIZED")
         if (hub.takeover or hub.takeover_gen != initial_takeover_gen
@@ -14567,11 +14615,25 @@ async def internal_upload(request: web.Request) -> web.Response:
                            initial_takeover_gen, initial_owner_kind, initial_owner_id, hub.active_profile)
                 store = ChooserStore(hub.pending_filechoosers, lock=hub._chooser_claim_lock, ttl=TRANSFER_TTL_SECONDS)
                 hub._local_upload_page_ids.add(id(page))
+                committed_leases: list[Any] = []
                 try:
-                    result = await execute_upload(page, data, policy=UploadPolicy.from_env(),
-                                                  guard=guard, chooser_store=store, binding=binding,
-                                                  timeout_ms=body.get("timeout_ms", 10000))
+                    result = await execute_upload(
+                        page,
+                        data,
+                        policy=UploadPolicy.from_env(),
+                        guard=guard,
+                        chooser_store=store,
+                        binding=binding,
+                        timeout_ms=body.get("timeout_ms", 10000),
+                        lease_manager=getattr(hub, "_upload_staging", None),
+                        lease_scope=("async_hosted", generation, id(page)),
+                        lease_out=committed_leases,
+                    )
                     guard()
+                except BaseException:
+                    for lease in committed_leases:
+                        lease.revoke()
+                    raise
                 finally:
                     hub._local_upload_page_ids.discard(id(page))
         return web.json_response(scrub_upload_result(result))
@@ -15049,6 +15111,9 @@ async def internal_sync_start(request: web.Request) -> web.Response:
             prev_sync_retire = hub._invalidate_sync_session_sync()
         hub.session_gen += 1
         hub.takeover_gen += 1
+        staging = getattr(hub, "_upload_staging", None)
+        if staging is not None:
+            staging.revoke_other_generations(hub.session_gen)
         hub._clear_session_caches()
         lease_id = secrets.token_hex(12)
         hub.engine_mode = "sync_external"
@@ -15307,9 +15372,17 @@ async def _internal_sync_upload_message(request: web.Request, *, result_message:
                 "upload_page_token", "upload_nav_epoch"):
         if type(body.get(key)) is not type(cmd[key]) or body[key] != cmd[key]:
             return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=409)
+    from browser_hub.upload_policy import UploadError
     try:
         job["guard"]()
+    except UploadError as exc:
+        if result_message and not job["future"].done():
+            job["future"].set_exception(exc)
+        err_status = exc.status_code if exc.status_code in (403, 409) else 409
+        return web.json_response({"ok": False, "code": exc.code}, status=err_status)
     except Exception:
+        if result_message and not job["future"].done():
+            job["future"].set_exception(UploadError("UPLOAD_SESSION_CHANGED"))
         return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=409)
     if result_message:
         result = body.get("result")
@@ -15319,8 +15392,17 @@ async def _internal_sync_upload_message(request: web.Request, *, result_message:
             return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=409)
         count = len(cmd["request"]["files"])
         # No driver output, paths, basenames or free-form errors cross this boundary.
-        safe = {"ok": True, "count": count} if result["ok"] else {"ok": False, "code": "UPLOAD_FAILED", "error": "Upload failed"}
-        job["future"].set_result(safe)
+        if result["ok"]:
+            job["future"].set_result({"ok": True, "count": count})
+        else:
+            raw_code = result.get("code")
+            safe_code = raw_code if isinstance(raw_code, str) and raw_code in {
+                "INVALID_ARGUMENT", "UPLOAD_DISABLED", "UPLOAD_PATH_DENIED",
+                "UPLOAD_LIMIT_EXCEEDED", "UPLOAD_FAILED", "UPLOAD_UNAUTHORIZED",
+                "UPLOAD_SESSION_CHANGED", "UPLOAD_CHOOSER_INVALID",
+                "UPLOAD_TARGET_INVALID", "UPLOAD_MULTIPLE_NOT_ALLOWED",
+            } else "UPLOAD_FAILED"
+            job["future"].set_exception(UploadError(safe_code))
     return web.json_response({"ok": True})
 
 

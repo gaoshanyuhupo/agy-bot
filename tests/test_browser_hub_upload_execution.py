@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+import hashlib
 import importlib.util
 import json
 import os
@@ -13,7 +14,7 @@ import unittest
 from unittest import mock
 
 from browser_hub.upload_execution import ChooserStore, execute_upload
-from browser_hub.upload_policy import UploadError, UploadPolicy
+from browser_hub.upload_policy import UploadError, UploadPolicy, UploadStagingManager
 
 
 class Policy:
@@ -278,6 +279,118 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             await self.run_upload()
         self.assertEqual(self.policy.closed, 1)
 
+    async def test_c1_async_delayed_chunked_read_survives_source_mutation_and_deletion(self):
+        payload = b"async-chunk-" * 4096
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="c1-async-") as tmp:
+            root = Path(tmp)
+            stage_dir = root / "stage"
+            mgr = UploadStagingManager(staging_root=str(stage_dir), manager_name="c1_async", auto_reap=False)
+            self.addCleanup(mgr.close)
+            policy = UploadPolicy((str(root),))
+            for entry in ("selector", "chooser_id", "trigger_selector"):
+                with self.subTest(entry=entry):
+                    src = root / f"clip-{entry}.mp4"
+                    src.write_bytes(payload)
+                    page = Page()
+                    req = {"files": [str(src)], "session_gen": 2}
+                    kwargs = {"policy": policy, "guard": self.guard, "lease_manager": mgr,
+                              "lease_scope": ("async_hosted", 2, id(page))}
+                    if entry == "selector":
+                        req["selector"] = "input[type=file]"
+                    elif entry == "chooser_id":
+                        store = ChooserStore()
+                        store.register("c1-cid", page, (2,))
+                        req["chooser_id"] = "c1-cid"
+                        kwargs["chooser_store"] = store
+                        kwargs["binding"] = (2,)
+                    else:
+                        req["trigger_selector"] = "button.pick"
+
+                    res = await execute_upload(page, req, **kwargs)
+                    self.assertEqual(res, {"ok": True, "count": 1})
+                    staged_path = Path(page.saved[0][0])
+                    self.assertNotEqual(staged_path.resolve(), src.resolve())
+                    # Modify, replace, then unlink original source AFTER set_input_files returned
+                    src.write_bytes(b"mutated")
+                    replaced = root / f"rep-{entry}.mp4"
+                    replaced.write_bytes(b"replaced")
+                    replaced.replace(src)
+                    src.unlink()
+                    # Delayed chunked read
+                    await asyncio.sleep(0.01)
+                    chunks = []
+                    with staged_path.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(4096)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                    self.assertEqual(hashlib.sha256(b"".join(chunks)).hexdigest(), expected_sha)
+
+    async def test_c2_async_failure_and_cancellation_zero_residue(self):
+        with tempfile.TemporaryDirectory(prefix="c2-async-") as tmp:
+            root = Path(tmp)
+            src = root / "video.mp4"
+            src.write_bytes(b"video-data")
+            stage_dir = root / "stage"
+            mgr = UploadStagingManager(staging_root=str(stage_dir), manager_name="c2_async", auto_reap=False)
+            self.addCleanup(mgr.close)
+            policy = UploadPolicy((str(root),))
+
+            for mode in ("pre_set_guard", "set_exc", "set_cancel", "post_set_guard", "commit_race"):
+                with self.subTest(mode=mode):
+                    self.valid = True
+                    page = Page()
+                    store = ChooserStore()
+                    store.register("cid-1", page, (2,))
+                    req = {"files": [str(src)], "session_gen": 2, "chooser_id": "cid-1"}
+
+                    if mode == "pre_set_guard":
+                        def after():
+                            if page.calls and page.calls[-1] == "dispatch":
+                                self.valid = False
+                        page.after = after
+                        expected_exc = UploadError
+                    elif mode == "set_exc":
+                        async def bad_set(*a, **kw):
+                            raise RuntimeError("driver error /secret/path.mp4")
+                        page.set_files = bad_set
+                        expected_exc = UploadError
+                    elif mode == "set_cancel":
+                        async def cancel_set(*a, **kw):
+                            raise asyncio.CancelledError()
+                        page.set_files = cancel_set
+                        expected_exc = asyncio.CancelledError
+                    elif mode == "post_set_guard":
+                        orig_set = page.set_files
+                        async def post_bad(*a, **kw):
+                            await orig_set(*a, **kw)
+                            self.valid = False
+                        page.set_files = post_bad
+                        expected_exc = UploadError
+                    else:
+                        orig_set = page.set_files
+                        async def revoke_mid(*a, **kw):
+                            await orig_set(*a, **kw)
+                            mgr.revoke_all()
+                        page.set_files = revoke_mid
+                        expected_exc = UploadError
+
+                    with self.assertRaises(expected_exc):
+                        await execute_upload(
+                            page, req, policy=policy, guard=self.guard,
+                            chooser_store=store, binding=(2,),
+                            lease_manager=mgr, lease_scope=("async_hosted", 2, id(page)),
+                        )
+                    self.assertEqual(mgr.stats()["active_leases"], 0)
+                    self.assertEqual(mgr.stats()["reserved_bytes"], 0)
+                    # Chooser MUST NOT be restored after claim failure
+                    self.assertEqual(store.entries, {})
+                    # No lease-* subdirs remain in staging root
+                    leftover = [p for p in stage_dir.iterdir() if p.name.startswith("lease-")] if stage_dir.exists() else []
+                    self.assertEqual(leftover, [])
+
 
 _SCRIPT = Path(__file__).resolve().parents[1] / ".agents/skills/live-browser/scripts/live_browser_server.py"
 _spec = importlib.util.spec_from_file_location("upload_endpoint_test_server", _SCRIPT)
@@ -455,6 +568,336 @@ class SyncEndpointTests(EndpointTests):
                 await pending
             self.assertEqual(hub._pending_sync_uploads, {})
             self.assertEqual(hub.sync_cmd_queue, [])
+
+
+class UF9UF10LifecycleAndOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="uf9-uf10-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.src = self.root / "upload.mp4"
+        self.src.write_bytes(b"payload-bytes-1234")
+        self.stage_dir = self.root / "stage"
+        self.policy = UploadPolicy((str(self.root),))
+
+    def make_hub(self, *, mode="async_hosted", owner_kind="external_harness", owner_id="pi-agent",
+                 session_owner=None):
+        page = Page()
+        page.is_closed = lambda: False
+        page.on_callbacks = {}
+        page.on = lambda ev, cb: page.on_callbacks.__setitem__(ev, cb)
+        mgr = UploadStagingManager(staging_root=str(self.stage_dir), manager_name="test_hub", auto_reap=False)
+        self.addCleanup(mgr.close)
+        hub = types.SimpleNamespace(
+            local_token="unit-local",
+            engine_mode=mode,
+            session_gen=2,
+            session_owner=session_owner,
+            owner_kind=owner_kind,
+            owner_id=owner_id,
+            takeover_gen=0,
+            takeover=False,
+            _tab_select_rev=0,
+            active_tab_index=0,
+            url="https://example.test/upload",
+            _sync_lease_id="lease-sync" if mode == "sync_external" else None,
+            _sync_last_push_ts=None,
+            _sync_upload_page_token="page-tok" if mode == "sync_external" else None,
+            _sync_upload_nav_epoch=5 if mode == "sync_external" else None,
+            _sync_upload_choosers={},
+            _pending_sync_uploads={},
+            sync_cmd_queue=[],
+            ctx=None if mode == "sync_external" else object(),
+            _current_page=lambda: page,
+            _is_page_closed=lambda p: False,
+            _has_verified_session_owner=lambda: (
+                hub.session_owner is not None
+                and bool(hub.session_owner[0])
+                and isinstance(hub.session_owner[1], int)
+                and not isinstance(hub.session_owner[1], bool)
+                and hub.session_owner[1] > 0
+            ),
+            _effective_resource_owner=lambda: (
+                (hub.session_owner[0], hub.session_owner[1]) if hub._has_verified_session_owner() else (None, None)
+            ),
+            active_profile="test-prof",
+            _takeover_lock=asyncio.Lock(),
+            _exec_lock=asyncio.Lock(),
+            pending_filechoosers={},
+            _local_upload_page_ids=set(),
+            _chooser_claim_lock=asyncio.Lock(),
+            _attached_pages=set(),
+            _closing_unguarded_pages=set(),
+            _explicit_close_tab_in_flight=0,
+            _tabs_dirty=False,
+            _is_active_google_allowed=lambda: True,
+            _track_bg_task=lambda task: task,
+            mark_active=mock.Mock(),
+            _cleanup_pending_filechoosers=lambda **kw: [],
+            _cleanup_pending_filechoosers_async=mock.AsyncMock(return_value=None),
+            _cleanup_pending_dialogs=mock.AsyncMock(return_value=None),
+            _upload_staging=mgr,
+            resolve_bot_key=lambda raw: raw if raw in {"test-bot", "notifier-bot"} else None,
+            _viewer_can_mutate=lambda bot, uid, role: (
+                role == "admin" and (
+                    hub.owner_kind == "external_harness" or (bot, uid) == hub.session_owner
+                )
+            ),
+            tg=types.SimpleNamespace(verify_card_control=lambda *a, **kw: (True, "ok", {})),
+        )
+        return hub, page, mgr
+
+    def req(self, body, *, hub):
+        return types.SimpleNamespace(
+            app={"hub": hub},
+            remote="127.0.0.1",
+            headers={"X-Live-Token": "unit-local"},
+            json=mock.AsyncMock(return_value=body),
+        )
+
+    async def test_c3_async_hosted_lifecycle_spa_nav_and_stale_close_isolation(self):
+        hub, page, mgr = self.make_hub()
+        # Attach listeners at session_gen=1 (stale callback), then re-attach at session_gen=2
+        hub.session_gen = 1
+        srv.LiveBrowserHub._attach_page_listeners(hub, page)
+        stale_close_cb = page.on_callbacks["close"]
+        hub._attached_pages.clear()
+        hub.session_gen = 2
+        srv.LiveBrowserHub._attach_page_listeners(hub, page)
+        live_close_cb = page.on_callbacks["close"]
+        spa_nav_cb = page.on_callbacks["framenavigated"]
+
+        body = {"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": "pi-agent"}
+        with mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+            resp = await srv.internal_upload(self.req(body, hub=hub))
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(mgr.stats()["active_leases"], 1)
+        staged_file = Path(page.saved[0][0])
+        self.assertTrue(staged_file.is_file())
+
+        # Same-origin SPA framenavigated MUST NOT delete in-flight snapshot
+        spa_nav_cb(types.SimpleNamespace(url="https://example.test/video/123/edit"))
+        self.assertTrue(staged_file.is_file())
+        self.assertEqual(mgr.stats()["active_leases"], 1)
+
+        # Stale page close callback from session_gen=1 MUST NOT delete session_gen=2 lease
+        stale_close_cb()
+        self.assertTrue(staged_file.is_file())
+        self.assertEqual(mgr.stats()["active_leases"], 1)
+
+        # Current gen=2 page close MUST delete lease immediately
+        live_close_cb()
+        self.assertFalse(staged_file.exists())
+        self.assertEqual(mgr.stats()["active_leases"], 0)
+
+        # Generation switch and shutdown cleanup
+        hub._tab_select_rev = 0
+        with mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+            resp2 = await srv.internal_upload(self.req(body, hub=hub))
+        self.assertEqual(resp2.status, 200)
+        self.assertEqual(mgr.stats()["active_leases"], 1)
+        mgr.revoke_other_generations(3)
+        self.assertEqual(mgr.stats()["active_leases"], 0)
+
+    async def test_c6_external_harness_notify_true_tg_card_allows_upload_both_engines(self):
+        # 1. async_hosted: compare notify=false (session_owner=None) vs notify=true (TG card bound)
+        for sess_owner in (None, ("notifier-bot", 9001)):
+            with self.subTest(engine="async_hosted", session_owner=sess_owner):
+                hub, page, mgr = self.make_hub(
+                    mode="async_hosted", owner_kind="external_harness", owner_id="pi-agent",
+                    session_owner=sess_owner,
+                )
+                body = {
+                    "files": [str(self.src)],
+                    "session_gen": 2,
+                    "selector": "input",
+                    "owner_id": "pi-agent",
+                    "source": "external_harness",
+                }
+                with mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+                    resp = await srv.internal_upload(self.req(body, hub=hub))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.text), {"ok": True, "count": 1})
+                self.assertEqual(mgr.stats()["active_leases"], 1)
+
+        # 2. sync_external: notify=true (TG card bound) + external_harness
+        for sess_owner in (None, ("notifier-bot", 9001)):
+            with self.subTest(engine="sync_external", session_owner=sess_owner):
+                hub, _page, _mgr = self.make_hub(
+                    mode="sync_external", owner_kind="external_harness", owner_id="pi-agent",
+                    session_owner=sess_owner,
+                )
+                body = {
+                    "files": [str(self.src)],
+                    "session_gen": 2,
+                    "selector": "input",
+                    "owner_id": "pi-agent",
+                    "engine": "external_chromium",
+                    "source": "external_harness",
+                }
+                with mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+                    pending = asyncio.create_task(srv.internal_upload(self.req(body, hub=hub)))
+                    await asyncio.sleep(0)
+                    cmd = hub.sync_cmd_queue[0]
+                    meta = {k: cmd[k] for k in (
+                        "upload_id", "session_gen", "takeover_gen", "profile", "page_url",
+                        "active_tab_index", "upload_page_token", "upload_nav_epoch"
+                    )}
+                    meta["lease_id"] = hub._sync_lease_id
+                    chk = self.req(meta, hub=hub)
+                    chk.headers["X-Sync-Lease-Id"] = hub._sync_lease_id
+                    self.assertEqual((await srv.internal_sync_upload_check(chk)).status, 200)
+                    res_req = self.req({**meta, "result": {"ok": True}}, hub=hub)
+                    res_req.headers["X-Sync-Lease-Id"] = hub._sync_lease_id
+                    self.assertEqual((await srv.internal_sync_upload_result(res_req)).status, 200)
+                    resp = await pending
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.text), {"ok": True, "count": 1})
+
+    async def test_c7_pure_tg_session_rejects_spoofed_harness_and_preserves_tg_path(self):
+        hub, page, mgr = self.make_hub(
+            mode="async_hosted", owner_kind="agy_bot", owner_id=None, session_owner=("test-bot", 1001)
+        )
+        # Illegal schema key owner_kind=external_harness -> 400 before reading/staging
+        with mock.patch("browser_hub.upload_policy.os.open") as opened, \
+             mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+            bad_schema = {"files": [str(self.src)], "session_gen": 2, "selector": "input",
+                          "owner_kind": "external_harness", "owner_id": "pi-agent"}
+            resp_400 = await srv.internal_upload(self.req(bad_schema, hub=hub))
+            self.assertEqual(resp_400.status, 400)
+            opened.assert_not_called()
+
+        # Valid schema non-TG spoofs -> 403 UPLOAD_UNAUTHORIZED, zero file read/staging
+        spoofs = [
+            {"files": [str(self.src)], "session_gen": 2, "selector": "input", "source": "external_harness", "owner_id": "pi-agent"},
+            {"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": "pi-agent"},
+            {"files": [str(self.src)], "session_gen": 2, "selector": "input"},
+            {"files": [str(self.src)], "session_gen": 2, "selector": "input", "bot": "test-bot"},
+        ]
+        for spoof in spoofs:
+            with self.subTest(spoof=spoof), \
+                 mock.patch("browser_hub.upload_policy.os.open") as opened, \
+                 mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+                resp = await srv.internal_upload(self.req(spoof, hub=hub))
+                self.assertEqual(resp.status, 403)
+                self.assertEqual(json.loads(resp.text)["code"], "UPLOAD_UNAUTHORIZED")
+                opened.assert_not_called()
+                self.assertEqual(mgr.stats()["active_leases"], 0)
+
+        # Legitimate TG private chat admin upload still succeeds
+        tg_body = {"files": [str(self.src)], "session_gen": 2, "selector": "input",
+                   "bot": "test-bot", "user_id": 1001, "source": "tg_cmd"}
+        with mock.patch.object(srv, "_check_live_user_role", return_value="admin"), \
+             mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+            resp_ok = await srv.internal_upload(self.req(tg_body, hub=hub))
+        self.assertEqual(resp_ok.status, 200)
+        self.assertEqual(mgr.stats()["active_leases"], 1)
+
+    async def test_c8_cross_owner_takeover_and_midflight_revocation_races(self):
+        # 1. Cross-owner / missing / empty / misconfigured owner_id rejected
+        hub, page, mgr = self.make_hub(
+            mode="async_hosted", owner_kind="external_harness", owner_id="harness-a",
+            session_owner=("notifier-bot", 1001),
+        )
+        for req_body, expected_status in (
+            ({"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": "harness-b"}, 403),
+            ({"files": [str(self.src)], "session_gen": 2, "selector": "input"}, 403),
+            ({"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": ""}, 400),
+            ({"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": "harness-a", "bot": "notifier-bot"}, 403),
+        ):
+            with self.subTest(req_body=req_body), \
+                 mock.patch("browser_hub.upload_policy.os.open") as opened, \
+                 mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+                resp = await srv.internal_upload(self.req(req_body, hub=hub))
+                self.assertEqual(resp.status, expected_status)
+                opened.assert_not_called()
+
+        # Misconfigured server with owner_id=None on external_harness
+        hub_no_id, _, _ = self.make_hub(
+            mode="async_hosted", owner_kind="external_harness", owner_id=None, session_owner=("notifier-bot", 1001)
+        )
+        with mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+            resp_noid = await srv.internal_upload(self.req(
+                {"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": "harness-a"},
+                hub=hub_no_id,
+            ))
+        self.assertEqual(resp_noid.status, 403)
+
+        # 2. Mid-flight takeover=True / owner_id change / session_gen change in async_hosted
+        for phase in ("after_copy_before_set", "after_set_files"):
+            for mutation in ("takeover", "owner_id", "session_gen"):
+                with self.subTest(phase=phase, mutation=mutation):
+                    hub, page, mgr = self.make_hub(
+                        mode="async_hosted", owner_kind="external_harness", owner_id="harness-a",
+                        session_owner=("notifier-bot", 1001),
+                    )
+                    def apply_mutation():
+                        if mutation == "takeover":
+                            hub.takeover = True
+                        elif mutation == "owner_id":
+                            hub.owner_id = "harness-b"
+                        else:
+                            hub.session_gen += 1
+
+                    if phase == "after_copy_before_set":
+                        calls = []
+                        orig_wait = page.wait_for_timeout
+                        async def mut_wait(ms):
+                            calls.append(ms)
+                            await orig_wait(ms)
+                            if len(calls) == 2:  # right after acquire_lease copied, before set_input_files
+                                apply_mutation()
+                        page.wait_for_timeout = mut_wait
+                    else:
+                        orig_set = page.set_input_files
+                        async def mut_set(*a, **kw):
+                            await orig_set(*a, **kw)
+                            apply_mutation()
+                        page.set_input_files = mut_set
+
+                    body = {"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": "harness-a"}
+                    with mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+                        resp = await srv.internal_upload(self.req(body, hub=hub))
+                    self.assertIn(resp.status, (403, 409) if mutation == "session_gen" else (409,))
+                    self.assertEqual(mgr.stats()["active_leases"], 0)
+                    self.assertEqual(mgr.stats()["reserved_bytes"], 0)
+                    if mutation == "takeover":
+                        self.assertTrue(hub.takeover)  # Never auto-release human takeover
+
+        # 3. Sync_external mid-flight takeover / owner change race
+        for mutation in ("takeover", "owner_id", "session_gen"):
+            with self.subTest(engine="sync_external", mutation=mutation):
+                hub, _, _ = self.make_hub(
+                    mode="sync_external", owner_kind="external_harness", owner_id="harness-a",
+                    session_owner=("notifier-bot", 1001),
+                )
+                body = {"files": [str(self.src)], "session_gen": 2, "selector": "input", "owner_id": "harness-a"}
+                with mock.patch("browser_hub.upload_policy.UploadPolicy.from_env", return_value=self.policy):
+                    pending = asyncio.create_task(srv.internal_upload(self.req(body, hub=hub)))
+                    await asyncio.sleep(0)
+                    cmd = hub.sync_cmd_queue[0]
+                    meta = {k: cmd[k] for k in (
+                        "upload_id", "session_gen", "takeover_gen", "profile", "page_url",
+                        "active_tab_index", "upload_page_token", "upload_nav_epoch"
+                    )}
+                    meta["lease_id"] = hub._sync_lease_id
+                    if mutation == "takeover":
+                        hub.takeover = True
+                    elif mutation == "owner_id":
+                        hub.owner_id = "harness-b"
+                    else:
+                        hub.session_gen += 1
+                    chk = self.req(meta, hub=hub)
+                    chk.headers["X-Sync-Lease-Id"] = hub._sync_lease_id
+                    expected_statuses = (403, 409) if mutation == "session_gen" else (409,)
+                    self.assertIn((await srv.internal_sync_upload_check(chk)).status, expected_statuses)
+                    res_req = self.req({**meta, "result": {"ok": False, "code": "UPLOAD_SESSION_CHANGED"}}, hub=hub)
+                    res_req.headers["X-Sync-Lease-Id"] = hub._sync_lease_id
+                    self.assertIn((await srv.internal_sync_upload_result(res_req)).status, expected_statuses)
+                    resp = await pending
+                self.assertIn(resp.status, expected_statuses)
+                if mutation == "takeover":
+                    self.assertTrue(hub.takeover)
 
 
 if __name__ == "__main__":

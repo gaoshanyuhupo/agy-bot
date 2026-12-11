@@ -1,9 +1,10 @@
 """Offline external-engine upload routing and producer race regression tests."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
-from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from unittest import mock
 from browser_hub.adapters.external_chromium import ExternalChromiumAdapter
 from browser_hub.config import BrowserHubConfig
 from browser_hub.upload_execution import SyncChooserStore, execute_upload_sync
-from browser_hub.upload_policy import UploadError, UploadPolicy
+from browser_hub.upload_policy import UploadError, UploadPolicy, UploadStagingManager
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -169,9 +170,9 @@ class ExternalUploadTests(unittest.TestCase):
         command["request"] = {"files": [str(self.source)], "session_gen": 4,
                               "chooser_id": chooser_id}
         page.wait_for_timeout = lambda timeout: page.events["framenavigated"](page.main_frame)
-        with mock.patch.object(UploadPolicy, "snapshot", side_effect=AssertionError("no content read")) as snapshot:
+        with mock.patch.object(UploadPolicy, "acquire_lease", side_effect=AssertionError("no content read")) as acq:
             self.assertFalse(self.run_job(bridge, command)["ok"])
-        snapshot.assert_not_called()
+        acq.assert_not_called()
         self.assertEqual(page.uploads, [])
 
     def test_navigation_queued_during_snapshot_aborts_commit_and_cleans(self):
@@ -179,15 +180,23 @@ class ExternalUploadTests(unittest.TestCase):
         pending = False
         cleaned = False
         pumps = 0
+        staged_file = self.root / "staged.txt"
+        staged_file.write_bytes(b"staged")
 
-        @contextmanager
-        def snapshot(files):
-            nonlocal pending, cleaned
-            pending = True
-            try:
-                yield [str(self.source)]
-            finally:
+        class FakeLease:
+            paths = [str(staged_file)]
+
+            def commit(self):
+                raise AssertionError("must not commit after navigation")
+
+            def revoke(self):
+                nonlocal cleaned
                 cleaned = True
+
+        def fake_acquire(policy_self, files, **kwargs):
+            nonlocal pending
+            pending = True
+            return FakeLease()
 
         def pump(timeout):
             nonlocal pending, pumps
@@ -197,7 +206,7 @@ class ExternalUploadTests(unittest.TestCase):
                 page.events["framenavigated"](page.main_frame)
 
         page.wait_for_timeout = pump
-        with mock.patch.object(UploadPolicy, "snapshot", side_effect=snapshot):
+        with mock.patch.object(UploadPolicy, "acquire_lease", fake_acquire):
             self.assertFalse(self.run_job(bridge, command)["ok"])
         self.assertEqual(pumps, 2)
         self.assertTrue(cleaned)
@@ -405,6 +414,141 @@ class ExternalUploadTests(unittest.TestCase):
             result = adapter.set_input_files([str(self.source)], session_gen=4, selector="input")
         self.assertNotIn("document.txt", json.dumps(result))
         self.assertNotIn(str(self.root), json.dumps(result))
+
+    def test_c1_sync_delayed_chunked_read_survives_source_mutation_and_deletion(self):
+        payload = b"video-stream-" * 2048
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        for entry in ("selector", "chooser_id", "trigger_selector"):
+            with self.subTest(entry=entry):
+                src = self.root / f"media-{entry}.mp4"
+                src.write_bytes(payload)
+                stage_dir = self.root / f"stage-{entry}"
+                mgr = UploadStagingManager(staging_root=str(stage_dir), manager_name="sync_c1", auto_reap=False)
+                self.addCleanup(mgr.close)
+                bridge, page, command = self.bridge()
+                bridge._upload_staging = mgr
+                recorded_paths = []
+                page.set_input_files = lambda files, **kw: recorded_paths.extend(files)
+                page.set_files = lambda files, **kw: recorded_paths.extend(files)
+
+                if entry == "selector":
+                    command["request"] = {"files": [str(src)], "session_gen": 4, "selector": "input[type=file]"}
+                elif entry == "chooser_id":
+                    page.events["filechooser"](page)
+                    cid = next(iter(bridge._upload_chooser_store.entries))
+                    command["request"] = {"files": [str(src)], "session_gen": 4, "chooser_id": cid}
+                else:
+                    class Expectation:
+                        value = page
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *args):
+                            return False
+
+                    page.expect_file_chooser = lambda **kw: Expectation()
+                    page.click = lambda **kw: None
+                    command["request"] = {"files": [str(src)], "session_gen": 4, "trigger_selector": "button.upload"}
+
+                res = self.run_job(bridge, command)
+                self.assertEqual(res, {"ok": True, "count": 1})
+                self.assertEqual(len(recorded_paths), 1)
+                staged_path = Path(recorded_paths[0])
+                self.assertNotEqual(staged_path.resolve(), src.resolve())
+                # Modify, replace, and delete original source AFTER set_input_files returned
+                src.write_bytes(b"corrupted")
+                replacement = self.root / f"replacement-{entry}.mp4"
+                replacement.write_bytes(b"replaced-content")
+                os.replace(replacement, src)
+                src.unlink()
+                self.assertFalse(src.exists())
+                self.assertTrue(staged_path.is_file())
+
+                # Delayed chunked read from staged snapshot
+                chunks = []
+                with staged_path.open("rb") as fh:
+                    while True:
+                        part = fh.read(4096)
+                        if not part:
+                            break
+                        chunks.append(part)
+                self.assertEqual(hashlib.sha256(b"".join(chunks)).hexdigest(), expected_sha)
+
+    def test_c2_c3_sync_failure_result_reject_page_close_and_spa_nav(self):
+        stage_dir = self.root / "stage_lifecycle"
+        mgr = UploadStagingManager(staging_root=str(stage_dir), manager_name="sync_c2_c3", auto_reap=False)
+        self.addCleanup(mgr.close)
+
+        # 1. C2: post-set-files guard rejection -> immediate revoke, zero residue, chooser not restored
+        bridge, page, command = self.bridge()
+        bridge._upload_staging = mgr
+        page.events["filechooser"](page)
+        cid = next(iter(bridge._upload_chooser_store.entries))
+        command["request"] = {"files": [str(self.source)], "session_gen": 4, "chooser_id": cid}
+        orig_set = page.set_files
+
+        def revoke_after_set(files, **kw):
+            orig_set(files, **kw)
+            bridge._last_takeover = True
+
+        page.set_files = revoke_after_set
+        res = self.run_job(bridge, command)
+        self.assertFalse(res["ok"])
+        self.assertEqual(mgr.stats()["active_leases"], 0)
+        self.assertEqual(mgr.stats()["reserved_bytes"], 0)
+        self.assertEqual(bridge._upload_chooser_store.entries, {})
+
+        # 2. C2: /internal/sync/upload/result rejected (409) or network error -> revokes committed lease
+        for fail_mode in ("http_409", "timeout_exc"):
+            with self.subTest(fail_mode=fail_mode):
+                bridge, page, command = self.bridge()
+                bridge._upload_staging = mgr
+
+                def post_resp(url, **kwargs):
+                    if url.endswith("/internal/sync/upload/result"):
+                        if fail_mode == "http_409":
+                            r = Response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"})
+                            r.status_code = 409
+                            return r
+                        raise TimeoutError("result timeout")
+                    return Response()
+
+                bridge.client.session.post.side_effect = post_resp
+                with mock.patch.object(UploadPolicy, "from_env", return_value=self.policy):
+                    bridge._exec_upload_sync(command)
+                self.assertEqual(mgr.stats()["active_leases"], 0)
+                self.assertEqual(mgr.stats()["reserved_bytes"], 0)
+
+        # 3. C3: Same-origin SPA framenavigated MUST NOT delete committed snapshot; page close MUST delete it
+        bridge, page, command = self.bridge()
+        bridge._upload_staging = mgr
+        recorded = []
+        page.set_input_files = lambda files, **kw: recorded.extend(files)
+        self.assertEqual(self.run_job(bridge, command), {"ok": True, "count": 1})
+        staged = Path(recorded[0])
+        self.assertTrue(staged.is_file())
+        # Same-origin SPA navigation
+        page.events["framenavigated"](page.main_frame)
+        self.assertTrue(staged.is_file())
+        self.assertEqual(mgr.stats()["active_leases"], 1)
+        # Page close triggers immediate cleanup
+        page.closed = True
+        page.events["close"]()
+        self.assertFalse(staged.exists())
+        self.assertEqual(mgr.stats()["active_leases"], 0)
+        self.assertEqual(mgr.stats()["reserved_bytes"], 0)
+
+        # 4. C3: Bridge.close() revokes remaining active leases
+        bridge2, page2, command2 = self.bridge()
+        bridge2._upload_staging = mgr
+        recorded2 = []
+        page2.set_input_files = lambda files, **kw: recorded2.extend(files)
+        self.assertEqual(self.run_job(bridge2, command2), {"ok": True, "count": 1})
+        self.assertTrue(Path(recorded2[0]).is_file())
+        bridge2.close(skip_final_checkpoint=True)
+        self.assertFalse(Path(recorded2[0]).exists())
+        self.assertEqual(mgr.stats()["active_leases"], 0)
 
 
 if __name__ == "__main__":

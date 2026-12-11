@@ -980,6 +980,14 @@ class SyncLiveBridge:
         self._upload_pages: dict[int, dict[str, Any]] = {}
         self._upload_chooser_store: Any = None
         self._upload_executing = False
+        from browser_hub.upload_policy import UploadStagingManager
+        self._upload_staging: Any = UploadStagingManager.from_env(
+            manager_name="sync_live_bridge",
+            auto_sweep=False,
+            auto_reap=True,
+        )
+        if self.enabled:
+            self._upload_staging.sweep_orphans()
         self._last_screenshot_error: str | None = None
         self._last_screenshot_exc_type: str | None = None
         self._x11_display: str | None = self._resolve_display()
@@ -1116,6 +1124,9 @@ class SyncLiveBridge:
             self._release_held_buttons_sync()
             self._clear_acked_tab_cmds()
             self._clear_pending_toasts()
+            staging = getattr(self, "_upload_staging", None)
+            if staging is not None:
+                staging.close()
             self.enabled = False
 
     def _record_acked_tab_cmd(self, raw_cmd_id: Any) -> None:
@@ -1273,6 +1284,9 @@ class SyncLiveBridge:
                     for chooser_key, entry in list(store.entries.items()):
                         if entry["binding"][-2] == value["token"]:
                             store.entries.pop(chooser_key, None)
+                staging = getattr(self, "_upload_staging", None)
+                if staging is not None:
+                    staging.revoke_page_token(value["token"])
         state = states.get(id(page))
         if state is not None:
             return state
@@ -1301,9 +1315,24 @@ class SyncLiveBridge:
             except Exception:
                 pass
 
+        def closed(*_args: Any) -> None:
+            states.pop(id(page), None)
+            store = getattr(self, "_upload_chooser_store", None)
+            if store is not None:
+                for chooser_key, entry in list(store.entries.items()):
+                    if entry["binding"][-2] == state["token"]:
+                        store.entries.pop(chooser_key, None)
+            staging = getattr(self, "_upload_staging", None)
+            if staging is not None:
+                staging.revoke_page_token(state["token"])
+
         try:
             page.on("framenavigated", navigated)
             page.on("filechooser", chooser_opened)
+            try:
+                page.on("close", closed)
+            except Exception:
+                pass
             state["valid"] = True
         except Exception:
             pass
@@ -1357,6 +1386,9 @@ class SyncLiveBridge:
                 )
                 data = response.json()
                 if response.status_code != 200 or not isinstance(data, dict) or data.get("ok") is not True:
+                    err_code = data.get("code") if isinstance(data, dict) else None
+                    if err_code in ("UPLOAD_UNAUTHORIZED", "UPLOAD_SESSION_CHANGED"):
+                        raise UploadError(err_code)
                     raise UploadError("UPLOAD_UNAUTHORIZED")
             except UploadError:
                 raise
@@ -1364,14 +1396,37 @@ class SyncLiveBridge:
                 raise UploadError("UPLOAD_UNAUTHORIZED") from None
             local_guard()
 
+        staging = getattr(self, "_upload_staging", None)
+        if staging is None:
+            from browser_hub.upload_policy import UploadStagingManager
+            staging = UploadStagingManager.from_env(
+                manager_name="sync_live_bridge",
+                auto_sweep=False,
+                auto_reap=True,
+            )
+            self._upload_staging = staging
+        lease_scope = (
+            "sync_external",
+            getattr(self, "_sync_lease_id", None),
+            getattr(self, "_sync_session_gen", None),
+            state["token"] if state is not None else "",
+        )
+        committed_leases: list[Any] = []
         result: dict[str, Any] = {"ok": False, "code": "UPLOAD_FAILED"}
         try:
             guard()
             self._upload_executing = True
             result = execute_upload_sync(
-                page, cmd.get("request"), policy=UploadPolicy.from_env(), guard=guard,
-                chooser_store=getattr(self, "_upload_chooser_store", None), binding=binding,
+                page,
+                cmd.get("request"),
+                policy=UploadPolicy.from_env(),
+                guard=guard,
+                chooser_store=getattr(self, "_upload_chooser_store", None),
+                binding=binding,
                 timeout_ms=cmd.get("timeout_ms", 10000),
+                lease_manager=staging,
+                lease_scope=lease_scope,
+                lease_out=committed_leases,
             )
         except UploadError as exc:
             result = {"ok": False, "code": exc.code}
@@ -1379,13 +1434,20 @@ class SyncLiveBridge:
             pass
         finally:
             self._upload_executing = False
+        committed_ok = False
         try:
-            self.client.session.post(
+            resp_res = self.client.session.post(
                 f"{self.client.base_url}/internal/sync/upload/result", headers=self._sync_headers(),
                 json={**body, "result": result}, timeout=3.0, allow_redirects=False,
             )
+            if getattr(resp_res, "status_code", 200) < 400:
+                resp_data = resp_res.json() if hasattr(resp_res, "json") else {"ok": True}
+                committed_ok = isinstance(resp_data, dict) and resp_data.get("ok") is True
         except Exception:
-            pass
+            committed_ok = False
+        if not committed_ok:
+            for lease in committed_leases:
+                lease.revoke()
 
     def _active_raw_page(self) -> Any | None:
         pages = list(self.raw_ctx.pages)
@@ -1737,6 +1799,9 @@ class SyncLiveBridge:
         finally:
             if not self.enabled:
                 self._release_held_buttons_sync()
+                staging = getattr(self, "_upload_staging", None)
+                if staging is not None:
+                    staging.revoke_all()
             self._in_checkpoint = False
         return timed_out
 
