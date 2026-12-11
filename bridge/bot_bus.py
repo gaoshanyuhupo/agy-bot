@@ -352,6 +352,35 @@ def load_team_config() -> Dict[str, Any]:
         return _load_team_config_unlocked()
 
 
+def _list_local_bot_handles_unlocked() -> List[str]:
+    """Read local identity sources without federation or configuration writes."""
+    try:
+        with open(_roster_file(), "r", encoding="utf-8") as roster_file:
+            roster = json.load(roster_file)
+    except FileNotFoundError:
+        if os.path.lexists(_roster_file()):
+            raise
+        roster = {"bots": {}}
+    if not isinstance(roster, dict) or not isinstance(roster.get("bots"), dict):
+        raise ValueError("Invalid local bot roster")
+    roster_bots = roster["bots"]
+    if any(not isinstance(entry, dict) for entry in roster_bots.values()):
+        raise ValueError("Invalid local bot roster entry")
+    config_bots = _load_team_config_unlocked().get("bots", {})
+    return sorted({normalize_handle(handle) for handle in (*config_bots, *roster_bots)
+                   if normalize_handle(handle)})
+
+
+def list_local_bot_handles() -> List[str]:
+    """Return normalized config/heartbeat handles under the bus lock, never federation.
+
+    A missing roster is empty; an existing unreadable or malformed roster raises so
+    mutation callers cannot mistake incomplete identity data for an authoritative list.
+    """
+    with _bus_lock():
+        return _list_local_bot_handles_unlocked()
+
+
 def _parse_entry_model_state(entry: Dict[str, Any]) -> Tuple[str, str]:
     """Decode `(model_mode, configured_model)` from a `team_config.json` bot entry.
 
@@ -517,12 +546,14 @@ def _update_bot_config_unlocked(norm: str, **updates: Any) -> Dict[str, Any]:
     return dict(cur)
 
 
-def update_bot_config(handle: str, **updates: Any) -> Dict[str, Any]:
+def update_bot_config(handle: str, *, require_existing: bool = False, **updates: Any) -> Dict[str, Any]:
     """Persist team configuration fields for `handle` under `bus.lock`."""
     norm = normalize_handle(handle)
     if not norm:
         raise ValueError("Bot handle is required")
     with _bus_lock():
+        if require_existing and norm not in _list_local_bot_handles_unlocked():
+            raise PermissionError("Local bot unavailable")
         return _update_bot_config_unlocked(norm, **updates)
 
 
@@ -555,6 +586,7 @@ def set_bot_model_and_notify(
     chat_id: int = 0,
     thread_id: Optional[int] = None,
     notify_target: bool = True,
+    require_existing: bool = False,
 ) -> Dict[str, Any]:
     """Atomically update `team_config.json` (bumping `model_rev`) and enqueue `sync_group_model` under one `_bus_lock()`."""
     norm = normalize_handle(handle)
@@ -563,6 +595,8 @@ def set_bot_model_and_notify(
     norm_mode, default_model_val = _normalize_model_config_args(mode, model)
     clean_model = default_model_val if norm_mode == MODEL_MODE_CUSTOM and default_model_val else ""
     with _bus_lock():
+        if require_existing and norm not in _list_local_bot_handles_unlocked():
+            raise PermissionError("Local bot unavailable")
         rec = _update_bot_config_unlocked(norm, model_mode=norm_mode, default_model=default_model_val)
         if notify_target:
             _drop_inbox_packet_unlocked(
@@ -583,15 +617,23 @@ def set_bot_model_and_notify(
         return rec
 
 
-def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: str = "gemini-4-hydrogen-low") -> List[str]:
+def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: str = "gemini-4-hydrogen-low",
+                             local_handles: Optional[Iterable[str]] = None) -> List[str]:
     """Set `coordinator_handle` as sole coordinator and demote all other known bots to worker."""
     coord = normalize_handle(coordinator_handle)
     changed = []
     with _bus_lock():
         cfg = _load_team_config_unlocked()
-        roster = _read_json(_roster_file(), {"bots": {}})
-        all_handles = set((cfg.get("bots") or {}).keys()) | set((roster.get("bots") or {}).keys())
-        all_handles.add(coord)
+        all_handles = set(_list_local_bot_handles_unlocked())
+        if local_handles is None:
+            all_handles.add(coord)
+        else:
+            requested = {normalize_handle(handle) for handle in local_handles}
+            if not requested <= all_handles:
+                raise PermissionError("Local bot unavailable")
+            all_handles &= requested
+            if coord not in all_handles:
+                raise PermissionError("Local coordinator unavailable")
         bots_cfg = cfg.setdefault("bots", {})
         now = int(time.time())
         for h in sorted(all_handles):
@@ -615,13 +657,17 @@ def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: s
     return changed
 
 
-def set_all_peers() -> List[str]:
+def set_all_peers(*, local_handles: Optional[Iterable[str]] = None) -> List[str]:
     """Set every known bot to `peer` role."""
     changed = []
     with _bus_lock():
         cfg = _load_team_config_unlocked()
-        roster = _read_json(_roster_file(), {"bots": {}})
-        all_handles = set((cfg.get("bots") or {}).keys()) | set((roster.get("bots") or {}).keys())
+        all_handles = set(_list_local_bot_handles_unlocked())
+        if local_handles is not None:
+            requested = {normalize_handle(handle) for handle in local_handles}
+            if not requested <= all_handles:
+                raise PermissionError("Local bot unavailable")
+            all_handles &= requested
         bots_cfg = cfg.setdefault("bots", {})
         now = int(time.time())
         for h in sorted(all_handles):

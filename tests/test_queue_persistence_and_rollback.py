@@ -558,7 +558,7 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
             (fake_repo / "bridge").mkdir(parents=True)
             (fake_repo / "scripts").mkdir(parents=True)
             shutil.copy2(SCRIPTS_DIR / "agy_model_discovery.py", fake_repo / "scripts" / "agy_model_discovery.py")
-            for fname in ("bridge.py", "team_mirror_runtime.py", "team_mirrors.py", "job_queue.py", "agent_driver.py", "live_streamer.py", "studio_ipc_handlers.py", "tg_transport.py", "browser_panel.py", "channel_adapter.py", "channel_gateway.py", "channel_runners.py", "channel_manager.py", "memory_guard.py", "formatting.py", "access_control.py", "model_failover.py", "provider_reply_gate.py", "cost_usage.py", "scheduler.py", "bot_bus.py", "bot_bus_mcp.py", "github_webhook.py", "gateway_adapter.py", "studio_ipc.py", "google_accounts.py", "bot_profiles.py", "claude_mem_mcp_proxy.py"):
+            for fname in ("bridge.py", "team_panel.py", "team_mirror_runtime.py", "team_mirrors.py", "job_queue.py", "agent_driver.py", "live_streamer.py", "studio_ipc_handlers.py", "tg_transport.py", "browser_panel.py", "channel_adapter.py", "channel_gateway.py", "channel_runners.py", "channel_manager.py", "memory_guard.py", "formatting.py", "access_control.py", "model_failover.py", "provider_reply_gate.py", "cost_usage.py", "scheduler.py", "bot_bus.py", "bot_bus_mcp.py", "github_webhook.py", "gateway_adapter.py", "studio_ipc.py", "google_accounts.py", "bot_profiles.py", "claude_mem_mcp_proxy.py"):
                 shutil.copy2(BRIDGE_DIR / fname, fake_repo / "bridge" / fname)
 
             # Seed pre-existing live files (version v1)
@@ -583,6 +583,7 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
                     sync_live.MAPPINGS = [
                         ("bridge/bridge.py", live_bridge / "bridge.py", "file", True),
                         ("bridge/job_queue.py", live_bridge / "job_queue.py", "file", True),
+                        ("bridge/team_panel.py", live_bridge / "team_panel.py", "file", True),
                         ("bridge/team_mirror_runtime.py", live_bridge / "team_mirror_runtime.py", "file", True),
                         ("bridge/team_mirrors.py", live_bridge / "team_mirrors.py", "file", True),
                         ("bridge/agent_driver.py", live_bridge / "agent_driver.py", "file", True),

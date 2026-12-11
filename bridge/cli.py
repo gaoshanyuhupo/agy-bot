@@ -31,6 +31,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "job_queue.py",
     "team_mirrors.py",
     "team_mirror_runtime.py",
+    "team_panel.py",
     "agent_driver.py",
     "pi_driver.py",
     "external_drivers.py",

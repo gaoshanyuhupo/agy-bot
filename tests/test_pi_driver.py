@@ -3057,6 +3057,7 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                         "handle": "bot_two",
                         "pid": os.getpid(),
                         "role": "worker",
+                        "allowed_chats": [-100888],
                         "driver": "pi",
                         "dm_model": "pi_alpha/pi-m-00",
                     }
@@ -3066,6 +3067,7 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                         "handle": "worker_agy_bot",
                         "pid": os.getpid(),
                         "role": "worker",
+                        "allowed_chats": [-100888],
                         "driver": "agy",
                         "dm_model": "gemini-4-neon-high",
                     }
@@ -3076,6 +3078,10 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                 self.assertEqual("agy", roster_by_h["bot_one"]["driver"])
                 self.assertEqual("pi", roster_by_h["bot_two"]["driver"])
                 self.assertEqual("agy", roster_by_h["worker_agy_bot"]["driver"])
+
+                # Heartbeat-only local targets remain writable when enrolled in this chat.
+                selection = bridge._team_panel_selection(-100888, None, {"id": 111})
+                self.assertIn("bot_two", selection.members)
 
                 with mock.patch.object(bridge, "agy_native_models", return_value=fake_native):
                     # 1. Open Level 1 home for Pi bot vs AGY bot from AGY coordinator
@@ -3268,6 +3274,7 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                         "handle": "pi_worker",
                         "pid": os.getpid(),
                         "role": "worker",
+                        "allowed_chats": [-100888],
                         "driver": "pi",
                         "dm_model": "pi_alpha/pi-m-01",
                     }
@@ -3277,10 +3284,15 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                         "handle": "agy_worker",
                         "pid": os.getpid(),
                         "role": "worker",
+                        "allowed_chats": [-100888],
                         "driver": "agy",
                         "dm_model": "gemini-4-neon-high",
                     }
                 )
+
+                # Heartbeat-only local targets remain writable when enrolled in this chat.
+                selection = bridge._team_panel_selection(-100888, None, {"id": 111})
+                self.assertIn("pi_worker", selection.members)
 
                 with mock.patch.object(bridge, "agy_native_models", return_value=fake_native):
                     # Warm hot cache with AGY tokens (`gw:cpa:foo`, `cpa/foo`, `gemini-4-neon-high`)

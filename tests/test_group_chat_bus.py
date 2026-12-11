@@ -73,6 +73,65 @@ class TestGroupChatBus(unittest.TestCase):
             importlib.reload(bridge)
             return bridge
 
+    def test_local_handles_include_heartbeat_only_and_are_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bus, _ = self._load_bus(tmp)
+            self.assertEqual([], bus.list_local_bot_handles())
+            self.assertFalse(Path(bus._config_file()).exists())
+            bus.heartbeat_bot({"handle": "@example_bot", "role": "worker"})
+            before = Path(bus._roster_file()).read_bytes()
+            self.assertEqual(["example_bot"], bus.list_local_bot_handles())
+            self.assertEqual(before, Path(bus._roster_file()).read_bytes())
+            self.assertFalse(Path(bus._config_file()).exists())
+            bus.update_bot_config("@example_bot", role="worker", require_existing=True)
+            bus.set_bot_model_and_notify("example_bot", "custom", "test-model", require_existing=True)
+            self.assertEqual("test-model", bus.resolve_bot_config("example_bot")["default_model"])
+            # A fresh heartbeat-only coordinator is also eligible for role operations.
+            bus.heartbeat_bot({"handle": "bot", "role": "worker"})
+            bus.promote_sole_coordinator("bot", local_handles=["bot", "example_bot"])
+            self.assertEqual("coordinator", bus.resolve_bot_config("bot")["role"])
+            bus.set_all_peers(local_handles=["bot"])
+            self.assertEqual("peer", bus.resolve_bot_config("bot")["role"])
+
+    def test_federation_only_handles_cannot_authorize_local_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bus, _ = self._load_bus(tmp)
+            bus.heartbeat_bot({"handle": "local_bot", "role": "worker"})
+            with mock.patch.object(bus, "_merge_federated_roster", return_value=[{"handle": "remote_bot"}]):
+                self.assertEqual(["local_bot"], bus.list_local_bot_handles())
+                for mutate in (
+                    lambda: bus.update_bot_config("remote_bot", role="worker", require_existing=True),
+                    lambda: bus.set_bot_model_and_notify("remote_bot", "custom", "test-model", require_existing=True),
+                    lambda: bus.promote_sole_coordinator("remote_bot", local_handles=["remote_bot"]),
+                    lambda: bus.set_all_peers(local_handles=["remote_bot"]),
+                ):
+                    with self.assertRaises(PermissionError):
+                        mutate()
+                    self.assertFalse(Path(bus._config_file()).exists())
+                self.assertEqual([], bus.pop_inbox_packets("remote_bot"))
+
+    def test_corrupt_or_unreadable_roster_blocks_local_mutations_without_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bus, _ = self._load_bus(tmp)
+            bus.update_bot_config("local_bot", role="worker")
+            config_before = Path(bus._config_file()).read_bytes()
+            for corrupt in ("{", "[]", '{"bots": []}', '{"bots": {"bad_bot": null}}'):
+                Path(bus._roster_file()).write_text(corrupt)
+                for mutate in (
+                    bus.list_local_bot_handles,
+                    lambda: bus.update_bot_config("local_bot", role="peer", require_existing=True),
+                    lambda: bus.set_bot_model_and_notify("local_bot", "custom", "test-model", require_existing=True),
+                    lambda: bus.promote_sole_coordinator("local_bot", local_handles=["local_bot"]),
+                    lambda: bus.set_all_peers(local_handles=["local_bot"]),
+                ):
+                    with self.assertRaises(ValueError):
+                        mutate()
+                    self.assertEqual(config_before, Path(bus._config_file()).read_bytes())
+                    self.assertEqual(corrupt, Path(bus._roster_file()).read_text())
+            with mock.patch("builtins.open", side_effect=PermissionError("unreadable")):
+                with self.assertRaises(PermissionError):
+                    bus.list_local_bot_handles()
+
     def test_worker_mcp_role_restricts_tools_and_group_say_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             bot_bus, bot_bus_mcp = self._load_bus(
@@ -1507,7 +1566,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
 
     def test_team_model_subpanel_pagination_64b_callbacks_and_cold_restart_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = self._load_bridge(tmp, {"AGY_BOT_BUS_ROLE": "coordinator"})
+            bridge = self._load_bridge(tmp, {"AGY_BOT_BUS_ROLE": "coordinator", "AGY_TG_ADMIN_USERS": "111"})
             bridge.BOT_META.update({"bot_id": 111, "handle": "bot_one", "resolved": True})
 
             long_handle = "very_long_worker_bot_handle_for_callback_length_test_bot"
@@ -1515,6 +1574,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 {
                     "handle": long_handle,
                     "pid": os.getpid(),
+                    "allowed_chats": [-1001234567890],
                     "role": "worker",
                     "dm_model": "claude-opus-5-5-high",
                     "env_default_model": "team/gpt-6.1-sol",
@@ -1525,6 +1585,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 {
                     "handle": "bot_one",
                     "pid": os.getpid(),
+                    "allowed_chats": [-1001234567890],
                     "role": "coordinator",
                     "dm_model": "gemini-4-neon-high",
                     "env_default_model": "",
@@ -1537,8 +1598,12 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 for i in range(15)
             ]
 
+            # Resolve the authorized ordinary-group context from local heartbeats.
+            selection = bridge._team_panel_selection(-1001234567890, None, {"id": 111})
             with mock.patch.object(bridge, "agy_models", return_value=long_models):
-                team_text, team_kb = bridge.build_team_panel()
+                with self.assertRaises(bridge.team_panel.PanelDenied):
+                    bridge.build_team_panel()
+                team_text, team_kb = bridge.build_team_panel(selection=selection)
                 self.assertIn("默认 (team/gpt-6.1-sol)", team_text)
                 for row in team_kb["inline_keyboard"]:
                     for btn in row:

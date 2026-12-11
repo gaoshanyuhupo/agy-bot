@@ -314,6 +314,17 @@ def effect(host, *, chat_id=None, thread_id=None, ctx=None):
         yield
 
 
+def _panel_command(host, msg):
+    """Recognize only bare read-panel ingress, never atomic team mutations."""
+    text = msg.get("text")
+    if not isinstance(text, str):
+        return None
+    match = re.fullmatch(r"/(?:team|bots)(?:@([a-zA-Z0-9_]+))?(?:\s+(all))?\s*", text, re.IGNORECASE)
+    if match is None or (match[1] and match[1].lower() != _handle(host)):
+        return None
+    return match[2] or ""
+
+
 def wrap_ingress(fn):
     @functools.wraps(fn)
     def wrapped(msg, *args, **kw):
@@ -324,6 +335,12 @@ def wrap_ingress(fn):
         if type(raw_tid) is int and raw_tid > 0 and (msg.get("is_topic_message") or (msg.get("chat") or {}).get("is_forum")):
             tid = raw_tid
         uid = (msg.get("from") or {}).get("id")
+        panel_rest = _panel_command(host, msg) if fn.__name__ == "handle_message" else None
+        if panel_rest is not None:
+            # Skip only the Team write-context guard; the ordinary ingress still
+            # owns silent authorization, group routing, and command RBAC.
+            with activate(None):
+                return fn(msg, *args, **kw)
         try:
             existing = current()
             ctx = existing or for_pair(host, cid, tid, uid)
@@ -474,6 +491,12 @@ def workspace_files(host):
 def wrap_command(fn, host=None):
     @functools.wraps(fn)
     def wrapped(*args, **kw):
+        if fn.__name__ == "cmd_team":
+            raw = kw.get("raw_rest", args[1] if len(args) > 1 else "")
+            if isinstance(raw, str) and raw.strip().lower() in ("", "all"):
+                # Panel code owns read policy, not the generic execution guard.
+                with activate(None):
+                    return fn(*args, **kw)
         ctx = current()
         if not ctx:
             return fn(*args, **kw)

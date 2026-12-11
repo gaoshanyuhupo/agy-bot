@@ -64,8 +64,11 @@ except ImportError:
 
 try:
     import bot_bus
+    import team_panel
 except ImportError:
-    from bridge import bot_bus
+    from bridge import bot_bus, team_panel
+
+_TEAM_PANEL_REGISTRY = team_panel.PanelRegistry()
 
 
 def _effective_bus_dir() -> str:
@@ -1009,7 +1012,7 @@ def _apply_local_group_model_sync(model_mode, model="", *, chat_id=0, thread_id=
         return target_skeys
 
 
-def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=None):
+def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=None, require_existing=False):
     """Persist a team bot's model config in Bot Bus and push immediate group sync atomically."""
     norm_h = bot_bus.normalize_handle(target_h)
     norm_mode = str(model_mode or bot_bus.MODEL_MODE_DEFAULT).strip().lower()
@@ -1022,6 +1025,7 @@ def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=
                 norm_h,
                 norm_mode,
                 clean_model,
+                require_existing=require_existing,
                 from_bot=me,
                 chat_id=int(chat_id or 0),
                 thread_id=_normalize_thread_id(thread_id),
@@ -1033,6 +1037,7 @@ def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=
             norm_h,
             norm_mode,
             clean_model,
+            require_existing=require_existing,
             from_bot=me,
             chat_id=int(chat_id or 0),
             thread_id=_normalize_thread_id(thread_id),
@@ -15253,7 +15258,7 @@ def _resolve_target_bot_driver(target_handle, bview=None):
     return "agy"
 
 
-def build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None):
+def _build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None):
     """Build driver-aware two-level team model selector sub-panel (with flat compat when `models` passed)."""
     norm_h = bot_bus.normalize_handle(target_handle)
     btok = _team_bot_token(norm_h)
@@ -15473,83 +15478,127 @@ def build_team_model_panel(target_handle, page=0, page_size=10, models=None, pro
     return "\n".join(lines), {"inline_keyboard": buttons}
 
 
-def build_team_panel(scope_key=None):
-    roster = bot_bus.list_roster(include_offline=True)
-    jobs = bot_bus.list_jobs(limit=5)
-    me = _current_bot_handle()
-    my_cfg = _current_bot_cfg()
+def build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None):
+    text, keyboard = _build_team_model_panel(
+        target_handle, page=page, page_size=min(10, max(1, int(page_size or 10))),
+        models=models, provider_id=provider_id, providers=providers)
+    if len(text) > 3900:
+        plain = html_mod.unescape(re.sub(r"<[^>]*>", "", text))
+        text = html_mod.escape(plain[:600]) + "\n… (详情已缩略，按钮仍可分页)"
+    return text, keyboard
 
-    lines = [
-        "<b>🤝 Antigravity Bot Team Bus</b>",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"• <b>当前 Bot</b>: <code>@{html_mod.escape(me)}</code> — {_role_badge(my_cfg.get('role'))}",
-    ]
-    m_chat = int(my_cfg.get("mirror_chat_id") or 0)
-    m_tid = _normalize_thread_id(my_cfg.get("mirror_thread_id"))
-    if m_chat:
-        m_label = _format_scope_badge(m_chat, m_tid)
-        lines.append(f"• <b>播报频道</b>: <code>{html_mod.escape(m_label)}</code>")
-    else:
-        lines.append("• <b>播报频道</b>: <code>未绑定（静默后台交付）</code>")
 
-    lines.append("\n<b>📋 在线花名册 (Roster)</b>")
-    if not roster:
-        lines.append("<i>暂无已注册 Bot</i>")
-    for b in roster:
-        st_icon = "🔴 离线" if not b["online"] else ("🟡 忙碌" if b["busy"] else "🟢 空闲")
-        r_tag = {"coordinator": "👑", "worker": "🛠", "peer": "🤝"}.get(b["role"], "🤖")
-        self_tag = " <i>(我)</i>" if b["handle"] == me else ""
-        mdl = _format_bot_model_badge(b)
-        wdir = (b.get("default_workdir") or "").replace(HOME, "~") or "~"
-        lines.append(
-            f"{st_icon} {r_tag} <b><code>@{html_mod.escape(b['handle'])}</code></b>{self_tag} · {html_mod.escape(b.get('display_name') or '')}\n"
-            f"   角色: <code>{html_mod.escape(b['role'])}</code> · 模型: <code>{html_mod.escape(mdl)}</code> · 队列: <code>{b.get('queue_depth', 0)}</code>\n"
-            f"   目录: <code>{html_mod.escape(wdir)}</code>"
-            + (f" · 专长: {html_mod.escape(b['specialty'])}" if b.get("specialty") else "")
-            + (f"\n   执行中: <code>{html_mod.escape(str(b['current_job']))}</code>" if b.get("current_job") else "")
-        )
+def _team_panel_selection(chat_id, thread_id, from_user, view="default"):
+    """Resolve current policy only after exact-chat human RBAC; never UID fallback."""
+    if not isinstance(from_user, dict) or from_user.get("is_bot"):
+        raise team_panel.PanelDenied("Panel access denied")
+    uid = from_user.get("id")
+    if type(uid) is not int or uid <= 0:
+        raise team_panel.PanelDenied("Panel access denied")
+    role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False)
+    if role not in ("admin", "readonly"):
+        raise team_panel.PanelDenied("Panel access denied")
+    if view == "all" and role != "admin":
+        raise team_panel.PanelDenied("Panel access denied")
+    return team_panel.resolve(_BRIDGE_HOST, chat_id, thread_id, uid, view)
 
-    lines.append("\n<b>📦 最近派工单 (Jobs)</b>")
-    if not jobs:
-        lines.append("<i>暂无派工记录 — 正常对话或用 /delegate @bot 任务 即可派单</i>")
-    else:
-        for j in jobs:
-            st = j.get("status")
-            j_icon = {"done": "✅", "running": "⏳", "queued": "📋", "error": "⚠️", "cancelled": "🛑"}.get(st, "ℹ️")
-            usd = (j.get("usage") or {}).get("usd")
-            usd_s = f" · {_fmt_usd(float(usd))}" if usd else ""
-            dur_s = (j.get("usage") or {}).get("duration_s")
-            dur_txt = f" · {dur_s}s" if dur_s is not None else ""
-            lbl = j.get("label") or (j.get("prompt") or "")[:28]
-            lines.append(
-                f"{j_icon} <code>{html_mod.escape(j.get('job_id') or '')}</code> "
-                f"<code>@{html_mod.escape(j.get('from_bot') or '')}</code>→<code>@{html_mod.escape(j.get('target_bot') or '')}</code>"
-                f" ({html_mod.escape(lbl[:28])}{dur_txt}{usd_s})"
-            )
 
-    kb_rows = [
-        [
-            {"text": "👑 设我为唯一主控 (其余→Worker)", "callback_data": "team:sole_coord"},
-            {"text": "🤝 全员设平级 (Peer)", "callback_data": "team:all_peer"},
-        ],
-    ]
-    for b in roster[:6]:
-        h = b["handle"]
-        btok = _team_bot_token(h)
-        next_r = {"coordinator": "worker", "worker": "peer", "peer": "coordinator"}.get(b["role"], "worker")
-        kb_rows.append([
-            {"text": f"切换 @{h} ({b['role']}→{next_r})", "callback_data": f"team:cycle:{h[:40]}"},
-            {"text": _format_bot_model_button_label(b), "callback_data": f"team:model:{btok}"},
+def _team_panel_local_target(selection, handle):
+    """Exact local config membership, not merged federation labels or prefixes."""
+    bots = bot_bus.list_local_bot_handles()
+    if (not isinstance(handle, str)
+            or handle not in bots or handle not in selection.members):
+        raise team_panel.PanelDenied("Panel target unavailable")
+    return handle
+
+
+def build_team_panel(scope_key=None, *, selection=None, page=0):
+    """Bounded page of an explicitly authorized immutable roster/jobs selection."""
+    if not isinstance(selection, team_panel.PanelSelection):
+        raise team_panel.PanelDenied("Panel context required")
+    local = bot_bus.list_local_bot_handles()
+    roster = sorted(selection.roster, key=lambda row: (
+        str(row.get("handle") or "") not in local, str(row.get("handle") or "")))
+    page_size = 8
+    pages = max(1, (len(roster) + page_size - 1) // page_size)
+    page = min(max(0, int(page)), pages - 1)
+    def esc(value, size=80):
+        # Budget the escaped representation too (e.g. repeated ampersands).
+        parts, used = [], 0
+        for char in str(value or "")[:size]:
+            escaped = html_mod.escape(char)
+            if used + len(escaped) > size:
+                break
+            parts.append(escaped)
+            used += len(escaped)
+        return "".join(parts)
+    lines = ["<b>🤝 Bot Team Bus</b>",
+             f"<b>{esc(selection.label)}</b> · {page + 1}/{pages} · {len(roster)} Bots"]
+    buttons = []
+    if selection.global_view:
+        buttons.append([
+            {"text": "👑 唯一主控", "callback_data": "team:sole_coord"},
+            {"text": "🤝 全员 Peer", "callback_data": "team:all_peer"},
         ])
-    kb_rows.append([
-        {"text": "📌 播报台设在此处", "callback_data": "team:mirror_here"},
-        {"text": "🔇 关闭播报", "callback_data": "team:mirror_off"},
-    ])
-    kb_rows.append([
-        {"text": "🔁 重试最近失败单", "callback_data": "team:retry_last"},
-        {"text": "🔄 刷新团队状态", "callback_data": "team:refresh"},
-    ])
-    return "\n".join(lines), {"inline_keyboard": kb_rows}
+    for row in roster[page * page_size:(page + 1) * page_size]:
+        handle = str(row.get("handle") or "").strip().lstrip("@").lower()
+        is_local = handle in local and handle in selection.members
+        role = str(row.get("role") or "worker")
+        lines.append(f"{'🟢' if row.get('online') else '🔴'} <code>@{esc(handle, 64)}</code> "
+                     f"· {esc(role, 16)} · {esc(row.get('display_name'), 40)}"
+                     f" · {esc(_format_bot_model_badge(row), 64)}"
+                     + ("" if is_local else " · 远端只读"))
+        if is_local:
+            token = _team_bot_token(handle)
+            buttons.append([
+                {"text": f"切换 @{handle}"[:64], "callback_data": "team:cycle:" + token,
+                 "_panel_target": handle},
+                {"text": f"模型 @{handle}"[:64], "callback_data": "team:model:" + token,
+                 "_panel_target": handle},
+            ])
+    lines.append("\n<b>📦 最近派工单 (当前视角)</b>")
+    for job in selection.jobs[:5]:
+        lines.append(f"<code>{esc(job.get('job_id'), 48)}</code> "
+                     f"@{esc(job.get('from_bot'), 48)} → @{esc(job.get('target_bot'), 48)} "
+                     f"· {esc(job.get('status'), 16)} · {esc(job.get('label'), 48)}")
+    nav = []
+    if page:
+        nav.append({"text": "⬅️ 上一页", "callback_data": f"team:page:{page - 1}"})
+    if page + 1 < pages:
+        nav.append({"text": "下一页 ➡️", "callback_data": f"team:page:{page + 1}"})
+    if nav:
+        buttons.append(nav)
+    buttons.append([{"text": "🔄 刷新", "callback_data": "team:refresh"}])
+    return "\n".join(lines), {"inline_keyboard": buttons}
+
+
+def _emit_team_panel(chat_id, thread_id, from_user, selection, *, page=0,
+                     msg_id=None, target_handle=None, model_page=0,
+                     provider_id=None, providers=None):
+    """Issue short opaque capabilities and bind to exactly the delivered message."""
+    # Re-resolve immediately before rendering, including after writes.
+    fresh = _team_panel_selection(chat_id, thread_id, from_user, selection.view)
+    if target_handle is None:
+        text, keyboard = build_team_panel(selection=fresh, page=page)
+    else:
+        _team_panel_local_target(fresh, target_handle)
+        text, keyboard = build_team_model_panel(target_handle, page=model_page,
+                                               provider_id=provider_id, providers=providers)
+    if len(text) > 4000 or sum(len(row) for row in keyboard["inline_keyboard"]) > 32:
+        raise team_panel.PanelDenied("Panel budget exceeded")
+    token = _TEAM_PANEL_REGISTRY.create_scope(fresh, page=page)
+    keyboard = _TEAM_PANEL_REGISTRY.wrap_keyboard(token, keyboard, default_target=target_handle)
+    if msg_id:
+        result = tg("editMessageText", chat_id=chat_id, message_id=msg_id,
+                    text=text, parse_mode="HTML", reply_markup=keyboard)
+        if not _tg_ok(result):
+            return None
+        delivered = msg_id
+    else:
+        delivered = send(chat_id, text, parse_mode="HTML", reply_markup=keyboard, thread_id=thread_id)
+    if type(delivered) is int and delivered > 0:
+        _TEAM_PANEL_REGISTRY.bind_message(token, delivered)
+    return delivered
 
 
 def _is_dm_chat(chat_id):
@@ -16300,11 +16349,12 @@ def cmd_team(chat_id, raw_rest="", thread_id=None, scope_key=None, edit_msg_id=N
                 send(chat_id, f"📌 已将团队 Worker 进度播报台绑定至当前位置 <code>{html_mod.escape(_format_scope_badge(chat_id, norm_tid))}</code>。", parse_mode="HTML", thread_id=norm_tid)
             return
 
-    text, kb = build_team_panel(scope_key=skey)
-    if edit_msg_id:
-        tg("editMessageText", chat_id=chat_id, message_id=edit_msg_id, text=text, parse_mode="HTML", reply_markup=kb)
-    else:
-        send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
+    try:
+        selection = _team_panel_selection(chat_id, norm_tid, from_user,
+                                          "all" if raw.lower() == "all" else "default")
+        _emit_team_panel(chat_id, norm_tid, from_user, selection, msg_id=edit_msg_id)
+    except team_panel.PanelDenied:
+        send(chat_id, "🔒 团队面板不可用或无权访问。", thread_id=norm_tid)
 
 
 def _parse_negative_group_id(tok):
@@ -17555,6 +17605,10 @@ def cmd_webui(chat_id, arg="", thread_id=None, scope_key=None, from_user=None):
 
 # ---------------------------------------------------------------- callback handling
 def handle_callback(cb):
+    if isinstance(cb, dict) and (str(cb.get("data") or "").startswith(("team:", "~tp"))
+                                 or cb.get("data") == "action:team"):
+        with team_mirror_runtime.activate(None):
+            return _handle_callback_resolved(cb)
     try:
         with team_mirror_runtime.callback_context(_BRIDGE_HOST, cb) as resolved:
             return _handle_callback_resolved(resolved)
@@ -17568,9 +17622,26 @@ def _handle_callback_resolved(cb):
     msg = cb.get("message", {})
     chat_id = msg.get("chat", {}).get("id") or from_user.get("id")
     thread_id = _extract_thread_id(msg)
-    skey = scope_key_for(chat_id, thread_id)
     msg_id = msg.get("message_id")
+    panel_data = cb.get("data", "")
+    if isinstance(panel_data, str) and (panel_data.startswith(("team:", "~tp"))
+                                        or panel_data == "action:team"):
+        # Panel callbacks never use a sender-ID fallback for a missing chat.
+        exact_chat = (msg.get("chat") or {}).get("id")
+        if panel_data == "action:team":
+            if (type(exact_chat) is not int or exact_chat == 0
+                    or _get_user_role(exact_chat, from_user=from_user,
+                                      allow_uid_fallback=False) not in ("admin", "readonly")):
+                tg("answerCallbackQuery", callback_query_id=cb_id, text="Unauthorized", show_alert=True)
+                return
+            tg("answerCallbackQuery", callback_query_id=cb_id)
+            cmd_team(exact_chat, "", thread_id=thread_id, from_user=from_user)
+        else:
+            _handle_team_callback(cb_id, exact_chat, thread_id, None, msg_id,
+                                  panel_data, from_user=from_user)
+        return
 
+    skey = scope_key_for(chat_id, thread_id)
     is_group_cb = False
     try:
         is_group_cb = bool(chat_id is not None and int(chat_id) < 0)
@@ -18035,7 +18106,7 @@ def _handle_callback_resolved(cb):
         cmd_team(chat_id, "", thread_id=thread_id, scope_key=skey)
 
     elif data.startswith("team:"):
-        _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data)
+        _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data, from_user=from_user)
 
     elif data.startswith("group:"):
         _handle_group_callback(cb_id, chat_id, thread_id, skey, msg_id, data, from_user=from_user)
@@ -18066,18 +18137,97 @@ def _handle_callback_resolved(cb):
         cancel_current_task(chat_id, thread_id=thread_id, scope_key=skey)
 
 
-def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
+def _team_panel_authorize(selection, user_id, target, data, from_user):
+    if not isinstance(from_user, dict) or from_user.get("id") != user_id or from_user.get("is_bot"):
+        return False
+    role = _get_user_role(selection.chat_id, from_user=from_user, allow_uid_fallback=False)
+    readonly = data == "team:refresh" or data.startswith("team:page:")
+    if role not in ("admin", "readonly") or (not readonly and role != "admin"):
+        return False
+    if target is not None:
+        _team_panel_local_target(selection, target)
+    if data in ("team:sole_coord", "team:all_peer", "team:mirror_here", "team:mirror_off"):
+        if not selection.global_view:
+            return False
+    snap = team_mirror_runtime.snapshot(_BRIDGE_HOST)
+    if not snap.readable:
+        return False
+    if selection.global_view:
+        if snap.namespace_present or snap.activation_known:
+            return snap.global_admin(selection.local_handle, user_id)
+        return role == "admin" or (readonly and selection.view != "all" and role == "readonly")
+    if selection.team_id is not None:
+        return snap.allows(selection.team_id, selection.local_handle, user_id,
+                           "read" if readonly else "write")
+    return True
+
+
+def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data, from_user=None):
+    """Common guard for new capabilities and legacy callbacks; no implicit trust."""
+    try:
+        if not isinstance(data, str) or not 1 <= len(data.encode("utf-8")) <= 64:
+            raise team_panel.PanelDenied("Invalid panel action")
+        view, page = "default", 0
+        opaque = isinstance(data, str) and data.startswith(team_panel.PanelRegistry.CALLBACK_PREFIX)
+        if opaque:
+            context = _TEAM_PANEL_REGISTRY.callback_context(data)
+            view, page = context.view, context.page
+        selection = _team_panel_selection(chat_id, thread_id, from_user, view)
+        target = None
+        if opaque:
+            action = _TEAM_PANEL_REGISTRY.unwrap_callback(
+                data, chat_id=chat_id, thread_id=thread_id, message_id=msg_id,
+                user_id=selection.user_id, view=view, page=page,
+                current_fingerprint=selection.policy_fingerprint,
+                authorize=lambda sel, uid, tgt, original: _team_panel_authorize(
+                    sel, uid, tgt, original, from_user))
+            data, target = action.original_data, action.target
+        parts = data.split(":")
+        if len(parts) >= 3 and parts[1] in ("cycle", "model", "tmh", "tmp", "tmd", "tmf", "tms"):
+            resolved = _resolve_team_bot_token(parts[2])
+            _team_panel_local_target(selection, resolved)
+            if target is not None and resolved != target:
+                raise team_panel.PanelDenied("Panel target changed")
+            target = resolved
+        if not _team_panel_authorize(selection, selection.user_id, target, data, from_user):
+            raise team_panel.PanelDenied("Panel access denied")
+        if data.startswith("team:page:"):
+            next_page = int(data.split(":")[-1])
+            tg("answerCallbackQuery", callback_query_id=cb_id)
+            return _emit_team_panel(chat_id, thread_id, from_user, selection,
+                                    page=max(0, next_page), msg_id=msg_id)
+        if data == "team:refresh":
+            tg("answerCallbackQuery", callback_query_id=cb_id)
+            return _emit_team_panel(chat_id, thread_id, from_user, selection, page=page, msg_id=msg_id)
+        # Hold the same cooperative mirror policy lock used by revocation commits
+        # across final revalidation and bounded config/model writes.
+        with team_mirror_runtime.policy.policy_lock(_effective_bus_dir()):
+            fresh = _team_panel_selection(chat_id, thread_id, from_user, view)
+            if fresh.policy_fingerprint != selection.policy_fingerprint:
+                raise team_panel.PanelDenied("Panel policy changed")
+            if not _team_panel_authorize(fresh, fresh.user_id, target, data, from_user):
+                raise team_panel.PanelDenied("Panel access denied")
+            return _execute_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data,
+                                           selection=fresh, page=page, from_user=from_user)
+    except (team_panel.PanelDenied, PermissionError, ValueError, TypeError, KeyError, OSError):
+        tg("answerCallbackQuery", callback_query_id=cb_id,
+           text="🔒 面板已过期、策略变化或无权执行，请重新 /team。", show_alert=True)
+        return None
+
+
+def _execute_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data,
+                           *, selection, page=0, from_user=None):
     sub = data[5:]
     if sub == "refresh":
         tg("answerCallbackQuery", callback_query_id=cb_id, text="团队状态已刷新")
     elif sub == "sole_coord":
         me = _current_bot_handle()
-        bot_bus.promote_sole_coordinator(me)
+        bot_bus.promote_sole_coordinator(me, local_handles=selection.members)
         invalidate_session("cb_team_sole_coord")
         register_bot_commands_async(force=True)
         tg("answerCallbackQuery", callback_query_id=cb_id, text=f"@{me} 已设为唯一主控")
     elif sub == "all_peer":
-        bot_bus.set_all_peers()
+        bot_bus.set_all_peers(local_handles=selection.members)
         invalidate_session("cb_team_all_peer")
         register_bot_commands_async(force=True)
         tg("answerCallbackQuery", callback_query_id=cb_id, text="已全部切换为 Peer 平级模式")
@@ -18088,40 +18238,32 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
         bot_bus.set_team_mirror(0, None)
         tg("answerCallbackQuery", callback_query_id=cb_id, text="已关闭团队播报")
     elif sub == "retry_last":
-        failed = [j for j in bot_bus.list_jobs(limit=25) if j.get("status") in ("error", "cancelled")]
+        failed = [j for j in selection.jobs if j.get("status") in ("error", "cancelled")]
         if not failed:
             tg("answerCallbackQuery", callback_query_id=cb_id, text="暂无失败/取消的历史派工单", show_alert=True)
             return
         try:
+            _team_panel_local_target(selection, str(failed[0].get("target_bot") or ""))
             nj = bot_bus.retry_job(failed[0]["job_id"], _current_bot_handle())
             tg("answerCallbackQuery", callback_query_id=cb_id, text=f"已重派 {nj['job_id']} → @{nj['target_bot']}")
         except Exception as e:
             tg("answerCallbackQuery", callback_query_id=cb_id, text=f"重试失败: {e}", show_alert=True)
             return
     elif sub.startswith("cycle:"):
-        target_h = bot_bus.normalize_handle(sub[6:])
+        target_h = _resolve_team_bot_token(sub[6:])
         roster_map = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True)}
         cur_role = (roster_map.get(target_h) or {}).get("role") or "peer"
         next_role = {"coordinator": "worker", "worker": "peer", "peer": "coordinator"}.get(cur_role, "worker")
-        bot_bus.update_bot_config(target_h, role=next_role)
+        bot_bus.update_bot_config(target_h, role=next_role, require_existing=True)
         if target_h == _current_bot_handle():
             invalidate_session("cb_team_cycle")
             register_bot_commands_async(force=True)
         tg("answerCallbackQuery", callback_query_id=cb_id, text=f"@{target_h} → {next_role}")
     elif sub.startswith("model:"):
         target_h = _resolve_team_bot_token(sub[6:])
-        if not target_h:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="Bot 未在花名册中找到，请刷新 /team", show_alert=True)
-            return
-        tg("answerCallbackQuery", callback_query_id=cb_id, text=f"打开 @{target_h} 模型配置")
-        text, kb = build_team_model_panel(target_h, page=0)
-        if msg_id:
-            r_ed = tg("editMessageText", chat_id=chat_id, message_id=msg_id,
-                      text=text, parse_mode="HTML", reply_markup=kb)
-            if not _tg_ok(r_ed):
-                tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg_id, reply_markup=kb)
-        else:
-            send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
+        tg("answerCallbackQuery", callback_query_id=cb_id)
+        _emit_team_panel(chat_id, thread_id, from_user, selection, page=page,
+                         msg_id=msg_id, target_handle=target_h)
         return
     elif sub.startswith("tmh:"):
         parts = sub.split(":")
@@ -18135,46 +18277,26 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
             tg("answerCallbackQuery", callback_query_id=cb_id, text="按钮已过期，请重新打开 /team", show_alert=True)
             return
         tg("answerCallbackQuery", callback_query_id=cb_id)
-        if msg_id:
-            text, kb = build_team_model_panel(target_h, page=page_num, provider_id=None)
-            tg("editMessageText", chat_id=chat_id, message_id=msg_id,
-               text=text, parse_mode="HTML", reply_markup=kb)
+        _emit_team_panel(chat_id, thread_id, from_user, selection, page=page,
+                         msg_id=msg_id, target_handle=target_h, model_page=page_num)
         return
     elif sub.startswith("tmp:"):
         parts = sub.split(":")
-        btok = parts[1] if len(parts) > 1 else ""
-        target_h = _resolve_team_bot_token(btok)
-        if not target_h:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="按钮已过期，请重新打开 /team", show_alert=True)
-            return
+        target_h = _resolve_team_bot_token(parts[1] if len(parts) > 1 else "")
+        provider_id = None
+        providers = None
+        try:
+            model_page = max(0, int(parts[-1]))
+        except (ValueError, IndexError):
+            model_page = 0
+        if len(parts) >= 4:
+            driver = _resolve_target_bot_driver(target_h)
+            providers = _get_model_providers_catalog(driver=driver)
+            provider_id = _resolve_model_provider_cb_token(parts[2], providers=providers, driver=driver)
         tg("answerCallbackQuery", callback_query_id=cb_id)
-        if msg_id:
-            if len(parts) >= 4:
-                ptok = parts[2]
-                try:
-                    page_num = max(0, int(parts[3]))
-                except ValueError:
-                    page_num = 0
-                target_driver = _resolve_target_bot_driver(target_h)
-                provs = _get_model_providers_catalog(driver=target_driver)
-                pid = _resolve_model_provider_cb_token(ptok, providers=provs, driver=target_driver)
-                if pid:
-                    text, kb = build_team_model_panel(
-                        target_h,
-                        page=page_num,
-                        provider_id=pid,
-                        providers=provs,
-                    )
-                else:
-                    text, kb = build_team_model_panel(target_h, page=0, provider_id=None, providers=provs)
-            else:
-                try:
-                    page_num = max(0, int(parts[2])) if len(parts) > 2 else 0
-                except ValueError:
-                    page_num = 0
-                text, kb = build_team_model_panel(target_h, page=page_num)
-            tg("editMessageText", chat_id=chat_id, message_id=msg_id,
-               text=text, parse_mode="HTML", reply_markup=kb)
+        _emit_team_panel(chat_id, thread_id, from_user, selection, page=page,
+                         msg_id=msg_id, target_handle=target_h, model_page=model_page,
+                         provider_id=provider_id, providers=providers)
         return
     elif sub.startswith("tmd:") or sub.startswith("tmf:") or sub.startswith("tms:"):
         parts = sub.split(":")
@@ -18189,10 +18311,10 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
         sel_page = 0
         provs_cache = None
         if action == "tmd":
-            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_DEFAULT, chat_id=chat_id, thread_id=thread_id)
+            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_DEFAULT, chat_id=chat_id, thread_id=thread_id, require_existing=True)
             toast_txt = f"@{target_h} 模型 → ⚙️ 默认"
         elif action == "tmf":
-            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_FOLLOW, chat_id=chat_id, thread_id=thread_id)
+            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_FOLLOW, chat_id=chat_id, thread_id=thread_id, require_existing=True)
             toast_txt = f"@{target_h} 模型 → 🔗 跟随私聊"
         else:
             mtok = parts[2] if len(parts) > 2 else ""
@@ -18241,28 +18363,19 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data):
                 if not matched_catalog:
                     tg("answerCallbackQuery", callback_query_id=cb_id, text="模型不在目标 AGY 目录中", show_alert=True)
                     return
-            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_CUSTOM, resolved_model, chat_id=chat_id, thread_id=thread_id)
+            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_CUSTOM, resolved_model, chat_id=chat_id, thread_id=thread_id, require_existing=True)
             toast_txt = f"@{target_h} 模型 → {resolved_model}"
         tg("answerCallbackQuery", callback_query_id=cb_id, text=toast_txt[:180])
-        if msg_id:
-            text, kb = build_team_model_panel(
-                target_h,
-                page=sel_page,
-                provider_id=sel_pid,
-                providers=provs_cache,
-            )
-            r_ed = tg("editMessageText", chat_id=chat_id, message_id=msg_id,
-                      text=text, parse_mode="HTML", reply_markup=kb)
-            if not _tg_ok(r_ed):
-                tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg_id, reply_markup=kb)
+        _emit_team_panel(chat_id, thread_id, from_user, selection, page=page,
+                         msg_id=msg_id, target_handle=target_h, model_page=sel_page,
+                         provider_id=sel_pid, providers=provs_cache)
         return
     else:
         tg("answerCallbackQuery", callback_query_id=cb_id)
         return
 
     _publish_bot_heartbeat()
-    if msg_id:
-        cmd_team(chat_id, "", thread_id=thread_id, scope_key=skey, edit_msg_id=msg_id)
+    _emit_team_panel(chat_id, thread_id, from_user, selection, page=page, msg_id=msg_id)
 
 
 _live_browser_bot_hint = browser_panel._live_browser_bot_hint

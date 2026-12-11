@@ -315,6 +315,7 @@ def collect_scope_py_files(root: Path, scope: str) -> List[str]:
             )
         )
         files.extend(_existing_rel_files(root, BRIDGE_TEST_FILES))
+        files.extend(_glob_existing_tests(root, "test_team_panel*.py"))
     elif scope == "security":
         files.extend(_iter_py_under(root, "hooks"))
         files.extend(
@@ -387,7 +388,8 @@ def collect_scope_unittest_plan(
                 for tf in browser_tests:
                     _add(interp, tf)
         elif sc == "bridge":
-            for tf in _existing_rel_files(root, BRIDGE_TEST_FILES):
+            for tf in sorted(set(_existing_rel_files(root, BRIDGE_TEST_FILES)
+                                 + _glob_existing_tests(root, "test_team_panel*.py"))):
                 _add(sys_py, tf)
         elif sc == "security":
             for tf in _existing_rel_files(root, SECURITY_TEST_FILES):
