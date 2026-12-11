@@ -82,6 +82,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--full-page", dest="full_page", action="store_true", default=False)
     _add_json_arg(sp)
 
+    sp = sub.add_parser("set-input-files", help="Upload controlled local files to a file input or chooser")
+    _add_engine_profile_args(sp)
+    target = sp.add_mutually_exclusive_group(required=True)
+    target.add_argument("--selector")
+    target.add_argument("--chooser-id")
+    target.add_argument("--trigger-selector")
+    sp.add_argument("--session-gen", type=int, required=True)
+    sp.add_argument("--owner-id")
+    sp.add_argument("--bot")
+    sp.add_argument("--user-id", type=int)
+    sp.add_argument("--source", choices=["tg_cmd", "external_harness"])
+    sp.add_argument("--timeout-ms", type=int)
+    sp.add_argument("files", nargs="+")
+    _add_json_arg(sp)
+
     sp = sub.add_parser("click", help="Click target selector or x,y coordinates")
     sp.add_argument("target")
     _add_engine_profile_args(sp)
@@ -418,6 +433,13 @@ def _map_cli_to_tool(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             "profile": args.profile,
             "filename": args.filename,
             "full_page": args.full_page,
+        }
+    if cmd == "set-input-files":
+        return "browser_set_input_files", {
+            key: getattr(args, key) for key in (
+                "engine", "profile", "selector", "chooser_id", "trigger_selector",
+                "session_gen", "owner_id", "bot", "user_id", "source", "timeout_ms", "files",
+            )
         }
     if cmd == "click":
         return "browser_click", {

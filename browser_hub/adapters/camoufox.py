@@ -28,6 +28,23 @@ from ..sanitizer import (
 )
 
 
+from ..upload_policy import (
+    UploadError,
+    UploadPolicy,
+    require_local_hub,
+    scrub_upload_result,
+    validate_upload_payload,
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Internal credentials and upload source metadata never follow redirects."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str,
+                         headers: Any, newurl: str) -> None:
+        return None
+
+
 class CamoufoxError(RuntimeError):
     """Structured error returned by `CamoufoxAdapter`."""
 
@@ -43,7 +60,7 @@ class CamoufoxError(RuntimeError):
         super().__init__(clean)
         self.code = code
         self.status_code = status_code
-        self.data = data or {}
+        self.data = scrub_upload_result(data or {})
 
 
 def _strict_positive_int(val: Any, name: str) -> int:
@@ -151,7 +168,7 @@ class CamoufoxAdapter:
         opener: urllib.request.OpenerDirector | None = None,
     ) -> None:
         self.config = config
-        self._opener = opener if opener is not None else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = opener if opener is not None else urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def _get_token(self) -> str:
         return load_local_token(self.config)
@@ -496,6 +513,22 @@ class CamoufoxAdapter:
             },
             preserve_top_keys=frozenset({"path"}),
         )
+
+    def set_input_files(self, files: list[str], **options: Any) -> dict[str, Any]:
+        """Use only the authenticated local execution boundary; never send file bytes."""
+        payload = validate_upload_payload({"files": files, **options})
+        require_local_hub(self.config.hub_url)
+        UploadPolicy.from_env().preflight(payload["files"])
+        payload.setdefault("owner_id", self.config.owner_id)
+        payload.setdefault("engine", "camoufox")
+        try:
+            result = self._request("POST", "/internal/upload", payload, timeout=45.0)
+        except CamoufoxError as exc:
+            code = exc.data.get("code") if isinstance(exc.data, dict) else None
+            if code:
+                raise UploadError(code) from None
+            raise CamoufoxError("Upload request failed", code=exc.code, status_code=exc.status_code) from None
+        return scrub_upload_result(result)
 
     def click(self, target: str, *, timeout_ms: int = 15000) -> dict[str, Any]:
         clean_target = str(target or "").strip()

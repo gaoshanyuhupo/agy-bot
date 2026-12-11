@@ -58,6 +58,18 @@ logging.basicConfig(
 )
 log = logging.getLogger("live-browser")
 
+# Fixed release/repository layouts only, never a caller-controlled import root.
+# sync_live installs this script in live_browser/ and the package in sibling pkg/.
+_script_path = Path(__file__).resolve()
+_upload_package_roots = [_script_path.parent.parent / "pkg"]
+if len(_script_path.parents) > 4:
+    _upload_package_roots.append(_script_path.parents[4])
+for _package_root in _upload_package_roots:
+    if (_package_root / "browser_hub" / "__init__.py").is_file():
+        if str(_package_root) not in sys.path:
+            sys.path.insert(0, str(_package_root))
+        break
+
 _TAB_CMD_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,48}$")
 
 
@@ -5768,6 +5780,8 @@ class LiveBrowserHub:
         self._recent_response_cl: dict[str, int] = {}
         self.pending_dialogs: dict[str, dict[str, Any]] = {}
         self.pending_filechoosers: dict[str, dict[str, Any]] = {}
+        self._local_upload_page_ids: set[int] = set()
+        self._chooser_claim_lock = asyncio.Lock()
         self.downloads: dict[str, dict[str, Any]] = {}
         self._transfer_dir: Path | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -5792,6 +5806,10 @@ class LiveBrowserHub:
         self.input_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=250)
         self.sync_cmd_queue: list[dict[str, Any]] = []
         self._pending_sync_extracts: dict[str, dict[str, Any]] = {}
+        self._pending_sync_uploads: dict[str, dict[str, Any]] = {}
+        self._sync_upload_page_token: str | None = None
+        self._sync_upload_nav_epoch: int | None = None
+        self._sync_upload_choosers: dict[str, dict[str, Any]] = {}
         self._engine_lock = asyncio.Lock()
 
         # Background tasks
@@ -8096,8 +8114,16 @@ class LiveBrowserHub:
                 pass
 
         def _on_filechooser(chooser: Any) -> None:
+            # A local controlled trigger owns its chooser; never mint a second
+            # capability for the same native chooser in the public UI.
+            if pid in self._local_upload_page_ids:
+                return
+            origin_rev = self._tab_select_rev
             origin_gen = self.session_gen
             origin_owner_bot, origin_owner_uid = self._effective_resource_owner()
+            origin_binding = (origin_owner_bot, origin_owner_uid, origin_gen, pid, origin_rev,
+                              self.takeover_gen, self.owner_kind, self.owner_id, self.active_profile)
+            origin_created_ts = time.monotonic()
             try:
                 loop = asyncio.get_running_loop()
                 self._track_bg_task(
@@ -8105,6 +8131,9 @@ class LiveBrowserHub:
                         self._handle_page_filechooser(
                             chooser,
                             page,
+                            navigation_rev=origin_rev,
+                            origin_binding=origin_binding,
+                            origin_created_ts=origin_created_ts,
                             origin_session_gen=origin_gen,
                             owner_bot=origin_owner_bot,
                             owner_uid=origin_owner_uid,
@@ -8426,12 +8455,29 @@ class LiveBrowserHub:
         chooser: Any,
         page: Any | None = None,
         *,
+        navigation_rev: int | None = None,
+        origin_binding: tuple[Any, ...] | None = None,
+        origin_created_ts: float | None = None,
         origin_session_gen: int | None = None,
         owner_bot: str | None = None,
         owner_uid: int | None = None,
     ) -> None:
         fc_gen = self.session_gen if origin_session_gen is None else origin_session_gen
         if fc_gen != self.session_gen:
+            return
+        if origin_binding is not None:
+            current_owner_bot, current_owner_uid = self._effective_resource_owner()
+            current_binding = (current_owner_bot, current_owner_uid, self.session_gen, id(page),
+                               self._tab_select_rev, self.takeover_gen, self.owner_kind,
+                               self.owner_id, self.active_profile)
+            # A queued event cannot acquire newer session/takeover/owner identity.
+            if origin_binding != current_binding:
+                return
+            if origin_created_ts is None or not 0 <= time.monotonic() - origin_created_ts < TRANSFER_TTL_SECONDS:
+                return
+        # Keep native capability state bounded, including when no viewer drains it.
+        self._cleanup_pending_filechoosers(page_id=-1)
+        if len(self.pending_filechoosers) >= 32:
             return
         chooser_id = secrets.token_hex(8)
         multiple = False
@@ -8445,9 +8491,13 @@ class LiveBrowserHub:
         self.pending_filechoosers[chooser_id] = {
             "id": chooser_id,
             "chooser": chooser,
+            "binding": origin_binding if origin_binding is not None else (
+                owner_bot, owner_uid, fc_gen, id(page),
+                self._tab_select_rev if navigation_rev is None else navigation_rev,
+                self.takeover_gen, self.owner_kind, self.owner_id, self.active_profile),
             "page_id": id(page) if page is not None else None,
             "multiple": multiple,
-            "created_ts": time.monotonic(),
+            "created_ts": time.monotonic() if origin_created_ts is None else origin_created_ts,
             "session_gen": fc_gen,
             "owner_bot": owner_bot,
             "owner_uid": owner_uid,
@@ -10485,6 +10535,15 @@ class LiveBrowserHub:
             if c_sgen is not None and int(c_sgen) != self.session_gen:
                 continue
             act = cmd.get("action")
+            if act == "upload" and cmd.get("_server_internal") is True:
+                job = self._pending_sync_uploads.get(cmd.get("upload_id"))
+                if job:
+                    try:
+                        job["guard"]()
+                    except Exception:
+                        continue
+                    valid.append({k: v for k, v in cmd.items() if not str(k).startswith("_")})
+                continue
             # ONLY trust server-generated internal cleanup markers (NEVER client-supplied flags!)
             is_cleanup_up = act == "mouseup" and bool(cmd.get("_server_internal"))
             if is_cleanup_up:
@@ -13523,27 +13582,28 @@ async def handle_api_upload(request: web.Request) -> web.Response:
         if not saved_paths:
             return web.json_response({"ok": False, "error": "未选择任何文件"}, status=400)
 
-        # Re-verify live role, chooser TTL, session_gen & ownership atomically before popping & handing off to Playwright
-        live_role = _check_live_user_role(bot_key, user_id)
-        if live_role != "admin":
-            return web.json_response({"ok": False, "error": "用户权限已变更或撤销，禁止提交上传"}, status=403)
-        entry = hub.pending_filechoosers.get(chooser_id)
-        if not entry or entry.get("session_gen") != hub.session_gen:
-            return web.json_response({"ok": False, "error": "文件选择会话已过期或不存在"}, status=404)
-        if (time.monotonic() - float(entry.get("created_ts", 0.0))) > TRANSFER_TTL_SECONDS:
-            popped_exp = hub.pending_filechoosers.pop(chooser_id, None)
-            if popped_exp and popped_exp.get("owner_bot") is not None and popped_exp.get("owner_uid") is not None:
-                await hub.broadcast_json_to_owners(
-                    {"type": "filechooser_closed", "chooser_id": chooser_id},
-                    owner_bot=popped_exp.get("owner_bot"),
-                    owner_uid=popped_exp.get("owner_uid"),
-                    require_admin=True,
-                    expected_session_gen=popped_exp.get("session_gen"),
-                )
-            return web.json_response({"ok": False, "error": "文件选择会话在上传期间已超时过期"}, status=404)
-        if not hub._can_access_resource(entry, bot_key, user_id, live_role, require_admin=True):
-            return web.json_response({"ok": False, "error": "无权操作该文件选择会话"}, status=403)
-        hub.pending_filechoosers.pop(chooser_id, None)
+        async with hub._chooser_claim_lock:
+            # Re-verify live role, chooser TTL, session_gen & ownership atomically before popping & handing off to Playwright
+            live_role = _check_live_user_role(bot_key, user_id)
+            if live_role != "admin":
+                return web.json_response({"ok": False, "error": "用户权限已变更或撤销，禁止提交上传"}, status=403)
+            entry = hub.pending_filechoosers.get(chooser_id)
+            if not entry or entry.get("session_gen") != hub.session_gen:
+                return web.json_response({"ok": False, "error": "文件选择会话已过期或不存在"}, status=404)
+            if (time.monotonic() - float(entry.get("created_ts", 0.0))) > TRANSFER_TTL_SECONDS:
+                popped_exp = hub.pending_filechoosers.pop(chooser_id, None)
+                if popped_exp and popped_exp.get("owner_bot") is not None and popped_exp.get("owner_uid") is not None:
+                    await hub.broadcast_json_to_owners(
+                        {"type": "filechooser_closed", "chooser_id": chooser_id},
+                        owner_bot=popped_exp.get("owner_bot"),
+                        owner_uid=popped_exp.get("owner_uid"),
+                        require_admin=True,
+                        expected_session_gen=popped_exp.get("session_gen"),
+                    )
+                return web.json_response({"ok": False, "error": "文件选择会话在上传期间已超时过期"}, status=404)
+            if not hub._can_access_resource(entry, bot_key, user_id, live_role, require_admin=True):
+                return web.json_response({"ok": False, "error": "无权操作该文件选择会话"}, status=403)
+            hub.pending_filechoosers.pop(chooser_id, None)
 
         chooser = entry["chooser"]
         entry_sgen = entry.get("session_gen")
@@ -13769,6 +13829,11 @@ async def internal_status(request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **state})
     state = hub.state_dict(include_profiles=True, include_account=True)
     state.update(hub._x11_diagnostics_dict())
+    if hub.engine_mode == "sync_external":
+        state["upload_choosers"] = [
+            {"chooser_id": key, "multiple": entry.get("multiple") is True}
+            for key, entry in hub._sync_upload_choosers.items()
+        ]
     return web.json_response({"ok": True, **state})
 
 
@@ -14379,6 +14444,147 @@ async def internal_action(request: web.Request) -> web.Response:
     except Exception as exc:
         err_msg = "浏览器服务暂不可用，请前往私聊重试" if is_group_scope else _sanitize_card_error(exc)
         return web.json_response({"ok": False, "error": err_msg}, status=500)
+
+
+async def internal_upload(request: web.Request) -> web.Response:
+    """Local authenticated host upload; never launches/restarts/switches a page."""
+    hub: LiveBrowserHub = request.app["hub"]
+    # Authentication MUST precede body reads and all upload policy file I/O.
+    check_local_auth(request, hub)
+    from browser_hub.upload_policy import UploadError, UploadPolicy, scrub_upload_result, validate_upload_request, validate_upload_payload
+    from browser_hub.upload_execution import ChooserStore, execute_upload
+
+    def fail(code: str, status: int) -> web.Response:
+        return web.json_response({"ok": False, "code": code, "error": "Upload request rejected"}, status=status)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return fail("INVALID_ARGUMENT", 400)
+    if not isinstance(body, dict):
+        return fail("INVALID_ARGUMENT", 400)
+    upload_keys = {"files", "session_gen", "selector", "chooser_id", "trigger_selector"}
+    try:
+        body = validate_upload_payload(body)
+        data = validate_upload_request({key: val for key, val in body.items() if key in upload_keys})
+    except UploadError as exc:
+        return fail(exc.code, exc.status_code)
+    generation = data["session_gen"]
+    # No "current generation" substitution is allowed on this endpoint.
+    control_body = {**body, "expected_session_gen": generation}
+    initial_owner = hub.session_owner
+    initial_owner_kind = hub.owner_kind
+    initial_owner_id = hub.owner_id
+    initial_takeover_gen = hub.takeover_gen
+    initial_mode = hub.engine_mode
+    initial_lease = hub._sync_lease_id
+    initial_sync_identity = (hub._sync_upload_page_token, hub._sync_upload_nav_epoch)
+    initial_tab_index = hub.active_tab_index
+    initial_url = hub.url
+    page = hub._current_page() if hub.engine_mode == "async_hosted" else None
+    initial_rev = hub._tab_select_rev
+
+    def guard() -> None:
+        ok, _, _, auth = _verify_internal_caller_control(hub, control_body, require_running=True)
+        if not ok:
+            raise UploadError("UPLOAD_UNAUTHORIZED")
+        if (hub.session_gen != generation or hub.session_owner != initial_owner
+                or hub.owner_kind != initial_owner_kind or hub.owner_id != initial_owner_id):
+            raise UploadError("UPLOAD_SESSION_CHANGED")
+        # Local CLI token alone must not impersonate a Telegram-bound session.
+        if hub._has_verified_session_owner() and not auth.get("is_tg"):
+            raise UploadError("UPLOAD_UNAUTHORIZED")
+        if initial_owner_id is not None and not auth.get("is_tg") and body.get("owner_id") != initial_owner_id:
+            raise UploadError("UPLOAD_UNAUTHORIZED")
+        if body.get("owner_kind") is not None and body["owner_kind"] != initial_owner_kind:
+            raise UploadError("UPLOAD_UNAUTHORIZED")
+        if (hub.takeover or hub.takeover_gen != initial_takeover_gen
+                or hub.engine_mode != initial_mode or initial_mode not in {"async_hosted", "sync_external"}):
+            raise UploadError("UPLOAD_SESSION_CHANGED")
+        expected_engine = "camoufox" if initial_mode == "async_hosted" else "external_chromium"
+        if body.get("engine") not in (None, expected_engine):
+            raise UploadError("UPLOAD_SESSION_CHANGED")
+        if body.get("profile") is not None and body["profile"] != hub.active_profile:
+            raise UploadError("UPLOAD_SESSION_CHANGED")
+        if hub._tab_select_rev != initial_rev:
+            raise UploadError("UPLOAD_SESSION_CHANGED")
+        if initial_mode == "async_hosted":
+            if page is None or hub._current_page() is not page or hub._is_page_closed(page):
+                raise UploadError("UPLOAD_SESSION_CHANGED")
+        else:
+            lease_ok, _, _ = _check_sync_lease_active(hub, initial_lease, expected_gen=generation)
+            if (not lease_ok or None in initial_sync_identity
+                    or (hub._sync_upload_page_token, hub._sync_upload_nav_epoch) != initial_sync_identity
+                    or hub.active_tab_index != initial_tab_index or hub.url != initial_url):
+                raise UploadError("UPLOAD_SESSION_CHANGED")
+
+    try:
+        guard()
+        if initial_mode == "sync_external":
+            # Metadata-only preflight validates all paths before forwarding them;
+            # the producer independently snapshots under the same shared policy.
+            if data.get("chooser_id"):
+                entry = hub._sync_upload_choosers.get(data["chooser_id"])
+                if (not entry or entry.get("page_token") != initial_sync_identity[0]
+                        or entry.get("nav_epoch") != initial_sync_identity[1]
+                        or type(entry.get("created_ts")) not in (int, float)
+                        or not 0 <= time.monotonic() - entry["created_ts"] < 120.0):
+                    raise UploadError("UPLOAD_CHOOSER_INVALID")
+            # Producer must claim its single-use chooser before source descriptor
+            # access; stale chooser metadata may have aged since the last push.
+            if data.get("chooser_id"):
+                UploadPolicy.from_env().validate_paths(data["files"])
+            else:
+                UploadPolicy.from_env().preflight(data["files"])
+            guard()
+            if len(hub._pending_sync_uploads) >= 2:
+                raise UploadError("UPLOAD_LIMIT_EXCEEDED")
+            upload_id = secrets.token_hex(16)
+            future = asyncio.get_running_loop().create_future()
+            command = {"action": "upload", "upload_id": upload_id, "request": data,
+                       "session_gen": generation, "takeover_gen": initial_takeover_gen,
+                       "profile": hub.active_profile, "page_url": initial_url,
+                       "active_tab_index": initial_tab_index,
+                       "upload_page_token": initial_sync_identity[0],
+                       "upload_nav_epoch": initial_sync_identity[1], "timeout_ms": body.get("timeout_ms", 10000),
+                       "_server_internal": True}
+            hub._pending_sync_uploads[upload_id] = {"guard": guard, "future": future,
+                                                       "command": command, "lease": initial_lease}
+            hub.sync_cmd_queue.append(command)
+            try:
+                result = await asyncio.wait_for(future, timeout=40.0)
+                guard()
+                return web.json_response(scrub_upload_result(result))
+            finally:
+                hub._pending_sync_uploads.pop(upload_id, None)
+                hub.sync_cmd_queue[:] = [c for c in hub.sync_cmd_queue if c.get("upload_id") != upload_id]
+        async with hub._takeover_lock:
+            guard()
+            async with hub._exec_lock:
+                guard()
+                owner_bot, owner_uid = hub._effective_resource_owner()
+                binding = (owner_bot, owner_uid, generation, id(page), initial_rev,
+                           initial_takeover_gen, initial_owner_kind, initial_owner_id, hub.active_profile)
+                store = ChooserStore(hub.pending_filechoosers, lock=hub._chooser_claim_lock, ttl=TRANSFER_TTL_SECONDS)
+                hub._local_upload_page_ids.add(id(page))
+                try:
+                    result = await execute_upload(page, data, policy=UploadPolicy.from_env(),
+                                                  guard=guard, chooser_store=store, binding=binding,
+                                                  timeout_ms=body.get("timeout_ms", 10000))
+                    guard()
+                finally:
+                    hub._local_upload_page_ids.discard(id(page))
+        return web.json_response(scrub_upload_result(result))
+    except UploadError as exc:
+        return fail(exc.code, exc.status_code)
+    except PermissionError:
+        return fail("UPLOAD_UNAUTHORIZED", 403)
+    except RuntimeError:
+        return fail("UPLOAD_SESSION_CHANGED", 409)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return fail("UPLOAD_FAILED", 500)
 
 
 async def internal_wait_human(request: web.Request) -> web.Response:
@@ -15079,6 +15285,53 @@ def _check_sync_lease_active(
     return True, 200, "ok"
 
 
+async def _internal_sync_upload_message(request: web.Request, *, result_message: bool) -> web.Response:
+    hub: LiveBrowserHub = request.app["hub"]
+    check_local_auth(request, hub)
+    lease = request.headers.get("X-Sync-Lease-Id", "")
+    ok, status, _ = _check_sync_lease_active(hub, lease)
+    if not ok:
+        return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=status)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "code": "INVALID_ARGUMENT"}, status=400)
+    ok, status, _ = _check_sync_lease_active(hub, lease)
+    job = hub._pending_sync_uploads.get(body.get("upload_id")) if isinstance(body.get("upload_id"), str) else None
+    if not ok or not job or body.get("lease_id") != lease or job["lease"] != lease:
+        return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=409)
+    cmd = job["command"]
+    for key in ("session_gen", "takeover_gen", "profile", "page_url", "active_tab_index",
+                "upload_page_token", "upload_nav_epoch"):
+        if type(body.get(key)) is not type(cmd[key]) or body[key] != cmd[key]:
+            return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=409)
+    try:
+        job["guard"]()
+    except Exception:
+        return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=409)
+    if result_message:
+        result = body.get("result")
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            return web.json_response({"ok": False, "code": "INVALID_ARGUMENT"}, status=400)
+        if job["future"].done():
+            return web.json_response({"ok": False, "code": "UPLOAD_SESSION_CHANGED"}, status=409)
+        count = len(cmd["request"]["files"])
+        # No driver output, paths, basenames or free-form errors cross this boundary.
+        safe = {"ok": True, "count": count} if result["ok"] else {"ok": False, "code": "UPLOAD_FAILED", "error": "Upload failed"}
+        job["future"].set_result(safe)
+    return web.json_response({"ok": True})
+
+
+async def internal_sync_upload_check(request: web.Request) -> web.Response:
+    return await _internal_sync_upload_message(request, result_message=False)
+
+
+async def internal_sync_upload_result(request: web.Request) -> web.Response:
+    return await _internal_sync_upload_message(request, result_message=True)
+
+
 async def internal_sync_push(request: web.Request) -> web.Response:
     hub: LiveBrowserHub = request.app["hub"]
     check_local_auth(request, hub)
@@ -15102,6 +15355,25 @@ async def internal_sync_push(request: web.Request) -> web.Response:
     now = time.monotonic()
     hub.last_activity_ts = now
     hub._sync_last_push_ts = now
+    # Opaque producer-local page identity and navigation epoch; absence invalidates
+    # queued uploads rather than allowing a fallback onto an arbitrary sync page.
+    token = q.get("upload_page_token")
+    epoch = _parse_strict_int(q.get("upload_nav_epoch"))
+    hub._sync_upload_page_token = token if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", token) else None
+    hub._sync_upload_nav_epoch = epoch if epoch is not None and epoch >= 0 else None
+    hub._sync_upload_choosers = {}
+    try:
+        sync_choosers = json.loads(q.get("upload_choosers", "[]"))
+        if isinstance(sync_choosers, list):
+            for entry in sync_choosers[:32]:
+                if (isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                        and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", entry["id"])
+                        and entry.get("page_token") == hub._sync_upload_page_token
+                        and type(entry.get("nav_epoch")) is int
+                        and entry["nav_epoch"] == hub._sync_upload_nav_epoch):
+                    hub._sync_upload_choosers[entry["id"]] = entry
+    except (TypeError, ValueError):
+        pass
     if "url" in q:
         hub.url = q["url"]
     if "title" in q:
@@ -15541,6 +15813,7 @@ def create_app() -> web.Application:
     app.router.add_post("/internal/start", internal_start)
     app.router.add_post("/internal/stop", internal_stop)
     app.router.add_post("/internal/action", internal_action)
+    app.router.add_post("/internal/upload", internal_upload)
     app.router.add_post("/internal/wait-human", internal_wait_human)
     app.router.add_post("/internal/config", internal_config)
     app.router.add_post("/internal/yield-lock", internal_yield_lock)
@@ -15551,6 +15824,8 @@ def create_app() -> web.Application:
     app.router.add_post("/internal/sync/start", internal_sync_start)
     app.router.add_post("/internal/sync/attach", internal_sync_start)
     app.router.add_post("/internal/sync/push", internal_sync_push)
+    app.router.add_post("/internal/sync/upload/check", internal_sync_upload_check)
+    app.router.add_post("/internal/sync/upload/result", internal_sync_upload_result)
     app.router.add_post("/internal/sync/clipboard", internal_sync_clipboard)
     app.router.add_post("/internal/sync/toast", internal_sync_toast)
     app.router.add_post("/internal/sync/stop", internal_sync_stop)

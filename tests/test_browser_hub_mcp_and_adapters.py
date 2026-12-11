@@ -1061,7 +1061,7 @@ echo '{"ok":true,"nodes":[],"remote_slots_max":3,"remote_slots_used":0,"remote_s
         self.httpd.server_close()
         self._td.cleanup()
 
-    def test_mcp_jsonl_and_content_length_framing_and_all_23_tools(self) -> None:
+    def test_mcp_jsonl_and_content_length_framing_and_all_registered_tools(self) -> None:
         # 1) Newline-delimited JSON mode
         reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
@@ -1078,7 +1078,7 @@ echo '{"ok":true,"nodes":[],"remote_slots_max":3,"remote_slots_used":0,"remote_s
         self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "browser-hub")
         tool_names = {t["name"] for t in lines[2]["result"]["tools"]}
         self.assertEqual(tool_names, ALLOWED_TOOL_NAMES)
-        self.assertEqual(len(tool_names), 23)
+        self.assertEqual(len(tool_names), 24)
         self.assertFalse(lines[3]["result"]["isError"])
 
         # 2) Content-Length framed mode
@@ -1093,7 +1093,7 @@ echo '{"ok":true,"nodes":[],"remote_slots_max":3,"remote_slots_used":0,"remote_s
         self.assertTrue(raw_out.startswith(b"Content-Length: "))
         self.assertIn(b'"serverInfo":{"name":"browser-hub"', raw_out)
 
-        # 3) Exercise all 23 tools cleanly
+        # 3) Exercise pre-existing tools cleanly (uploads have a dedicated suite)
         self.assertTrue(self.srv.call_tool("browser_start", {"profile": "work-1"})["ok"])
         self.assertTrue(self.srv.call_tool("browser_open", {"url": "https://example.com"})["ok"])
         self.assertTrue(self.srv.call_tool("browser_snapshot", {})["ok"])

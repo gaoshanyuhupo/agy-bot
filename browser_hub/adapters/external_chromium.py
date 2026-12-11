@@ -331,6 +331,42 @@ class ExternalChromiumAdapter:
         )
         return safe_payload
 
+    def set_input_files(self, files: list[str], **options: Any) -> dict[str, Any]:
+        return self.upload(files, **options)
+
+    def upload(
+        self, files: list[str], *, session_gen: int, selector: str | None = None,
+        chooser_id: str | None = None, trigger_selector: str | None = None,
+        profile: str | None = None, timeout_ms: int = 10000, owner_id: str | None = None,
+        bot: str | None = None, user_id: int | None = None, source: str | None = None,
+    ) -> dict[str, Any]:
+        """Queue upload on the authenticated existing sync producer, never the CLI."""
+        from ..upload_policy import require_local_hub, scrub_upload_result, validate_upload_payload
+        from .camoufox import CamoufoxAdapter, CamoufoxError
+
+        require_local_hub(self.config.hub_url)
+        payload: dict[str, Any] = {
+            "files": files, "session_gen": session_gen, "engine": "external_chromium",
+            "profile": self._resolve_profile(profile), "timeout_ms": timeout_ms,
+            "owner_id": self.config.owner_id if owner_id is None else owner_id,
+        }
+        for key, value in (("selector", selector), ("chooser_id", chooser_id),
+                           ("trigger_selector", trigger_selector), ("bot", bot),
+                           ("user_id", user_id), ("source", source)):
+            if value is not None:
+                payload[key] = value
+        payload = validate_upload_payload(payload)
+        try:
+            result = CamoufoxAdapter(self.config).set_input_files(
+                payload.pop("files"), **payload
+            )
+        except CamoufoxError as exc:
+            # Driver responses are untrusted, and may echo basenames as well as paths.
+            raise ExternalChromiumError(
+                "External browser upload failed", code=exc.code, status_code=exc.status_code
+            ) from None
+        return scrub_upload_result(result)
+
     def start(
         self,
         *,

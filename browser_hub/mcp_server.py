@@ -1,7 +1,7 @@
 """Pure-stdlib stdio MCP Server (JSON-RPC 2.0) for `browser_hub`.
 
 Supports both newline-delimited JSON and `Content-Length:` framed stdio transport.
-Exposes 23 audited browser, takeover, profile, and egress pool tools (explicitly never
+Exposes audited browser, takeover, profile, and egress pool tools (explicitly never
 exposing arbitrary `run` or `cookies_get`). Cleans up all managed child process groups
 on stdin EOF, SIGINT, or SIGTERM.
 """
@@ -25,9 +25,35 @@ from .sanitizer import (
     reject_cli_token_args,
 )
 
+from .upload_policy import scrub_upload_result, validate_upload_payload
+
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
 TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "browser_set_input_files",
+        "description": "Upload allowlisted local files to one file input or a bounded, one-shot file chooser. Requires explicit session generation; hidden file inputs are supported.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["files", "session_gen"],
+            "properties": {
+                "files": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "session_gen": {"type": "integer", "minimum": 1},
+                "selector": {"type": "string"},
+                "chooser_id": {"type": "string"},
+                "trigger_selector": {"type": "string"},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
+                "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
+                "profile": {"type": "string"},
+                "owner_id": {"type": "string"},
+                "bot": {"type": "string"},
+                "user_id": {"type": "integer", "minimum": 1},
+                "source": {"type": "string", "enum": ["tg_cmd", "external_harness"]},
+            },
+            "oneOf": [{"required": [key]} for key in ("selector", "chooser_id", "trigger_selector")],
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "browser_status",
         "description": "Get current browser session status (Camoufox Hub or external Chromium profile).",
@@ -470,6 +496,13 @@ class BrowserHubMCPServer:
             raise ValueError(f"Unknown or disallowed tool: {name!r}")
         raw_args = {} if arguments is None else arguments
         args = _validate_tool_arguments(_TOOL_SCHEMA_MAP[name], raw_args)
+
+        if name == "browser_set_input_files":
+            payload = validate_upload_payload(args)
+            eng = _normalize_engine(payload.pop("engine", None), self.config.normalized_default_engine())
+            adapter = self.chromium if eng == "chromium" else self.camoufox
+            files = payload.pop("files")
+            return scrub_upload_result(adapter.set_input_files(files, **payload))
 
         default_eng = self.config.normalized_default_engine()
 

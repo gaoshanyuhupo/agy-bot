@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,17 @@ from typing import Any, Mapping
 import urllib.parse
 
 import requests
+
+# Fixed release/repository layouts only, never caller-controlled import roots.
+_script_path = Path(__file__).resolve()
+_upload_package_roots = [_script_path.parent.parent / "pkg"]
+if len(_script_path.parents) > 4:
+    _upload_package_roots.append(_script_path.parents[4])
+for _package_root in _upload_package_roots:
+    if (_package_root / "browser_hub" / "__init__.py").is_file():
+        if str(_package_root) not in sys.path:
+            sys.path.insert(0, str(_package_root))
+        break
 
 
 def _import_server_module() -> Any:
@@ -965,6 +977,9 @@ class SyncLiveBridge:
         self._last_takeover: bool = False
         self._last_takeover_gen: int | None = None
         self._last_commands_count: int = 0
+        self._upload_pages: dict[int, dict[str, Any]] = {}
+        self._upload_chooser_store: Any = None
+        self._upload_executing = False
         self._last_screenshot_error: str | None = None
         self._last_screenshot_exc_type: str | None = None
         self._x11_display: str | None = self._resolve_display()
@@ -1073,6 +1088,9 @@ class SyncLiveBridge:
     def close(self, *, skip_final_checkpoint: bool = False) -> None:
         self._release_held_buttons_sync()
         self._clear_pending_toasts()
+        store = getattr(self, "_upload_chooser_store", None)
+        if store is not None:
+            store.entries.clear()
         if not self.enabled:
             return
         try:
@@ -1242,6 +1260,133 @@ class SyncLiveBridge:
                 self._clear_pending_toasts()
                 break
 
+    def _upload_page_state(self, page: Any) -> dict[str, Any]:
+        """Register identity before push; same-URL navigations advance a local epoch."""
+        states = getattr(self, "_upload_pages", None)
+        if states is None:
+            states = self._upload_pages = {}
+        for key, value in list(states.items()):
+            if self._is_raw_page_closed(value["page"]):
+                states.pop(key, None)
+                store = getattr(self, "_upload_chooser_store", None)
+                if store is not None:
+                    for chooser_key, entry in list(store.entries.items()):
+                        if entry["binding"][-2] == value["token"]:
+                            store.entries.pop(chooser_key, None)
+        state = states.get(id(page))
+        if state is not None:
+            return state
+        state = {"page": page, "token": secrets.token_urlsafe(24), "epoch": 0, "valid": False}
+        states[id(page)] = state
+
+        def navigated(frame: Any) -> None:
+            if frame is getattr(page, "main_frame", None):
+                state["epoch"] += 1
+                store = getattr(self, "_upload_chooser_store", None)
+                if store is not None:
+                    for key, entry in list(store.entries.items()):
+                        if entry["binding"][-2] == state["token"]:
+                            store.entries.pop(key, None)
+
+        def chooser_opened(chooser: Any) -> None:
+            if getattr(self, "_upload_executing", False):
+                return
+            try:
+                from browser_hub.upload_execution import SyncChooserStore
+                if getattr(self, "_upload_chooser_store", None) is None:
+                    self._upload_chooser_store = SyncChooserStore()
+                self._upload_chooser_store.register(
+                    secrets.token_urlsafe(24), chooser, self._upload_binding(state)
+                )
+            except Exception:
+                pass
+
+        try:
+            page.on("framenavigated", navigated)
+            page.on("filechooser", chooser_opened)
+            state["valid"] = True
+        except Exception:
+            pass
+        return state
+
+    def _upload_binding(self, state: dict[str, Any]) -> tuple[Any, ...]:
+        return (getattr(self, "_sync_lease_id", None), getattr(self, "_sync_session_gen", None),
+                getattr(self, "_last_takeover_gen", None), getattr(self, "_owner_kind", None),
+                getattr(self, "_owner_id", None), getattr(self, "_profile_name", None),
+                state["token"], state["epoch"])
+
+    def _exec_upload_sync(self, cmd: dict[str, Any]) -> None:
+        """Execute an authenticated queued job against this producer's exact page."""
+        from browser_hub.upload_execution import execute_upload_sync
+        from browser_hub.upload_policy import UploadError, UploadPolicy, require_local_hub
+
+        require_local_hub(self.client.base_url)
+        page = self._active_raw_page()
+        state = self._upload_page_state(page) if page is not None else None
+        binding = self._upload_binding(state) if state is not None else ()
+        body = {key: cmd.get(key) for key in (
+            "upload_id", "session_gen", "takeover_gen", "profile", "page_url", "active_tab_index",
+            "upload_page_token", "upload_nav_epoch"
+        )}
+        body["lease_id"] = getattr(self, "_sync_lease_id", None)
+
+        def local_guard() -> None:
+            if (not self.enabled or state is None or not state["valid"]
+                    or self._is_raw_page_closed(page) or self._active_raw_page() is not page
+                    or self._upload_binding(state) != binding
+                    or cmd.get("upload_page_token") != state["token"]
+                    or type(cmd.get("upload_nav_epoch")) is not int
+                    or cmd.get("upload_nav_epoch") != state["epoch"]
+                    or cmd.get("profile") != getattr(self, "_profile_name", None)
+                    or type(cmd.get("active_tab_index")) is not int
+                    or cmd.get("active_tab_index") != self.active_idx
+                    or cmd.get("page_url") != page.url
+                    or type(cmd.get("session_gen")) is not int
+                    or cmd.get("session_gen") != getattr(self, "_sync_session_gen", None)
+                    or type(cmd.get("takeover_gen")) is not int
+                    or cmd.get("takeover_gen") != getattr(self, "_last_takeover_gen", None)
+                    or getattr(self, "_last_takeover", True)):
+                raise UploadError("UPLOAD_SESSION_CHANGED")
+
+        def guard() -> None:
+            local_guard()
+            try:
+                response = self.client.session.post(
+                    f"{self.client.base_url}/internal/sync/upload/check", headers=self._sync_headers(),
+                    json=body, timeout=3.0, allow_redirects=False,
+                )
+                data = response.json()
+                if response.status_code != 200 or not isinstance(data, dict) or data.get("ok") is not True:
+                    raise UploadError("UPLOAD_UNAUTHORIZED")
+            except UploadError:
+                raise
+            except Exception:
+                raise UploadError("UPLOAD_UNAUTHORIZED") from None
+            local_guard()
+
+        result: dict[str, Any] = {"ok": False, "code": "UPLOAD_FAILED"}
+        try:
+            guard()
+            self._upload_executing = True
+            result = execute_upload_sync(
+                page, cmd.get("request"), policy=UploadPolicy.from_env(), guard=guard,
+                chooser_store=getattr(self, "_upload_chooser_store", None), binding=binding,
+                timeout_ms=cmd.get("timeout_ms", 10000),
+            )
+        except UploadError as exc:
+            result = {"ok": False, "code": exc.code}
+        except Exception:
+            pass
+        finally:
+            self._upload_executing = False
+        try:
+            self.client.session.post(
+                f"{self.client.base_url}/internal/sync/upload/result", headers=self._sync_headers(),
+                json={**body, "result": result}, timeout=3.0, allow_redirects=False,
+            )
+        except Exception:
+            pass
+
     def _active_raw_page(self) -> Any | None:
         pages = list(self.raw_ctx.pages)
         if not pages:
@@ -1381,6 +1526,21 @@ class SyncLiveBridge:
                     "ai_status": ai_status,
                     "tabs": json.dumps(tabs, ensure_ascii=False),
                 }
+                upload_state = self._upload_page_state(page)
+                if upload_state["valid"]:
+                    params["upload_page_token"] = upload_state["token"]
+                    params["upload_nav_epoch"] = str(upload_state["epoch"])
+                    store = getattr(self, "_upload_chooser_store", None)
+                    if store is not None:
+                        store.prune()
+                        params["upload_choosers"] = json.dumps([
+                            {"id": key, "page_token": entry["binding"][-2],
+                             "nav_epoch": entry["binding"][-1],
+                             "multiple": entry["chooser"].is_multiple() is True,
+                             "created_ts": entry["created_ts"]}
+                            for key, entry in store.entries.items()
+                            if entry["binding"] == self._upload_binding(upload_state)
+                        ])
                 if not is_harness and self.client.bot is not None:
                     params["bot"] = self.client.bot if self.notify else ""
                 lease_id = getattr(self, "_sync_lease_id", None)
@@ -1510,6 +1670,9 @@ class SyncLiveBridge:
                         self._release_held_buttons_sync()
                         break
                     act = cmd.get("action")
+                    if act == "upload":
+                        self._exec_upload_sync(cmd)
+                        continue
                     cmd_sgen = cmd.get("session_gen")
                     cmd_tgen = cmd.get("takeover_gen")
                     if resp_sgen is not None:
