@@ -52,7 +52,7 @@ if __package__:
     from . import bot_bus  # type: ignore
     from . import content_pipeline  # type: ignore
     from . import external_drivers  # type: ignore
-    from . import federation_registry  # type: ignore
+    from . import federation_registry, team_mirrors  # type: ignore
 else:
     _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
     if _THIS_DIR not in sys.path:
@@ -62,6 +62,7 @@ else:
     import content_pipeline  # type: ignore
     import external_drivers  # type: ignore
     import federation_registry  # type: ignore
+    import team_mirrors  # type: ignore
 
 DEFAULT_HUB_HOST = "127.0.0.1"
 DEFAULT_HUB_PORT = 18799
@@ -1342,7 +1343,7 @@ class HostServerBridge:
         if mode:
             spec["mode"] = mode
         if args.get("label"):
-            spec["label"] = str(args["label"])[:120]
+            spec["label"] = bot_bus.sanitize_job_label(args["label"])
         if args.get("workdir"):
             _expand_and_resolve_path(
                 str(args["workdir"]),
@@ -1560,6 +1561,90 @@ def _extract_pull_result_text(
 
 
 # ---------------------------------------------------------------- Outbound External Worker Dispatcher (M2-C6)
+def _extract_int_chat_set(raw: Any) -> set[int]:
+    items = raw if isinstance(raw, (list, tuple, set)) else (raw,)
+    return {item for item in items if type(item) is int and item < 0}
+
+
+def _team_chat_lists(team: Mapping[str, Any]) -> list[set[int]]:
+    meta = team.get("metadata") if isinstance(team.get("metadata"), dict) else {}
+    return [_extract_int_chat_set(meta[key]) for key in ("allowed_chats", "notify_chat_ids", "chat_id") if key in meta]
+
+
+def _pull_policy_doc(path: str) -> Dict[str, Any]:
+    # Unlike best-effort roster display, a malformed file must veto receipts.
+    try:
+        doc, _ = team_mirrors._read(path)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(doc.get("bots", {}), dict):
+        raise ValueError("Invalid bus policy")
+    return doc
+
+
+def _pull_chat_authorized(bus_dir: str, job: Mapping[str, Any], agent: Mapping[str, Any],
+                          chat: int, thread: Optional[int]) -> bool:
+    # Agent/bus grants alone cannot distinguish tenants of a shared worker.
+    tid, sender, target = job.get("team_id"), job.get("from_bot"), agent["agent_id"]
+    teams = federation_registry.list_teams(bus_dir=bus_dir)
+    team = next((t for t in teams if t.get("team_id") == tid), None)
+    if not tid or not team or not sender or not isinstance(team.get("members"), list):
+        return False
+    if target not in team["members"] or sender not in team["members"]:
+        return False
+    if any(chat in chats for t in teams if t is not team for chats in _team_chat_lists(t)):
+        return False
+
+    mirrors = team_mirrors.load_team_mirrors(bus_dir)
+    if not mirrors.readable or mirrors.errors:
+        return False
+    binding = mirrors.for_team(tid)
+    bound = bool(binding and binding.team_id == tid and binding.chat_id == chat
+                 and (binding.thread_id is None or binding.thread_id == thread))
+    if any(c == chat for c, _ in mirrors.configured_pairs) and not bound:
+        return False
+    if (chat, thread) in mirrors.configured_pairs and mirrors.for_pair(chat, thread) != binding:
+        return False
+
+    with bot_bus.bind_bus_dir(bus_dir), bot_bus._bus_read_lock():
+        roster = _pull_policy_doc(bot_bus._roster_file())
+        cfg = _pull_policy_doc(bot_bus._config_file())
+    legacy = cfg.get("mirror") or {}
+    if chat in _extract_int_chat_set(legacy.get("chat_id")):
+        if tid != mirrors.default_team_id or legacy.get("thread_id") not in (None, 0, thread):
+            return False
+        bound = True
+
+    lists = _team_chat_lists(team)
+    if not lists and not bound:
+        return False
+    # Each configured source can veto a receipt; never union conflicting lists.
+    sources = [agent.get("capabilities", {}), agent.get("metadata", {})]
+    for doc in (roster, cfg):
+        sources.extend(doc.get("bots", {}).get(bot, {}) for bot in (sender, target))
+    for source in sources:
+        if not isinstance(source, dict):
+            return False
+        if "allowed_chats" in source:
+            lists.append(_extract_int_chat_set(source["allowed_chats"]))
+    return all(chat in chats for chats in lists)
+
+
+def _pull_reply_ids(bus_dir: str, job: Mapping[str, Any], agent: Mapping[str, Any]) -> Tuple[Optional[int], Optional[int]]:
+    chat, thread = job.get("origin_chat_id"), job.get("origin_thread_id")
+    if job.get("notify_group") is not True or type(chat) is not int or chat >= 0:
+        return None, None
+    if type(thread) is not int or thread <= 0:
+        thread = None
+    try:
+        if _pull_chat_authorized(bus_dir, job, agent, chat, thread):
+            return chat, thread
+    except Exception:
+        # An unavailable policy disables the optional receipt, not dispatch.
+        pass
+    return None, None
+
+
 class ExternalWorkerDispatcher:
     """Outbound worker loop driving non-`agy_local` agents & non-`agy` leader `batch_done` wakeups."""
 
@@ -1855,6 +1940,7 @@ class ExternalWorkerDispatcher:
                     agent_origin="local_owner",
                 )
                 try:
+                    chat, thread = _pull_reply_ids(self.bus_dir, job, agent)
                     pull_q.enqueue(
                         target_id,
                         str(job.get("prompt") or ""),
@@ -1863,6 +1949,9 @@ class ExternalWorkerDispatcher:
                         from_agent_id=str(job.get("from_bot") or ""),
                         metadata={
                             "bridged_from_bot_bus": True,
+                            "label": bot_bus.sanitize_job_label(job.get("label")),
+                            "reply_chat_id": chat,
+                            "reply_thread_id": thread,
                             "group_id": str(job.get("group_id") or ""),
                             "trust_level": str(job.get("trust_level") or "remote_trusted"),
                             "tainted": bool(job.get("tainted") or job.get("untrusted")),
@@ -2561,7 +2650,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             "progress": pj.get("progress"),
             "progress_detail": pj.get("progress_detail"),
             "progress_updated_at": pj.get("progress_updated_at"),
-            "label": str(meta.get("label") or "")[:120],
+            "label": bot_bus.sanitize_job_label(meta.get("label")),
         }
 
     def _summarize_job_with_federation(
@@ -2702,7 +2791,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             ent = {
                 "bot": bot_target,
                 "prompt": prompt,
-                "label": str(body.get("label") or "")[:120],
+                "label": bot_bus.sanitize_job_label(body.get("label")),
                 "mode": str(body.get("mode") or ""),
                 "workdir": str(body.get("workdir") or ""),
                 "model": str(body.get("model") or ""),
@@ -3804,17 +3893,6 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 pass
             return failed
 
-    @staticmethod
-    def _extract_int_chat_set(raw: Any) -> set[int]:
-        out: set[int] = set()
-        if isinstance(raw, (list, tuple, set)):
-            for item in raw:
-                if not isinstance(item, bool) and isinstance(item, int) and item < 0:
-                    out.add(item)
-        elif not isinstance(raw, bool) and isinstance(raw, int) and raw < 0:
-            out.add(raw)
-        return out
-
     def _authorize_pipeline_notify_chat(
         self,
         auth: Dict[str, Any],
@@ -3860,7 +3938,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
 
         agent_caps = agent.get("capabilities") if isinstance(agent.get("capabilities"), dict) else {}
         agent_meta = agent.get("metadata") if isinstance(agent.get("metadata"), dict) else {}
-        agent_chats = self._extract_int_chat_set(agent_caps.get("allowed_chats")) | self._extract_int_chat_set(
+        agent_chats = _extract_int_chat_set(agent_caps.get("allowed_chats")) | _extract_int_chat_set(
             agent_meta.get("allowed_chats")
         )
 
@@ -3872,10 +3950,8 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 continue
             if topic_team and str(t.get("team_id") or "") != topic_team:
                 continue
-            tmeta = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
-            team_chats |= self._extract_int_chat_set(tmeta.get("allowed_chats"))
-            team_chats |= self._extract_int_chat_set(tmeta.get("notify_chat_ids"))
-            team_chats |= self._extract_int_chat_set(tmeta.get("chat_id"))
+            for chats in _team_chat_lists(t):
+                team_chats |= chats
 
         with _with_bot_bus_dir(self.bus_dir):
             roster_raw = bot_bus._read_json(bot_bus._roster_file(), {"bots": {}})
@@ -3898,10 +3974,10 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             ]
             target_bot = coord_bots[0] if coord_bots else actor
 
-        actor_bus_chats = self._extract_int_chat_set((r_bots.get(actor) or {}).get("allowed_chats")) | self._extract_int_chat_set(
+        actor_bus_chats = _extract_int_chat_set((r_bots.get(actor) or {}).get("allowed_chats")) | _extract_int_chat_set(
             (c_bots.get(actor) or {}).get("allowed_chats")
         )
-        target_bus_chats = self._extract_int_chat_set((r_bots.get(target_bot) or {}).get("allowed_chats")) | self._extract_int_chat_set(
+        target_bus_chats = _extract_int_chat_set((r_bots.get(target_bot) or {}).get("allowed_chats")) | _extract_int_chat_set(
             (c_bots.get(target_bot) or {}).get("allowed_chats")
         )
 

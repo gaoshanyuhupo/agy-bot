@@ -308,7 +308,7 @@ def _tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "notify_group": {
                         "type": "boolean",
-                        "description": "Mirror worker progress/completion message to active group chat or configured team mirror (defaults to true when dispatched from a group chat).",
+                        "description": "Mirror worker progress/completion message to active group chat or configured team mirror (defaults to true for local group cards; pull workers require explicit true).",
                     },
                 },
             },
@@ -433,7 +433,7 @@ def _pull_job_to_visibility_proxy(pj: Dict[str, Any]) -> Dict[str, Any]:
         "progress": pj.get("progress"),
         "progress_detail": pj.get("progress_detail"),
         "progress_updated_at": pj.get("progress_updated_at"),
-        "label": str(meta.get("label") or "")[:120],
+        "label": bot_bus.sanitize_job_label(meta.get("label")),
     }
 
 
@@ -835,7 +835,9 @@ def _handle_team_dispatch(args: Dict[str, Any]) -> Dict[str, Any]:
     timeout_sec = max(10.0, min(1500.0, float(args.get("timeout_sec", 600) or 600)))
     origin = _origin_context()
     if "notify_group" in args and args.get("notify_group") is not None:
-        notify_group = bool(args.get("notify_group"))
+        notify_group = args["notify_group"] is True
+        for assignment in assignments:
+            assignment.setdefault("notify_group", notify_group)
     else:
         notify_group = int(origin["origin_chat_id"] or 0) < 0
 

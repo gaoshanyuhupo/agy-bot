@@ -1401,6 +1401,13 @@ def _record_dispatch_window_unlocked(now: float, count: int, max_jobs_10m: int) 
     _atomic_write_json(dw_file, {"events": recent})
 
 
+def sanitize_job_label(value: Any) -> str:
+    """Single-line display text only; never serialize structured inputs."""
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", value).strip()[:120]
+
+
 def dispatch_assignments(
     from_bot: str,
     assignments: List[Dict[str, Any]],
@@ -1792,7 +1799,7 @@ def dispatch_assignments(
                 "batch_acked": False,
                 "batch_acked_at": 0.0,
                 "batch_replay_count": 0,
-                "label": str(spec.get("label") or "")[:120],
+                "label": sanitize_job_label(spec.get("label")),
                 "priority": prio_name,
                 "priority_level": prio_level,
                 "requires_browser": req_browser,
@@ -1809,9 +1816,12 @@ def dispatch_assignments(
                 "worktree": wt_enabled,
                 "worktree_strict": wt_strict,
                 "worktree_info": {},
-                "notify_group": bool(spec.get("notify_group", default_notify_group)),
+                # Local group cards may default on; remote addresses require opt-in.
+                "notify_group": spec.get(
+                    "notify_group", False if target.get("transport") == "pull_worker" else default_notify_group
+                ) is True,
                 "origin_scope_key": origin_scope_key or "",
-                "origin_chat_id": int(origin_chat_id or 0),
+                "origin_chat_id": origin_chat_id if type(origin_chat_id) is int else 0,
                 "origin_thread_id": origin_thread_id,
                 "origin_msg_id": int(origin_msg_id or 0),
                 "chain": list(chain) + [target["handle"]],
@@ -2858,7 +2868,7 @@ def dispatch_jobs_in_dir(
                     "batch_acked_at": 0.0,
                     "batch_replay_count": 0,
                     "team_context": spec.get("_team_context"),
-                    "label": str(spec.get("label") or "")[:120],
+                    "label": sanitize_job_label(spec.get("label")),
                     "from_bot": sender,
                     "target_bot": th,
                     "prompt": str(spec.get("prompt") or "").strip(),
@@ -3233,7 +3243,7 @@ def retry_job(
         "resume_cid": prev.get("worker_cid") or prev.get("resume_cid") or "",
         "worktree": wt_enabled,
         "worktree_strict": wt_strict,
-        "notify_group": bool(prev.get("notify_group")),
+        "notify_group": prev.get("notify_group") is True,
         "team_id": eff_team_id,
         "agent_origin": eff_origin,
         "trust_level": eff_trust,
@@ -3248,10 +3258,9 @@ def retry_job(
         requester_bot or prev.get("from_bot") or "",
         [spec],
         origin_scope_key=prev.get("origin_scope_key") or "",
-        origin_chat_id=int(prev.get("origin_chat_id") or 0),
+        origin_chat_id=prev.get("origin_chat_id"),
         origin_thread_id=prev.get("origin_thread_id"),
         origin_msg_id=int(prev.get("origin_msg_id") or 0) or None,
-        default_notify_group=bool(prev.get("notify_group", False)),
         wake_on_async=bool(prev.get("wake_on_async", True)),
         team_id=eff_team_id,
         agent_origin=eff_origin,

@@ -193,6 +193,220 @@ def _dispatch_and_claim_pull(
     return jid
 
 
+class TestPullReceiptMetadata(unittest.TestCase):
+    """Raw dispatch → dispatcher → persisted queue → authenticated worker API."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = temp.name
+        patch = mock.patch.dict(os.environ, _clean_env({"AGY_BOT_BUS_DIR": self.root}), clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.tokens = _seed_pull_cluster(self.root)
+        self.owner = fed.make_owner_auth("owner_root")
+        self.team_policy(allowed_chats=[-123])
+        self.queue = fed.PullWorkerQueue(self.root)
+        self.dispatcher = hub.ExternalWorkerDispatcher(bus_dir=self.root)
+
+    def team_policy(self, **metadata):
+        fed.update_team("team-alpha", metadata=metadata, owner_auth=self.owner, bus_dir=self.root)
+
+    def dispatch(self, *, chat=-123, thread=42, label="验收", notify=True):
+        spec = {"bot": "worker_a", "prompt": "not the label", "label": label}
+        if notify is not None:
+            spec["notify_group"] = notify
+        with bot_bus.bind_bus_dir(self.root):
+            result = bot_bus.dispatch_assignments(
+                "coord_lead", [spec], team_id="team-alpha", auth_token=self.tokens["tok_lead"],
+                origin_chat_id=chat, origin_thread_id=thread, default_notify_group=True,
+            )
+        return result["jobs"][0]
+
+    def bridge(self, job):
+        self.assertEqual(1, self.dispatcher.poll_once()["bridged_pull"])
+        return json.loads(Path(self.queue._job_file(job["job_id"])).read_text())
+
+    def check_metadata(self, record, label="验收", chat=None, thread=None):
+        meta = record["metadata"]
+        for key, value in (("label", label), ("reply_chat_id", chat), ("reply_thread_id", thread)):
+            self.assertIs(type(meta[key]), type(value))
+            self.assertEqual(value, meta[key])
+        self.assertFalse(any(k.startswith("origin_") for k in meta))
+
+    def request(self, rh, path, body=None):
+        status, _, data = rh.request("GET" if body is None else "POST", "/hub/v1/" + path,
+                                     token=self.tokens["tok_a"], body=body)
+        self.assertEqual(200, status, data)
+        return data
+
+    def test_c1_c2_c4_raw_origin_and_opt_in(self):
+        self.team_policy(allowed_chats=[-123, -1])
+        for chat in (123456, 0, None, True, False, "-123", "-100123", -1.5):
+            with self.subTest(chat=chat):
+                self.check_metadata(self.bridge(self.dispatch(chat=chat)))
+        for thread in (True, False, "42", 0, -1, 1.5, None):
+            with self.subTest(thread=thread):
+                self.check_metadata(self.bridge(self.dispatch(thread=thread)), chat=-123)
+        for notify in (False, None, "true", 1):
+            with self.subTest(notify=notify):
+                self.check_metadata(self.bridge(self.dispatch(notify=notify, label="a\nb")), label="a b")
+
+    def test_c2_mcp_group_default_is_local_only(self):
+        context = {"AGY_BOT_HANDLE": "coord_lead", "AGY_BOT_CHAT_ID": "-123", "AGY_BOT_THREAD_ID": "42"}
+        with bot_bus.bind_bus_dir(self.root), mock.patch.dict(os.environ, context, clear=False):
+            for opt in ({}, {"notify_group": "true"}, {"notify_group": 1}, {"notify_group": True}):
+                with self.subTest(opt=opt):
+                    result = bot_bus_mcp._handle_team_dispatch({
+                        "bot": "worker_a", "prompt": "check", "team_id": "team-alpha", "label": "验收", **opt,
+                    })
+                    job = json.loads(result["content"][0]["text"])["dispatched"][0]
+                    enabled = opt.get("notify_group") is True
+                    self.check_metadata(self.bridge(job), chat=-123 if enabled else None, thread=42 if enabled else None)
+
+    def test_c3_team_ownership_and_allowlist_vetoes(self):
+        for key in ("chat_id", "notify_chat_ids", "allowed_chats"):
+            self.team_policy(**{key: -123 if key == "chat_id" else [-123]})
+            self.check_metadata(self.bridge(self.dispatch()), chat=-123, thread=42)
+            self.check_metadata(self.bridge(self.dispatch(chat=-777)))
+        self.team_policy(allowed_chats=[-123], notify_chat_ids=[-777])
+        self.check_metadata(self.bridge(self.dispatch()))
+        self.team_policy()
+        self.check_metadata(self.bridge(self.dispatch()))
+        fed.update_agent("worker_a", capabilities={"allowed_chats": [-123]},
+                         owner_auth=self.owner, bus_dir=self.root)
+        self.check_metadata(self.bridge(self.dispatch()))  # Agent-only grant has no tenant.
+        self.team_policy(chat_id=-123)
+        self.check_metadata(self.bridge(self.dispatch()), chat=-123, thread=42)
+        fed.update_agent("worker_a", metadata={"allowed_chats": [-777]},
+                         owner_auth=self.owner, bus_dir=self.root)
+        self.check_metadata(self.bridge(self.dispatch()))
+        fed.update_agent("worker_a", metadata={}, capabilities={"allowed_chats": [-777]},
+                         owner_auth=self.owner, bus_dir=self.root)
+        self.check_metadata(self.bridge(self.dispatch()))
+
+    def test_c3_bus_veto_or_unreadable_policy(self):
+        for filename in ("roster.json", "team_config.json"):
+            path = Path(self.root, filename)
+            for bot in ("coord_lead", "worker_a"):
+                with self.subTest(filename=filename, bot=bot):
+                    job = self.dispatch()
+                    path.write_text(json.dumps({"bots": {bot: {"allowed_chats": [-777]}}}))
+                    self.check_metadata(self.bridge(job))
+                    path.unlink()
+            job = self.dispatch()
+            path.write_text("{")
+            self.check_metadata(self.bridge(job))
+            path.unlink()
+
+    def test_c3_foreign_team_and_scoped_mirror(self):
+        fed.create_team("team-beta", members=["worker_a"], metadata={"chat_id": -777},
+                        owner_auth=self.owner, bus_dir=self.root)
+        self.team_policy(allowed_chats=[-777])
+        self.check_metadata(self.bridge(self.dispatch(chat=-777)))
+        self.team_policy()
+        path = Path(self.root, "team_config.json")
+        path.write_text(json.dumps({"mirror": {"chat_id": -123}}))
+        self.check_metadata(self.bridge(self.dispatch()))  # Global mirror isn't this team's.
+        for tid, enabled, expected in (("team-beta", True, None), ("team-alpha", False, None),
+                                       ("team-alpha", True, -123)):
+            binding = {"enabled": enabled, "chat_id": -123, "thread_id": 42, "binding_generation": 1, "acl": {}}
+            path.write_text(json.dumps({"team_mirrors": {tid: binding}}))
+            self.check_metadata(self.bridge(self.dispatch()), chat=expected, thread=42 if expected else None)
+        for chat, thread in ((-123, 43), (-777, 42), (123456, 42)):
+            self.check_metadata(self.bridge(self.dispatch(chat=chat, thread=thread)))
+
+    def test_c5_raw_label_before_truncation(self):
+        for label in (None, {"x": 1}, [1], 123, True):
+            with self.subTest(label=label):
+                self.check_metadata(self.bridge(self.dispatch(label=label, notify=False)), label="")
+        controls = "\r\n\t\0\x01\x1f\x7f\x80\x85\x9f\u2028\u2029"
+        self.check_metadata(self.bridge(self.dispatch(label="甲" + controls + "中🙂" * 100)),
+                            label="甲 " + "中🙂" * 59, chat=-123, thread=42)
+
+    def test_c1_c2_c4_c5_bridge_rechecks_stored_values(self):
+        # Persisted jobs may not have passed through the current bus normalizers.
+        for changes in ({"notify_group": 1}, {"notify_group": "true"}, {"notify_group": None},
+                        {"origin_chat_id": "-123"}, {"origin_chat_id": 1}, {"origin_chat_id": False}):
+            with self.subTest(changes=changes):
+                job = self.dispatch()
+                job.update(changes, label={"x": 1})
+                if job["notify_group"] is None:
+                    del job["notify_group"]
+                with bot_bus.bind_bus_dir(self.root):
+                    bot_bus._atomic_write_json(bot_bus._job_path(job["job_id"]), job)
+                self.check_metadata(self.bridge(job), label="")
+
+    def test_c6_disk_inbox_and_named_or_fifo_claim(self):
+        with _RunningHub(self.root) as rh:
+            for fifo in (False, True):
+                job = self.dispatch()
+                disk = self.bridge(job)
+                inbox = self.request(rh, "agents/worker_a/inbox")["jobs"][0]
+                path = "jobs/claim" if fifo else f"jobs/{job['job_id']}/claim"
+                claimed = self.request(rh, path, {})["job"]
+                for record in (disk, inbox, claimed):
+                    self.assertEqual(job["job_id"], record["job_id"])
+                    self.check_metadata(record, chat=-123, thread=42)
+
+    def test_c6_direct_and_legacy_without_receipt_keys(self):
+        with _RunningHub(self.root) as rh:
+            for metadata in ({}, {"group_id": "old-group", "bridged_from_bot_bus": True}):
+                job = self.queue.enqueue("worker_a", "old job", team_id="team-alpha", metadata=metadata,
+                                         owner_auth=self.owner)
+                jid = job["job_id"]
+                path = Path(self.queue._job_file(jid))
+                before = path.read_bytes()
+                inbox = self.request(rh, "agents/worker_a/inbox")["jobs"][0]
+                self.assertEqual(before, path.read_bytes())
+                claimed = self.request(rh, f"jobs/{jid}/claim", {})["job"]
+                self.request(rh, f"jobs/{jid}/progress", {"percent": 25})
+                self.request(rh, f"jobs/{jid}/result", {"status": "done", "result_text": "ok"})
+                final = self.queue.get(jid)
+                self.assertEqual("done", final["status"])
+                self.assertEqual(25, final["progress"])
+                for record in (inbox, claimed, final):
+                    self.assertEqual(metadata, record["metadata"])
+
+    def test_c7_taint_and_summary_isolation(self):
+        job = self.dispatch()
+        job.update(untrusted=True, tainted=False, label="a\nb")
+        with bot_bus.bind_bus_dir(self.root):
+            bot_bus._atomic_write_json(bot_bus._job_path(job["job_id"]), job)
+        disk = self.bridge(job)
+        self.assertEqual({"bridged_from_bot_bus": True, "group_id": job["group_id"],
+                          "trust_level": job["trust_level"], "tainted": True, "label": "a b",
+                          "reply_chat_id": -123, "reply_thread_id": 42}, disk["metadata"])
+        proxy = hub.FederationHubServer._pull_job_to_visibility_proxy(disk)
+        self.assertEqual("a b", proxy["label"])
+        summary = bot_bus_mcp._summarize_mcp_job_with_federation(proxy, bus_dir=self.root)
+        with _RunningHub(self.root) as rh:
+            peek = self.request(rh, "agents/worker_a/peek")
+            self.request(rh, "agents/worker_a/inbox")
+            self.request(rh, "jobs/claim", {})
+            presence = json.loads(Path(rh.server.presence.presence_path).read_text())
+            studio = studio_fed.project_workbench_presence({}, presence["worker_a"], now_ts=time.time())
+            audit = Path(rh.server.audit.log_path).read_text()
+        for data in (peek, presence, studio, audit, proxy, summary, bot_bus_mcp._pull_job_to_visibility_proxy(disk)):
+            for name in ("reply_chat_id", "reply_thread_id", "metadata", "-123"):
+                self.assertNotIn(name, json.dumps(data))
+
+    def test_c7_enqueue_still_checks_metadata(self):
+        job = self.dispatch()
+        reject = fed.reject_plaintext_secrets
+
+        def check(value, *, path):
+            if path == "pull_job.metadata":
+                raise ValueError("synthetic rejection")
+            return reject(value, path=path)
+
+        with mock.patch.object(fed, "reject_plaintext_secrets", side_effect=check) as guard:
+            self.assertEqual(0, self.dispatcher.poll_once()["bridged_pull"])
+        checked = [call.args[0] for call in guard.call_args_list if call.kwargs.get("path") == "pull_job.metadata"]
+        self.assertEqual(["验收"], [meta["label"] for meta in checked])
+        self.assertIsNone(self.queue.get(job["job_id"]))
+
+
 class TestFederationObservabilityContracts(unittest.TestCase):
     """Comprehensive C1–C8 contract tests for Federation Pull Worker observability."""
 
