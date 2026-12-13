@@ -53,6 +53,7 @@ if __package__:
     from . import content_pipeline  # type: ignore
     from . import external_drivers  # type: ignore
     from . import federation_registry, team_mirrors  # type: ignore
+    from . import muse_cli_common  # type: ignore
 else:
     _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
     if _THIS_DIR not in sys.path:
@@ -62,6 +63,7 @@ else:
     import content_pipeline  # type: ignore
     import external_drivers  # type: ignore
     import federation_registry  # type: ignore
+    import muse_cli_common  # type: ignore
     import team_mirrors  # type: ignore
 
 DEFAULT_HUB_HOST = "127.0.0.1"
@@ -1645,6 +1647,65 @@ def _pull_reply_ids(bus_dir: str, job: Mapping[str, Any], agent: Mapping[str, An
     return None, None
 
 
+def _validate_hub_job_artifacts(
+    raw_artifacts: Any,
+    *,
+    job_download_dir: Optional[str],
+    max_files: int = muse_cli_common.DEFAULT_MAX_DOWNLOAD_FILES,
+    max_total_bytes: int = muse_cli_common.DEFAULT_MAX_DOWNLOAD_TOTAL_BYTES,
+) -> List[str]:
+    """Fail-closed Hub-side secondary validation of driver-reported artifact paths (MC4)."""
+    if raw_artifacts is None or raw_artifacts == []:
+        return []
+    if not job_download_dir or not str(job_download_dir).strip():
+        raise ValueError("ARTIFACT_VALIDATION_FAILED: artifacts rejected without isolated job_download_dir")
+    if not isinstance(raw_artifacts, (list, tuple)):
+        raise ValueError("ARTIFACT_VALIDATION_FAILED: artifacts payload must be a list")
+    if int(max_files) <= 0 or int(max_total_bytes) <= 0:
+        raise ValueError("ARTIFACT_VALIDATION_FAILED: artifact quotas must be positive")
+
+    abs_job_dir = os.path.abspath(os.path.expanduser(str(job_download_dir)))
+    muse_cli_common._reject_if_symlink(abs_job_dir, "job_download_dir")
+    if not os.path.isdir(abs_job_dir):
+        raise ValueError("ARTIFACT_VALIDATION_FAILED: job_download_dir does not exist")
+    real_job_dir = os.path.realpath(abs_job_dir)
+
+    validated: List[str] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for item in raw_artifacts:
+        if isinstance(item, str):
+            raw_p = item.strip()
+        elif isinstance(item, dict):
+            raw_p = str(item.get("path") or "").strip()
+        else:
+            raise ValueError("ARTIFACT_VALIDATION_FAILED: invalid artifact entry type")
+        if not raw_p or "\x00" in raw_p:
+            raise ValueError("ARTIFACT_VALIDATION_FAILED: empty or unsafe artifact path")
+        cand = raw_p if os.path.isabs(raw_p) else os.path.join(real_job_dir, raw_p)
+        muse_cli_common._ensure_no_symlink_ancestors(cand, real_job_dir, "artifact")
+        real_fp = os.path.realpath(cand)
+        if real_fp == real_job_dir or os.path.commonpath([real_job_dir, real_fp]) != real_job_dir:
+            raise ValueError(f"ARTIFACT_VALIDATION_FAILED: path escapes job_download_dir ({raw_p!r})")
+        st = os.lstat(cand)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"ARTIFACT_VALIDATION_FAILED: non-regular or symlink artifact ({raw_p!r})")
+        if real_fp in seen:
+            raise ValueError(f"ARTIFACT_VALIDATION_FAILED: duplicate artifact path ({raw_p!r})")
+        if len(validated) + 1 > int(max_files):
+            raise muse_cli_common.DownloadSecurityError(
+                f"ARTIFACT_QUOTA_EXCEEDED: file count exceeds limit ({max_files})"
+            )
+        total_bytes += int(st.st_size)
+        if total_bytes > int(max_total_bytes):
+            raise muse_cli_common.DownloadSecurityError(
+                f"ARTIFACT_QUOTA_EXCEEDED: total size {total_bytes} exceeds {max_total_bytes} bytes"
+            )
+        seen.add(real_fp)
+        validated.append(real_fp)
+    return validated
+
+
 class ExternalWorkerDispatcher:
     """Outbound worker loop driving non-`agy_local` agents & non-`agy` leader `batch_done` wakeups."""
 
@@ -1660,8 +1721,10 @@ class ExternalWorkerDispatcher:
     ):
         self.bus_dir = federation_registry._resolve_bus_dir(bus_dir)
         self.poll_interval = max(0.02, float(poll_interval or 0.2))
-        self.driver_registry = driver_registry if driver_registry is not None else agent_driver.DriverRegistry(register_builtin=True)
-        external_drivers.register_external_drivers(self.driver_registry)
+        self.driver_registry = (
+            driver_registry if driver_registry is not None else agent_driver.DriverRegistry(register_builtin=True)
+        )
+        external_drivers.register_external_drivers(self.driver_registry, overwrite=False)
         self.driver_kwargs_factory = driver_kwargs_factory
         self.batch_done_callback = batch_done_callback
         self.audit = audit_logger or AuditLogger(self.bus_dir)
@@ -1998,6 +2061,10 @@ class ExternalWorkerDispatcher:
         worker_cid = ""
         usage: Dict[str, Any] = {}
         collected_chunks: List[str] = []
+        job_download_dir: Optional[str] = None
+        validated_artifacts: List[str] = []
+        max_art_files = muse_cli_common.DEFAULT_MAX_DOWNLOAD_FILES
+        max_art_bytes = muse_cli_common.DEFAULT_MAX_DOWNLOAD_TOTAL_BYTES
 
         try:
             # Strict monotonic trust & security clamping (M2-C6)
@@ -2034,6 +2101,21 @@ class ExternalWorkerDispatcher:
                 max_rt = float(job.get("max_runtime_sec") or 0.0)
                 if max_rt > 0:
                     spawn_kw["timeout_sec"] = max_rt
+            elif driver_name == "muse_cli":
+                raw_profile = str(agent.get("profile") or "")
+                if not raw_profile.strip():
+                    raise ValueError("muse_cli agent requires an explicit non-empty profile")
+                safe_jid = re.sub(r"[^A-Za-z0-9_-]+", "_", jid).strip("_") or "job"
+                artifacts_root = os.path.join(self.bus_dir, "artifacts")
+                job_download_dir = os.path.join(artifacts_root, safe_jid)
+                spawn_kw["profile"] = raw_profile
+                spawn_kw["job_id"] = jid
+                spawn_kw["team_id"] = str(job.get("team_id") or "")
+                spawn_kw["download_root"] = artifacts_root
+                spawn_kw["download_dir"] = job_download_dir
+                max_rt = float(job.get("max_runtime_sec") or 0.0)
+                if max_rt > 0:
+                    spawn_kw["timeout_sec"] = max_rt
             elif driver_name == "hermes_remote":
                 spawn_kw["endpoint_url"] = str(agent.get("endpoint_url") or "")
                 spawn_kw["profile"] = str(agent.get("profile") or "")
@@ -2056,7 +2138,17 @@ class ExternalWorkerDispatcher:
                     if eff_readonly or eff_untrusted or eff_mode == "safe":
                         extra_kw = dict(extra_kw)
                         extra_kw.pop("allow_yolo", None)
+                    if driver_name == "muse_cli":
+                        extra_kw = dict(extra_kw)
+                        extra_kw.pop("download_root", None)
+                        extra_kw.pop("download_dir", None)
                     spawn_kw.update(extra_kw)
+
+            if driver_name == "muse_cli":
+                max_art_files = int(spawn_kw.get("max_download_files") or muse_cli_common.DEFAULT_MAX_DOWNLOAD_FILES)
+                max_art_bytes = int(
+                    spawn_kw.get("max_download_total_bytes") or muse_cli_common.DEFAULT_MAX_DOWNLOAD_TOTAL_BYTES
+                )
 
             sess = drv.spawn_session(
                 str(job.get("resume_cid") or "") or None,
@@ -2101,11 +2193,28 @@ class ExternalWorkerDispatcher:
                         worker_cid = str(res_obj["conversation_id"])
                     if isinstance(res_obj.get("usage"), dict):
                         usage = dict(res_obj["usage"])
+                    raw_artifacts = res_obj.get("artifacts")
+                    if result_status == "SUCCESS" and not cancelled:
+                        if raw_artifacts:
+                            try:
+                                validated_artifacts = _validate_hub_job_artifacts(
+                                    raw_artifacts,
+                                    job_download_dir=job_download_dir,
+                                    max_files=max_art_files,
+                                    max_total_bytes=max_art_bytes,
+                                )
+                            except Exception as art_exc:
+                                validated_artifacts = []
+                                result_status = "ERROR"
+                                result_error = muse_cli_common.scrub_muse_secrets(str(art_exc))
+                    else:
+                        validated_artifacts = []
                 elif ev_type == "__eof__":
                     break
         except Exception as exc:
+            validated_artifacts = []
             result_status = "ERROR"
-            result_error = federation_registry.redact_secrets(str(exc))
+            result_error = muse_cli_common.scrub_muse_secrets(federation_registry.redact_secrets(str(exc)))
         finally:
             if sess is not None:
                 try:
@@ -2126,19 +2235,28 @@ class ExternalWorkerDispatcher:
                         worker_cid=worker_cid,
                     )
                 elif result_status == "SUCCESS":
+                    final_text = result_text or "".join(collected_chunks)
+                    if driver_name == "muse_cli":
+                        final_text = muse_cli_common.scrub_muse_secrets(final_text)
                     bot_bus.finish_job(
                         jid,
                         status="done",
-                        result_text=result_text or "".join(collected_chunks),
+                        result_text=final_text,
                         worker_cid=worker_cid,
+                        artifacts=validated_artifacts or None,
                         usage=usage or None,
                     )
                 else:
+                    final_text = result_text or "".join(collected_chunks)
+                    final_err = result_error or "external agent execution failed"
+                    if driver_name == "muse_cli":
+                        final_text = muse_cli_common.scrub_muse_secrets(final_text)
+                        final_err = muse_cli_common.scrub_muse_secrets(final_err)
                     bot_bus.finish_job(
                         jid,
                         status="error",
-                        result_text=result_text or "".join(collected_chunks),
-                        error=result_error or "external agent execution failed",
+                        result_text=final_text,
+                        error=final_err,
                         error_code="AGENT_EXEC_ERROR",
                         worker_cid=worker_cid,
                         usage=usage or None,

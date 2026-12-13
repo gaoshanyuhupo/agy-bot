@@ -73,6 +73,7 @@ VALID_AGENT_KINDS = frozenset(
         "pi_local",
         "hermes_local",
         "hermes_remote",
+        "muse_cli",
         "muse_remote",
         "http_a2a",
         "mcp_inbound_only",
@@ -94,6 +95,7 @@ VALID_DRIVERS = frozenset(
         "pi_local",
         "hermes_local",
         "hermes_remote",
+        "muse_cli",
         "http_external",
         "muse_remote",
         "http_a2a",
@@ -134,6 +136,12 @@ FORBIDDEN_SECRET_KEYS = frozenset(
         "bot_token",
         "x-api-key",
         "x_api_key",
+        "hatch_sess",
+        "hatch_token",
+        "cookie",
+        "cookies",
+        "cookies_txt",
+        "otp",
     }
 )
 
@@ -158,6 +166,7 @@ _PLAINTEXT_SECRET_VALUE_RES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("inline_auth_header", re.compile(r"(?i)\bauthorization\s*[:=]\s*(?:bearer|basic)\s+\S+")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private_key_pem", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("muse_session_secret", re.compile(r"(?i)\b(?:hatch_sess|hatch_token)\s*=\s*\S+")),
 )
 
 _PULL_TERMINAL_STATUSES = frozenset({"done", "error", "cancelled"})
@@ -1134,11 +1143,37 @@ def _default_driver_and_transport(kind: str) -> Tuple[str, str]:
         "pi_local": ("pi", "local_cli"),
         "hermes_local": ("hermes_local", "local_cli"),
         "hermes_remote": ("hermes_remote", "hermes_api"),
+        "muse_cli": ("muse_cli", "local_cli"),
         "muse_remote": ("http_external", "http_push"),
         "http_a2a": ("http_external", "http_push"),
         "mcp_inbound_only": ("mcp_inbound_only", "mcp_inbound"),
     }
     return mapping[kind]
+
+
+def _validate_agent_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Final record consistency & fail-closed field validator for agent CRUD."""
+    kind = str(rec.get("kind") or "").strip().lower()
+    driver = str(rec.get("driver") or "").strip().lower()
+    transport = str(rec.get("transport") or "").strip().lower()
+    if kind not in VALID_AGENT_KINDS:
+        raise ValueError(f"Invalid agent kind: {rec.get('kind')!r} (allowed: {sorted(VALID_AGENT_KINDS)})")
+    if driver not in VALID_DRIVERS:
+        raise ValueError(f"Invalid driver: {rec.get('driver')!r} (allowed: {sorted(VALID_DRIVERS)})")
+    if transport not in VALID_TRANSPORTS:
+        raise ValueError(f"Invalid transport: {rec.get('transport')!r} (allowed: {sorted(VALID_TRANSPORTS)})")
+    if kind in ("hermes_local", "muse_cli"):
+        rec["profile"] = validate_profile_name(rec.get("profile"), allow_empty=False)
+    else:
+        rec["profile"] = validate_profile_name(rec.get("profile"), allow_empty=True)
+    if kind == "muse_cli" or driver == "muse_cli":
+        if kind != "muse_cli" or driver != "muse_cli" or transport != "local_cli":
+            raise ValueError(
+                "muse_cli requires kind='muse_cli', driver='muse_cli', and transport='local_cli'"
+            )
+    reject_plaintext_secrets(rec.get("metadata") or {}, path="metadata")
+    reject_plaintext_secrets(rec.get("display_name") or "", path="display_name")
+    return rec
 
 
 def _normalize_trust_level(trust_level: Optional[str], *, kind: str) -> str:
@@ -1190,7 +1225,14 @@ def register_agent(
     if norm_transport not in VALID_TRANSPORTS:
         raise ValueError(f"Invalid transport: {transport!r} (allowed: {sorted(VALID_TRANSPORTS)})")
 
-    clean_profile = validate_profile_name(profile, allow_empty=(norm_kind != "hermes_local"))
+    clean_profile = validate_profile_name(
+        profile, allow_empty=(norm_kind not in ("hermes_local", "muse_cli"))
+    )
+    if norm_kind == "muse_cli" or norm_driver == "muse_cli":
+        if norm_kind != "muse_cli" or norm_driver != "muse_cli" or norm_transport != "local_cli":
+            raise ValueError(
+                "muse_cli requires kind='muse_cli', driver='muse_cli', and transport='local_cli'"
+            )
     clean_url = validate_endpoint_url_format(endpoint_url)
     clean_secret_ref = validate_secret_ref(secret_ref)
     clean_caps = _normalize_capabilities(capabilities)
@@ -1210,24 +1252,26 @@ def register_agent(
             raise ValueError(f"Agent already registered: {aid!r} (pass overwrite=True to replace)")
         prev_tokens = list(agents[aid].get("token_records") or []) if (aid in agents and overwrite) else []
         created_at = float(agents[aid].get("created_at") or now) if (aid in agents and overwrite) else now
-        record = {
-            "agent_id": aid,
-            "display_name": clean_display,
-            "kind": norm_kind,
-            "driver": norm_driver,
-            "profile": clean_profile,
-            "endpoint_url": clean_url,
-            "secret_ref": clean_secret_ref,
-            "transport": norm_transport,
-            "capabilities": clean_caps,
-            "trust_level": clean_trust,
-            "enabled": bool(enabled),
-            "revoked": False,
-            "token_records": prev_tokens,
-            "metadata": clean_meta,
-            "created_at": created_at,
-            "updated_at": now,
-        }
+        record = _validate_agent_record(
+            {
+                "agent_id": aid,
+                "display_name": clean_display,
+                "kind": norm_kind,
+                "driver": norm_driver,
+                "profile": clean_profile,
+                "endpoint_url": clean_url,
+                "secret_ref": clean_secret_ref,
+                "transport": norm_transport,
+                "capabilities": clean_caps,
+                "trust_level": clean_trust,
+                "enabled": bool(enabled),
+                "revoked": False,
+                "token_records": prev_tokens,
+                "metadata": clean_meta,
+                "created_at": created_at,
+                "updated_at": now,
+            }
+        )
         agents[aid] = record
         _atomic_write_json(agents_file_path(bus_dir), data)
         return sanitize_agent_record(record)
@@ -1283,15 +1327,19 @@ def update_agent(
             nd = str(updates["driver"] or "").strip().lower()
             if nd not in VALID_DRIVERS:
                 raise ValueError(f"Invalid driver: {updates['driver']!r}")
+            if (rec["kind"] == "muse_cli" and nd != "muse_cli") or (nd == "muse_cli" and rec["kind"] != "muse_cli"):
+                raise ValueError("muse_cli requires kind='muse_cli' and driver='muse_cli'")
             rec["driver"] = nd
         if "transport" in updates:
             nt = str(updates["transport"] or "").strip().lower()
             if nt not in VALID_TRANSPORTS:
                 raise ValueError(f"Invalid transport: {updates['transport']!r}")
+            if rec["kind"] == "muse_cli" and nt != "local_cli":
+                raise ValueError("muse_cli requires transport='local_cli'")
             rec["transport"] = nt
         if "profile" in updates:
             rec["profile"] = validate_profile_name(
-                updates["profile"], allow_empty=(rec["kind"] != "hermes_local")
+                updates["profile"], allow_empty=(rec["kind"] not in ("hermes_local", "muse_cli"))
             )
         if "endpoint_url" in updates:
             rec["endpoint_url"] = validate_endpoint_url_format(updates["endpoint_url"])
@@ -1316,8 +1364,7 @@ def update_agent(
                 raise ValueError("metadata must be a dict")
             reject_plaintext_secrets(updates["metadata"], path="metadata")
             rec["metadata"] = copy.deepcopy(updates["metadata"])
-        if rec.get("kind") == "hermes_local":
-            rec["profile"] = validate_profile_name(rec.get("profile"), allow_empty=False)
+        _validate_agent_record(rec)
         rec["updated_at"] = time.time()
         agents[aid] = rec
         _atomic_write_json(agents_file_path(bus_dir), data)

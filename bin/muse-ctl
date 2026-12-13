@@ -1,0 +1,15 @@
+#!/usr/bin/env sh
+set -eu
+unset PYTHONPATH
+SELF=$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)
+REPO_CTL="${SCRIPT_DIR}/../bridge/muse_ctl.py"
+LIVE_CTL="${HOME}/agy-tg-bridge/muse_ctl.py"
+if [ -f "$REPO_CTL" ]; then
+    exec python3 "$REPO_CTL" "$@"
+elif [ -f "$LIVE_CTL" ]; then
+    exec python3 "$LIVE_CTL" "$@"
+else
+    printf 'muse-ctl: muse_ctl.py not found at fixed paths (%s or %s)\n' "$REPO_CTL" "$LIVE_CTL" >&2
+    exit 127
+fi

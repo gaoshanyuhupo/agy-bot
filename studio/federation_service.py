@@ -1069,7 +1069,7 @@ def _classify_workbench_agent(agent: dict[str, Any]) -> tuple[str, str, bool, st
     elif kind == "mcp_inbound_only":
         adapter_type = "mcp_inbound_only"
         dispatch_mode = "inbound_only"
-    elif kind in ("hermes_local", "hermes_remote", "muse_remote", "http_a2a"):
+    elif kind in ("hermes_local", "hermes_remote", "muse_cli", "muse_remote", "http_a2a"):
         adapter_type = kind
         dispatch_mode = "push"
     else:
@@ -5565,7 +5565,7 @@ class StudioFederationService:
                 )
                 return True, 200, merged, ""
 
-            # Push external agent (hermes_local / hermes_remote / muse_remote / http_a2a)
+            # Push external agent (hermes_local / hermes_remote / muse_cli / muse_remote / http_a2a)
             for dir_parts in (("jobs",), ("inbox",), ("inbox", aid)):
                 ok_d, d_err = _assert_dir_not_symlink(self.bus_dir, dir_parts)
                 if not ok_d:

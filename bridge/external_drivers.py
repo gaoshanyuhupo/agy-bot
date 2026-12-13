@@ -51,6 +51,16 @@ else:
     import federation_registry  # type: ignore
 
 
+def __getattr__(name: str) -> Any:
+    if name in ("MuseCliDriver", "MuseCliSession", "MUSE_CLI_CAPABILITIES"):
+        if __package__:
+            from . import muse_cli_driver  # type: ignore
+        else:
+            import muse_cli_driver  # type: ignore
+        return getattr(muse_cli_driver, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 class SSRFError(ValueError):
     """Raised fail-closed when an outbound URL, resolved IP, or redirect violates SSRF policy."""
 
@@ -2243,12 +2253,21 @@ class HttpExternalAgentDriver(agent_driver.AgentDriver):
         )
 
 
-def register_external_drivers(registry: Optional[agent_driver.DriverRegistry] = None) -> List[str]:
-    """Register `hermes_local`, `hermes_remote`, and `http_external` (+ aliases) on `registry`."""
+def register_external_drivers(
+    registry: Optional[agent_driver.DriverRegistry] = None,
+    *,
+    overwrite: bool = True,
+) -> List[str]:
+    """Register `hermes_local`, `hermes_remote`, `muse_cli`, and `http_external` (+ aliases) on `registry`."""
+    if __package__:
+        from . import muse_cli_driver  # type: ignore
+    else:
+        import muse_cli_driver  # type: ignore
     reg = registry if registry is not None else agent_driver.default_registry
     entries: Tuple[Tuple[str, agent_driver.AgentDriver], ...] = (
         ("hermes_local", HermesLocalDriver()),
         ("hermes_remote", HermesRemoteDriver()),
+        ("muse_cli", muse_cli_driver.MuseCliDriver()),
         ("http_external", HttpExternalAgentDriver(name="http_external", default_transport="http_push")),
         ("muse_remote", HttpExternalAgentDriver(name="muse_remote", default_transport="http_push")),
         ("http_a2a", HttpExternalAgentDriver(name="http_a2a", default_transport="http_push")),
@@ -2256,6 +2275,13 @@ def register_external_drivers(registry: Optional[agent_driver.DriverRegistry] = 
     )
     registered: List[str] = []
     for name, drv in entries:
-        reg.register_driver(name, drv, overwrite=True)
-        registered.append(name)
+        if overwrite:
+            reg.register_driver(name, drv, overwrite=True)
+            registered.append(name)
+        else:
+            try:
+                reg.register_driver(name, drv, overwrite=False)
+                registered.append(name)
+            except ValueError:
+                pass
     return registered

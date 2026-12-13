@@ -15650,6 +15650,7 @@ def _resolve_agent_driver_spec(driver_token):
     mapping = {
         "hermes_local": ("hermes_local", "hermes_local", "local_cli"),
         "hermes_remote": ("hermes_remote", "hermes_remote", "hermes_api"),
+        "muse_cli": ("muse_cli", "muse_cli", "local_cli"),
         "muse_remote": ("muse_remote", "http_external", "http_push"),
         "http_a2a": ("http_a2a", "http_external", "http_push"),
         "pull_worker": ("http_a2a", "pull_worker", "pull_worker"),
@@ -16016,6 +16017,8 @@ def cmd_agent(chat_id, raw_rest="", thread_id=None, scope_key=None, from_user=No
             norm_kind, norm_driver, norm_transport = _resolve_agent_driver_spec(driver_tok)
             if norm_kind == "hermes_local" and not profile:
                 profile = "default"
+            elif norm_kind == "muse_cli" and not str(profile or "").strip():
+                raise ValueError("muse_cli 必须显式指定 --profile <name>（禁止默认回退）")
             meta = {"model": model_name} if model_name else {}
             rec = federation_registry.register_agent(
                 aid,
