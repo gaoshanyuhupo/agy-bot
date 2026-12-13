@@ -32,13 +32,15 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, ContextManager, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 try:
@@ -159,6 +161,42 @@ _PLAINTEXT_SECRET_VALUE_RES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 )
 
 _PULL_TERMINAL_STATUSES = frozenset({"done", "error", "cancelled"})
+
+# ---------------------------------------------------------------- Shared Presence & Progress Specs (Single Source of Truth)
+PRESENCE_FILENAME = "presence.json"
+PRESENCE_TTL_SEC = 300.0
+PRESENCE_FUTURE_SKEW_SEC = 60.0
+MAX_PRESENCE_READ_BYTES = 1 * 1024 * 1024
+MAX_PULL_JOB_READ_BYTES = 1 * 1024 * 1024
+VALID_PRESENCE_ACTIONS = frozenset({"peek", "inbox", "claim", "result", "events_ack", "mcp", "progress"})
+
+PROGRESS_BODY_MAX_BYTES = 8192
+PROGRESS_STEP_MAX_CHARS = 120
+PROGRESS_MESSAGE_MAX_CHARS = 500
+PROGRESS_HISTORY_MAX = 20
+PROGRESS_ALLOWED_KEYS = frozenset({"percent", "step", "message", "completed", "total"})
+
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_FILE_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_LOCK_OPEN_FLAGS = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+_PROGRESS_KV_QUOTED_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_.-])(?:"|')?[A-Za-z0-9_.-]{0,40}"""
+    r"""(?:api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"""
+    r"""bearer[_-]?token|bot[_-]?token|x[_-]?api[_-]?key|secret[_-]?key|client[_-]?secret|"""
+    r"""private[_-]?key|password|passwd|pwd|secret|token|authorization|credential|credentials)"""
+    r"""(?:"|')?\s*[:=]\s*(?:"(?:[^"\\]|\\.)+"|'(?:[^'\\]|\\.)+')"""
+)
+_PROGRESS_KV_UNQUOTED_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_.-])(?:"|')?\b[A-Za-z0-9_.-]{0,40}"""
+    r"""(?:api[_-]?key|apikey|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|"""
+    r"""bearer[_-]?token|bot[_-]?token|x[_-]?api[_-]?key|secret[_-]?key|client[_-]?secret|"""
+    r"""private[_-]?key|password|passwd|pwd|secret|token|authorization|credential|credentials)"""
+    r"""\b(?:"|')?\s*[:=]\s*[^\s,;\"'`&)\]}]+"""
+)
+_PROGRESS_BEARER_SHORT_RE = re.compile(r"(?i)\b(bearer|basic)\s+[^\s,;\"'`)\]}]+")
+_PROGRESS_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b")
+_PROGRESS_SK_RE = re.compile(r"(?<![A-Za-z0-9-])sk-[A-Za-z0-9_-]{8,}")
 
 
 def _resolve_bus_dir(bus_dir: Optional[str] = None) -> str:
@@ -382,6 +420,128 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     return out
 
 
+def redact_progress_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Scrub Bearer tokens, API keys, password key=values, JWTs, and federation tokens from text."""
+    out = redact_secrets(text, extra_secrets=extra_secrets)
+    out = _PROGRESS_BEARER_SHORT_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", out)
+    out = _PROGRESS_SK_RE.sub("[REDACTED]", out)
+    out = _PROGRESS_JWT_RE.sub("[REDACTED]", out)
+    out = _PROGRESS_KV_QUOTED_RE.sub("[REDACTED]", out)
+    out = _PROGRESS_KV_UNQUOTED_RE.sub("[REDACTED]", out)
+    return out
+
+
+PROGRESS_COUNT_MAX = 2**53 - 1  # Exact integer range in JSON clients.
+
+
+def _normalize_progress_percent(raw: Any) -> float | int:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0 <= raw <= 100:
+        raise ValueError("percent must be a finite number between 0 and 100")
+    val = float(raw)
+    if val == 0.0:
+        return 0
+    if val.is_integer():
+        return int(val)
+    return round(val, 2)
+
+
+def validate_and_sanitize_progress_payload(
+    payload: Any,
+    *,
+    extra_secrets: Sequence[str] = (),
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Strictly validate, redact, and truncate a worker progress payload (fail-closed)."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Progress payload must be a JSON object")
+    unknown = set(payload.keys()) - PROGRESS_ALLOWED_KEYS
+    if unknown:
+        raise ValueError("Unsupported or reserved progress field")
+    if not payload:
+        raise ValueError("Progress payload must include at least one valid field")
+
+    detail: Dict[str, Any] = {}
+    if "percent" in payload:
+        detail["percent"] = _normalize_progress_percent(payload["percent"])
+
+    if "completed" in payload:
+        raw_comp = payload["completed"]
+        if type(raw_comp) is not int or not 0 <= raw_comp <= PROGRESS_COUNT_MAX:
+            raise ValueError("completed must be a non-negative safe integer")
+        detail["completed"] = raw_comp
+
+    if "total" in payload:
+        raw_tot = payload["total"]
+        if type(raw_tot) is not int or not 0 <= raw_tot <= PROGRESS_COUNT_MAX:
+            raise ValueError("total must be a non-negative safe integer")
+        detail["total"] = raw_tot
+
+    if "completed" in detail and "total" in detail and detail["completed"] > detail["total"]:
+        raise ValueError("completed cannot exceed total")
+
+    if "step" in payload:
+        raw_step = payload["step"]
+        if not isinstance(raw_step, str):
+            raise ValueError("step must be a string")
+        red_step = redact_progress_text(raw_step, extra_secrets=extra_secrets).strip()
+        detail["step"] = red_step[:PROGRESS_STEP_MAX_CHARS]
+
+    if "message" in payload:
+        raw_msg = payload["message"]
+        if not isinstance(raw_msg, str):
+            raise ValueError("message must be a string")
+        red_msg = redact_progress_text(raw_msg, extra_secrets=extra_secrets).strip()
+        detail["message"] = red_msg[:PROGRESS_MESSAGE_MAX_CHARS]
+
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    if not math.isfinite(eff_now) or eff_now <= 0.0:
+        eff_now = time.time()
+    detail["updated_at"] = round(eff_now, 3)
+    return detail
+
+
+def format_progress_summary_value(detail: Mapping[str, Any]) -> Any:
+    """Derive concise `progress` field from validated `progress_detail` (preserving numeric 0)."""
+    if "percent" in detail and detail["percent"] is not None:
+        return detail["percent"]
+    parts: List[str] = []
+    if detail.get("step"):
+        parts.append(str(detail["step"]))
+    if "completed" in detail and "total" in detail:
+        parts.append(f"{detail['completed']}/{detail['total']}")
+    elif "completed" in detail:
+        parts.append(f"{detail['completed']}")
+    if detail.get("message"):
+        parts.append(str(detail["message"]))
+    return " - ".join(parts)[:PROGRESS_MESSAGE_MAX_CHARS]
+
+
+def sanitize_progress_detail(raw: Any, *, extra_secrets: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+    """Sanitize a stored `progress_detail` dict for safe read-only exposure."""
+    if not isinstance(raw, Mapping):
+        return None
+    out: Dict[str, Any] = {}
+    if "percent" in raw and raw["percent"] is not None:
+        raw_p = raw["percent"]
+        if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool) and 0 <= raw_p <= 100:
+            pf = float(raw_p)
+            if math.isfinite(pf) and 0.0 <= pf <= 100.0:
+                out["percent"] = 0 if pf == 0.0 else (int(pf) if pf.is_integer() else round(pf, 2))
+    if "completed" in raw and type(raw["completed"]) is int and 0 <= raw["completed"] <= PROGRESS_COUNT_MAX:
+        out["completed"] = raw["completed"]
+    if "total" in raw and type(raw["total"]) is int and 0 <= raw["total"] <= PROGRESS_COUNT_MAX:
+        if "completed" not in out or out["completed"] <= raw["total"]:
+            out["total"] = raw["total"]
+    if isinstance(raw.get("step"), str):
+        out["step"] = redact_progress_text(raw["step"], extra_secrets=extra_secrets).strip()[:PROGRESS_STEP_MAX_CHARS]
+    if isinstance(raw.get("message"), str):
+        out["message"] = redact_progress_text(raw["message"], extra_secrets=extra_secrets).strip()[:PROGRESS_MESSAGE_MAX_CHARS]
+    ts = _finite_nonneg_ts(raw.get("updated_at"))
+    if ts is not None:
+        out["updated_at"] = ts
+    return out or None
+
+
 # ---------------------------------------------------------------- Owner-Only Write Auth (C1)
 @dataclasses.dataclass(frozen=True)
 class OwnerAuth:
@@ -545,6 +705,196 @@ def _ensure_secure_dir(path: str) -> None:
     os.chmod(path, 0o700)
 
 
+def open_dir_chain_no_symlink(
+    base_dir: Optional[str],
+    rel_parts: Sequence[str],
+) -> Tuple[bool, Optional[int], str]:
+    """Traverse `rel_parts` under `base_dir` step-by-step with `O_DIRECTORY | O_NOFOLLOW` (read-only, zero mkdir).
+
+    Returns `(True, None, "")` when any component does not exist.
+    Returns `(False, None, "SECURITY_SYMLINK_REJECTED: ...")` if any component is a symlink or non-directory.
+    Caller MUST close the returned fd when not None.
+    """
+    eff_base = _resolve_bus_dir(base_dir)
+    base_str = str(eff_base).rstrip(os.sep) or os.sep
+    try:
+        base_st = os.lstat(base_str)
+    except FileNotFoundError:
+        return True, None, ""
+    except OSError:
+        return False, None, "SECURITY_SYMLINK_REJECTED: unable to inspect bus directory safely"
+    if stat.S_ISLNK(base_st.st_mode) or not stat.S_ISDIR(base_st.st_mode):
+        return False, None, "SECURITY_SYMLINK_REJECTED: bus directory is a symlink or non-directory"
+    try:
+        base_fd = os.open(base_str, _DIR_OPEN_FLAGS)
+    except FileNotFoundError:
+        return True, None, ""
+    except OSError:
+        return False, None, "SECURITY_SYMLINK_REJECTED: unable to open bus directory safely"
+    try:
+        base_fst = os.fstat(base_fd)
+        if not stat.S_ISDIR(base_fst.st_mode):
+            os.close(base_fd)
+            return False, None, "SECURITY_SYMLINK_REJECTED: bus directory is not a directory"
+    except OSError:
+        os.close(base_fd)
+        return False, None, "SECURITY_SYMLINK_REJECTED: unable to stat bus directory safely"
+
+    cur_fd = base_fd
+    try:
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+                os.close(cur_fd)
+                return False, None, f"SECURITY_SYMLINK_REJECTED: invalid directory component {part!r}"
+            try:
+                st = os.lstat(part, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.close(cur_fd)
+                return True, None, ""
+            except OSError:
+                os.close(cur_fd)
+                return False, None, f"SECURITY_SYMLINK_REJECTED: unable to inspect {part!r}"
+
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                os.close(cur_fd)
+                return False, None, f"SECURITY_SYMLINK_REJECTED: {part!r} is a symlink or non-directory"
+
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.close(cur_fd)
+                return True, None, ""
+            except OSError:
+                os.close(cur_fd)
+                return False, None, f"SECURITY_SYMLINK_REJECTED: refused to open {part!r} safely"
+
+            os.close(cur_fd)
+            cur_fd = next_fd
+            fst = os.fstat(cur_fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                os.close(cur_fd)
+                return False, None, f"SECURITY_SYMLINK_REJECTED: {part!r} is not a directory"
+        return True, cur_fd, ""
+    except Exception:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        return False, None, "SECURITY_SYMLINK_REJECTED: directory traversal failed"
+
+
+def _ensure_secure_dir_chain_no_symlink(
+    base_dir: Optional[str],
+    rel_parts: Sequence[str],
+) -> int:
+    """Ensure `base_dir/rel_parts` exist as real `0700` directories with `O_DIRECTORY | O_NOFOLLOW`."""
+    eff_base = _resolve_bus_dir(base_dir)
+    base_str = str(eff_base).rstrip(os.sep) or os.sep
+    try:
+        base_st = os.lstat(base_str)
+    except FileNotFoundError:
+        os.makedirs(base_str, mode=0o700, exist_ok=True)
+        base_st = os.lstat(base_str)
+    if stat.S_ISLNK(base_st.st_mode) or not stat.S_ISDIR(base_st.st_mode):
+        raise PermissionError("SECURITY_SYMLINK_REJECTED: bus directory is a symlink or non-directory")
+    cur_fd = os.open(base_str, _DIR_OPEN_FLAGS)
+    try:
+        fst = os.fstat(cur_fd)
+        if not stat.S_ISDIR(fst.st_mode):
+            raise PermissionError("SECURITY_SYMLINK_REJECTED: bus directory is not a directory")
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+                raise PermissionError(f"SECURITY_SYMLINK_REJECTED: invalid directory component {part!r}")
+            created = False
+            try:
+                st = os.lstat(part, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                st = os.lstat(part, dir_fd=cur_fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(f"SECURITY_SYMLINK_REJECTED: {part!r} is a symlink or non-directory")
+            next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            pfst = os.fstat(cur_fd)
+            if not stat.S_ISDIR(pfst.st_mode):
+                raise PermissionError(f"SECURITY_SYMLINK_REJECTED: {part!r} is not a directory")
+            try:
+                if created or (pfst.st_mode & 0o077) != 0:
+                    os.fchmod(cur_fd, 0o700 if created else (stat.S_IMODE(pfst.st_mode) & 0o700))
+            except OSError:
+                pass
+        return cur_fd
+    except Exception:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_file_in_dirfd_no_symlink(
+    dir_fd: int,
+    filename: str,
+    *,
+    max_bytes: int = MAX_PULL_JOB_READ_BYTES,
+    reject_oversized: bool = False,
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Read and parse a regular JSON file inside `dir_fd` with `O_NOFOLLOW | O_NONBLOCK`, `fstat`, and size cap."""
+    if not filename or filename in (".", "..") or "/" in filename or "\\" in filename or "\x00" in filename:
+        return False, None, f"SECURITY_SYMLINK_REJECTED: invalid filename {filename!r}"
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return True, None, ""
+    except OSError:
+        return False, None, f"SECURITY_SYMLINK_REJECTED: unable to inspect {filename!r}"
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False, None, f"SECURITY_SYMLINK_REJECTED: {filename!r} is a symlink or non-regular file"
+
+    try:
+        fd = os.open(filename, _FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return True, None, ""
+    except OSError:
+        return False, None, f"SECURITY_SYMLINK_REJECTED: refused to open {filename!r} safely"
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return False, None, f"SECURITY_SYMLINK_REJECTED: {filename!r} is not a regular file"
+        if fst.st_size > max_bytes:
+            if reject_oversized:
+                return False, None, f"FILE_TOO_LARGE: {filename!r} exceeds maximum allowed size"
+            return True, None, ""
+        chunks: List[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > max_bytes:
+            if reject_oversized:
+                return False, None, f"FILE_TOO_LARGE: {filename!r} exceeds maximum allowed size"
+            return True, None, ""
+    finally:
+        os.close(fd)
+
+    try:
+        obj = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return True, None, ""
+    return True, obj if isinstance(obj, dict) else None, ""
+
+
 def _read_json(path: str, default: Any = None) -> Any:
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -575,13 +925,45 @@ def _atomic_write_json(path: str, payload: Any) -> None:
         raise
 
 
+def _open_lock_file_no_symlink(
+    bus_dir: Optional[str],
+    rel_parts: Sequence[str],
+    lock_filename: str,
+) -> int:
+    """Safely ensure directory chain and open `lock_filename` without following symlinks or blocking on FIFOs."""
+    dir_fd = _ensure_secure_dir_chain_no_symlink(bus_dir, rel_parts)
+    try:
+        try:
+            st = os.lstat(lock_filename, dir_fd=dir_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None and (stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode)):
+            raise PermissionError(f"SECURITY_SYMLINK_REJECTED: {lock_filename!r} is a symlink or non-regular file")
+        try:
+            fd = os.open(lock_filename, _LOCK_OPEN_FLAGS, 0o600, dir_fd=dir_fd)
+        except OSError as exc:
+            raise PermissionError(f"SECURITY_SYMLINK_REJECTED: refused to open lock file {lock_filename!r} safely") from exc
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise PermissionError(f"SECURITY_SYMLINK_REJECTED: {lock_filename!r} is not a regular file")
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 _REGISTRY_LOCK_TLS = threading.local()
 
 
 @contextlib.contextmanager
 def _registry_lock(bus_dir: Optional[str] = None, *, shared: bool = False):
-    fdir = federation_dir(bus_dir)
-    _ensure_secure_dir(fdir)
     lpath = lock_file_path(bus_dir)
     lock_key = os.path.realpath(lpath)
     held = getattr(_REGISTRY_LOCK_TLS, "held", None)
@@ -599,9 +981,8 @@ def _registry_lock(bus_dir: Optional[str] = None, *, shared: bool = False):
             existing["depth"] -= 1
         return
 
-    fd = os.open(lpath, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = _open_lock_file_no_symlink(bus_dir, ("federation",), "federation.lock")
     with os.fdopen(fd, "a+", encoding="utf-8") as lf:
-        os.chmod(lpath, 0o600)
         fcntl.flock(lf.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         held[lock_key] = {"depth": 1, "shared": bool(shared)}
         try:
@@ -974,6 +1355,36 @@ def get_agent(agent_id: str, *, bus_dir: Optional[str] = None) -> Optional[Dict[
         return sanitize_agent_record(rec) if isinstance(rec, dict) else None
 
 
+@contextlib.contextmanager
+def _snapshot_read_lock(bus_dir: Optional[str], parts: Sequence[str], filename: str):
+    """Honor an existing writer lock, never initialize a read-only snapshot."""
+    ok, directory, error = open_dir_chain_no_symlink(bus_dir, parts)
+    if not ok:
+        raise PermissionError(error)
+    if directory is None:
+        yield
+        return
+    try:
+        try:
+            fd = os.open(filename, _FILE_OPEN_FLAGS, dir_fd=directory)
+        except FileNotFoundError:
+            fd = None  # Atomic replacement also protects the first publication.
+        except OSError as exc:
+            raise PermissionError("SECURITY_SYMLINK_REJECTED: unsafe read lock") from exc
+    finally:
+        os.close(directory)
+    if fd is None:
+        yield
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PermissionError("SECURITY_SYMLINK_REJECTED: non-regular read lock")
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
 def list_agents(
     *,
     bus_dir: Optional[str] = None,
@@ -983,7 +1394,7 @@ def list_agents(
     """Return sanitized list of registered federation agents. Never creates files."""
     if not os.path.isfile(agents_file_path(bus_dir)):
         return []
-    with _registry_lock(bus_dir, shared=True):
+    with _snapshot_read_lock(bus_dir, ("federation",), "federation.lock"):
         data = _load_agents_unlocked(bus_dir)
         out: List[Dict[str, Any]] = []
         for aid in sorted((data.get("agents") or {}).keys()):
@@ -1540,7 +1951,7 @@ def get_team(team_id: str, *, bus_dir: Optional[str] = None) -> Optional[Dict[st
 def list_teams(*, bus_dir: Optional[str] = None) -> List[Dict[str, Any]]:
     if not os.path.isfile(teams_file_path(bus_dir)):
         return []
-    with _registry_lock(bus_dir, shared=True):
+    with _snapshot_read_lock(bus_dir, ("federation",), "federation.lock"):
         data = _load_teams_unlocked(bus_dir)
         teams = data.get("teams") or {}
         return [copy.deepcopy(teams[tid]) for tid in sorted(teams.keys()) if isinstance(teams[tid], dict)]
@@ -1937,14 +2348,377 @@ def authorize_team_action(
     raise PermissionError(f"PRIVILEGE_ESCALATION_DENIED: unsupported team action {action!r}")
 
 
+def _sanitize_presence_ts(val: Any, *, max_ts: float) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and 0 < val <= max_ts:
+        fval = float(val)
+        if math.isfinite(fval) and 0.0 < fval <= max_ts:
+            return fval
+    return None
+
+
+def read_presence_map_no_symlink(
+    bus_dir: Optional[str] = None,
+    *,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, Dict[str, Dict[str, Any]], str]:
+    """Read and sanitize `<bus_dir>/federation/presence.json` strictly read-only with anti-symlink checks.
+
+    - Missing `<bus_dir>`, `federation/`, or `presence.json` returns `(True, {}, "")` with zero disk creation.
+    - Symlink, directory, or FIFO at `presence.json` (or symlink `federation/`) fails closed with `SECURITY_SYMLINK_REJECTED`.
+    - Files exceeding `MAX_PRESENCE_READ_BYTES` (1 MiB) or malformed/deep JSON are skipped safely.
+    - Validates finite positive timestamps `<= now_ts + 60s`, strict action allowlist, and ignores unknown keys.
+    """
+    eff_bus = _resolve_bus_dir(bus_dir)
+    ok_dir, dir_fd, dir_err = open_dir_chain_no_symlink(eff_bus, ("federation",))
+    if not ok_dir:
+        return False, {}, dir_err
+    if dir_fd is None:
+        return True, {}, ""
+    try:
+        ok_f, data, err_f = _read_json_file_in_dirfd_no_symlink(
+            dir_fd,
+            PRESENCE_FILENAME,
+            max_bytes=MAX_PRESENCE_READ_BYTES,
+            reject_oversized=False,
+        )
+    finally:
+        os.close(dir_fd)
+
+    if not ok_f:
+        return False, {}, err_f
+    if not isinstance(data, dict):
+        return True, {}, ""
+
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    if not math.isfinite(eff_now) or eff_now <= 0.0:
+        eff_now = time.time()
+    max_allowed_ts = eff_now + PRESENCE_FUTURE_SKEW_SEC
+    out: Dict[str, Dict[str, Any]] = {}
+    for raw_aid, raw_entry in data.items():
+        if not isinstance(raw_aid, str) or not isinstance(raw_entry, dict):
+            continue
+        try:
+            aid = validate_agent_id(raw_aid)
+        except ValueError:
+            continue
+        last_seen_at = _sanitize_presence_ts(raw_entry.get("last_seen_at"), max_ts=max_allowed_ts)
+        last_peek_at = _sanitize_presence_ts(raw_entry.get("last_peek_at"), max_ts=max_allowed_ts)
+        ts_candidates = [t for t in (last_seen_at, last_peek_at) if t is not None]
+        if not ts_candidates:
+            continue
+        raw_act = raw_entry.get("last_action")
+        clean_act = (
+            raw_act.strip().lower()
+            if isinstance(raw_act, str) and raw_act.strip().lower() in VALID_PRESENCE_ACTIONS
+            else ""
+        )
+        out[aid] = {
+            "last_seen_at": round(last_seen_at, 3) if last_seen_at is not None else None,
+            "last_peek_at": round(last_peek_at, 3) if last_peek_at is not None else None,
+            "last_heartbeat_at": round(max(ts_candidates), 3),
+            "last_action": clean_act,
+        }
+    return True, out, ""
+
+
+def summarize_agent_presence(
+    agent: Optional[Mapping[str, Any]],
+    presence_entry: Optional[Mapping[str, Any]],
+    *,
+    now_ts: Optional[float] = None,
+    ttl_sec: float = PRESENCE_TTL_SEC,
+) -> Dict[str, Any]:
+    """Compute strictly allowlisted presence state (`online`/`stale`/`never_seen`/`disabled`)."""
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    if not math.isfinite(eff_now) or eff_now <= 0.0:
+        eff_now = time.time()
+    eff_ttl = float(ttl_sec) if (isinstance(ttl_sec, (int, float)) and not isinstance(ttl_sec, bool) and math.isfinite(ttl_sec) and ttl_sec > 0.0) else PRESENCE_TTL_SEC
+
+    is_enabled = bool(agent.get("enabled", True)) and not bool(agent.get("revoked", False)) if isinstance(agent, Mapping) else False
+
+    max_allowed_ts = eff_now + PRESENCE_FUTURE_SKEW_SEC
+    last_seen_at: Optional[float] = None
+    last_action = ""
+    if isinstance(presence_entry, Mapping):
+        cand_seen = _sanitize_presence_ts(presence_entry.get("last_seen_at"), max_ts=max_allowed_ts)
+        cand_hb = _sanitize_presence_ts(presence_entry.get("last_heartbeat_at"), max_ts=max_allowed_ts)
+        cand_peek = _sanitize_presence_ts(presence_entry.get("last_peek_at"), max_ts=max_allowed_ts)
+        ts_cands = [t for t in (cand_seen, cand_hb, cand_peek) if t is not None]
+        if ts_cands:
+            last_seen_at = round(max(ts_cands), 3)
+            raw_act = presence_entry.get("last_action")
+            if isinstance(raw_act, str) and raw_act.strip().lower() in VALID_PRESENCE_ACTIONS:
+                last_action = raw_act.strip().lower()
+
+    last_seen_age_s: Optional[float] = None
+    if last_seen_at is not None:
+        last_seen_age_s = round(max(0.0, eff_now - last_seen_at), 3)
+
+    if not is_enabled:
+        presence_status = "disabled"
+        presence_online = False
+    elif last_seen_at is not None and (eff_now - last_seen_at) <= eff_ttl:
+        presence_status = "online"
+        presence_online = True
+    elif last_seen_at is not None:
+        presence_status = "stale"
+        presence_online = False
+    else:
+        presence_status = "never_seen"
+        presence_online = False
+
+    return {
+        "enabled": is_enabled,
+        "presence_online": presence_online,
+        "presence_status": presence_status,
+        "last_seen_at": last_seen_at,
+        "last_seen_age_s": last_seen_age_s,
+        "last_action": last_action,
+    }
+
+
+def read_pull_job_no_symlink(
+    bus_dir: Optional[str],
+    job_id: str,
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Read a single `pull_queue/<job_id>.json` strictly read-only with anti-symlink and size checks."""
+    clean_id = validate_pull_job_id(job_id)
+    eff_bus = _resolve_bus_dir(bus_dir)
+    ok_dir, q_fd, err_dir = open_dir_chain_no_symlink(eff_bus, ("federation", "pull_queue"))
+    if not ok_dir:
+        return False, None, err_dir
+    if q_fd is None:
+        return True, None, ""
+    try:
+        ok_f, obj, err_f = _read_json_file_in_dirfd_no_symlink(
+            q_fd,
+            f"{clean_id}.json",
+            max_bytes=MAX_PULL_JOB_READ_BYTES,
+            reject_oversized=True,
+        )
+    finally:
+        os.close(q_fd)
+    if not ok_f:
+        return False, None, err_f
+    return True, copy.deepcopy(obj) if isinstance(obj, dict) else None, ""
+
+
+def read_pull_queue_map_no_symlink(
+    bus_dir: Optional[str] = None,
+    *,
+    max_files: int = 1000,
+) -> Tuple[bool, Dict[str, Dict[str, Any]], str]:
+    """Scan `pull_queue/*.json` strictly read-only with anti-symlink checks and zero disk creation."""
+    eff_bus = _resolve_bus_dir(bus_dir)
+    ok_dir, q_fd, err_dir = open_dir_chain_no_symlink(eff_bus, ("federation", "pull_queue"))
+    if not ok_dir:
+        return False, {}, err_dir
+    if q_fd is None:
+        return True, {}, ""
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        budget = max(0, min(1000, max_files))
+        truncated = False
+        try:
+            with os.scandir(q_fd) as entries:
+                names = []
+                for idx, entry in enumerate(entries):
+                    if idx == budget:
+                        truncated = True
+                        break
+                    if entry.name.endswith(".json"):
+                        names.append(entry.name)
+        except OSError:
+            return False, {}, "SECURITY_SYMLINK_REJECTED: unable to list pull_queue safely"
+        for fn in sorted(names):
+            ok_f, obj, err_f = _read_json_file_in_dirfd_no_symlink(
+                q_fd,
+                fn,
+                max_bytes=MAX_PULL_JOB_READ_BYTES,
+                reject_oversized=True,
+            )
+            if not ok_f:
+                return False, {}, err_f
+            if isinstance(obj, dict) and isinstance(obj.get("job_id"), str) and obj.get("job_id"):
+                out[obj["job_id"]] = obj
+        return True, out, "PULL_QUEUE_TRUNCATED" if truncated else ""
+    finally:
+        os.close(q_fd)
+
+
+def read_agents_map_readonly_no_symlink(
+    bus_dir: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Dict[str, Any]], str]:
+    """Read and sanitize `<bus_dir>/federation/agents.json` strictly read-only without locks or mkdir."""
+    eff_bus = _resolve_bus_dir(bus_dir)
+    ok_dir, dir_fd, dir_err = open_dir_chain_no_symlink(eff_bus, ("federation",))
+    if not ok_dir:
+        return False, {}, dir_err
+    if dir_fd is None:
+        return True, {}, ""
+    try:
+        ok_f, data, err_f = _read_json_file_in_dirfd_no_symlink(
+            dir_fd,
+            "agents.json",
+            max_bytes=MAX_PRESENCE_READ_BYTES,
+            reject_oversized=True,
+        )
+    finally:
+        os.close(dir_fd)
+    if not ok_f:
+        return False, {}, err_f
+    if not isinstance(data, dict) or not isinstance(data.get("agents"), dict):
+        return True, {}, ""
+    out: Dict[str, Dict[str, Any]] = {}
+    for aid, rec in data["agents"].items():
+        if isinstance(aid, str) and isinstance(rec, dict):
+            out[aid] = sanitize_agent_record(rec)
+    return True, out, ""
+
+
+def _sanitize_summary_progress(raw_prog: Any) -> Any:
+    if raw_prog is None or raw_prog == "" or isinstance(raw_prog, bool):
+        return None
+    if isinstance(raw_prog, (int, float)):
+        if not 0 <= raw_prog <= 100:
+            return None
+        pf = float(raw_prog)
+        if math.isfinite(pf) and 0.0 <= pf <= 100.0:
+            return 0 if pf == 0.0 else (int(pf) if pf.is_integer() else round(pf, 2))
+        return None
+    return redact_progress_text(str(raw_prog)).strip()[:PROGRESS_MESSAGE_MAX_CHARS] or None
+
+
+def _finite_nonneg_ts(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        try:
+            fv = float(val)
+        except OverflowError:
+            return None
+        if math.isfinite(fv) and fv > 0.0:
+            return round(fv, 3)
+    return None
+
+
+def _job_target_key(val: Any) -> str:
+    return str(val or "").strip().lstrip("@").lower()
+
+
+def is_pull_bus_job(job: Mapping[str, Any]) -> bool:
+    return (
+        job.get("worker_remote") is True
+        or _job_target_key(job.get("execution_scope")) == "remote_pull"
+        or _job_target_key(job.get("target_transport")) == "pull_worker"
+        or _job_target_key(job.get("target_driver")) == "pull_worker"
+    )
+
+
+def pull_record_matches_bus(job: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+    jid = str(job.get("job_id") or "")
+    target = _job_target_key(job.get("target_bot"))
+    bus_team = str(job.get("team_id") or "").strip()
+    pull_team = str(record.get("team_id") or "").strip()
+    return bool(
+        is_pull_bus_job(job) and jid and jid == record.get("job_id")
+        and target and target == _job_target_key(record.get("target_agent_id"))
+        and bus_team == pull_team
+    )
+
+
+def build_job_federation_summary(
+    job: Mapping[str, Any],
+    *,
+    bus_dir: Optional[str] = None,
+    pull_job: Optional[Mapping[str, Any]] = None,
+    pull_job_loaded: bool = False,
+    presence_map: Optional[Mapping[str, Any]] = None,
+    agents_map: Optional[Mapping[str, Any]] = None,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build sanitized read-only `federation` summary for Pull Worker jobs (returns None for non-pull jobs)."""
+    if not is_pull_bus_job(job):
+        return None
+    eff_bus = _resolve_bus_dir(bus_dir)
+    jid = str(job.get("job_id") or "").strip()
+    if not pull_job_loaded and pull_job is None and jid:
+        try:
+            validate_pull_job_id(jid)
+        except ValueError:
+            pj = None
+        else:
+            ok_p, pj, err_p = read_pull_job_no_symlink(eff_bus, jid)
+            if not ok_p:
+                raise PermissionError(err_p)
+        pull_job = pj
+
+    if pull_job is not None and not pull_record_matches_bus(job, pull_job):
+        return None
+
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    if presence_map is None:
+        ok_pr, pr_map, err_pr = read_presence_map_no_symlink(eff_bus, now_ts=eff_now)
+        if not ok_pr:
+            raise PermissionError(err_pr)
+        presence_map = pr_map
+    if agents_map is None:
+        ok_ag, ag_map, err_ag = read_agents_map_readonly_no_symlink(eff_bus)
+        if not ok_ag:
+            raise PermissionError(err_ag)
+        agents_map = ag_map
+
+    target_aid = _job_target_key(job.get("target_bot"))
+
+    pull_status: Optional[str] = None
+    claimed_at: Optional[float] = None
+    progress_val: Any = None
+    progress_updated_at: Optional[float] = None
+    progress_detail: Optional[Dict[str, Any]] = None
+
+    if isinstance(pull_job, Mapping):
+        raw_pst = str(pull_job.get("status") or "").strip().lower()
+        if raw_pst in ("queued", "claimed", "done", "error", "cancelled"):
+            pull_status = raw_pst
+        claimed_at = _finite_nonneg_ts(pull_job.get("claimed_at"))
+        progress_detail = sanitize_progress_detail(pull_job.get("progress_detail"))
+        progress_val = _sanitize_summary_progress(pull_job.get("progress"))
+        if progress_val is None and progress_detail and "percent" in progress_detail:
+            progress_val = progress_detail["percent"]
+        progress_updated_at = _finite_nonneg_ts(pull_job.get("progress_updated_at"))
+        if progress_updated_at is None and progress_detail and "updated_at" in progress_detail:
+            progress_updated_at = progress_detail["updated_at"]
+
+    target_ag = agents_map.get(target_aid) if isinstance(agents_map, Mapping) else None
+    target_pres: Optional[Dict[str, Any]] = None
+    if isinstance(target_ag, Mapping):
+        target_pres = summarize_agent_presence(
+            target_ag,
+            presence_map.get(target_aid) if isinstance(presence_map, Mapping) else None,
+            now_ts=eff_now,
+        )
+
+    return {
+        "pull_status": pull_status,
+        "claimed_at": claimed_at,
+        "progress": progress_val,
+        "progress_updated_at": progress_updated_at,
+        "progress_detail": progress_detail,
+        "target_presence": target_pres,
+    }
+
+
 def list_effective_roster(
     *,
     bus_dir: Optional[str] = None,
     include_offline: bool = True,
+    now_ts: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Return sanitized federation agent summaries suitable for `team_roster` (zero tokens/hashes)."""
     if not os.path.isfile(agents_file_path(bus_dir)):
         return []
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    ok_pr, presence_map, err_pr = read_presence_map_no_symlink(bus_dir, now_ts=eff_now)
+    if not ok_pr:
+        raise PermissionError(err_pr)
     agents = list_agents(bus_dir=bus_dir, include_disabled=include_offline, include_revoked=False)
     teams = list_teams(bus_dir=bus_dir)
     led_by: Dict[str, List[str]] = {}
@@ -1965,6 +2739,7 @@ def list_effective_roster(
         is_enabled = bool(ag.get("enabled", True)) and not bool(ag.get("revoked", False))
         if not include_offline and not is_enabled:
             continue
+        pres_summary = summarize_agent_presence(ag, presence_map.get(aid), now_ts=eff_now)
         role = "coordinator" if caps.get("coordinator_peer") else ("peer" if led_by.get(aid) else "worker")
         roster_items.append(
             {
@@ -1978,7 +2753,15 @@ def list_effective_roster(
                 "role": role,
                 "federated": True,
                 "online": is_enabled,
+                "enabled": pres_summary["enabled"],
+                "presence_online": pres_summary["presence_online"],
+                "presence_status": pres_summary["presence_status"],
+                "last_seen_at": pres_summary["last_seen_at"],
+                "last_seen_age_s": pres_summary["last_seen_age_s"],
+                "last_action": pres_summary["last_action"],
                 "busy": False,
+                "running_job_id": None,
+                "queued_jobs": 0,
                 "running_priority": None,
                 "trust_level": ag.get("trust_level") or "remote_trusted",
                 "coordinator_peer": bool(caps.get("coordinator_peer")),
@@ -1993,6 +2776,91 @@ def list_effective_roster(
             }
         )
     return roster_items
+
+
+def enrich_roster_with_visible_jobs(
+    roster_items: Sequence[Dict[str, Any]],
+    visible_bus_jobs: Sequence[Mapping[str, Any]],
+    visible_pull_jobs: Sequence[Mapping[str, Any]],
+    *,
+    is_global_unscoped: bool = False,
+) -> List[Dict[str, Any]]:
+    """Compute `busy`, `running_job_id`, and `queued_jobs` strictly from caller-visible jobs (C2)."""
+    bus_by_jid: Dict[str, Mapping[str, Any]] = {}
+    for bj in visible_bus_jobs:
+        if isinstance(bj, Mapping) and bj.get("job_id"):
+            bus_by_jid[str(bj["job_id"])] = bj
+    pull_by_jid: Dict[str, Mapping[str, Any]] = {}
+    for pj in visible_pull_jobs:
+        if isinstance(pj, Mapping) and pj.get("job_id"):
+            pull_by_jid[str(pj["job_id"])] = pj
+
+    running_by_bot: Dict[str, List[Tuple[float, str, Optional[int]]]] = {}
+    queued_count_by_bot: Dict[str, int] = {}
+
+    for jid in set(bus_by_jid.keys()) | set(pull_by_jid.keys()):
+        bj = bus_by_jid.get(jid)
+        pj = pull_by_jid.get(jid)
+        if bj and pj and not pull_record_matches_bus(bj, pj):
+            pj = None
+        target = str(
+            (bj.get("target_bot") if bj else None)
+            or (pj.get("target_agent_id") if pj else None)
+            or (pj.get("target_bot") if pj else None)
+            or ""
+        ).strip().lstrip("@").lower()
+        if not target:
+            continue
+        b_st = str((bj or {}).get("status") or "").strip().lower()
+        p_st = str((pj or {}).get("status") or "").strip().lower()
+        is_term = (
+            b_st in ("done", "error", "cancelled", "failed")
+            or p_st in _PULL_TERMINAL_STATUSES
+            or bool((bj or {}).get("cancel_requested"))
+            or bool((pj or {}).get("cancelled"))
+        )
+        if is_term:
+            continue
+        if b_st == "running" or p_st in ("claimed", "running"):
+            c_ts = _finite_nonneg_ts((bj or {}).get("created_at") or (pj or {}).get("created_at")) or 0.0
+            raw_pl = (bj or {}).get("priority_level")
+            prio = raw_pl if type(raw_pl) is int and raw_pl in (0, 1, 2, 3) else None
+            running_by_bot.setdefault(target, []).append((c_ts, jid, prio))
+        elif b_st == "queued" or p_st == "queued":
+            queued_count_by_bot[target] = queued_count_by_bot.get(target, 0) + 1
+
+    out: List[Dict[str, Any]] = []
+    for raw_item in roster_items:
+        item = dict(raw_item)
+        h = str(item.get("handle") or "").strip().lstrip("@").lower()
+        runs = sorted(running_by_bot.get(h) or [], key=lambda x: (-x[0], x[1]))
+        q_cnt = int(queued_count_by_bot.get(h, 0))
+        running_jid = runs[0][1] if runs else None
+        is_local_agy = (str(item.get("kind") or "agy_local").strip().lower() == "agy_local")
+
+        if not is_global_unscoped:
+            item["current_job"] = running_jid
+            item["running_priority"] = runs[0][2] if runs else None
+
+        if running_jid is not None:
+            item["busy"] = True
+            item["running_job_id"] = running_jid
+            item["queued_jobs"] = q_cnt
+            item["queue_depth"] = q_cnt
+            if item.get("running_priority") is None and runs[0][2] is not None:
+                item["running_priority"] = runs[0][2]
+        elif is_global_unscoped and is_local_agy:
+            item["running_job_id"] = None
+            item["queued_jobs"] = q_cnt
+        else:
+            item["busy"] = False
+            item["running_job_id"] = None
+            item["queued_jobs"] = q_cnt
+            item["queue_depth"] = q_cnt
+            item["current_job"] = None
+            item["running_priority"] = None
+        out.append(item)
+    return out
 
 
 # ---------------------------------------------------------------- NAT-Friendly Pull Worker Queue (C7)
@@ -2027,16 +2895,20 @@ class PullWorkerQueue:
 
     @contextlib.contextmanager
     def _lock(self):
-        _ensure_secure_dir(federation_dir(self.bus_dir))
-        _ensure_secure_dir(self.queue_dir)
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.chmod(self.lock_path, 0o600)
+        fd = _open_lock_file_no_symlink(self.bus_dir, ("federation", "pull_queue"), "pull_queue.lock")
         with os.fdopen(fd, "a+", encoding="utf-8") as lf:
             fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             try:
                 yield
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+    def _read_job_no_symlink_locked(self, job_id: str) -> Optional[Dict[str, Any]]:
+        clean_id = validate_pull_job_id(job_id)
+        ok_j, job, err_j = read_pull_job_no_symlink(self.bus_dir, clean_id)
+        if not ok_j:
+            raise PermissionError(err_j)
+        return job
 
     def _check_tainted_env(self, env: Optional[Dict[str, str]], *, action: str) -> Dict[str, str]:
         e = dict(os.environ) if env is None else dict(env)
@@ -2245,12 +3117,10 @@ class PullWorkerQueue:
 
         with self._lock():
             if job_id is not None:
-                fp = self._job_file(job_id)
-                if not os.path.isfile(fp):
-                    return None
-                job = _read_json(fp, None)
+                job = self._read_job_no_symlink_locked(job_id)
                 if not isinstance(job, dict):
                     return None
+                fp = self._job_file(job_id)
                 if job.get("target_agent_id") != aid:
                     raise PermissionError(
                         f"PRIVILEGE_ESCALATION_DENIED: pull job {job_id!r} belongs to {job.get('target_agent_id')!r}, not {aid!r}"
@@ -2264,23 +3134,19 @@ class PullWorkerQueue:
                 return copy.deepcopy(job)
 
             # FIFO scan for next queued job belonging to `aid`
+            ok_q, all_jobs, err_q = read_pull_queue_map_no_symlink(self.bus_dir)
+            if not ok_q:
+                raise PermissionError(err_q)
             candidates: List[Tuple[float, str, str, Dict[str, Any]]] = []
-            try:
-                names = sorted(
-                    fn for fn in os.listdir(self.queue_dir) if fn.endswith(".json") and not fn.endswith(".tmp")
-                )
-            except OSError:
-                return None
-            for fn in names:
-                fp = os.path.join(self.queue_dir, fn)
-                job = _read_json(fp, None)
+            for jid_key, job in sorted(all_jobs.items()):
                 if not isinstance(job, dict):
                     continue
                 if job.get("target_agent_id") != aid:
                     continue
                 if job.get("cancelled") or job.get("status") != "queued":
                     continue
-                candidates.append((float(job.get("created_at") or 0.0), fn, fp, job))
+                fp = self._job_file(jid_key)
+                candidates.append(((_finite_nonneg_ts(job.get("created_at")) or 0.0), f"{jid_key}.json", fp, job))
             if not candidates:
                 return None
             candidates.sort(key=lambda item: (item[0], item[1]))
@@ -2306,10 +3172,10 @@ class PullWorkerQueue:
             raise ValueError(f"Invalid completion status: {status!r}")
         self._authorize_worker_agent(aid, auth_token=auth_token, action="complete")
         with self._lock():
-            fp = self._job_file(job_id)
-            job = _read_json(fp, None)
+            job = self._read_job_no_symlink_locked(job_id)
             if not isinstance(job, dict):
                 raise ValueError(f"Pull job not found: {job_id!r}")
+            fp = self._job_file(job_id)
             if job.get("target_agent_id") != aid:
                 raise PermissionError(
                     f"PRIVILEGE_ESCALATION_DENIED: agent {aid!r} does not own pull job {job_id!r}"
@@ -2325,6 +3191,69 @@ class PullWorkerQueue:
             _atomic_write_json(fp, job)
             return copy.deepcopy(job)
 
+    def update_progress(
+        self,
+        job_id: str,
+        agent_id: str,
+        progress_payload: Mapping[str, Any],
+        *,
+        auth_token: Optional[str] = None,
+        extra_secrets: Sequence[str] = (),
+        now_ts: Optional[float] = None,
+        pre_commit_hook: Optional[Callable[[], None]] = None,
+        commit_lock: Optional[ContextManager[Any]] = None,
+        commit_guard: Optional[Callable[[Mapping[str, Any]], ContextManager[Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically update progress on a claimed pull job with commit-boundary token re-verification."""
+        clean_jid = validate_pull_job_id(job_id)
+        aid = validate_agent_id(agent_id)
+        detail = validate_and_sanitize_progress_payload(
+            progress_payload,
+            extra_secrets=extra_secrets,
+            now_ts=now_ts,
+        )
+        self._authorize_worker_agent(aid, auth_token=auth_token, action="progress")
+        if callable(pre_commit_hook):
+            pre_commit_hook()
+
+        # No lock across the preflight hook. Shared order with dispatcher heal:
+        # bus (if mirrored) -> pull queue -> registry (shared until publication).
+        with commit_lock if commit_lock is not None else contextlib.nullcontext():
+            with self._lock(), registry_commit_guard(self.bus_dir, shared=True):
+                try:
+                    self._authorize_worker_agent(aid, auth_token=auth_token, action="progress")
+                except PermissionError as exc:
+                    raise PermissionError(f"UNAUTHORIZED_AT_COMMIT: {exc}") from exc
+
+                job = self._read_job_no_symlink_locked(clean_jid)
+                if not isinstance(job, dict):
+                    raise FileNotFoundError(f"JOB_NOT_FOUND: Pull job not found: {clean_jid!r}")
+                if job.get("target_agent_id") != aid:
+                    raise PermissionError(
+                        f"CROSS_AGENT_FORBIDDEN: agent {aid!r} does not own pull job {clean_jid!r}"
+                    )
+                if job.get("cancelled") or job.get("status") != "claimed" or job.get("claimed_by") != aid:
+                    raise ValueError(
+                        f"JOB_NOT_RUNNING: pull job {clean_jid!r} is not currently claimed/running (status={job.get('status')!r})"
+                    )
+
+                fp = self._job_file(clean_jid)
+                prog_val = format_progress_summary_value(detail)
+                prog_ts = detail["updated_at"]
+                raw_hist = job.get("progress_history")
+                history: List[Dict[str, Any]] = [dict(h) for h in raw_hist if isinstance(h, dict)] if isinstance(raw_hist, list) else []
+                history.append(copy.deepcopy(detail))
+                if len(history) > PROGRESS_HISTORY_MAX:
+                    history = history[-PROGRESS_HISTORY_MAX:]
+
+                job["progress"] = prog_val
+                job["progress_detail"] = copy.deepcopy(detail)
+                job["progress_updated_at"] = prog_ts
+                job["progress_history"] = history
+                with commit_guard(job) if commit_guard else contextlib.nullcontext():
+                    _atomic_write_json(fp, job)
+                return copy.deepcopy(job)
+
     def list_jobs(
         self,
         agent_id: str,
@@ -2334,18 +3263,18 @@ class PullWorkerQueue:
     ) -> List[Dict[str, Any]]:
         aid = validate_agent_id(agent_id)
         self._authorize_worker_agent(aid, auth_token=auth_token, action="inbox")
-        if not os.path.isdir(self.queue_dir):
+        ok_dir, q_fd, err_dir = open_dir_chain_no_symlink(self.bus_dir, ("federation", "pull_queue"))
+        if not ok_dir:
+            raise PermissionError(err_dir)
+        if q_fd is None:
             return []
+        os.close(q_fd)
         out: List[Dict[str, Any]] = []
-        with self._lock():
-            try:
-                names = sorted(
-                    fn for fn in os.listdir(self.queue_dir) if fn.endswith(".json") and not fn.endswith(".tmp")
-                )
-            except OSError:
-                return []
-            for fn in names:
-                job = _read_json(os.path.join(self.queue_dir, fn), None)
+        with _snapshot_read_lock(self.bus_dir, ("federation", "pull_queue"), "pull_queue.lock"):
+            ok_q, all_jobs, err_q = read_pull_queue_map_no_symlink(self.bus_dir)
+            if not ok_q:
+                raise PermissionError(err_q)
+            for job in all_jobs.values():
                 if not isinstance(job, dict):
                     continue
                 if job.get("target_agent_id") != aid:
@@ -2355,7 +3284,7 @@ class PullWorkerQueue:
                 if status == "queued" and job.get("cancelled"):
                     continue
                 out.append(copy.deepcopy(job))
-        out.sort(key=lambda j: (float(j.get("created_at") or 0.0), str(j.get("job_id") or "")))
+        out.sort(key=lambda j: ((_finite_nonneg_ts(j.get("created_at")) or 0.0), str(j.get("job_id") or "")))
         return out
 
     def cancel(
@@ -2374,8 +3303,8 @@ class PullWorkerQueue:
         # Validate environment & pre-auth before opening queue file
         self._check_tainted_env(env, action="cancel")
         with self._lock():
-            fp = self._job_file(job_id)
-            if not os.path.isfile(fp):
+            job = self._read_job_no_symlink_locked(job_id)
+            if not isinstance(job, dict):
                 self._authorize_dispatcher(
                     action="cancel",
                     caller_agent_id=clean_req,
@@ -2385,9 +3314,7 @@ class PullWorkerQueue:
                     env=env,
                 )
                 return None
-            job = _read_json(fp, None)
-            if not isinstance(job, dict):
-                return None
+            fp = self._job_file(job_id)
             self._authorize_dispatcher(
                 action="cancel",
                 caller_agent_id=clean_req,
@@ -2435,27 +3362,26 @@ class PullWorkerQueue:
                 f"PRIVILEGE_ESCALATION_DENIED: invalid, revoked, or unauthorized token for pull_queue peek ({aid!r})"
             )
 
-        qdir = pull_queue_dir(eff_bus_dir)
+        ok_qdir, q_fd, err_qdir = open_dir_chain_no_symlink(eff_bus_dir, ("federation", "pull_queue"))
+        if not ok_qdir:
+            raise PermissionError(err_qdir)
         pending_job_items: List[Tuple[str, float]] = []
-        if os.path.isdir(qdir):
+        if q_fd is not None:
+            os.close(q_fd)
             queue_obj = self if eff_bus_dir == self.bus_dir else PullWorkerQueue(eff_bus_dir)
             with queue_obj._lock():
-                try:
-                    names = sorted(
-                        fn for fn in os.listdir(qdir) if fn.endswith(".json") and not fn.endswith(".tmp")
-                    )
-                except OSError:
-                    names = []
-                for fn in names:
-                    job = _read_json(os.path.join(qdir, fn), None)
+                ok_q, all_jobs, err_q = read_pull_queue_map_no_symlink(eff_bus_dir)
+                if not ok_q:
+                    raise PermissionError(err_q)
+                for jid_key, job in sorted(all_jobs.items()):
                     if not isinstance(job, dict):
                         continue
                     if job.get("target_agent_id") != aid:
                         continue
                     if job.get("status") != "queued" or job.get("cancelled"):
                         continue
-                    jid = str(job.get("job_id") or fn)
-                    ts = float(job.get("created_at") or 0.0)
+                    jid = str(job.get("job_id") or jid_key)
+                    ts = (_finite_nonneg_ts(job.get("created_at")) or 0.0)
                     pending_job_items.append((jid, ts))
         pending_job_items.sort(key=lambda item: (item[1], item[0]))
 
@@ -2515,14 +3441,10 @@ class PullWorkerQueue:
 
     def get(self, job_id: str) -> Optional[Dict[str, Any]]:
         clean_id = validate_pull_job_id(job_id)
-        if not os.path.isdir(self.queue_dir):
-            return None
-        fp = self._job_file(clean_id)
-        if not os.path.isfile(fp):
-            return None
-        with self._lock():
-            job = _read_json(fp, None)
-            return copy.deepcopy(job) if isinstance(job, dict) else None
+        ok_j, job, err_j = read_pull_job_no_symlink(self.bus_dir, clean_id)
+        if not ok_j:
+            raise PermissionError(err_j)
+        return copy.deepcopy(job) if isinstance(job, dict) else None
 
 
 def enqueue_pull_job(

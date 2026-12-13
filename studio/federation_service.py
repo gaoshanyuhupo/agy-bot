@@ -82,10 +82,12 @@ MAX_WORKBENCH_JSON_BYTES = 1 * 1024 * 1024  # 1 MiB per JSON file cap
 MAX_WORKBENCH_SCAN_FILES = 500
 MAX_DISPATCH_PROMPT_CHARS = 65536
 MAX_DISPATCH_TIMEOUT_SEC = 3600.0
-WORKBENCH_ONLINE_WINDOW_SEC = 300.0
-WORKBENCH_STALE_WINDOW_SEC = 3600.0
-PRESENCE_FUTURE_SKEW_SEC = 60.0
-PRESENCE_VALID_ACTIONS = frozenset({"peek", "inbox", "claim", "result", "events_ack", "mcp"})
+from . import federation_presence
+
+WORKBENCH_ONLINE_WINDOW_SEC = federation_presence.WORKBENCH_ONLINE_WINDOW_SEC
+WORKBENCH_STALE_WINDOW_SEC = federation_presence.WORKBENCH_STALE_WINDOW_SEC
+PRESENCE_FUTURE_SKEW_SEC = federation_registry.PRESENCE_FUTURE_SKEW_SEC
+PRESENCE_VALID_ACTIONS = federation_presence.PRESENCE_VALID_ACTIONS
 
 _FED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])agy_fed_[A-Za-z0-9._-]{12,}")
 _DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -1032,18 +1034,14 @@ def _read_roster_last_seen_no_symlink(bus_dir: str) -> dict[str, float]:
     out: dict[str, float] = {}
     for handle, entry in bots.items():
         if isinstance(handle, str) and isinstance(entry, dict):
-            ts = entry.get("last_seen")
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
-                out[handle.strip().lower()] = float(ts)
+            ts = _safe_float_ts(entry.get("last_seen"))
+            if ts > 0:
+                out[handle.strip().lower()] = ts
     return out
 
 
 def _sanitize_presence_ts(val: Any, *, max_ts: float) -> float | None:
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        fval = float(val)
-        if math.isfinite(fval) and 0.0 < fval <= max_ts:
-            return fval
-    return None
+    return federation_registry._sanitize_presence_ts(val, max_ts=max_ts)
 
 
 def _read_presence_map_no_symlink(
@@ -1051,93 +1049,8 @@ def _read_presence_map_no_symlink(
     *,
     now_ts: float | None = None,
 ) -> tuple[bool, dict[str, dict[str, Any]], str]:
-    """Read and sanitize `<bus_dir>/federation/presence.json` strictly read-only with anti-symlink checks.
-
-    - Missing `<bus_dir>`, `federation/`, or `presence.json` returns `(True, {}, "")` with zero disk creation.
-    - Symlink or non-regular `presence.json` (or symlink `federation/`) fails closed with `SECURITY_SYMLINK_REJECTED`.
-    - Files exceeding `MAX_WORKBENCH_JSON_BYTES` (1 MiB) or malformed JSON are skipped safely.
-    - Validates finite positive timestamps `<= now_ts + 60s`, strict action allowlist, and ignores unknown keys.
-    """
-    ok_dir, dir_fd, dir_err = _open_dir_chain_no_symlink(bus_dir, ("federation",))
-    if not ok_dir:
-        return False, {}, dir_err
-    if dir_fd is None:
-        return True, {}, ""
-    try:
-        try:
-            st = os.lstat("presence.json", dir_fd=dir_fd)
-        except FileNotFoundError:
-            return True, {}, ""
-        except OSError:
-            return False, {}, "SECURITY_SYMLINK_REJECTED: unable to inspect 'presence.json'"
-
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return False, {}, "SECURITY_SYMLINK_REJECTED: 'presence.json' is a symlink or non-regular file"
-
-        try:
-            fd = os.open("presence.json", _FILE_OPEN_FLAGS, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return True, {}, ""
-        except OSError:
-            return False, {}, "SECURITY_SYMLINK_REJECTED: refused to open 'presence.json' safely"
-
-        try:
-            fst = os.fstat(fd)
-            if not stat.S_ISREG(fst.st_mode):
-                return False, {}, "SECURITY_SYMLINK_REJECTED: 'presence.json' is not a regular file"
-            if fst.st_size > MAX_WORKBENCH_JSON_BYTES:
-                return True, {}, ""
-            chunks: list[bytes] = []
-            remaining = MAX_WORKBENCH_JSON_BYTES + 1
-            while remaining > 0:
-                chunk = os.read(fd, min(65536, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            raw = b"".join(chunks)
-            if len(raw) > MAX_WORKBENCH_JSON_BYTES:
-                return True, {}, ""
-        finally:
-            os.close(fd)
-    finally:
-        os.close(dir_fd)
-
-    try:
-        data = json.loads(raw.decode("utf-8", errors="replace"))
-    except Exception:
-        return True, {}, ""
-    if not isinstance(data, dict):
-        return True, {}, ""
-
-    eff_now = time.time() if now_ts is None else float(now_ts)
-    max_allowed_ts = eff_now + PRESENCE_FUTURE_SKEW_SEC
-    out: dict[str, dict[str, Any]] = {}
-    for raw_aid, raw_entry in data.items():
-        if not isinstance(raw_aid, str) or not isinstance(raw_entry, dict):
-            continue
-        try:
-            aid = federation_registry.validate_agent_id(raw_aid)
-        except ValueError:
-            continue
-        last_seen_at = _sanitize_presence_ts(raw_entry.get("last_seen_at"), max_ts=max_allowed_ts)
-        last_peek_at = _sanitize_presence_ts(raw_entry.get("last_peek_at"), max_ts=max_allowed_ts)
-        ts_candidates = [t for t in (last_seen_at, last_peek_at) if t is not None]
-        if not ts_candidates:
-            continue
-        raw_act = raw_entry.get("last_action")
-        clean_act = (
-            raw_act.strip().lower()
-            if isinstance(raw_act, str) and raw_act.strip().lower() in PRESENCE_VALID_ACTIONS
-            else ""
-        )
-        out[aid] = {
-            "last_seen_at": last_seen_at,
-            "last_peek_at": last_peek_at,
-            "last_heartbeat_at": max(ts_candidates),
-            "last_action": clean_act,
-        }
-    return True, out, ""
+    """Read presence through the dependency-free shared implementation."""
+    return federation_presence._read_presence_map_no_symlink(bus_dir, now_ts=now_ts)
 
 
 def _classify_workbench_agent(agent: dict[str, Any]) -> tuple[str, str, bool, str]:
@@ -1178,9 +1091,7 @@ def _classify_workbench_agent(agent: dict[str, Any]) -> tuple[str, str, bool, st
 
 
 def _safe_float_ts(val: Any) -> float:
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0:
-        return float(val)
-    return 0.0
+    return _sanitize_presence_ts(val, max_ts=sys.float_info.max) or 0.0
 
 
 def _compute_runtime_status(
@@ -1190,19 +1101,12 @@ def _compute_runtime_status(
     has_active_execution: bool,
     now_ts: float,
 ) -> str:
-    if bool(agent.get("revoked", False)):
-        return "revoked"
-    if not bool(agent.get("enabled", True)):
-        return "disabled"
-    if has_active_execution:
-        return "online"
-    if last_live_ts > 0:
-        age = max(0.0, now_ts - last_live_ts)
-        if age <= WORKBENCH_ONLINE_WINDOW_SEC:
-            return "online"
-        if age <= WORKBENCH_STALE_WINDOW_SEC:
-            return "stale"
-    return "offline"
+    return federation_presence.compute_runtime_status(
+        agent,
+        last_live_ts=last_live_ts,
+        has_active_execution=has_active_execution,
+        now_ts=now_ts,
+    )
 
 
 def _detect_job_source(pull_job: dict[str, Any] | None, bus_job: dict[str, Any] | None) -> str:
@@ -4706,19 +4610,6 @@ class StudioFederationService:
                 live_timestamps.append(roster_last_seen[aid])
                 activity_timestamps.append(roster_last_seen[aid])
 
-            last_heartbeat_at: float | None = None
-            last_heartbeat_action = ""
-            pres = presence_map.get(aid)
-            if isinstance(pres, dict):
-                for p_ts in (pres.get("last_seen_at"), pres.get("last_peek_at")):
-                    if isinstance(p_ts, float) and p_ts > 0:
-                        live_timestamps.append(p_ts)
-                        activity_timestamps.append(p_ts)
-                p_hb = pres.get("last_heartbeat_at")
-                if isinstance(p_hb, float) and p_hb > 0:
-                    last_heartbeat_at = p_hb
-                    last_heartbeat_action = str(pres.get("last_action") or "")
-
             ag_meta = raw_ag.get("metadata") if isinstance(raw_ag.get("metadata"), dict) else {}
             for meta_ts_key in ("last_seen", "last_heartbeat_at"):
                 m_ts = _safe_float_ts(raw_ag.get(meta_ts_key)) or _safe_float_ts(ag_meta.get(meta_ts_key))
@@ -4726,16 +4617,14 @@ class StudioFederationService:
                     live_timestamps.append(m_ts)
                     activity_timestamps.append(m_ts)
 
-            last_live_ts = max(live_timestamps) if live_timestamps else 0.0
-            last_activity_at = max(activity_timestamps) if activity_timestamps else None
-
             adapter_type, dispatch_mode, target_can_dispatch, disabled_reason = _classify_workbench_agent(raw_ag)
-            runtime_status = _compute_runtime_status(
-                raw_ag,
-                last_live_ts=last_live_ts,
+            projection = federation_presence.project_workbench_presence(
+                raw_ag, presence_map.get(aid), now_ts=now_ts,
+                last_live_ts=max(live_timestamps) if live_timestamps else 0.0,
+                last_activity_at=max(activity_timestamps) if activity_timestamps else None,
                 has_active_execution=has_active_exec,
-                now_ts=now_ts,
             )
+            runtime_status = projection["runtime_status"]
 
             clean_ag = _sanitize_agent_record(raw_ag, viewer_role=viewer_role)
             clean_ag = _sanitize_public_value(clean_ag, scrub_host_paths=True)
@@ -4760,9 +4649,9 @@ class StudioFederationService:
             clean_ag["pull_queue_counts"] = pq_counts
             clean_ag["bus_job_counts"] = bj_counts
             clean_ag["leader_events_count"] = len(ev_list)
-            clean_ag["last_activity_at"] = last_activity_at
-            clean_ag["last_heartbeat_at"] = last_heartbeat_at
-            clean_ag["last_heartbeat_action"] = last_heartbeat_action
+            clean_ag["last_activity_at"] = projection["last_activity_at"]
+            clean_ag["last_heartbeat_at"] = projection["last_heartbeat_at"]
+            clean_ag["last_heartbeat_action"] = projection["last_heartbeat_action"]
             workbench_agents.append(clean_ag)
 
         return (
@@ -4972,19 +4861,6 @@ class StudioFederationService:
             live_ts_list.append(roster_last_seen[aid])
             act_ts_list.append(roster_last_seen[aid])
 
-        last_heartbeat_at: float | None = None
-        last_heartbeat_action = ""
-        pres = presence_map.get(aid)
-        if isinstance(pres, dict):
-            for p_ts in (pres.get("last_seen_at"), pres.get("last_peek_at")):
-                if isinstance(p_ts, float) and p_ts > 0:
-                    live_ts_list.append(p_ts)
-                    act_ts_list.append(p_ts)
-            p_hb = pres.get("last_heartbeat_at")
-            if isinstance(p_hb, float) and p_hb > 0:
-                last_heartbeat_at = p_hb
-                last_heartbeat_action = str(pres.get("last_action") or "")
-
         ag_meta = raw_ag.get("metadata") if isinstance(raw_ag.get("metadata"), dict) else {}
         for meta_ts_key in ("last_seen", "last_heartbeat_at"):
             m_ts = _safe_float_ts(raw_ag.get(meta_ts_key)) or _safe_float_ts(ag_meta.get(meta_ts_key))
@@ -4993,12 +4869,13 @@ class StudioFederationService:
                 act_ts_list.append(m_ts)
 
         adapter_type, dispatch_mode, target_can_dispatch, disabled_reason = _classify_workbench_agent(raw_ag)
-        runtime_status = _compute_runtime_status(
-            raw_ag,
+        projection = federation_presence.project_workbench_presence(
+            raw_ag, presence_map.get(aid), now_ts=now_ts,
             last_live_ts=max(live_ts_list) if live_ts_list else 0.0,
+            last_activity_at=max(act_ts_list) if act_ts_list else None,
             has_active_execution=has_active_exec,
-            now_ts=now_ts,
         )
+        runtime_status = projection["runtime_status"]
         clean_ag = _sanitize_public_value(_sanitize_agent_record(raw_ag, viewer_role=viewer_role), scrub_host_paths=True)
         raw_ref = str(raw_ag.get("secret_ref") or "").strip()
         if (
@@ -5019,9 +4896,9 @@ class StudioFederationService:
         clean_ag["pull_queue_counts"] = pq_counts
         clean_ag["bus_job_counts"] = bj_counts
         clean_ag["leader_events_count"] = len(leader_events)
-        clean_ag["last_activity_at"] = max(act_ts_list) if act_ts_list else None
-        clean_ag["last_heartbeat_at"] = last_heartbeat_at
-        clean_ag["last_heartbeat_action"] = last_heartbeat_action
+        clean_ag["last_activity_at"] = projection["last_activity_at"]
+        clean_ag["last_heartbeat_at"] = projection["last_heartbeat_at"]
+        clean_ag["last_heartbeat_action"] = projection["last_heartbeat_action"]
 
         return (
             True,

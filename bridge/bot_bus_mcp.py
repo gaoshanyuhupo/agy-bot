@@ -414,6 +414,53 @@ def _filter_teams_for_actor(teams: List[Dict[str, Any]], auth: Dict[str, Any]) -
     return [t for t in teams if isinstance(t, dict) and t.get("team_id") in scoped_teams]
 
 
+def _pull_job_to_visibility_proxy(pj: Dict[str, Any]) -> Dict[str, Any]:
+    meta = pj.get("metadata") if isinstance(pj.get("metadata"), dict) else {}
+    return {
+        "job_id": str(pj.get("job_id") or ""),
+        "team_id": str(pj.get("team_id") or ""),
+        "from_bot": str(pj.get("from_agent_id") or ""),
+        "target_bot": str(pj.get("target_agent_id") or ""),
+        "created_at": pj.get("created_at") or 0.0,
+        "started_at": pj.get("claimed_at") or 0.0,
+        "finished_at": pj.get("finished_at") or 0.0,
+        "status": ("running" if pj.get("status") == "claimed" else str(pj.get("status") or "queued")),
+        "cancel_requested": bool(pj.get("cancelled")),
+        "result_text": str(pj.get("result_text") or ""),
+        "error": str(pj.get("error") or ""),
+        "target_transport": "pull_worker",
+        "target_driver": "pull_worker",
+        "progress": pj.get("progress"),
+        "progress_detail": pj.get("progress_detail"),
+        "progress_updated_at": pj.get("progress_updated_at"),
+        "label": str(meta.get("label") or "")[:120],
+    }
+
+
+def _summarize_mcp_job_with_federation(
+    job: Dict[str, Any],
+    *,
+    bus_dir: str,
+    pull_jobs_map: Any = None,
+    presence_map: Any = None,
+    agents_map: Any = None,
+) -> Dict[str, Any]:
+    brief = bot_bus.summarize_job_brief(job)
+    jid = str(job.get("job_id") or "")
+    pjob = pull_jobs_map.get(jid) if isinstance(pull_jobs_map, dict) else None
+    fed_summary = federation_registry.build_job_federation_summary(
+        job,
+        bus_dir=bus_dir,
+        pull_job=pjob,
+        pull_job_loaded=(pull_jobs_map is not None),
+        presence_map=presence_map,
+        agents_map=agents_map,
+    )
+    if fed_summary is not None:
+        brief["federation"] = fed_summary
+    return brief
+
+
 def _handle_team_roster(args: Dict[str, Any]) -> Dict[str, Any]:
     include_offline = bool(args.get("include_offline", True))
     me = _my_handle()
@@ -428,20 +475,72 @@ def _handle_team_roster(args: Dict[str, Any]) -> Dict[str, Any]:
             auth_token=_federation_auth_token(),
             env=dict(os.environ),
         )
+        ok_pr, presence_map, err_pr = federation_registry.read_presence_map_no_symlink(eff_bus)
+        if not ok_pr:
+            raise PermissionError(err_pr)
+        ok_pq, pull_jobs_map, err_pq = federation_registry.read_pull_queue_map_no_symlink(eff_bus)
+        if not ok_pq:
+            raise PermissionError(err_pq)
+        ok_ag, agents_map, err_ag = federation_registry.read_agents_map_readonly_no_symlink(eff_bus)
+        if not ok_ag:
+            raise PermissionError(err_ag)
+    else:
+        presence_map = {}
+        pull_jobs_map = {}
+        agents_map = {}
+
     roster = bot_bus.list_roster(include_offline=include_offline)
     raw_jobs = bot_bus.list_jobs(
-        limit=(bot_bus.JOB_RETENTION_LIMIT if (fed_active and not _is_global_coordinator_auth(auth)) else 6)
+        limit=(bot_bus.JOB_RETENTION_LIMIT if fed_active else 6)
     )
-    scoped_jobs = _filter_jobs_for_actor(raw_jobs, auth, me)[:6]
+    scoped_all_jobs = _filter_jobs_for_actor(raw_jobs, auth, me)
+    scoped_jobs = scoped_all_jobs[:6]
+
+    if fed_active:
+        all_teams = federation_registry.list_teams(bus_dir=eff_bus)
+        visible_teams = _filter_teams_for_actor(all_teams, auth)
+        allowed_cap = set(auth.get("allowed_teams") or [])
+        is_global_unscoped = bool(_is_global_coordinator_auth(auth) and not allowed_cap)
+        if not is_global_unscoped:
+            visible_members = {me} if me else set()
+            for t in visible_teams:
+                visible_members.update(t.get("members") or [])
+                if t.get("leader_agent_id"):
+                    visible_members.add(t["leader_agent_id"])
+                visible_members.update(t.get("co_leaders") or [])
+            roster = [r for r in roster if str(r.get("handle") or "") in visible_members]
+        pull_proxies = [_pull_job_to_visibility_proxy(pj) for pj in pull_jobs_map.values()]
+        scoped_pull_jobs = _filter_jobs_for_actor(pull_proxies, auth, me)
+        roster = federation_registry.enrich_roster_with_visible_jobs(
+            roster,
+            scoped_all_jobs,
+            scoped_pull_jobs,
+            is_global_unscoped=is_global_unscoped,
+        )
+        recent = [
+            _summarize_mcp_job_with_federation(
+                j,
+                bus_dir=eff_bus,
+                pull_jobs_map=pull_jobs_map,
+                presence_map=presence_map,
+                agents_map=agents_map,
+            )
+            for j in scoped_jobs
+        ]
+        payload: Dict[str, Any] = {
+            "self_bot": f"@{me}" if me else "",
+            "roster": roster,
+            "recent_jobs": recent,
+            "teams": visible_teams,
+        }
+        return _tool_text(payload)
+
     recent = [bot_bus.summarize_job_brief(j) for j in scoped_jobs]
-    payload: Dict[str, Any] = {
+    payload = {
         "self_bot": f"@{me}" if me else "",
         "roster": roster,
         "recent_jobs": recent,
     }
-    if fed_active:
-        all_teams = federation_registry.list_teams(bus_dir=eff_bus)
-        payload["teams"] = _filter_teams_for_actor(all_teams, auth)
     return _tool_text(payload)
 
 
@@ -813,11 +912,33 @@ def _handle_team_job(args: Dict[str, Any]) -> Dict[str, Any]:
                 auth_token=_federation_auth_token(),
                 env=dict(os.environ),
             )
+            ok_pr, presence_map, err_pr = federation_registry.read_presence_map_no_symlink(eff_bus)
+            if not ok_pr:
+                raise PermissionError(err_pr)
+            ok_pq, pull_jobs_map, err_pq = federation_registry.read_pull_queue_map_no_symlink(eff_bus)
+            if not ok_pq:
+                raise PermissionError(err_pq)
+            ok_ag, agents_map, err_ag = federation_registry.read_agents_map_readonly_no_symlink(eff_bus)
+            if not ok_ag:
+                raise PermissionError(err_ag)
+        else:
+            presence_map = None
+            pull_jobs_map = None
+            agents_map = None
         raw_jobs = bot_bus.list_jobs(
             limit=(bot_bus.JOB_RETENTION_LIMIT if (fed_active and not _is_global_coordinator_auth(auth)) else limit)
         )
         scoped = _filter_jobs_for_actor(raw_jobs, auth, me)[:limit]
-        jobs = [bot_bus.summarize_job_brief(j) for j in scoped]
+        jobs = [
+            _summarize_mcp_job_with_federation(
+                j,
+                bus_dir=eff_bus,
+                pull_jobs_map=pull_jobs_map,
+                presence_map=presence_map,
+                agents_map=agents_map,
+            )
+            for j in scoped
+        ]
         return _tool_text({"jobs": jobs})
 
     jid = str(args.get("job_id") or "").strip()
@@ -825,10 +946,42 @@ def _handle_team_job(args: Dict[str, Any]) -> Dict[str, Any]:
         return _tool_text("`job_id` is required for this action.", is_error=True)
 
     if action == "status":
-        job = bot_bus.get_job(jid, requester_bot=me, auth_token=_federation_auth_token())
-        if not job:
-            return _tool_text(f"Job not found: {jid}", is_error=True)
-        return _tool_text(bot_bus.summarize_job_brief(job))
+        try:
+            clean_jid = bot_bus.validate_job_id(jid)
+        except ValueError as exc:
+            return _tool_text(f"Invalid job_id: {exc}", is_error=True)
+        eff_bus = _effective_bus_dir()
+        fed_active = federation_registry.has_federation_state(eff_bus)
+        job = bot_bus.get_job(clean_jid, requester_bot=me, auth_token=_federation_auth_token())
+        if job is not None:
+            return _tool_text(_summarize_mcp_job_with_federation(job, bus_dir=eff_bus))
+        if fed_active:
+            try:
+                federation_registry.validate_pull_job_id(clean_jid)
+            except ValueError:
+                return _tool_text(f"Job not found: {clean_jid}", is_error=True)
+            ok_p, pjob, err_p = federation_registry.read_pull_job_no_symlink(eff_bus, clean_jid)
+            if not ok_p:
+                raise PermissionError(err_p)
+            if isinstance(pjob, dict):
+                proxy = _pull_job_to_visibility_proxy(pjob)
+                federation_registry.authorize_team_action(
+                    me,
+                    "status",
+                    team_id=str(proxy.get("team_id") or ""),
+                    job=proxy,
+                    bus_dir=eff_bus,
+                    auth_token=_federation_auth_token(),
+                    env=dict(os.environ),
+                )
+                return _tool_text(
+                    _summarize_mcp_job_with_federation(
+                        proxy,
+                        bus_dir=eff_bus,
+                        pull_jobs_map={clean_jid: pjob},
+                    )
+                )
+        return _tool_text(f"Job not found: {clean_jid}", is_error=True)
 
     if action == "cancel":
         sec = _session_security_env()

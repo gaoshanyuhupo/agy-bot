@@ -18,6 +18,7 @@ import math
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -282,8 +283,19 @@ def _ensure_dirs() -> None:
     os.makedirs(_group_history_dir(), mode=0o700, exist_ok=True)
 
 
+_BUS_LOCK_TLS = threading.local()
+
+
 @contextlib.contextmanager
 def _bus_lock():
+    # Nested claim/progress operations may reuse only this bus's exclusive lock.
+    key = os.path.realpath(_lock_file())
+    held = getattr(_BUS_LOCK_TLS, "held", None)
+    if held is None:
+        held = _BUS_LOCK_TLS.held = set()
+    if key in held:
+        yield
+        return
     _ensure_dirs()
     lock_path = _lock_file()
     lock_parent = os.path.dirname(lock_path)
@@ -291,6 +303,28 @@ def _bus_lock():
         os.makedirs(lock_parent, mode=0o700, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _bus_read_lock():
+    """Honor an existing Bus lock without creating one on a read path."""
+    if os.path.realpath(_lock_file()) in getattr(_BUS_LOCK_TLS, "held", ()):
+        yield
+        return
+    try:
+        lock = os.open(_lock_file(), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    except (FileNotFoundError, NotADirectoryError):
+        # Records are published by atomic replacement, including on first write.
+        yield
+        return
+    with os.fdopen(lock, "r", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
         try:
             yield
         finally:
@@ -348,7 +382,9 @@ def _load_team_config_unlocked() -> Dict[str, Any]:
 
 
 def load_team_config() -> Dict[str, Any]:
-    with _bus_lock():
+    if not os.path.isdir(_effective_bus_dir()):
+        return {"version": 1, "bots": {}}
+    with _bus_read_lock():
         return _load_team_config_unlocked()
 
 
@@ -377,7 +413,9 @@ def list_local_bot_handles() -> List[str]:
     A missing roster is empty; an existing unreadable or malformed roster raises so
     mutation callers cannot mistake incomplete identity data for an authoritative list.
     """
-    with _bus_lock():
+    if not os.path.isdir(_effective_bus_dir()):
+        return []
+    with _bus_read_lock():
         return _list_local_bot_handles_unlocked()
 
 
@@ -832,7 +870,11 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
                 by_handle[aid]["online"] = False
                 by_handle[aid]["busy"] = False
                 by_handle[aid]["running_priority"] = None
+                by_handle[aid]["running_job_id"] = None
+                by_handle[aid]["queued_jobs"] = 0
                 by_handle[aid]["enabled"] = False
+                by_handle[aid]["presence_online"] = False
+                by_handle[aid]["presence_status"] = "disabled"
                 if not include_offline:
                     by_handle.pop(aid, None)
 
@@ -855,10 +897,20 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
             existing["led_teams"] = list(fitem.get("led_teams") or [])
             existing["teams"] = list(fitem.get("teams") or [])
             existing["has_active_token"] = bool(fitem.get("has_active_token"))
+            existing["enabled"] = bool(fitem.get("enabled", True))
+            existing["presence_online"] = bool(fitem.get("presence_online", False))
+            existing["presence_status"] = str(fitem.get("presence_status") or "never_seen")
+            existing["last_seen_at"] = fitem.get("last_seen_at")
+            existing["last_seen_age_s"] = fitem.get("last_seen_age_s")
+            existing["last_action"] = str(fitem.get("last_action") or "")
+            existing.setdefault("running_job_id", fitem.get("running_job_id"))
+            existing.setdefault("queued_jobs", int(fitem.get("queued_jobs") or 0))
             if not fitem.get("online"):
                 existing["online"] = False
                 existing["busy"] = False
                 existing["running_priority"] = None
+                existing["running_job_id"] = None
+                existing["queued_jobs"] = 0
         else:
             by_handle[h] = dict(fitem)
     merged = list(by_handle.values())
@@ -869,7 +921,9 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
 
 def list_roster(include_offline: bool = True) -> List[Dict[str, Any]]:
     now = time.time()
-    with _bus_lock():
+    if not os.path.isdir(_effective_bus_dir()):
+        return []
+    with _bus_read_lock():
         roster = _read_json(_roster_file(), {"bots": {}})
         cfg = _load_team_config_unlocked()
     r_bots = roster.get("bots") or {}
@@ -1299,6 +1353,8 @@ def pop_inbox_packets(handle: str) -> List[Dict[str, Any]]:
 
 def _prune_old_jobs_unlocked(limit: int = JOB_RETENTION_LIMIT) -> None:
     jobs_dir = _jobs_dir()
+    if not os.path.isdir(jobs_dir):
+        return []
     try:
         files = [fn for fn in os.listdir(jobs_dir) if fn.endswith(".json") and not fn.endswith(".tmp")]
     except OSError:
@@ -1825,7 +1881,7 @@ def get_job(
     auth_token: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     fp = _job_path(job_id)
-    if not os.path.isfile(fp):
+    if not os.path.isdir(_jobs_dir()) or not os.path.isfile(fp):
         return None
     data = _read_json(fp, None)
     if not isinstance(data, dict):
@@ -1847,9 +1903,10 @@ def get_job(
 
 
 def list_jobs(limit: int = 20, status: Optional[str] = None, bot: Optional[str] = None) -> List[Dict[str, Any]]:
-    _ensure_dirs()
     norm_bot = normalize_handle(bot or "") if bot else ""
     jobs_dir = _jobs_dir()
+    if not os.path.isdir(jobs_dir):
+        return []
     try:
         files = [fn for fn in os.listdir(jobs_dir) if fn.endswith(".json") and not fn.endswith(".tmp")]
     except OSError:
@@ -1864,8 +1921,28 @@ def list_jobs(limit: int = 20, status: Optional[str] = None, bot: Optional[str] 
         if norm_bot and norm_bot not in (data.get("target_bot"), data.get("from_bot")):
             continue
         jobs.append(data)
-    jobs.sort(key=lambda j: float(j.get("created_at") or 0), reverse=True)
+    jobs.sort(key=lambda j: (_finite_nonneg_ts(j.get("created_at")) or 0.0), reverse=True)
     return jobs[: max(1, int(limit))]
+
+
+def _is_remote_pull_job(job: Dict[str, Any]) -> bool:
+    return (
+        bool(job.get("worker_remote"))
+        or str(job.get("execution_scope") or "").strip().lower() == "remote_pull"
+        or str(job.get("target_transport") or "").strip().lower() == "pull_worker"
+        or str(job.get("target_driver") or "").strip().lower() == "pull_worker"
+    )
+
+
+def _finite_nonneg_ts(val: Any) -> Optional[float]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        try:
+            fv = float(val)
+        except OverflowError:
+            return None
+        if math.isfinite(fv) and fv > 0.0:
+            return round(fv, 3)
+    return None
 
 
 def claim_job(
@@ -1876,6 +1953,8 @@ def claim_job(
     worker_starttime: Optional[str] = None,
     worker_euid: Optional[int] = None,
     proc_root: str = "/proc",
+    remote_worker: Optional[bool] = None,
+    started_at: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     norm = normalize_handle(worker_handle)
     fp = _job_path(job_id)
@@ -1897,20 +1976,33 @@ def claim_job(
             _atomic_write_json(fp, job)
             _maybe_notify_batch_done_unlocked(job)
             return None
-        pid = int(worker_pid or os.getpid())
-        eff_st = worker_starttime
-        if eff_st is None:
-            _state, eff_st = _read_proc_stat_info(pid, proc_root=proc_root)
-        eff_euid = worker_euid
-        if eff_euid is None:
-            eff_euid = _read_proc_euid(pid, proc_root=proc_root)
-            if eff_euid is None and pid == os.getpid():
-                eff_euid = os.geteuid()
+        is_remote = bool(remote_worker) if remote_worker is not None else _is_remote_pull_job(job)
+        if is_remote:
+            # Remote pull workers execute on external hosts and must NEVER bind to a local Dispatcher/Hub PID.
+            job["worker_pid"] = 0
+            job["worker_starttime"] = ""
+            job["worker_euid"] = -1
+            job["worker_remote"] = True
+            job["execution_scope"] = "remote_pull"
+        else:
+            pid = int(worker_pid or os.getpid())
+            eff_st = worker_starttime
+            if eff_st is None:
+                _state, eff_st = _read_proc_stat_info(pid, proc_root=proc_root)
+            eff_euid = worker_euid
+            if eff_euid is None:
+                eff_euid = _read_proc_euid(pid, proc_root=proc_root)
+                if eff_euid is None and pid == os.getpid():
+                    eff_euid = os.geteuid()
+            job["worker_pid"] = pid
+            job["worker_starttime"] = str(eff_st or "")
+            job["worker_euid"] = int(eff_euid) if eff_euid is not None else -1
+            job["worker_remote"] = False
+        eff_started = _finite_nonneg_ts(started_at)
+        now_ts = time.time()
         job["status"] = "running"
-        job["started_at"] = time.time()
-        job["worker_pid"] = pid
-        job["worker_starttime"] = str(eff_st or "")
-        job["worker_euid"] = int(eff_euid) if eff_euid is not None else -1
+        job["started_at"] = eff_started if eff_started is not None else now_ts
+        job["updated_at"] = now_ts
         job.setdefault("max_runtime_sec", DEFAULT_JOB_MAX_RUNTIME_SEC)
         _atomic_write_json(fp, job)
         return dict(job)
@@ -1925,6 +2017,7 @@ def reap_zombie_jobs(
 
     CRITICAL SAFETY INVARIANT:
     - Never sends `os.kill` signals (especially never touches a reused PID whose `starttime` or `euid` mismatches).
+    - Never judges remote Pull Worker jobs (`worker_remote=True` or `pull_worker`) against local `/proc` PIDs.
     - Marks reaped jobs `status="error"`, `error_code="WORKER_ZOMBIE_REAPED"`, and notifies `batch_done` once.
     """
     eff_now = time.time() if now is None else float(now)
@@ -1943,31 +2036,40 @@ def reap_zombie_jobs(
             job = _read_json(fp, None)
             if not isinstance(job, dict) or job.get("status") != "running":
                 continue
-            started_at = float(job.get("started_at") or job.get("created_at") or 0.0)
+            started_at = float(_finite_nonneg_ts(job.get("started_at")) or _finite_nonneg_ts(job.get("created_at")) or 0.0)
             elapsed = eff_now - started_at
             if elapsed < eff_grace:
                 continue
 
-            pid = int(job.get("worker_pid") or 0)
-            recorded_st = str(job.get("worker_starttime") or "").strip()
-            raw_euid = job.get("worker_euid")
-            recorded_euid = int(raw_euid) if isinstance(raw_euid, int) and not isinstance(raw_euid, bool) else -1
             max_rt = float(job.get("max_runtime_sec") or DEFAULT_JOB_MAX_RUNTIME_SEC)
-
-            state, cur_st = _read_proc_stat_info(pid, proc_root=proc_root) if pid > 1 else (None, None)
-            cur_euid = _read_proc_euid(pid, proc_root=proc_root) if pid > 1 else None
-
             reason = ""
-            if pid <= 1 or cur_st is None:
-                reason = "worker_pid_missing"
-            elif state in ("Z", "X"):
-                reason = f"worker_process_state_{state}"
-            elif recorded_st and str(cur_st) != recorded_st:
-                reason = "worker_pid_reused_starttime_mismatch"
-            elif recorded_euid >= 0 and (cur_euid is None or int(cur_euid) != recorded_euid):
-                reason = "worker_pid_euid_mismatch"
-            elif max_rt > 0 and elapsed > max_rt:
-                reason = f"worker_max_runtime_exceeded ({int(elapsed)}s > {int(max_rt)}s)"
+            if _is_remote_pull_job(job):
+                prog_ts = float(_finite_nonneg_ts(job.get("progress_updated_at")) or 0.0)
+                last_activity = max(started_at, prog_ts)
+                act_elapsed = max(0.0, eff_now - last_activity)
+                if max_rt > 0 and act_elapsed > max_rt:
+                    reason = f"worker_max_runtime_exceeded ({int(act_elapsed)}s > {int(max_rt)}s)"
+                if not reason:
+                    continue
+            else:
+                pid = int(job.get("worker_pid") or 0)
+                recorded_st = str(job.get("worker_starttime") or "").strip()
+                raw_euid = job.get("worker_euid")
+                recorded_euid = int(raw_euid) if isinstance(raw_euid, int) and not isinstance(raw_euid, bool) else -1
+
+                state, cur_st = _read_proc_stat_info(pid, proc_root=proc_root) if pid > 1 else (None, None)
+                cur_euid = _read_proc_euid(pid, proc_root=proc_root) if pid > 1 else None
+
+                if pid <= 1 or cur_st is None:
+                    reason = "worker_pid_missing"
+                elif state in ("Z", "X"):
+                    reason = f"worker_process_state_{state}"
+                elif recorded_st and str(cur_st) != recorded_st:
+                    reason = "worker_pid_reused_starttime_mismatch"
+                elif recorded_euid >= 0 and (cur_euid is None or int(cur_euid) != recorded_euid):
+                    reason = "worker_pid_euid_mismatch"
+                elif max_rt > 0 and elapsed > max_rt:
+                    reason = f"worker_max_runtime_exceeded ({int(elapsed)}s > {int(max_rt)}s)"
 
             if not reason:
                 continue
@@ -2296,6 +2398,44 @@ def update_job(job_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         job.update(fields)
         _atomic_write_json(fp, job)
         return dict(job)
+
+
+def update_job_progress(
+    job_id: str,
+    *,
+    progress: Any = None,
+    progress_detail: Optional[Dict[str, Any]] = None,
+    progress_updated_at: Optional[float] = None,
+    target_bot: str = "",
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Atomically update progress on a `running` non-cancelled job inside `_bus_lock()`.
+
+    Never updates `queued`, `cancel_requested`, or terminal (`done`/`error`/`cancelled`) jobs,
+    and never regresses `progress_updated_at`.
+    """
+    fp = _job_path(job_id)
+    norm_target = normalize_handle(target_bot) if target_bot else ""
+    with _bus_lock():
+        job = _read_json(fp, None)
+        if not isinstance(job, dict):
+            return False, None
+        if norm_target and job.get("target_bot") != norm_target:
+            return False, dict(job)
+        if job.get("status") != "running" or job.get("cancel_requested") or job.get("status") in TERMINAL_STATUSES:
+            return False, dict(job)
+        upd_ts = _finite_nonneg_ts(progress_updated_at)
+        existing_upd = _finite_nonneg_ts(job.get("progress_updated_at"))
+        if upd_ts is not None and existing_upd is not None and existing_upd > upd_ts:
+            return False, dict(job)
+        if progress is not None:
+            job["progress"] = progress
+        if progress_detail is not None:
+            job["progress_detail"] = dict(progress_detail)
+        eff_upd = upd_ts if upd_ts is not None else round(time.time(), 3)
+        job["progress_updated_at"] = eff_upd
+        job["updated_at"] = round(time.time(), 3)
+        _atomic_write_json(fp, job)
+        return True, dict(job)
 
 
 def is_job_cancelled(job_id: str) -> bool:
@@ -4987,11 +5127,82 @@ def format_worker_envelope(
     )
 
 
-def summarize_job_brief(job: Dict[str, Any]) -> Dict[str, Any]:
+def _sanitize_brief_progress_val(raw_prog: Any) -> Any:
+    if raw_prog is None or raw_prog == "" or isinstance(raw_prog, bool):
+        return None
+    if isinstance(raw_prog, (int, float)):
+        if not 0 <= raw_prog <= 100:
+            return None
+        pf = float(raw_prog)
+        if math.isfinite(pf) and 0.0 <= pf <= 100.0:
+            return 0 if pf == 0.0 else (int(pf) if pf.is_integer() else round(pf, 2))
+        return None
+    fed = _federation_mod()
+    if fed is not None and hasattr(fed, "redact_progress_text"):
+        txt = fed.redact_progress_text(str(raw_prog)).strip()
+        return txt[:500] or None
+    return str(raw_prog).strip()[:500] or None
+
+
+def _sanitize_brief_progress_detail(raw_detail: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw_detail, dict) or not raw_detail:
+        return None
+    fed = _federation_mod()
+    if fed is not None and hasattr(fed, "sanitize_progress_detail"):
+        return fed.sanitize_progress_detail(raw_detail)
+    out: Dict[str, Any] = {}
+    if "percent" in raw_detail and raw_detail["percent"] is not None:
+        rp = raw_detail["percent"]
+        if isinstance(rp, (int, float)) and not isinstance(rp, bool) and 0 <= rp <= 100:
+            pf = float(rp)
+            if math.isfinite(pf) and 0.0 <= pf <= 100.0:
+                out["percent"] = 0 if pf == 0.0 else (int(pf) if pf.is_integer() else round(pf, 2))
+    if "completed" in raw_detail and type(raw_detail["completed"]) is int and 0 <= raw_detail["completed"] <= 2**53 - 1:
+        out["completed"] = raw_detail["completed"]
+    if "total" in raw_detail and type(raw_detail["total"]) is int and 0 <= raw_detail["total"] <= 2**53 - 1:
+        if "completed" not in out or out["completed"] <= raw_detail["total"]:
+            out["total"] = raw_detail["total"]
+    if isinstance(raw_detail.get("step"), str):
+        out["step"] = raw_detail["step"].strip()[:120]
+    if isinstance(raw_detail.get("message"), str):
+        out["message"] = raw_detail["message"].strip()[:500]
+    upd = _finite_nonneg_ts(raw_detail.get("updated_at"))
+    if upd is not None:
+        out["updated_at"] = upd
+    return out or None
+
+
+def summarize_job_brief(job: Dict[str, Any], *, now: Optional[float] = None) -> Dict[str, Any]:
     """Compact JSON-serializable summary returned to coordinator MCP tools."""
-    started = float(job.get("started_at") or job.get("created_at") or 0)
-    finished = float(job.get("finished_at") or 0)
-    dur = round(max(0.0, finished - started), 2) if finished and started else None
+    raw_now = time.time() if now is None else now
+    try:
+        eff_now = float(raw_now)
+    except (TypeError, ValueError, OverflowError):
+        eff_now = time.time()
+    if not math.isfinite(eff_now) or eff_now <= 0.0:
+        eff_now = time.time()
+
+    created_at = _finite_nonneg_ts(job.get("created_at"))
+    started_at = _finite_nonneg_ts(job.get("started_at"))
+    finished_at = _finite_nonneg_ts(job.get("finished_at"))
+    progress_detail = _sanitize_brief_progress_detail(job.get("progress_detail"))
+    progress_updated_at = _finite_nonneg_ts(job.get("progress_updated_at"))
+    if progress_updated_at is None and isinstance(progress_detail, dict):
+        progress_updated_at = _finite_nonneg_ts(progress_detail.get("updated_at"))
+    raw_updated = _finite_nonneg_ts(job.get("updated_at"))
+    ts_candidates = [t for t in (created_at, started_at, finished_at, progress_updated_at, raw_updated) if t is not None]
+    updated_at = max(ts_candidates) if ts_candidates else None
+
+    base_start = started_at if started_at is not None else created_at
+    dur = round(max(0.0, finished_at - base_start), 2) if (finished_at is not None and base_start is not None) else None
+    status = job.get("status")
+    queued_age_s = round(max(0.0, eff_now - created_at), 2) if (status == "queued" and created_at is not None) else None
+    running_age_s = round(max(0.0, eff_now - started_at), 2) if (status == "running" and started_at is not None) else None
+
+    progress_val = _sanitize_brief_progress_val(job.get("progress"))
+    if progress_val is None and isinstance(progress_detail, dict) and "percent" in progress_detail:
+        progress_val = progress_detail["percent"]
+
     out: Dict[str, Any] = {
         "job_id": job.get("job_id"),
         "bot": f"@{job.get('target_bot')}",
@@ -5002,16 +5213,22 @@ def summarize_job_brief(job: Dict[str, Any]) -> Dict[str, Any]:
             else DEFAULT_DISPATCH_PRIORITY
         ),
         "priority_level": validate_job_priority_level(job.get("priority_level")),
-        "status": job.get("status"),
+        "status": status,
         "duration_s": dur,
+        "created_at": created_at,
+        "started_at": started_at,
+        "updated_at": updated_at,
+        "queued_age_s": queued_age_s,
+        "running_age_s": running_age_s,
+        "progress": progress_val,
+        "progress_updated_at": progress_updated_at,
+        "progress_detail": progress_detail,
         "group_delivered": bool(job.get("group_delivered")),
     }
     if job.get("requires_browser"):
         out["requires_browser"] = True
     if job.get("worker_cid"):
         out["worker_cid"] = job["worker_cid"]
-    if job.get("progress") and job.get("status") == "running":
-        out["progress"] = job["progress"]
     if job.get("result_text"):
         out["result"] = job["result_text"]
     if job.get("error"):

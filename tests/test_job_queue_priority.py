@@ -519,6 +519,9 @@ class TestPQ4McpSchemaToQueueEndToEnd(unittest.TestCase):
                 "AGY_BOT_HANDLE": "coord",
                 "AGY_BOT_BUS_ROLE": "coordinator",
                 "AGY_BOT_BUS_ENABLE": "1",
+                "AGY_BOT_CHAIN": "",
+                "AGY_BOT_CHAIN_ID": "",
+                "AGY_BOT_TEAM_ID": "",
             }
             with mock.patch.dict(os.environ, mcp_env, clear=False):
                 tools = {t["name"]: t for t in bot_bus_mcp._tool_schemas()}

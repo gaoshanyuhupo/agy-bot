@@ -407,7 +407,11 @@ class TestC2CrossAgentTaintAndMonotonicAttenuation(unittest.TestCase):
             self.assertEqual([], bot_bus.pop_inbox_packets("worker_bot"))
 
     def test_untrusted_parent_monotonically_attenuates_child_and_retry(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {"AGY_BOT_TEAM_ID": "", "AGY_BOT_CHAIN": "", "AGY_BOT_CHAIN_ID": ""},
+            clear=False,
+        ):
             bot_bus, _ = _load_isolated_bus(tmp)
             _seed_online_team(bot_bus)
 
@@ -1122,7 +1126,11 @@ class TestC8ReadonlyCliFlagsAndPathTraversalValidation(unittest.TestCase):
     def test_c8b_team_id_whitelist_and_job_path_traversal_rejection(self):
         import agent_driver  # noqa: E402
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ,
+            {"AGY_BOT_TEAM_ID": "", "AGY_BOT_CHAIN": "", "AGY_BOT_CHAIN_ID": ""},
+            clear=False,
+        ):
             bot_bus, _ = _load_isolated_bus(tmp)
             _seed_online_team(bot_bus)
 

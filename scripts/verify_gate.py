@@ -80,6 +80,7 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_docker_stack.py",
     "tests/test_external_drivers.py",
     "tests/test_federation_hub.py",
+    "tests/test_federation_observability.py",
     "tests/test_federation_registry.py",
     "tests/test_federation_tg_bridge.py",
     "tests/test_gdrive_sync.py",
@@ -117,6 +118,7 @@ SECURITY_TEST_FILES: Tuple[str, ...] = (
     "tests/test_docker_stack.py",
     "tests/test_external_drivers.py",
     "tests/test_federation_hub.py",
+    "tests/test_federation_observability.py",
     "tests/test_federation_registry.py",
     "tests/test_federation_tg_bridge.py",
     "tests/test_gdrive_sync.py",
@@ -368,6 +370,8 @@ def collect_scope_unittest_plan(
         if sc == "studio":
             studio_py = cf_py or sys_py
             for tf in _glob_existing_tests(root, "test_studio*.py"):
+                _add(studio_py, tf)
+            for tf in _existing_rel_files(root, ["tests/test_federation_observability.py"]):
                 _add(studio_py, tf)
             for tf in _glob_existing_tests(root, "test_wave_c*.py"):
                 _add(studio_py, tf)

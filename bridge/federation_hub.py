@@ -160,16 +160,21 @@ _BOT_BUS_BIND_LOCK = threading.RLock()
 
 _PEEK_ROUTE_RE = re.compile(r"/hub/v1/agents/([^/]+)/peek")
 _EVENTS_ACK_ROUTE_RE = re.compile(r"/hub/v1/agents/([^/]+)/events/ack")
+_PROGRESS_ROUTE_RE = re.compile(r"/hub/v1/jobs/([^/]+)/progress")
 _PEEK_AGENT_ID_CI_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _EVENTS_ACK_ALLOWED_KEYS = frozenset({"event_ids", "all"})
 MAX_ACK_EVENT_IDS = 200
 MAX_ACK_EVENT_ID_LEN = 128
 MAX_RESULT_TEXT_CHARS = 65536
 DEFAULT_PRESENCE_FLUSH_SEC = 30.0
-PRESENCE_FUTURE_SKEW_SEC = 60.0
-PRESENCE_FILENAME = "presence.json"
-MAX_PRESENCE_READ_BYTES = 1 * 1024 * 1024
-VALID_PRESENCE_ACTIONS = frozenset({"peek", "inbox", "claim", "result", "events_ack", "mcp"})
+PRESENCE_FUTURE_SKEW_SEC = federation_registry.PRESENCE_FUTURE_SKEW_SEC
+PRESENCE_FILENAME = federation_registry.PRESENCE_FILENAME
+MAX_PRESENCE_READ_BYTES = federation_registry.MAX_PRESENCE_READ_BYTES
+VALID_PRESENCE_ACTIONS = federation_registry.VALID_PRESENCE_ACTIONS
+PROGRESS_BODY_MAX_BYTES = federation_registry.PROGRESS_BODY_MAX_BYTES
+PROGRESS_STEP_MAX_CHARS = federation_registry.PROGRESS_STEP_MAX_CHARS
+PROGRESS_MESSAGE_MAX_CHARS = federation_registry.PROGRESS_MESSAGE_MAX_CHARS
+PROGRESS_HISTORY_MAX = federation_registry.PROGRESS_HISTORY_MAX
 _PRESENCE_ENTRY_ALLOWED_KEYS = frozenset({"last_seen_at", "last_action", "last_peek_at"})
 PIPELINE_ASSETS_PREFIX = "/api/v1/pipeline/assets/"
 PIPELINE_RETRY_ROUTE_RE = re.compile(r"^/api/v1/pipeline/topics/([^/]+)/retry$")
@@ -421,17 +426,17 @@ class AuditLogger:
         if val is None or isinstance(val, (bool, int, float)):
             return val
         if isinstance(val, str):
-            return federation_registry.redact_secrets(val, extra_secrets=extra_secrets)[:2000]
+            return federation_registry.redact_progress_text(val, extra_secrets=extra_secrets)[:2000]
         if isinstance(val, dict):
             return {
-                federation_registry.redact_secrets(str(k), extra_secrets=extra_secrets)[:200]: AuditLogger._sanitize_value(
+                federation_registry.redact_progress_text(str(k), extra_secrets=extra_secrets)[:200]: AuditLogger._sanitize_value(
                     v, extra_secrets, _depth + 1
                 )
                 for k, v in val.items()
             }
         if isinstance(val, (list, tuple)):
             return [AuditLogger._sanitize_value(item, extra_secrets, _depth + 1) for item in val[:50]]
-        return federation_registry.redact_secrets(str(val), extra_secrets=extra_secrets)[:1000]
+        return federation_registry.redact_progress_text(str(val), extra_secrets=extra_secrets)[:1000]
 
     def record(
         self,
@@ -1740,9 +1745,54 @@ class ExternalWorkerDispatcher:
                         )
         return cancelled_cnt
 
+    @staticmethod
+    def _has_live_full_token(records: Any) -> bool:
+        if not isinstance(records, list):
+            return False
+        now = time.time()
+        return any(
+            isinstance(tr, dict) and tr.get("revoked_at") is None
+            and federation_registry._record_token_scope(tr) == federation_registry.TOKEN_SCOPE_FULL
+            and (tr.get("expires_at") is None or (type(tr["expires_at"]) in (int, float) and tr["expires_at"] > now))
+            for tr in records
+        )
+
+    def _is_pull_agent_authorized_for_heal(self, target_id: str) -> bool:
+        try:
+            with federation_registry._registry_lock(self.bus_dir, shared=True):
+                data = federation_registry._load_agents_unlocked(self.bus_dir)
+                rec = (data.get("agents") or {}).get(target_id)
+                return bool(
+                    isinstance(rec, dict) and not rec.get("revoked") and rec.get("enabled", True)
+                    and (rec.get("capabilities") or {}).get("can_receive", True)
+                    and self._has_live_full_token(rec.get("token_records"))
+                )
+        except Exception:
+            return False
+
+    def _heal_pull_claim(self, queue: federation_registry.PullWorkerQueue, jid: str, target: str) -> bool:
+        # Same lock order as progress. Read fresh state, not the poll snapshot.
+        with (bot_bus.bind_bus_dir(self.bus_dir), bot_bus._bus_lock(), queue._lock(),
+              federation_registry.registry_commit_guard(self.bus_dir)):
+            pull = queue.get(jid)
+            job = bot_bus.get_job(jid)
+            if (not pull or not job or job.get("status") != "queued" or job.get("cancel_requested")
+                    or pull.get("status") != "claimed" or pull.get("cancelled")
+                    or pull.get("target_agent_id") != target or pull.get("claimed_by") != target
+                    or not federation_registry.pull_record_matches_bus(job, pull)
+                    or not self._is_pull_agent_authorized_for_heal(target)):
+                return False
+            if bot_bus.claim_job(jid, target, 0, remote_worker=True, started_at=pull.get("claimed_at")) is None:
+                return False
+            detail = federation_registry.sanitize_progress_detail(pull.get("progress_detail"))
+            if pull.get("progress") is not None or detail or pull.get("progress_updated_at") is not None:
+                bot_bus.update_job_progress(jid, progress=pull.get("progress"), progress_detail=detail,
+                                            progress_updated_at=pull.get("progress_updated_at"), target_bot=target)
+            return True
+
     def poll_once(self) -> Dict[str, int]:
         """Execute one deterministic poll cycle across external agents and non-`agy` leaders."""
-        stats = {"dispatched": 0, "bridged_pull": 0, "pull_cancelled": 0, "batch_done": 0}
+        stats = {"dispatched": 0, "bridged_pull": 0, "pull_healed": 0, "pull_cancelled": 0, "batch_done": 0}
         if not federation_registry.has_federation_state(self.bus_dir):
             return stats
 
@@ -1767,7 +1817,7 @@ class ExternalWorkerDispatcher:
         if not eligible_by_id:
             return stats
 
-        with _with_bot_bus_dir(self.bus_dir):
+        with bot_bus.bind_bus_dir(self.bus_dir):
             queued_jobs = bot_bus.list_jobs(limit=bot_bus.JOB_RETENTION_LIMIT, status="queued")
 
         # Clean finished worker threads
@@ -1786,7 +1836,14 @@ class ExternalWorkerDispatcher:
             driver_name = str(agent.get("driver") or "").strip().lower()
 
             if transport == "pull_worker" or driver_name == "pull_worker":
-                if pull_q.get(jid) is not None:
+                try:
+                    existing_pull = pull_q.get(jid)
+                except Exception:
+                    continue
+                if existing_pull is not None:
+                    if existing_pull.get("status") == "claimed" and self._heal_pull_claim(pull_q, jid, target_id):
+                        stats["pull_healed"] += 1
+                        self._bridged_pull_jobs.add(jid)
                     continue
                 if job.get("cancel_requested"):
                     continue
@@ -1822,7 +1879,7 @@ class ExternalWorkerDispatcher:
             with self._lock:
                 if jid in self._active_jobs:
                     continue
-            with _with_bot_bus_dir(self.bus_dir):
+            with bot_bus.bind_bus_dir(self.bus_dir):
                 claimed = bot_bus.claim_job(jid, target_id, os.getpid())
             if claimed is None:
                 continue
@@ -2484,15 +2541,88 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         teams = federation_registry.list_teams(bus_dir=self.bus_dir)
         return {"ok": True, "teams": _filter_teams_for_auth(teams, auth)}
 
+    @staticmethod
+    def _pull_job_to_visibility_proxy(pj: Mapping[str, Any]) -> Dict[str, Any]:
+        meta = pj.get("metadata") if isinstance(pj.get("metadata"), Mapping) else {}
+        return {
+            "job_id": str(pj.get("job_id") or ""),
+            "team_id": str(pj.get("team_id") or ""),
+            "from_bot": str(pj.get("from_agent_id") or ""),
+            "target_bot": str(pj.get("target_agent_id") or ""),
+            "created_at": pj.get("created_at") or 0.0,
+            "started_at": pj.get("claimed_at") or 0.0,
+            "finished_at": pj.get("finished_at") or 0.0,
+            "status": ("running" if pj.get("status") == "claimed" else str(pj.get("status") or "queued")),
+            "cancel_requested": bool(pj.get("cancelled")),
+            "result_text": str(pj.get("result_text") or ""),
+            "error": str(pj.get("error") or ""),
+            "target_transport": "pull_worker",
+            "target_driver": "pull_worker",
+            "progress": pj.get("progress"),
+            "progress_detail": pj.get("progress_detail"),
+            "progress_updated_at": pj.get("progress_updated_at"),
+            "label": str(meta.get("label") or "")[:120],
+        }
+
+    def _summarize_job_with_federation(
+        self,
+        job: Dict[str, Any],
+        *,
+        pull_jobs_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        presence_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        agents_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        brief = bot_bus.summarize_job_brief(job, now=now_ts)
+        jid = str(job.get("job_id") or "")
+        pjob = pull_jobs_map.get(jid) if isinstance(pull_jobs_map, Mapping) else None
+        try:
+            fed_summary = federation_registry.build_job_federation_summary(
+                job,
+                bus_dir=self.bus_dir,
+                pull_job=pjob,
+                pull_job_loaded=(pull_jobs_map is not None),
+                presence_map=presence_map,
+                agents_map=agents_map,
+                now_ts=now_ts,
+            )
+        except PermissionError as exc:
+            raise HubError(
+                403,
+                "SECURITY_SYMLINK_REJECTED",
+                "Security check failed: unsafe federation state",
+                rpc_code=-32003,
+            ) from exc
+        if fed_summary is not None:
+            brief["federation"] = fed_summary
+        return brief
+
     def op_roster(self, auth: Dict[str, Any], *, include_offline: bool = True) -> Dict[str, Any]:
+        now_ts = time.time()
+        ok_pr, presence_map, _err_pr = federation_registry.read_presence_map_no_symlink(
+            self.bus_dir, now_ts=now_ts
+        )
+        if not ok_pr:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe presence state", rpc_code=-32003)
+        ok_pq, pull_jobs_map, _err_pq = federation_registry.read_pull_queue_map_no_symlink(self.bus_dir)
+        if not ok_pq:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe pull_queue state", rpc_code=-32003)
+        ok_ag, agents_map, _err_ag = federation_registry.read_agents_map_readonly_no_symlink(self.bus_dir)
+        if not ok_ag:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe agents registry state", rpc_code=-32003)
+
         teams = _filter_teams_for_auth(federation_registry.list_teams(bus_dir=self.bus_dir), auth)
-        with _with_bot_bus_dir(self.bus_dir):
-            full_roster = bot_bus.list_roster(include_offline=include_offline)
-            raw_jobs = bot_bus.list_jobs(limit=bot_bus.JOB_RETENTION_LIMIT)
+        try:
+            with _with_bot_bus_dir(self.bus_dir):
+                full_roster = bot_bus.list_roster(include_offline=include_offline)
+                raw_jobs = bot_bus.list_jobs(limit=bot_bus.JOB_RETENTION_LIMIT)
+        except PermissionError as exc:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe federation state", rpc_code=-32003) from exc
 
         # Scope roster strictly to visible team members + self unless unscoped global coordinator
         allowed_cap = set(auth.get("allowed_teams") or [])
-        if _is_global_coord(auth) and not allowed_cap:
+        is_global_unscoped = bool(_is_global_coord(auth) and not allowed_cap)
+        if is_global_unscoped:
             scoped_roster = full_roster
         else:
             visible_members = {str(auth.get("actor_id") or "")}
@@ -2503,7 +2633,26 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 visible_members.update(t.get("co_leaders") or [])
             scoped_roster = [r for r in full_roster if str(r.get("handle") or "") in visible_members]
 
-        scoped_jobs = [bot_bus.summarize_job_brief(j) for j in _filter_jobs_for_auth(raw_jobs, auth)[:10]]
+        visible_bus_jobs = _filter_jobs_for_auth(raw_jobs, auth)
+        pull_proxies = [self._pull_job_to_visibility_proxy(pj) for pj in pull_jobs_map.values()]
+        visible_pull_jobs = _filter_jobs_for_auth(pull_proxies, auth)
+        scoped_roster = federation_registry.enrich_roster_with_visible_jobs(
+            scoped_roster,
+            visible_bus_jobs,
+            visible_pull_jobs,
+            is_global_unscoped=is_global_unscoped,
+        )
+
+        scoped_jobs = [
+            self._summarize_job_with_federation(
+                j,
+                pull_jobs_map=pull_jobs_map,
+                presence_map=presence_map,
+                agents_map=agents_map,
+                now_ts=now_ts,
+            )
+            for j in visible_bus_jobs[:10]
+        ]
         return {
             "ok": True,
             "self_agent": auth.get("actor_id"),
@@ -2611,10 +2760,35 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
 
     def op_jobs_list(self, auth: Dict[str, Any], *, limit: int = 20) -> Dict[str, Any]:
         lim = max(1, min(100, int(limit or 20)))
+        now_ts = time.time()
+        ok_pr, presence_map, _err_pr = federation_registry.read_presence_map_no_symlink(
+            self.bus_dir, now_ts=now_ts
+        )
+        if not ok_pr:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe presence state", rpc_code=-32003)
+        ok_pq, pull_jobs_map, _err_pq = federation_registry.read_pull_queue_map_no_symlink(self.bus_dir)
+        if not ok_pq:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe pull_queue state", rpc_code=-32003)
+        ok_ag, agents_map, _err_ag = federation_registry.read_agents_map_readonly_no_symlink(self.bus_dir)
+        if not ok_ag:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe agents registry state", rpc_code=-32003)
+
         with _with_bot_bus_dir(self.bus_dir):
             raw_jobs = bot_bus.list_jobs(limit=bot_bus.JOB_RETENTION_LIMIT)
         scoped = _filter_jobs_for_auth(raw_jobs, auth)[:lim]
-        return {"ok": True, "jobs": [bot_bus.summarize_job_brief(j) for j in scoped]}
+        return {
+            "ok": True,
+            "jobs": [
+                self._summarize_job_with_federation(
+                    j,
+                    pull_jobs_map=pull_jobs_map,
+                    presence_map=presence_map,
+                    agents_map=agents_map,
+                    now_ts=now_ts,
+                )
+                for j in scoped
+            ],
+        }
 
     def op_job_status(self, auth: Dict[str, Any], job_id: str, *, raw_token: str) -> Dict[str, Any]:
         actor = str(auth.get("actor_id") or "")
@@ -2622,21 +2796,59 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             clean_jid = bot_bus.validate_job_id(job_id)
         except ValueError as exc:
             raise HubError(400, "INVALID_JOB_ID", str(exc), rpc_code=-32602) from exc
+        now_ts = time.time()
+        allowed_cap = set(auth.get("allowed_teams") or [])
+
         with _with_bot_bus_dir(self.bus_dir):
             raw_job = bot_bus.get_job(clean_jid)
-            if raw_job is None:
-                raise HubError(404, "JOB_NOT_FOUND", f"Job not found: {clean_jid}", rpc_code=-32004)
-            # Allow target/sender within allowed_teams OR authorize_team_action("status")
-            allowed_cap = set(auth.get("allowed_teams") or [])
-            j_team = str(raw_job.get("team_id") or "").strip()
-            is_participant = raw_job.get("from_bot") == actor or raw_job.get("target_bot") == actor
-            if is_participant and (not allowed_cap or j_team in allowed_cap):
-                return {"ok": True, "job": bot_bus.summarize_job_brief(raw_job)}
+            if raw_job is not None:
+                j_team = str(raw_job.get("team_id") or "").strip()
+                is_participant = raw_job.get("from_bot") == actor or raw_job.get("target_bot") == actor
+                if not (is_participant and (not allowed_cap or j_team in allowed_cap)):
+                    try:
+                        job = bot_bus.get_job(clean_jid, requester_bot=actor, auth_token=raw_token)
+                    except PermissionError as exc:
+                        raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", str(exc), rpc_code=-32003) from exc
+                    raw_job = job or raw_job
+                return {
+                    "ok": True,
+                    "job": self._summarize_job_with_federation(raw_job, now_ts=now_ts),
+                }
+
+        # Pull-only job fallback (strictly anti-symlink + RBAC-gated BEFORE returning federation summary)
+        try:
+            federation_registry.validate_pull_job_id(clean_jid)
+        except ValueError:
+            raise HubError(404, "JOB_NOT_FOUND", f"Job not found: {clean_jid}", rpc_code=-32004)
+        ok_p, pjob, _err_p = federation_registry.read_pull_job_no_symlink(self.bus_dir, clean_jid)
+        if not ok_p:
+            raise HubError(403, "SECURITY_SYMLINK_REJECTED", "Security check failed: unsafe pull_queue state", rpc_code=-32003)
+        if not isinstance(pjob, dict):
+            raise HubError(404, "JOB_NOT_FOUND", f"Job not found: {clean_jid}", rpc_code=-32004)
+        proxy = self._pull_job_to_visibility_proxy(pjob)
+        j_team = str(proxy.get("team_id") or "").strip()
+        is_participant = proxy.get("from_bot") == actor or proxy.get("target_bot") == actor
+        if not (is_participant and (not allowed_cap or j_team in allowed_cap)):
             try:
-                job = bot_bus.get_job(clean_jid, requester_bot=actor, auth_token=raw_token)
+                federation_registry.authorize_team_action(
+                    actor,
+                    "status",
+                    team_id=j_team,
+                    job=proxy,
+                    bus_dir=self.bus_dir,
+                    auth_token=raw_token,
+                    env={},
+                )
             except PermissionError as exc:
                 raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", str(exc), rpc_code=-32003) from exc
-        return {"ok": True, "job": bot_bus.summarize_job_brief(job or raw_job)}
+        return {
+            "ok": True,
+            "job": self._summarize_job_with_federation(
+                proxy,
+                pull_jobs_map={clean_jid: pjob},
+                now_ts=now_ts,
+            ),
+        }
 
     def op_job_cancel(self, auth: Dict[str, Any], job_id: str, reason: str, *, raw_token: str) -> Dict[str, Any]:
         actor = str(auth.get("actor_id") or "")
@@ -3144,12 +3356,19 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             self.record_presence(auth, "claim")
             return {"ok": True, "job": None}
 
-        # Sync running status to bot_bus if a matching bot_bus job exists
+        # Sync running status to bot_bus if a matching bot_bus job exists (never bind remote worker to Hub PID)
         claimed_jid = str(claimed["job_id"])
-        with _with_bot_bus_dir(self.bus_dir):
+        with bot_bus.bind_bus_dir(self.bus_dir):
             bus_job = bot_bus.get_job(claimed_jid)
             if isinstance(bus_job, dict) and bus_job.get("status") == "queued":
-                bot_bus.claim_job(claimed_jid, actor, os.getpid())
+                claimed_at = claimed.get("claimed_at")
+                bot_bus.claim_job(
+                    claimed_jid,
+                    actor,
+                    0,
+                    remote_worker=True,
+                    started_at=claimed_at if isinstance(claimed_at, (int, float)) else None,
+                )
 
         self.audit.record(
             "pull_claim",
@@ -3162,6 +3381,199 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         )
         self.record_presence(auth, "claim")
         return {"ok": True, "job": claimed}
+
+    def op_pull_progress(
+        self,
+        auth: Dict[str, Any],
+        raw_job_id: str,
+        body: Any,
+        *,
+        raw_token: str,
+    ) -> Dict[str, Any]:
+        """Update live progress for a claimed Pull Worker job (`POST /hub/v1/jobs/<job_id>/progress`)."""
+        actor = str(auth.get("actor_id") or "")
+        extra_sec = [raw_token] if raw_token else []
+        raw_seg = str(raw_job_id or "")
+        if (
+            not raw_seg
+            or "%" in raw_seg
+            or ".." in raw_seg
+            or "/" in raw_seg
+            or "\\" in raw_seg
+            or "\x00" in raw_seg
+            or any(ch.isspace() for ch in raw_seg)
+        ):
+            raise HubError(400, "INVALID_JOB_ID", "Invalid pull job_id path segment", rpc_code=-32602)
+        try:
+            clean_jid = federation_registry.validate_pull_job_id(raw_seg)
+        except ValueError as exc:
+            raise HubError(400, "INVALID_JOB_ID", str(exc), rpc_code=-32602) from exc
+
+        if not isinstance(body, dict):
+            raise HubError(400, "INVALID_JSON", "JSON request body must be an object", rpc_code=-32602)
+
+        ok_p, existing, err_p = federation_registry.read_pull_job_no_symlink(self.bus_dir, clean_jid)
+        if not ok_p:
+            raise HubError(
+                403,
+                "SECURITY_SYMLINK_REJECTED",
+                "Security check failed: unsafe pull_queue state",
+                rpc_code=-32003,
+            )
+        if existing is None:
+            raise HubError(404, "JOB_NOT_FOUND", f"Pull job not found: {clean_jid}", rpc_code=-32004)
+        if existing.get("target_agent_id") != actor:
+            self.audit.record(
+                "pull_progress",
+                actor_id=actor,
+                action="progress",
+                outcome="denied",
+                http_status=403,
+                reason="CROSS_AGENT_FORBIDDEN",
+                detail={"job_id": clean_jid},
+                extra_secrets=extra_sec,
+            )
+            raise HubError(
+                403,
+                "CROSS_AGENT_FORBIDDEN",
+                f"CROSS_AGENT_FORBIDDEN: agent {actor!r} cannot report progress for {clean_jid!r}",
+                rpc_code=-32003,
+            )
+
+        # Validate & redact payload strictly before touching queue/bus state (C6)
+        try:
+            federation_registry.validate_and_sanitize_progress_payload(body, extra_secrets=extra_sec)
+        except ValueError as exc:
+            raise HubError(400, "INVALID_PROGRESS", str(exc), rpc_code=-32602) from exc
+
+        # Fail closed before committing to PullWorkerQueue if bot_bus job is already cancelled/terminal (C3)
+        with bot_bus.bind_bus_dir(self.bus_dir):
+            bus_job = bot_bus.get_job(clean_jid)
+        if isinstance(bus_job, dict) and (
+            bus_job.get("cancel_requested") or bus_job.get("status") in bot_bus.TERMINAL_STATUSES
+        ):
+            self.audit.record(
+                "pull_progress",
+                actor_id=actor,
+                action="progress",
+                outcome="conflict",
+                http_status=409,
+                reason="JOB_NOT_RUNNING",
+                detail={"job_id": clean_jid, "bus_status": bus_job.get("status")},
+                extra_secrets=extra_sec,
+            )
+            raise HubError(
+                409,
+                "JOB_NOT_RUNNING",
+                f"Job {clean_jid!r} is cancelled or already terminal",
+                rpc_code=-32009,
+            )
+
+        pull_q = federation_registry.PullWorkerQueue(self.bus_dir)
+        bus_synced = False
+
+        @contextlib.contextmanager
+        def guard_progress_commit(pull_job: Mapping[str, Any]):
+            nonlocal bus_synced
+            bus_job = bot_bus.get_job(clean_jid)
+            if bus_job is not None and (
+                bus_job.get("cancel_requested") or bus_job.get("status") not in ("queued", "running")
+                or not federation_registry.pull_record_matches_bus(bus_job, pull_job)
+            ):
+                raise ValueError("JOB_NOT_RUNNING: Bus job is cancelled, terminal or mismatched")
+            yield  # Publish Pull history only after both records have been checked.
+            if bus_job is not None and bus_job.get("status") == "running":
+                bus_synced, _ = bot_bus.update_job_progress(
+                    clean_jid, progress=pull_job.get("progress"),
+                    progress_detail=pull_job.get("progress_detail"),
+                    progress_updated_at=pull_job.get("progress_updated_at"), target_bot=actor,
+                )
+            self.record_presence(auth, "progress")
+
+        try:
+            with bot_bus.bind_bus_dir(self.bus_dir):
+                updated_pull = pull_q.update_progress(
+                    clean_jid, actor, body, auth_token=raw_token, extra_secrets=extra_sec,
+                    commit_lock=bot_bus._bus_lock(), commit_guard=guard_progress_commit,
+                )
+        except FileNotFoundError as exc:
+            raise HubError(404, "JOB_NOT_FOUND", f"Pull job not found: {clean_jid}", rpc_code=-32004) from exc
+        except PermissionError as exc:
+            msg = str(exc)
+            if "UNAUTHORIZED_AT_COMMIT" in msg:
+                self.audit.record(
+                    "pull_progress",
+                    actor_id=actor,
+                    action="progress",
+                    outcome="denied",
+                    http_status=401,
+                    reason="INVALID_OR_REVOKED_TOKEN",
+                    detail={"job_id": clean_jid},
+                    extra_secrets=extra_sec,
+                )
+                raise HubError(401, "UNAUTHORIZED", "Invalid, expired, or revoked federation token", rpc_code=-32001) from exc
+            if "SECURITY_SYMLINK_REJECTED" in msg or "FILE_TOO_LARGE" in msg:
+                raise HubError(
+                    403,
+                    "SECURITY_SYMLINK_REJECTED",
+                    "Security check failed: unsafe pull_queue state",
+                    rpc_code=-32003,
+                ) from exc
+            self.audit.record(
+                "pull_progress",
+                actor_id=actor,
+                action="progress",
+                outcome="denied",
+                http_status=403,
+                reason="CROSS_AGENT_FORBIDDEN",
+                detail={"job_id": clean_jid},
+                extra_secrets=extra_sec,
+            )
+            raise HubError(403, "CROSS_AGENT_FORBIDDEN", msg, rpc_code=-32003) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            if "JOB_NOT_RUNNING" in msg:
+                self.audit.record(
+                    "pull_progress",
+                    actor_id=actor,
+                    action="progress",
+                    outcome="conflict",
+                    http_status=409,
+                    reason="JOB_NOT_RUNNING",
+                    detail={"job_id": clean_jid},
+                    extra_secrets=extra_sec,
+                )
+                raise HubError(409, "JOB_NOT_RUNNING", msg, rpc_code=-32009) from exc
+            raise HubError(400, "INVALID_PROGRESS", msg, rpc_code=-32602) from exc
+
+        prog_val = updated_pull.get("progress")
+        prog_detail = updated_pull.get("progress_detail")
+        prog_ts = updated_pull.get("progress_updated_at")
+        hist = updated_pull.get("progress_history") or []
+
+        self.audit.record(
+            "pull_progress",
+            actor_id=actor,
+            action="progress",
+            outcome="allowed",
+            http_status=200,
+            detail={
+                "job_id": clean_jid,
+                "progress": prog_val,
+                "progress_detail": prog_detail,
+                "bus_synced": bus_synced,
+            },
+            extra_secrets=extra_sec,
+        )
+        return {
+            "ok": True,
+            "job_id": clean_jid,
+            "progress": prog_val,
+            "progress_updated_at": prog_ts,
+            "progress_detail": prog_detail,
+            "history_count": len(hist),
+            "bus_synced": bus_synced,
+        }
 
     def op_pull_result(
         self,
@@ -4047,7 +4459,12 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 )
                 raise HubError(403, "ORIGIN_FORBIDDEN", "Cross-origin request rejected")
 
-    def _read_request_body(self) -> bytes:
+    def _read_request_body(
+        self,
+        *,
+        max_bytes_override: Optional[int] = None,
+        oversize_status: int = 413,
+    ) -> bytes:
         method = self.command.upper()
         if method in ("POST", "PUT", "PATCH"):
             raw_ct = (self.headers.get("Content-Type") or "").strip()
@@ -4059,7 +4476,12 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     "Content-Type must be application/json",
                 )
 
-        max_bytes = self.server.max_body_bytes
+        max_bytes = (
+            min(self.server.max_body_bytes, int(max_bytes_override))
+            if max_bytes_override is not None
+            else self.server.max_body_bytes
+        )
+        oversize_code = "BODY_TOO_LARGE" if oversize_status == 400 else "PAYLOAD_TOO_LARGE"
         te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
         if "chunked" in te:
             chunks: List[bytes] = []
@@ -4097,8 +4519,8 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     break
                 if total + chunk_size > max_bytes:
                     raise HubError(
-                        413,
-                        "PAYLOAD_TOO_LARGE",
+                        oversize_status,
+                        oversize_code,
                         f"Request body exceeds maximum size of {max_bytes} bytes",
                         headers={"Connection": "close"},
                     )
@@ -4133,8 +4555,8 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             raise HubError(400, "INVALID_CONTENT_LENGTH", "Negative Content-Length header")
         if cl > max_bytes:
             raise HubError(
-                413,
-                "PAYLOAD_TOO_LARGE",
+                oversize_status,
+                oversize_code,
                 f"Request body exceeds maximum size of {max_bytes} bytes",
                 headers={"Connection": "close"},
             )
@@ -4143,8 +4565,8 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(cl)
         if len(body) > max_bytes:
             raise HubError(
-                413,
-                "PAYLOAD_TOO_LARGE",
+                oversize_status,
+                oversize_code,
                 f"Request body exceeds maximum size of {max_bytes} bytes",
                 headers={"Connection": "close"},
             )
@@ -4332,11 +4754,21 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
 
         return auth, raw_token
 
-    def _parse_json_body(self, raw_body: bytes) -> Dict[str, Any]:
+    @staticmethod
+    def _reject_nonfinite_json_constant(token: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant rejected: {token!r}")
+
+    def _parse_json_body(self, raw_body: bytes, *, strict_json: bool = False) -> Dict[str, Any]:
         if not raw_body:
             return {}
         try:
-            parsed = json.loads(raw_body.decode("utf-8"))
+            if strict_json:
+                parsed = json.loads(
+                    raw_body.decode("utf-8"),
+                    parse_constant=self._reject_nonfinite_json_constant,
+                )
+            else:
+                parsed = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
             raise HubError(400, "INVALID_JSON", f"Invalid JSON body: {exc}") from exc
         if not isinstance(parsed, dict):
@@ -4722,7 +5154,18 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             if path_only.startswith(PIPELINE_ASSETS_PREFIX):
                 raw_token = self._handle_pipeline_asset(split)
                 return
-            raw_body = self._read_request_body()
+            is_progress_req = (
+                self.command == "POST"
+                and path_only.startswith("/hub/v1/jobs/")
+                and path_only.endswith("/progress")
+            )
+            if is_progress_req:
+                raw_body = self._read_request_body(
+                    max_bytes_override=PROGRESS_BODY_MAX_BYTES,
+                    oversize_status=400,
+                )
+            else:
+                raw_body = self._read_request_body()
 
             if self.command == "GET" and path_only == "/hub/v1/health":
                 self._send_json(200, {"ok": True, "service": "agy-federation-hub"})
@@ -4755,9 +5198,13 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     return
                 m_job = re.fullmatch(r"/hub/v1/jobs/([^/]+)", path_only)
                 if m_job:
-                    jid = unquote(m_job.group(1))
-                    self._send_json(200, self.server.op_job_status(auth, jid, raw_token=raw_token), extra_secrets=[raw_token])
+                    raw_jid = m_job.group(1)
+                    if "%" in raw_jid or ".." in raw_jid:
+                        raise HubError(400, "INVALID_JOB_ID", "Invalid job_id path segment", rpc_code=-32602)
+                    self._send_json(200, self.server.op_job_status(auth, raw_jid, raw_token=raw_token), extra_secrets=[raw_token])
                     return
+                if path_only.startswith("/hub/v1/jobs/"):
+                    raise HubError(400, "INVALID_JOB_ID", "Invalid job_id path", rpc_code=-32602)
                 m_inbox = re.fullmatch(r"/hub/v1/agents/([^/]+)/inbox", path_only)
                 if m_inbox:
                     aid = unquote(m_inbox.group(1))
@@ -4770,7 +5217,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     return
 
             if self.command == "POST":
-                body = self._parse_json_body(raw_body)
+                body = self._parse_json_body(raw_body, strict_json=is_progress_req)
                 if path_only == "/hub/v1/dispatch":
                     self._send_json(200, self.server.op_dispatch(auth, body, raw_token=raw_token), extra_secrets=[raw_token])
                     return
@@ -4778,6 +5225,17 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     jid = body.get("job_id")
                     self._send_json(200, self.server.op_pull_claim(auth, jid, raw_token=raw_token), extra_secrets=[raw_token])
                     return
+                m_prog = _PROGRESS_ROUTE_RE.fullmatch(path_only)
+                if m_prog:
+                    raw_jid_seg = m_prog.group(1)
+                    self._send_json(
+                        200,
+                        self.server.op_pull_progress(auth, raw_jid_seg, body, raw_token=raw_token),
+                        extra_secrets=[raw_token],
+                    )
+                    return
+                if is_progress_req:
+                    raise HubError(400, "INVALID_JOB_ID", "Invalid pull job_id path", rpc_code=-32602)
                 m_cancel = re.fullmatch(r"/hub/v1/jobs/([^/]+)/cancel", path_only)
                 if m_cancel:
                     jid = unquote(m_cancel.group(1))
