@@ -31,17 +31,31 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 if __package__:
+    if __package__ == "bridge":
+        if "agent_driver" in sys.modules and "bridge.agent_driver" not in sys.modules:
+            sys.modules["bridge.agent_driver"] = sys.modules["agent_driver"]
+        if "muse_cli_common" in sys.modules and "bridge.muse_cli_common" not in sys.modules:
+            sys.modules["bridge.muse_cli_common"] = sys.modules["muse_cli_common"]
     from . import agent_driver  # type: ignore
     from . import muse_cli_common as _common  # type: ignore
 else:
-    import agent_driver  # type: ignore
-    import muse_cli_common as _common  # type: ignore
+    _ad_mod = sys.modules.get("bridge.agent_driver")
+    if _ad_mod is not None:
+        agent_driver = _ad_mod  # type: ignore[assignment]
+    else:
+        import agent_driver  # type: ignore[no-redef]
+    _mc_mod = sys.modules.get("bridge.muse_cli_common")
+    if _mc_mod is not None:
+        _common = _mc_mod  # type: ignore[assignment]
+    else:
+        import muse_cli_common as _common  # type: ignore[no-redef]
 
 
 MUSE_CLI_CAPABILITIES = agent_driver.DriverCapabilities(
@@ -235,6 +249,7 @@ class MuseCliSession(agent_driver.AgentSession):
         max_download_total_bytes: int = _common.DEFAULT_MAX_DOWNLOAD_TOTAL_BYTES,
         env: Optional[Mapping[str, str]] = None,
         popen_fn: Any = subprocess.Popen,
+        bao_runner: Optional[Callable[[Sequence[str], Mapping[str, str]], Tuple[int, str, str]]] = None,
         project: Optional[str] = None,
         workdir: Optional[str] = None,
         scope_key: Optional[str] = None,
@@ -303,6 +318,7 @@ class MuseCliSession(agent_driver.AgentSession):
         self._max_download_files = int(max_download_files)
         self._max_download_total_bytes = int(max_download_total_bytes)
         self._popen_fn: Any = popen_fn
+        self._bao_runner = bao_runner
 
         env_ro = _common.is_readonly_mode(bool(readonly), env=self._source_env)
         eff_ro = bool(readonly) or env_ro or (str(trust_level or "").strip().lower() == "readonly_guest")
@@ -405,6 +421,46 @@ class MuseCliSession(agent_driver.AgentSession):
         if not self._env_explicit and _common.is_readonly_mode(False):
             return True
         return False
+
+    def _run_plan(
+        self,
+        plan: _common.MuseExecutionPlan,
+        *,
+        cwd: Optional[str],
+        timeout_sec: Optional[float],
+        extra_secrets: Sequence[str],
+    ) -> _common.MuseCommandResult:
+        def _tracked_popen(*args: Any, **kwargs: Any) -> Any:
+            proc = self._popen_fn(*args, **kwargs)
+            pid = getattr(proc, "pid", None)
+            root_st = _common._read_proc_stat_info(pid)[1] if pid is not None else None
+            with self._lock:
+                self._active_proc = proc
+                self._active_proc_starttime = root_st
+                cancelled_now = self._cancelled or self._closed or self._cancel_event.is_set()
+            if cancelled_now and pid is not None:
+                _common.kill_process_tree(pid, term_timeout=1.0, proc=proc, expected_root_starttime=root_st)
+            return proc
+
+        try:
+            res = _common.run_muse_execution_plan(
+                plan,
+                cwd=cwd,
+                timeout_sec=timeout_sec,
+                cancel_event=self._cancel_event,
+                extra_secrets=extra_secrets,
+                popen_fn=_tracked_popen,
+            )
+            self._exit_code = res.returncode
+            return res
+        except _common.MuseExecutionError as exc:
+            if exc.returncode is not None:
+                self._exit_code = exc.returncode
+            raise
+        finally:
+            with self._lock:
+                self._active_proc = None
+                self._active_proc_starttime = None
 
     def _run_subproc(
         self,
@@ -527,13 +583,19 @@ class MuseCliSession(agent_driver.AgentSession):
                 allowed_bins=self._allowed_bins,
                 env=self._source_env,
             )
-            paths = _common.resolve_profile_paths(self.profile, base_dir=self._base_dir, create=True)
-            meta = _common.load_profile_meta(paths)
-            child_env = _common.build_minimal_muse_env(
-                paths.home_dir,
-                source_env=self._source_env,
-                extra_env=_profile_extra_env(meta),
+            base_plan = _common.prepare_muse_execution(
+                profile=self.profile,
+                resolved_bin=resolved_bin,
+                muse_args=[],
+                base_dir=self._base_dir,
+                env=self._source_env,
+                bao_runner=self._bao_runner,
+                create_profile_dirs=False,
             )
+            extra_secrets.extend(base_plan.extra_secrets)
+
+            paths = _common.resolve_profile_paths(self.profile, base_dir=self._base_dir, create=True)
+            child_env = base_plan.child_env
             self._last_envs.append(dict(child_env))
 
             if self._download_root is not None:
@@ -567,16 +629,16 @@ class MuseCliSession(agent_driver.AgentSession):
                         "session-start",
                         title=title_raw,
                     )
-                    self._last_cmds.append(list(start_argv))
+                    start_plan = _common.rebind_execution_plan_args(base_plan, start_argv)
+                    self._last_cmds.append(list(start_plan.argv))
                     rem = (deadline - time.monotonic()) if deadline is not None else 60.0
                     if rem <= 0:
                         raise _common.MuseExecutionError(
                             f"TIMEOUT: muse-cli timed out after {self.timeout_sec}s",
                             timed_out=True,
                         )
-                    start_res = self._run_subproc(
-                        start_argv,
-                        env=child_env,
+                    start_res = self._run_plan(
+                        start_plan,
                         cwd=task_root,
                         timeout_sec=min(rem, 60.0) if deadline is not None else 60.0,
                         extra_secrets=extra_secrets,
@@ -620,10 +682,10 @@ class MuseCliSession(agent_driver.AgentSession):
                 if not any(tok.startswith("--thread=") for tok in send_argv):
                     raise _common.MuseSecurityError("SIDE_CHAT_ISOLATION_ERROR: send missing --thread")
 
-                self._last_cmds.append(list(send_argv))
-                send_res = self._run_subproc(
-                    send_argv,
-                    env=child_env,
+                send_plan = _common.rebind_execution_plan_args(base_plan, send_argv)
+                self._last_cmds.append(list(send_plan.argv))
+                send_res = self._run_plan(
+                    send_plan,
                     cwd=task_root,
                     timeout_sec=rem_send,
                     extra_secrets=extra_secrets,
@@ -776,6 +838,7 @@ class MuseCliDriver(agent_driver.AgentDriver):
         max_download_total_bytes: int = _common.DEFAULT_MAX_DOWNLOAD_TOTAL_BYTES,
         env: Optional[Mapping[str, str]] = None,
         popen_fn: Any = subprocess.Popen,
+        bao_runner: Optional[Callable[[Sequence[str], Mapping[str, str]], Tuple[int, str, str]]] = None,
         project=None,
         workdir=None,
         scope_key=None,
@@ -810,6 +873,7 @@ class MuseCliDriver(agent_driver.AgentDriver):
             max_download_total_bytes=max_download_total_bytes,
             env=env,
             popen_fn=popen_fn,
+            bao_runner=bao_runner,
             project=project,
             workdir=workdir,
             scope_key=scope_key,

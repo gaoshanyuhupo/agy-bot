@@ -28,17 +28,20 @@ import argparse
 import json
 import os
 import re
-import stat
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 if __package__:
+    if __package__ == "bridge" and "muse_cli_common" in sys.modules and "bridge.muse_cli_common" not in sys.modules:
+        sys.modules["bridge.muse_cli_common"] = sys.modules["muse_cli_common"]
     from . import muse_cli_common as _common
 else:
-    _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-    if _THIS_DIR not in sys.path:
-        sys.path.insert(0, _THIS_DIR)
-    import muse_cli_common as _common  # noqa: E402
+    _common = sys.modules.get("bridge.muse_cli_common")  # type: ignore[assignment]
+    if _common is None:
+        _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+        if _THIS_DIR not in sys.path:
+            sys.path.append(_THIS_DIR)
+        import muse_cli_common as _common  # type: ignore[no-redef] # noqa: E402
 
 
 DownloadSecurityError = _common.DownloadSecurityError
@@ -49,28 +52,18 @@ MuseProfilePaths = _common.MuseProfilePaths
 MuseReadonlyError = _common.MuseReadonlyError
 MuseSecurityError = _common.MuseSecurityError
 
-WRAPPER_ONLY_SUBCOMMANDS = frozenset({"profile init", "profile show"})
+WRAPPER_ONLY_SUBCOMMANDS = frozenset({"profile init", "profile update", "profile show", "profile list", "check-egress"})
 ALL_CTL_SUBCOMMANDS = _common.MUSE_CTL_ALLOWED_SUBCOMMANDS | WRAPPER_ONLY_SUBCOMMANDS
 
 _COOKIE_KV_SPLIT_RE = re.compile(r"\s*;\s*")
-_PROTECTED_BROWSER_ENV_SINGLE = (
-    "AGY_LIVE_BROWSER_PINNED_PROFILE",
-    "AGY_GOOGLE_PINNED_PROFILE",
-    "BROWSER_HUB_PINNED_PROFILE",
-)
-_PROTECTED_BROWSER_ENV_LIST = ("AGY_MUSE_PROTECTED_BROWSER_PROFILES",)
-_PROTECTED_BROWSER_DIR_ENV = (
-    "AGY_LIVE_BROWSER_PINNED_PROFILE_DIR",
-    "GOOGLE_PROFILE_DIR",
-)
 
 
 def _default_browser_profiles_file() -> str:
-    return os.path.join(os.path.expanduser("~"), ".config", "agy-live-browser", "profiles.json")
+    return _common._default_browser_profiles_file()
 
 
 def _default_browser_profiles_dir() -> str:
-    return os.path.join(os.path.expanduser("~"), ".local", "share", "camoufox-profiles")
+    return _common._default_browser_profiles_dir()
 
 
 def _extract_secret_values(payload: Any) -> List[str]:
@@ -148,10 +141,10 @@ def _enforce_wrapper_readonly(
     if not _common.is_readonly_mode(readonly, env=env):
         return
     cmd = str(subcommand or "").strip()
-    if cmd == "profile show":
+    if cmd in ("profile show", "profile list", "check-egress"):
         return
-    if cmd == "profile init":
-        raise MuseReadonlyError("READONLY_DENIED: mutating command 'profile init' is blocked in readonly mode")
+    if cmd in ("profile init", "profile update"):
+        raise MuseReadonlyError(f"READONLY_DENIED: mutating command {cmd!r} is blocked in readonly mode")
     _common.enforce_muse_readonly(
         cmd,
         readonly=readonly,
@@ -161,171 +154,15 @@ def _enforce_wrapper_readonly(
 
 
 def _profile_extra_env(meta: Mapping[str, Any]) -> Dict[str, str]:
-    extra: Dict[str, str] = {}
-    if meta.get("vm_id") is not None and str(meta.get("vm_id")).strip():
-        extra["MUSE_VM_ID"] = str(meta["vm_id"]).strip()
-    if meta.get("node_id") is not None and str(meta.get("node_id")).strip():
-        extra["MUSE_NODE_ID"] = str(meta["node_id"]).strip()
-    return extra
+    return _common._profile_extra_env(meta)
 
 
 # ---------------------------------------------------------------- MC5 Browser Profile Isolation Guard
-def _collect_protected_browser_names(env: Mapping[str, str]) -> Set[str]:
-    names: Set[str] = set(_common.PROTECTED_BROWSER_PROFILES)
-    for key in _PROTECTED_BROWSER_ENV_SINGLE:
-        val = str(env.get(key) or "").strip()
-        if val:
-            names.add(val)
-    for key in _PROTECTED_BROWSER_ENV_LIST:
-        raw = str(env.get(key) or "").strip()
-        if raw:
-            for item in re.split(r"[,:]", raw):
-                tok = item.strip()
-                if tok:
-                    names.add(tok)
-    return names
-
-
-def _load_browser_registry(registry_path: str) -> Dict[str, Dict[str, Any]]:
-    _common._reject_if_symlink(registry_path, "browser profiles registry")
-    if not os.path.exists(registry_path):
-        return {}
-    st = os.lstat(registry_path)
-    if not stat.S_ISREG(st.st_mode):
-        raise MuseSecurityError(f"INVALID_BROWSER_REGISTRY: {registry_path!r} must be a regular non-symlink file")
-    try:
-        with open(registry_path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except Exception as exc:
-        raise MuseSecurityError(f"INVALID_BROWSER_REGISTRY: failed to parse {registry_path!r}: {exc}") from exc
-
-    if not isinstance(raw, dict):
-        raise MuseSecurityError("INVALID_BROWSER_REGISTRY: registry root must be a JSON object")
-    entries_raw = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else raw
-    if not isinstance(entries_raw, dict):
-        raise MuseSecurityError("INVALID_BROWSER_REGISTRY: profiles mapping must be a JSON object")
-    out: Dict[str, Dict[str, Any]] = {}
-    for k, v in entries_raw.items():
-        if isinstance(v, dict):
-            out[str(k)] = dict(v)
-    return out
-
-
-def _is_registry_entry_protected(name: str, entry: Mapping[str, Any], protected_names_lower: Set[str]) -> bool:
-    if name.strip().lower() in protected_names_lower:
-        return True
-    if bool(entry.get("pinned")):
-        return True
-    if bool(entry.get("allow_google")):
-        return True
-    if bool(entry.get("is_primary")):
-        return True
-    return False
-
-
-def _dirs_collide(dir_a: str, dir_b: str) -> bool:
-    real_a = os.path.realpath(os.path.abspath(dir_a))
-    real_b = os.path.realpath(os.path.abspath(dir_b))
-    if real_a == real_b:
-        return True
-    try:
-        common = os.path.commonpath([real_a, real_b])
-    except ValueError:
-        return False
-    return common in (real_a, real_b)
-
-
-def validate_browser_profile_isolation(
-    browser_profile: Any,
-    *,
-    browser_profiles_path: Optional[Union[str, os.PathLike[str]]] = None,
-    browser_profiles_dir: Optional[Union[str, os.PathLike[str]]] = None,
-    browser_profile_dir: Optional[Union[str, os.PathLike[str]]] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> Dict[str, Any]:
-    """Fail-closed MC5 isolation check for a dedicated `relogin` browser profile.
-
-    Rejects missing/invalid names, `default`/`pinned`, env-declared pinned/protected
-    profiles, registry entries marked `pinned=True` / `allow_google=True` /
-    `is_primary=True`, symlinks, and `realpath` collisions with protected profile dirs.
-    """
-    e = os.environ if env is None else env
-    if not isinstance(browser_profile, str) or not browser_profile.strip():
-        raise MuseSecurityError(
-            "MISSING_BROWSER_PROFILE: relogin requires an explicit isolated non-protected browser_profile"
-        )
-    try:
-        clean_bp = _common.validate_profile_name(browser_profile.strip())
-    except ValueError as exc:
-        raise MuseSecurityError(f"INVALID_BROWSER_PROFILE: {exc}") from exc
-
-    protected_names = _collect_protected_browser_names(e)
-    protected_names_lower = {n.lower() for n in protected_names}
-    if clean_bp.lower() in protected_names_lower:
-        raise MuseSecurityError(
-            f"PROTECTED_BROWSER_PROFILE: browser_profile {clean_bp!r} is protected and forbidden for muse-cli relogin"
-        )
-
-    reg_raw = (
-        str(browser_profiles_path)
-        if browser_profiles_path is not None
-        else (str(e.get("AGY_LIVE_BROWSER_PROFILES_FILE") or "").strip() or _default_browser_profiles_file())
-    )
-    registry_path = os.path.abspath(os.path.expanduser(reg_raw))
-
-    data_raw = (
-        str(browser_profiles_dir)
-        if browser_profiles_dir is not None
-        else (str(e.get("AGY_LIVE_BROWSER_PROFILES_DIR") or "").strip() or _default_browser_profiles_dir())
-    )
-    profiles_data_dir = os.path.abspath(os.path.expanduser(data_raw))
-    _common._reject_if_symlink(profiles_data_dir, "browser_profiles_dir")
-
-    registry = _load_browser_registry(registry_path)
-    target_entry = registry.get(clean_bp)
-    if target_entry is not None and _is_registry_entry_protected(clean_bp, target_entry, protected_names_lower):
-        raise MuseSecurityError(
-            f"PROTECTED_BROWSER_PROFILE: registry entry {clean_bp!r} is marked pinned/allow_google/is_primary"
-        )
-
-    protected_dirs: List[str] = []
-    for name, entry in registry.items():
-        if _is_registry_entry_protected(name, entry, protected_names_lower):
-            raw_dir = str(entry.get("user_data_dir") or "").strip()
-            pdir = os.path.abspath(os.path.expanduser(raw_dir)) if raw_dir else os.path.join(profiles_data_dir, name)
-            protected_dirs.append(pdir)
-    for key in _PROTECTED_BROWSER_DIR_ENV:
-        raw_dir = str(e.get(key) or "").strip()
-        if raw_dir:
-            protected_dirs.append(os.path.abspath(os.path.expanduser(raw_dir)))
-
-    if browser_profile_dir is not None and str(browser_profile_dir).strip():
-        target_dir = os.path.abspath(os.path.expanduser(str(browser_profile_dir).strip()))
-    elif target_entry is not None and str(target_entry.get("user_data_dir") or "").strip():
-        target_dir = os.path.abspath(os.path.expanduser(str(target_entry["user_data_dir"]).strip()))
-    else:
-        target_dir = os.path.join(profiles_data_dir, clean_bp)
-
-    _common._reject_if_symlink(target_dir, "browser_profile_dir")
-    parent_dir = os.path.dirname(target_dir)
-    if parent_dir:
-        _common._reject_if_symlink(parent_dir, "browser_profile_dir parent")
-    if os.path.commonpath([os.path.abspath(profiles_data_dir), target_dir]) == os.path.abspath(profiles_data_dir):
-        _common._ensure_no_symlink_ancestors(target_dir, profiles_data_dir, "browser_profile_dir")
-
-    real_target = os.path.realpath(target_dir)
-    for pdir in protected_dirs:
-        if _dirs_collide(real_target, pdir):
-            raise MuseSecurityError(
-                f"BROWSER_PROFILE_COLLISION: browser_profile {clean_bp!r} resolves to protected directory"
-            )
-
-    return {
-        "browser_profile": clean_bp,
-        "browser_profile_dir": real_target,
-        "registry_path": registry_path,
-        "profiles_data_dir": profiles_data_dir,
-    }
+validate_browser_profile_isolation = _common.validate_browser_profile_isolation
+_collect_protected_browser_names = _common.collect_protected_browser_names
+_load_browser_registry = _common.load_browser_registry_readonly
+_is_registry_entry_protected = _common.is_registry_entry_protected
+_dirs_collide = _common._dirs_collide
 
 
 def _normalize_cookies_payload(raw_cookies: Any) -> Tuple[str, List[str]]:
@@ -715,10 +552,134 @@ def relogin_profile(
         }
 
 
+def _build_profile_meta_updates(
+    *,
+    extra_meta: Optional[Mapping[str, Any]] = None,
+    email: Optional[str] = None,
+    relogin_method: Optional[str] = None,
+    browser_profile: Optional[str] = None,
+    mail_account: Optional[str] = None,
+    vm_id: Optional[str] = None,
+    node_id: Optional[str] = None,
+    login_url: Optional[str] = None,
+    egress_mode: Optional[str] = None,
+    proxy_bao_ref: Optional[str] = None,
+    proxy_bao_field: Optional[str] = None,
+    local_proxy_url: Optional[str] = None,
+    egress_pool_node: Optional[str] = None,
+    expected_exit_ip: Optional[str] = None,
+    egress_provider: Optional[str] = None,
+    egress_region: Optional[str] = None,
+    fingerprint: Optional[Mapping[str, Any]] = None,
+    fingerprint_preset: Optional[str] = None,
+    impersonate: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    accept_language: Optional[str] = None,
+    sec_ch_ua: Optional[str] = None,
+    sec_ch_ua_platform: Optional[str] = None,
+    timezone: Optional[str] = None,
+    fingerprint_os: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    updates: Dict[str, Any] = {}
+    if extra_meta:
+        _common._scan_nested_forbidden_meta(extra_meta)
+        updates.update(dict(extra_meta))
+    if email is not None:
+        updates["email"] = str(email).strip()
+    if relogin_method is not None:
+        updates["relogin_method"] = str(relogin_method).strip()
+    if browser_profile is not None:
+        updates["browser_profile"] = _common.validate_profile_name(str(browser_profile).strip())
+    if mail_account is not None:
+        updates["mail_account"] = str(mail_account).strip()
+    if vm_id is not None:
+        updates["vm_id"] = str(vm_id).strip()
+    if node_id is not None:
+        updates["node_id"] = str(node_id).strip()
+    if login_url is not None:
+        updates["login_url"] = str(login_url).strip()
+    if egress_mode is not None:
+        updates["egress_mode"] = str(egress_mode).strip().lower()
+    if proxy_bao_ref is not None:
+        updates["proxy_bao_ref"] = str(proxy_bao_ref).strip()
+    if proxy_bao_field is not None:
+        updates["proxy_bao_field"] = str(proxy_bao_field).strip()
+    if local_proxy_url is not None:
+        updates["local_proxy_url"] = str(local_proxy_url).strip()
+    if egress_pool_node is not None:
+        updates["egress_pool_node"] = str(egress_pool_node).strip()
+    if expected_exit_ip is not None:
+        updates["expected_exit_ip"] = str(expected_exit_ip).strip()
+    if egress_provider is not None:
+        updates["egress_provider"] = str(egress_provider).strip()
+    if egress_region is not None:
+        updates["egress_region"] = str(egress_region).strip()
+
+    fp_updates: Dict[str, Any] = {}
+    if isinstance(updates.get("fingerprint"), Mapping):
+        fp_updates.update(dict(updates["fingerprint"]))
+    elif "fingerprint" in updates and updates["fingerprint"] is not None:
+        raise ValueError("INVALID_FINGERPRINT: fingerprint must be a JSON object")
+    if fingerprint is not None:
+        if not isinstance(fingerprint, Mapping):
+            raise ValueError("INVALID_FINGERPRINT: fingerprint must be a mapping")
+        _common._scan_nested_forbidden_meta(fingerprint, path="fingerprint")
+        fp_updates.update(dict(fingerprint))
+    for k, v in (
+        ("preset", fingerprint_preset),
+        ("impersonate", impersonate),
+        ("user_agent", user_agent),
+        ("accept_language", accept_language),
+        ("sec_ch_ua", sec_ch_ua),
+        ("sec_ch_ua_platform", sec_ch_ua_platform),
+        ("timezone", timezone),
+        ("os", fingerprint_os),
+    ):
+        if v is not None:
+            fp_updates[k] = str(v).strip()
+    if fp_updates:
+        updates["fingerprint"] = fp_updates
+    return updates, fp_updates
+
+
+def _merge_profile_meta_updates(
+    existing: Mapping[str, Any],
+    updates: Mapping[str, Any],
+    fp_updates: Mapping[str, Any],
+) -> Dict[str, Any]:
+    merged = dict(existing)
+    for k, v in updates.items():
+        if k == "fingerprint":
+            continue
+        merged[k] = v
+
+    if "egress_mode" in updates:
+        mode = str(updates["egress_mode"] or "direct").strip().lower()
+        if mode == "direct":
+            merged.pop("proxy_bao_ref", None)
+            merged.pop("proxy_bao_field", None)
+            merged.pop("local_proxy_url", None)
+        elif mode == "local_proxy":
+            merged.pop("proxy_bao_ref", None)
+            merged.pop("proxy_bao_field", None)
+        elif mode == "proxy_bao":
+            merged.pop("local_proxy_url", None)
+
+    if fp_updates:
+        if isinstance(existing.get("fingerprint"), Mapping) and not fp_updates.get("preset") and not fp_updates.get("impersonate"):
+            combined_fp = dict(existing["fingerprint"])
+            combined_fp.update(fp_updates)
+            merged["fingerprint"] = combined_fp
+        else:
+            merged["fingerprint"] = dict(fp_updates)
+
+    return _common.sanitize_profile_metadata(merged)
+
+
 # ---------------------------------------------------------------- Core Wrapper Dispatcher
 def run_muse_ctl(
     *,
-    profile: str,
+    profile: Optional[str] = None,
     subcommand: str,
     base_dir: Optional[Union[str, os.PathLike[str]]] = None,
     task_root: Optional[Union[str, os.PathLike[str]]] = None,
@@ -742,7 +703,7 @@ def run_muse_ctl(
     include_all: bool = False,
     raw: bool = False,
     force: bool = False,
-    # Profile init args
+    # Profile init / update args
     email: Optional[str] = None,
     relogin_method: Optional[str] = None,
     browser_profile: Optional[str] = None,
@@ -750,7 +711,31 @@ def run_muse_ctl(
     vm_id: Optional[str] = None,
     node_id: Optional[str] = None,
     login_url: Optional[str] = None,
+    egress_mode: Optional[str] = None,
+    proxy_bao_ref: Optional[str] = None,
+    proxy_bao_field: Optional[str] = None,
+    local_proxy_url: Optional[str] = None,
+    egress_pool_node: Optional[str] = None,
+    expected_exit_ip: Optional[str] = None,
+    egress_provider: Optional[str] = None,
+    egress_region: Optional[str] = None,
+    fingerprint: Optional[Mapping[str, Any]] = None,
+    fingerprint_preset: Optional[str] = None,
+    impersonate: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    accept_language: Optional[str] = None,
+    sec_ch_ua: Optional[str] = None,
+    sec_ch_ua_platform: Optional[str] = None,
+    timezone: Optional[str] = None,
+    fingerprint_os: Optional[str] = None,
+    auto_fingerprint: bool = False,
+    confirm_egress_change: bool = False,
+    confirm_fingerprint_change: bool = False,
     extra_meta: Optional[Mapping[str, Any]] = None,
+    # Diagnostics / check-egress args
+    probe_url: Optional[str] = None,
+    bao_runner: Optional[Callable[[Sequence[str], Mapping[str, str]], Tuple[int, str, str]]] = None,
+    egress_probe_fn: Optional[Callable[..., str]] = None,
     # Download quota / test overrides
     max_download_files: int = _common.DEFAULT_MAX_DOWNLOAD_FILES,
     max_download_total_bytes: int = _common.DEFAULT_MAX_DOWNLOAD_TOTAL_BYTES,
@@ -763,8 +748,7 @@ def run_muse_ctl(
     otp_fetcher_fn: Optional[Callable[..., Optional[str]]] = None,
     cookie_exporter_fn: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Execute one strictly whitelisted `muse_ctl` action with full MC1–MC6 enforcement."""
-    clean_profile = _common.validate_profile_name(profile)
+    """Execute one strictly whitelisted `muse_ctl` action with full MC1–MC6 & MI1–MI8 enforcement."""
     cmd = str(subcommand or "").strip()
     if cmd not in ALL_CTL_SUBCOMMANDS:
         raise MuseSecurityError(
@@ -779,52 +763,182 @@ def run_muse_ctl(
         download_dir=effective_dl_dir,
     )
 
+    if cmd == "profile list":
+        return _common.scan_profiles_readonly(
+            base_dir=base_dir,
+            browser_profiles_path=browser_profiles_path,
+            browser_profiles_dir=browser_profiles_dir,
+            env=env,
+        )
+
+    clean_profile = _common.validate_profile_name(profile)
+
     if cmd == "profile show":
         paths = _common.resolve_profile_paths(clean_profile, base_dir=base_dir, create=False)
-        meta = _common.load_profile_meta(paths)
+        meta_exists = os.path.exists(paths.profile_meta_file)
+        issues: List[Dict[str, str]] = []
+        meta: Dict[str, Any] = {}
+        valid = False
+        if meta_exists:
+            try:
+                meta = _common.load_validated_profile_meta(paths, fix_perms=False)
+                valid = True
+            except Exception as exc:
+                issues.append(
+                    {
+                        "code": "INVALID_PROFILE_META",
+                        "severity": "error",
+                        "message": _common.scrub_muse_secrets(str(exc)),
+                    }
+                )
         if os.path.exists(paths.cookies_file) or os.path.islink(paths.cookies_file):
             _common._reject_if_symlink(paths.cookies_file, "cookies.txt")
+        browser_check = (
+            _common.inspect_browser_profile_consistency(
+                meta,
+                browser_profiles_path=browser_profiles_path,
+                browser_profiles_dir=browser_profiles_dir,
+                env=env,
+            )
+            if valid
+            else {"bound": False, "registered": None, "protected": False, "issues": []}
+        )
+        issues.extend(browser_check.get("issues", []))
+        if browser_check.get("protected"):
+            valid = False
         return {
-            "ok": True,
+            "ok": (not meta_exists) or valid,
+            "valid": valid,
             "subcommand": "profile show",
             "profile": clean_profile,
-            "exists": os.path.exists(paths.profile_meta_file),
+            "exists": meta_exists,
             "profile_dir": paths.profile_dir,
             "profile_meta_file": paths.profile_meta_file,
             "cookies_present": os.path.exists(paths.cookies_file),
+            "egress": _common.extract_egress_spec(meta) if valid else None,
+            "fingerprint": _common.extract_fingerprint_spec(meta) if valid else None,
+            "browser_registry": browser_check,
+            "issues": issues,
             "meta": _scrub_obj(meta),
         }
 
-    if cmd == "profile init":
-        updates: Dict[str, Any] = {}
-        if extra_meta:
-            updates.update(dict(extra_meta))
-        if email is not None:
-            updates["email"] = str(email).strip()
-        if relogin_method is not None:
-            updates["relogin_method"] = str(relogin_method).strip()
-        if browser_profile is not None:
-            updates["browser_profile"] = _common.validate_profile_name(str(browser_profile).strip())
-        if mail_account is not None:
-            updates["mail_account"] = str(mail_account).strip()
-        if vm_id is not None:
-            updates["vm_id"] = str(vm_id).strip()
-        if node_id is not None:
-            updates["node_id"] = str(node_id).strip()
-        if login_url is not None:
-            updates["login_url"] = str(login_url).strip()
+    if cmd == "check-egress":
+        return _common.check_profile_egress_readonly(
+            clean_profile,
+            base_dir=base_dir,
+            probe_url=probe_url,
+            timeout_sec=timeout_sec,
+            binary_path=binary_path,
+            allowed_bins=allowed_bins,
+            browser_profiles_path=browser_profiles_path,
+            browser_profiles_dir=browser_profiles_dir,
+            env=env,
+            bao_runner=bao_runner,
+            egress_probe_fn=egress_probe_fn,
+        )
 
-        _common.sanitize_profile_metadata(updates)
+    if cmd in ("profile init", "profile update"):
+        updates, fp_updates = _build_profile_meta_updates(
+            extra_meta=extra_meta,
+            email=email,
+            relogin_method=relogin_method,
+            browser_profile=browser_profile,
+            mail_account=mail_account,
+            vm_id=vm_id,
+            node_id=node_id,
+            login_url=login_url,
+            egress_mode=egress_mode,
+            proxy_bao_ref=proxy_bao_ref,
+            proxy_bao_field=proxy_bao_field,
+            local_proxy_url=local_proxy_url,
+            egress_pool_node=egress_pool_node,
+            expected_exit_ip=expected_exit_ip,
+            egress_provider=egress_provider,
+            egress_region=egress_region,
+            fingerprint=fingerprint,
+            fingerprint_preset=fingerprint_preset,
+            impersonate=impersonate,
+            user_agent=user_agent,
+            accept_language=accept_language,
+            sec_ch_ua=sec_ch_ua,
+            sec_ch_ua_platform=sec_ch_ua_platform,
+            timezone=timezone,
+            fingerprint_os=fingerprint_os,
+        )
+
+        paths = _common.resolve_profile_paths(clean_profile, base_dir=base_dir, create=False)
+        pre_existing = _common.load_profile_meta(paths, fix_perms=False) if os.path.exists(paths.profile_meta_file) else {}
+        if cmd == "profile update" and not pre_existing:
+            raise MuseSecurityError(
+                f"MISSING_PROFILE_META: profile.json not found for {clean_profile!r}; run 'profile init' first"
+            )
+
+        if auto_fingerprint and not fp_updates and not pre_existing.get("fingerprint"):
+            scan = _common.scan_profiles_readonly(base_dir=base_dir, env=env)
+            existing_metas: List[Mapping[str, Any]] = []
+            for p_entry in scan.get("profiles", []):
+                if p_entry.get("profile") != clean_profile and p_entry.get("fingerprint"):
+                    existing_metas.append({"fingerprint": p_entry["fingerprint"]})
+            rec_fp = _common.recommend_fingerprint(existing_metas, preferred_os=fingerprint_os)
+            fp_updates = dict(rec_fp)
+            updates["fingerprint"] = dict(rec_fp)
+
+        candidate_preview = _merge_profile_meta_updates(pre_existing, updates, fp_updates)
+
+        if candidate_preview.get("browser_profile"):
+            _common.validate_browser_profile_isolation(
+                candidate_preview["browser_profile"],
+                browser_profiles_path=browser_profiles_path,
+                browser_profiles_dir=browser_profiles_dir,
+                browser_profile_dir=browser_profile_dir,
+                env=env,
+            )
+
+        if pre_existing:
+            old_egress = _common.extract_egress_spec(pre_existing)
+            new_egress = _common.extract_egress_spec(candidate_preview)
+            if new_egress != old_egress and not confirm_egress_change:
+                raise MuseSecurityError(
+                    "EGRESS_CHANGE_UNCONFIRMED: egress configuration changed; pass --confirm-egress-change to apply"
+                )
+            old_fp = _common.extract_fingerprint_spec(pre_existing)
+            new_fp = _common.extract_fingerprint_spec(candidate_preview)
+            if new_fp != old_fp and not confirm_fingerprint_change:
+                raise MuseSecurityError(
+                    "FINGERPRINT_CHANGE_UNCONFIRMED: fingerprint configuration changed; pass --confirm-fingerprint-change to apply"
+                )
+
+        _common.check_profile_collisions(clean_profile, candidate_preview, base_dir=base_dir)
+
         paths = _common.resolve_profile_paths(clean_profile, base_dir=base_dir, create=True)
+        changed = False
         with MuseProfileLock(paths.lock_file, timeout_sec=lock_timeout):
-            existing = _common.load_profile_meta(paths)
-            merged = dict(existing)
-            merged.update(updates)
-            saved = _common.save_profile_meta(paths, merged)
+            existing = _common.load_profile_meta(paths, fix_perms=False)
+            merged = _merge_profile_meta_updates(existing, updates, fp_updates)
+            if existing:
+                old_egress = _common.extract_egress_spec(existing)
+                new_egress = _common.extract_egress_spec(merged)
+                if new_egress != old_egress and not confirm_egress_change:
+                    raise MuseSecurityError(
+                        "EGRESS_CHANGE_UNCONFIRMED: egress configuration changed; pass --confirm-egress-change to apply"
+                    )
+                old_fp = _common.extract_fingerprint_spec(existing)
+                new_fp = _common.extract_fingerprint_spec(merged)
+                if new_fp != old_fp and not confirm_fingerprint_change:
+                    raise MuseSecurityError(
+                        "FINGERPRINT_CHANGE_UNCONFIRMED: fingerprint configuration changed; pass --confirm-fingerprint-change to apply"
+                    )
+            _common.check_profile_collisions(clean_profile, merged, base_dir=base_dir)
+            if existing and merged == existing:
+                saved = dict(existing)
+            else:
+                saved = _common.save_profile_meta(paths, merged)
+                changed = True
         return {
             "ok": True,
-            "subcommand": "profile init",
+            "subcommand": cmd,
             "profile": clean_profile,
+            "changed": changed,
             "profile_dir": paths.profile_dir,
             "profile_meta_file": paths.profile_meta_file,
             "meta": _scrub_obj(saved),
@@ -847,7 +961,7 @@ def run_muse_ctl(
             cookie_exporter_fn=cookie_exporter_fn,
         )
 
-    # muse-cli subprocess path (MC1, MC2, MC3, MC4)
+    # muse-cli subprocess path (MC1, MC2, MC3, MC4, MI1–MI5)
     resolved_bin = _common.validate_muse_cli_binary(
         binary_path,
         allowed_bins=allowed_bins,
@@ -862,10 +976,10 @@ def run_muse_ctl(
             effective_dl_dir,
             task_root=effective_task_root,
             require_empty=True,
-            create=True,
+            create=False,
         )
 
-    argv = _common.build_muse_cli_argv(
+    full_argv = _common.build_muse_cli_argv(
         resolved_bin,
         cmd,
         thread=thread,
@@ -881,19 +995,28 @@ def run_muse_ctl(
         force=force,
     )
 
-    paths = _common.resolve_profile_paths(clean_profile, base_dir=base_dir, create=True)
-    meta = _common.load_profile_meta(paths)
-    child_env = _common.build_minimal_muse_env(
-        paths.home_dir,
-        source_env=env,
-        extra_env=_profile_extra_env(meta),
+    plan = _common.prepare_muse_execution(
+        profile=clean_profile,
+        resolved_bin=resolved_bin,
+        muse_args=full_argv[1:],
+        base_dir=base_dir,
+        env=env,
+        bao_runner=bao_runner,
+        create_profile_dirs=True,
     )
 
-    with MuseProfileLock(paths.lock_file, timeout_sec=lock_timeout):
+    if effective_dl_dir is not None and effective_task_root is not None:
+        real_dl_dir = _common.validate_download_dir(
+            effective_dl_dir,
+            task_root=effective_task_root,
+            require_empty=True,
+            create=True,
+        )
+
+    with MuseProfileLock(plan.paths.lock_file, timeout_sec=lock_timeout):
         try:
-            res = _common.run_muse_subprocess(
-                argv,
-                env=child_env,
+            res = _common.run_muse_execution_plan(
+                plan,
                 cwd=effective_task_root,
                 timeout_sec=timeout_sec,
                 cancel_event=cancel_event,
@@ -942,14 +1065,46 @@ def run_muse_ctl(
 
 
 # ---------------------------------------------------------------- CLI Parser & Main
+def _add_profile_meta_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--email", default=None)
+    subparser.add_argument("--relogin-method", default=None)
+    subparser.add_argument("--browser-profile", default=None)
+    subparser.add_argument("--browser-profiles-file", default=None, dest="browser_profiles_path")
+    subparser.add_argument("--browser-profiles-dir", default=None, dest="browser_profiles_dir")
+    subparser.add_argument("--mail-account", default=None)
+    subparser.add_argument("--vm-id", default=None)
+    subparser.add_argument("--node-id", default=None)
+    subparser.add_argument("--login-url", default=None)
+    subparser.add_argument("--egress-mode", default=None, choices=sorted(_common.MUSE_EGRESS_MODES))
+    subparser.add_argument("--proxy-bao-ref", default=None)
+    subparser.add_argument("--proxy-bao-field", default=None)
+    subparser.add_argument("--local-proxy-url", default=None)
+    subparser.add_argument("--egress-pool-node", default=None)
+    subparser.add_argument("--expected-exit-ip", default=None)
+    subparser.add_argument("--egress-provider", default=None)
+    subparser.add_argument("--egress-region", default=None)
+    subparser.add_argument("--fingerprint-preset", default=None)
+    subparser.add_argument("--impersonate", default=None)
+    subparser.add_argument("--user-agent", default=None)
+    subparser.add_argument("--accept-language", default=None)
+    subparser.add_argument("--sec-ch-ua", default=None)
+    subparser.add_argument("--sec-ch-ua-platform", default=None)
+    subparser.add_argument("--timezone", default=None)
+    subparser.add_argument("--fingerprint-os", default=None)
+    subparser.add_argument("--auto-fingerprint", action="store_true")
+    subparser.add_argument("--confirm-egress-change", action="store_true")
+    subparser.add_argument("--confirm-fingerprint-change", action="store_true")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="muse-ctl",
-        description="Restricted, profile-isolated wrapper for muse-cli (MC1–MC6 enforced).",
+        description="Restricted, profile-isolated wrapper for muse-cli (MC1–MC6 & MI1–MI8 enforced).",
     )
     parser.add_argument(
         "--profile",
-        required=True,
+        required=False,
+        default=None,
         help="Isolated profile identifier (^[a-z0-9][a-z0-9_-]{0,63}$).",
     )
     parser.add_argument("--base-dir", default=None, help="Override base directory for profiles.")
@@ -964,14 +1119,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof = sub.add_parser("profile", help="Manage non-secret profile metadata.")
     p_prof_sub = p_prof.add_subparsers(dest="profile_action", required=True)
     p_init = p_prof_sub.add_parser("init", help="Initialize or update profile.json metadata (no secrets).")
-    p_init.add_argument("--email", default=None)
-    p_init.add_argument("--relogin-method", default=None)
-    p_init.add_argument("--browser-profile", default=None)
-    p_init.add_argument("--mail-account", default=None)
-    p_init.add_argument("--vm-id", default=None)
-    p_init.add_argument("--node-id", default=None)
-    p_init.add_argument("--login-url", default=None)
-    p_prof_sub.add_parser("show", help="Show profile metadata (readonly-safe).")
+    _add_profile_meta_args(p_init)
+    p_update = p_prof_sub.add_parser("update", help="Update existing profile.json metadata with confirmation.")
+    _add_profile_meta_args(p_update)
+    p_show = p_prof_sub.add_parser("show", help="Show profile metadata (readonly-safe).")
+    p_show.add_argument("--browser-profiles-file", default=None, dest="browser_profiles_path")
+    p_show.add_argument("--browser-profiles-dir", default=None, dest="browser_profiles_dir")
+    p_list = p_prof_sub.add_parser("list", help="List all profiles and diagnostics (readonly-safe, no --profile).")
+    p_list.add_argument("--base-dir", default=argparse.SUPPRESS)
+    p_list.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+    p_list.add_argument("--readonly", action="store_true", default=argparse.SUPPRESS)
+    p_list.add_argument("--browser-profiles-file", default=None, dest="browser_profiles_path")
+    p_list.add_argument("--browser-profiles-dir", default=None, dest="browser_profiles_dir")
+
+    p_check = sub.add_parser("check-egress", help="Verify profile egress proxy and expected exit IP (readonly-safe).")
+    p_check.add_argument("--probe-url", default=None)
+    p_check.add_argument("--browser-profiles-file", default=None, dest="browser_profiles_path")
+    p_check.add_argument("--browser-profiles-dir", default=None, dest="browser_profiles_dir")
 
     sub.add_parser("status", help="Show muse-cli status (readonly-safe).")
 
@@ -1009,6 +1173,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_relogin = sub.add_parser("relogin", help="Controlled CloudMail OTP relogin into isolated browser profile.")
     p_relogin.add_argument("--browser-profile", default=None)
     p_relogin.add_argument("--browser-profiles-file", default=None, dest="browser_profiles_path")
+    p_relogin.add_argument("--browser-profiles-dir", default=None, dest="browser_profiles_dir")
 
     return parser
 
@@ -1041,6 +1206,8 @@ def main(
     browser_login_fn: Optional[Callable[..., Mapping[str, Any]]] = None,
     otp_fetcher_fn: Optional[Callable[..., Optional[str]]] = None,
     cookie_exporter_fn: Optional[Callable[..., Any]] = None,
+    bao_runner: Optional[Callable[[Sequence[str], Mapping[str, str]], Tuple[int, str, str]]] = None,
+    egress_probe_fn: Optional[Callable[..., str]] = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1048,6 +1215,9 @@ def main(
     cmd = args.subcommand
     if cmd == "profile":
         cmd = f"profile {args.profile_action}"
+
+    if cmd != "profile list" and not args.profile:
+        parser.error("the following arguments are required: --profile")
 
     try:
         result = run_muse_ctl(
@@ -1080,7 +1250,30 @@ def main(
             vm_id=getattr(args, "vm_id", None),
             node_id=getattr(args, "node_id", None),
             login_url=getattr(args, "login_url", None),
+            egress_mode=getattr(args, "egress_mode", None),
+            proxy_bao_ref=getattr(args, "proxy_bao_ref", None),
+            proxy_bao_field=getattr(args, "proxy_bao_field", None),
+            local_proxy_url=getattr(args, "local_proxy_url", None),
+            egress_pool_node=getattr(args, "egress_pool_node", None),
+            expected_exit_ip=getattr(args, "expected_exit_ip", None),
+            egress_provider=getattr(args, "egress_provider", None),
+            egress_region=getattr(args, "egress_region", None),
+            fingerprint_preset=getattr(args, "fingerprint_preset", None),
+            impersonate=getattr(args, "impersonate", None),
+            user_agent=getattr(args, "user_agent", None),
+            accept_language=getattr(args, "accept_language", None),
+            sec_ch_ua=getattr(args, "sec_ch_ua", None),
+            sec_ch_ua_platform=getattr(args, "sec_ch_ua_platform", None),
+            timezone=getattr(args, "timezone", None),
+            fingerprint_os=getattr(args, "fingerprint_os", None),
+            auto_fingerprint=bool(getattr(args, "auto_fingerprint", False)),
+            confirm_egress_change=bool(getattr(args, "confirm_egress_change", False)),
+            confirm_fingerprint_change=bool(getattr(args, "confirm_fingerprint_change", False)),
+            probe_url=getattr(args, "probe_url", None),
+            bao_runner=bao_runner,
+            egress_probe_fn=egress_probe_fn,
             browser_profiles_path=getattr(args, "browser_profiles_path", None),
+            browser_profiles_dir=getattr(args, "browser_profiles_dir", None),
             browser_login_fn=browser_login_fn,
             otp_fetcher_fn=otp_fetcher_fn,
             cookie_exporter_fn=cookie_exporter_fn,

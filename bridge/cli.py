@@ -36,6 +36,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "pi_driver.py",
     "external_drivers.py",
     "muse_cli_common.py",
+    "muse_cli_runtime.py",
     "muse_ctl.py",
     "muse_cli_driver.py",
     "federation_registry.py",

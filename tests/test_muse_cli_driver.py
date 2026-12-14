@@ -22,19 +22,34 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_DIR = REPO_ROOT / "bridge"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
-for _p in (str(REPO_ROOT), str(BRIDGE_DIR), str(SCRIPTS_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import agent_driver  # noqa: E402
-import bot_bus  # noqa: E402
-import external_drivers  # noqa: E402
-import federation_hub  # noqa: E402
-import federation_registry  # noqa: E402
-import muse_cli_common  # noqa: E402
-import muse_cli_driver  # noqa: E402
-import muse_ctl  # noqa: E402
+def _ensure_repo_root_sys_path() -> None:
+    repo_real = os.path.realpath(str(REPO_ROOT))
+    bridge_real = os.path.realpath(str(BRIDGE_DIR))
+    sys.path[:] = [
+        p for p in sys.path
+        if not (p and os.path.realpath(p) == bridge_real)
+    ]
+    if not any(os.path.realpath(p or ".") == repo_real for p in sys.path[:1]):
+        sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != repo_real]
+        sys.path.insert(0, str(REPO_ROOT))
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.append(str(SCRIPTS_DIR))
+
+
+_ensure_repo_root_sys_path()
+
+from bridge import agent_driver  # noqa: E402
+from bridge import bot_bus  # noqa: E402
+from bridge import external_drivers  # noqa: E402
+from bridge import federation_hub  # noqa: E402
+from bridge import federation_registry  # noqa: E402
+from bridge import muse_cli_common  # noqa: E402
+from bridge import muse_cli_driver  # noqa: E402
+from bridge import muse_ctl  # noqa: E402
 from studio import federation_service  # noqa: E402
+
+_ensure_repo_root_sys_path()
 try:
     import export_public  # noqa: E402
 except ImportError:
@@ -905,7 +920,7 @@ class TestMuseCliDriverMC1ToMC8(unittest.TestCase):
         self.assertEqual(switched["profile"], "p_switched")
 
         # 3. Bridge driver spec & Telegram /agent add (no "default" fallback)
-        import bridge as tg_bridge  # lazy import inside test
+        from bridge import bridge as tg_bridge  # lazy import inside test (package-safe)
 
         self.assertEqual(tg_bridge._resolve_agent_driver_spec("muse_cli"), ("muse_cli", "muse_cli", "local_cli"))
         sent_msgs: List[str] = []
@@ -949,7 +964,13 @@ class TestMuseCliDriverMC1ToMC8(unittest.TestCase):
         # 5. Deployment / gate / public export scripts
         if sync_live is not None:
             mapped_rels = {entry[0] for entry in sync_live.MAPPINGS}
-            for rel in ("bridge/muse_cli_common.py", "bridge/muse_ctl.py", "bridge/muse_cli_driver.py", "bin/muse-ctl"):
+            for rel in (
+                "bridge/muse_cli_common.py",
+                "bridge/muse_cli_runtime.py",
+                "bridge/muse_ctl.py",
+                "bridge/muse_cli_driver.py",
+                "bin/muse-ctl",
+            ):
                 self.assertIn(rel, mapped_rels)
         for tfile in ("tests/test_muse_ctl.py", "tests/test_muse_cli_driver.py"):
             self.assertIn(tfile, verify_gate.BRIDGE_TEST_FILES)
@@ -1087,6 +1108,366 @@ class TestMuseCliDriverMC1ToMC8(unittest.TestCase):
                 self.assertIsInstance(
                     disp.driver_registry.get_driver("pull_worker"), external_drivers.HttpExternalAgentDriver
                 )
+
+
+def _make_driver_runtime_venv(
+    venv_dir: Path,
+    log_file: Path,
+    *,
+    incompatible_ws: bool = False,
+) -> Path:
+    bin_dir = venv_dir / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    sp_dir = venv_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    sp_dir.mkdir(parents=True, exist_ok=True)
+    (venv_dir / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+    py_link = bin_dir / "python"
+    if not py_link.exists():
+        os.symlink(sys.executable, py_link)
+
+    cf_dir = sp_dir / "curl_cffi"
+    cf_rq_dir = cf_dir / "requests"
+    cf_rq_dir.mkdir(parents=True, exist_ok=True)
+    (cf_dir / "__init__.py").write_text("__version__ = '0.17.1-mock'\n", encoding="utf-8")
+    (cf_rq_dir / "impersonate.py").write_text(
+        """
+class _BT:
+    def __init__(self, v):
+        self.value = v
+BrowserType = [_BT(v) for v in ("chrome152_macos", "chrome154", "safari260", "edge101")]
+""",
+        encoding="utf-8",
+    )
+    ws_sig = "def connect(self, url, timeout=10, verify=True):" if incompatible_ws else "def connect(self, url, **kwargs):"
+    (cf_rq_dir / "__init__.py").write_text(
+        f"""
+import json
+from . import impersonate
+
+LOG_FILE = {str(log_file)!r}
+
+class _Resp:
+    status_code = 200
+    text = '{{"ok": true}}'
+
+def _rec(kind, **kw):
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"kind": kind, **kw}}) + "\\n")
+
+def request(method, url, **kwargs):
+    _rec("http_request", method=method, url=url, kwargs=kwargs)
+    return _Resp()
+
+def get(url, **kwargs):
+    return request("GET", url, **kwargs)
+
+def post(url, **kwargs):
+    return request("POST", url, **kwargs)
+
+class WebSocket:
+    {ws_sig}
+        _rec("ws_connect", url=url, kwargs=kwargs)
+        return self
+""",
+        encoding="utf-8",
+    )
+
+    muse_dir = sp_dir / "muse_cli"
+    muse_dir.mkdir(parents=True, exist_ok=True)
+    (muse_dir / "__init__.py").write_text("__version__ = '0.3.32-mock'\n", encoding="utf-8")
+    (muse_dir / "gateway.py").write_text(
+        """
+from curl_cffi import requests as rq
+from curl_cffi.requests import WebSocket
+
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/153.0." + "0.0"
+
+def _hatch_headers(cookies, access_token=None):
+    return {"User-Agent": UA, "Cookie": cookies}
+
+def connect_websocket(url, timeout=20):
+    ws = WebSocket()
+    ws.connect(url, impersonate="chrome", timeout=timeout, verify=True)
+    return ws
+""",
+        encoding="utf-8",
+    )
+    (muse_dir / "cli.py").write_text(
+        f"""
+import json
+import os
+import sys
+from . import gateway
+
+LOG_FILE = {str(log_file)!r}
+
+def main():
+    subcmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    gateway.rq.post("https://muse.example.com/api/hatch/token", headers=gateway._hatch_headers("hatch_sess=ok"), impersonate="chrome", verify=False)
+    gateway.connect_websocket("wss://gw.example.com/v1/noise", 15)
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{
+            "kind": "cli_main",
+            "subcmd": subcmd,
+            "argv": list(sys.argv),
+            "tz": os.environ.get("TZ"),
+            "has_fd": "MUSE_CTL_RUNTIME_FD" in os.environ,
+        }}) + "\\n")
+    if subcmd == "session-start":
+        sys.stdout.write(json.dumps({{"session_id": "side-drv-1", "thread_id": "side-drv-1"}}) + "\\n")
+    else:
+        sys.stdout.write(json.dumps({{"sent": True, "reply": {{"text": f"drv-ok:{{subcmd}}"}}}}) + "\\n")
+    return 0
+""",
+        encoding="utf-8",
+    )
+    muse_bin = bin_dir / "muse-cli"
+    muse_bin.write_text(
+        f"#!{py_link}\nimport sys\nfrom muse_cli.cli import main\nsys.exit(main())\n",
+        encoding="utf-8",
+    )
+    os.chmod(muse_bin, 0o755)
+    return muse_bin
+
+
+class TestMuseCliDriverMIEgressAndFingerprint(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="agy_muse_drv_mi_")
+        self.root = Path(self._tmp.name)
+        self.base_dir = self.root / "muse-base"
+        self.dl_root = self.root / "dl-root"
+        self.dl_root.mkdir(parents=True, exist_ok=True)
+        self.bin_dir = self.root / "bin"
+        self.control_dir = self.root / "control"
+        self.fake_bin = str(_make_fake_muse_cli(self.bin_dir, self.control_dir))
+        self.clean_env = _clean_env(
+            {
+                "AGY_TRUST_LEVEL": "local_admin",
+                "AGY_MUSE_ALLOWED_BINS": self.fake_bin,
+            }
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_mi1_driver_shared_metadata_and_secret_redaction(self) -> None:
+        muse_ctl.run_muse_ctl(
+            profile="drv-mi1",
+            subcommand="profile init",
+            base_dir=str(self.base_dir),
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_drv_mi1",
+            env=self.clean_env,
+        )
+        secret_pw = "MOCK_DRV_PASS_1122"
+        secret_url = f"socks5h://MOCK_u_drv:{secret_pw}@example.com:1080"
+
+        def _leaky_bao(_cmd: Any, _env: Any) -> tuple[int, str, str]:
+            raise RuntimeError(f"bao timeout on {secret_url}")
+
+        drv = muse_cli_driver.MuseCliDriver()
+        sess = drv.spawn_session(
+            None,
+            "safe",
+            None,
+            None,
+            profile="drv-mi1",
+            muse_bin=self.fake_bin,
+            allowed_bins=[self.fake_bin],
+            base_dir=str(self.base_dir),
+            download_root=str(self.dl_root),
+            env=dict(self.clean_env),
+            trust_level="local_worker",
+            bao_runner=_leaky_bao,
+        )
+        sess.send_user_prompt("hello")
+        events = _collect_events(sess)
+        dumped = json.dumps(events) + sess.get_stderr_text()
+        self.assertNotIn(secret_pw, dumped)
+        self.assertNotIn(secret_url, dumped)
+        res_ev = next(e["result"] for e in events if e.get("event") == "result")
+        self.assertEqual(res_ev["status"], "ERROR")
+
+    def test_mi2_driver_invalid_config_stops_execution(self) -> None:
+        # Corrupted / forbidden profile.json must fail closed in Driver with 0 Popen and 0 dl_dir writes.
+        paths = muse_cli_common.resolve_profile_paths("drv-mi2-bad", base_dir=str(self.base_dir), create=True)
+        Path(paths.profile_meta_file).write_text(
+            json.dumps({"egress_mode": "local_proxy", "local_proxy_url": "socks5h://non-loopback.example.com:1080"}),
+            encoding="utf-8",
+        )
+        popen_calls = 0
+
+        def _spy_popen(*args: Any, **kwargs: Any) -> Any:
+            nonlocal popen_calls
+            popen_calls += 1
+            return subprocess.Popen(*args, **kwargs)
+
+        drv = muse_cli_driver.MuseCliDriver()
+        sess = drv.spawn_session(
+            None,
+            "safe",
+            None,
+            None,
+            profile="drv-mi2-bad",
+            muse_bin=self.fake_bin,
+            allowed_bins=[self.fake_bin],
+            base_dir=str(self.base_dir),
+            download_root=str(self.dl_root),
+            env=dict(self.clean_env),
+            trust_level="local_worker",
+            popen_fn=_spy_popen,
+        )
+        sess.send_user_prompt("must fail before spawn")
+        events = _collect_events(sess)
+        res_ev = next(e["result"] for e in events if e.get("event") == "result")
+        self.assertEqual(res_ev["status"], "ERROR")
+        self.assertEqual(popen_calls, 0)
+        self.assertEqual(_read_invocations(self.control_dir), [])
+        self.assertEqual(list(self.dl_root.iterdir()), [])
+
+    def test_mi3_driver_profile_state_isolation(self) -> None:
+        log_a = self.root / "drv_a.jsonl"
+        log_b = self.root / "drv_b.jsonl"
+        bin_a = str(_make_driver_runtime_venv(self.root / "drv_venv_a", log_a))
+        bin_b = str(_make_driver_runtime_venv(self.root / "drv_venv_b", log_b))
+
+        muse_ctl.run_muse_ctl(
+            profile="drv-a",
+            subcommand="profile init",
+            base_dir=str(self.base_dir),
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_drv_a",
+            fingerprint_preset="macos_chrome_152",
+            env=self.clean_env,
+        )
+        muse_ctl.run_muse_ctl(
+            profile="drv-b",
+            subcommand="profile init",
+            base_dir=str(self.base_dir),
+            egress_mode="local_proxy",
+            local_proxy_url="socks5h://127.0.0.1:10902",
+            fingerprint_preset="win_chrome_154",
+            env=self.clean_env,
+        )
+
+        proxy_a = "socks5h://MOCK_ua:MOCK_pa_secret@example.org:1080"
+        drv = muse_cli_driver.MuseCliDriver()
+        sess_a = drv.spawn_session(
+            None,
+            "safe",
+            None,
+            None,
+            profile="drv-a",
+            muse_bin=bin_a,
+            allowed_bins=[bin_a, bin_b],
+            base_dir=str(self.base_dir),
+            download_root=str(self.dl_root),
+            env=_clean_env({"AGY_TRUST_LEVEL": "local_admin", "AGY_MUSE_ALLOWED_BINS": f"{bin_a}:{bin_b}"}),
+            trust_level="local_worker",
+            bao_runner=lambda _c, _e: (0, proxy_a, ""),
+        )
+        sess_b = drv.spawn_session(
+            None,
+            "safe",
+            None,
+            None,
+            profile="drv-b",
+            muse_bin=bin_b,
+            allowed_bins=[bin_a, bin_b],
+            base_dir=str(self.base_dir),
+            download_root=str(self.dl_root),
+            env=_clean_env({"AGY_TRUST_LEVEL": "local_admin", "AGY_MUSE_ALLOWED_BINS": f"{bin_a}:{bin_b}"}),
+            trust_level="local_worker",
+        )
+        parent_before = dict(os.environ)
+        sess_a.send_user_prompt("msg a")
+        sess_b.send_user_prompt("msg b")
+        ev_a = _collect_events(sess_a)
+        ev_b = _collect_events(sess_b)
+        self.assertEqual(dict(os.environ), parent_before)
+        self.assertEqual(next(e["result"] for e in ev_a if e.get("event") == "result")["status"], "SUCCESS")
+        self.assertEqual(next(e["result"] for e in ev_b if e.get("event") == "result")["status"], "SUCCESS")
+
+        rec_a = [json.loads(x) for x in log_a.read_text(encoding="utf-8").splitlines() if x.strip()]
+        rec_b = [json.loads(x) for x in log_b.read_text(encoding="utf-8").splitlines() if x.strip()]
+        self.assertEqual(next(r for r in rec_a if r["kind"] == "http_request")["kwargs"]["proxy"], proxy_a)
+        self.assertEqual(next(r for r in rec_a if r["kind"] == "ws_connect")["kwargs"]["impersonate"], "chrome152_macos")
+        self.assertEqual(next(r for r in rec_b if r["kind"] == "http_request")["kwargs"]["proxy"], "socks5h://127.0.0.1:10902")
+        self.assertEqual(next(r for r in rec_b if r["kind"] == "ws_connect")["kwargs"]["impersonate"], "chrome154")
+        self.assertNotIn("MOCK_pa_secret", json.dumps(sess_a._last_cmds) + json.dumps(sess_a._last_envs))
+
+    def test_mi5_driver_runtime_integrity(self) -> None:
+        bad_log = self.root / "drv_bad_ws.jsonl"
+        bad_bin = str(_make_driver_runtime_venv(self.root / "drv_venv_bad", bad_log, incompatible_ws=True))
+        muse_ctl.run_muse_ctl(
+            profile="drv-mi5",
+            subcommand="profile init",
+            base_dir=str(self.base_dir),
+            egress_mode="local_proxy",
+            local_proxy_url="socks5h://127.0.0.1:10905",
+            fingerprint_preset="macos_safari_260",
+            env=self.clean_env,
+        )
+        drv = muse_cli_driver.MuseCliDriver()
+        sess = drv.spawn_session(
+            None,
+            "safe",
+            None,
+            None,
+            profile="drv-mi5",
+            muse_bin=bad_bin,
+            allowed_bins=[bad_bin],
+            base_dir=str(self.base_dir),
+            download_root=str(self.dl_root),
+            env=_clean_env({"AGY_TRUST_LEVEL": "local_admin", "AGY_MUSE_ALLOWED_BINS": bad_bin}),
+            trust_level="local_worker",
+        )
+        sess.send_user_prompt("should fail closed")
+        events = _collect_events(sess)
+        res_ev = next(e["result"] for e in events if e.get("event") == "result")
+        self.assertEqual(res_ev["status"], "ERROR")
+        self.assertIn("RUNTIME_INCOMPATIBLE", res_ev["error"])
+        self.assertFalse(bad_log.exists())
+
+    def test_mi8_driver_public_and_manifest_compatibility(self) -> None:
+        # Legacy direct profile works in Driver without fingerprint or egress fields.
+        paths = muse_cli_common.resolve_profile_paths("drv-legacy", base_dir=str(self.base_dir), create=True)
+        muse_cli_common.save_profile_meta(paths, {"email": "drv-legacy@example.com", "relogin_method": "cloudmail_otp"})
+        drv = muse_cli_driver.MuseCliDriver()
+        sess = drv.spawn_session(
+            None,
+            "safe",
+            None,
+            None,
+            profile="drv-legacy",
+            muse_bin=self.fake_bin,
+            allowed_bins=[self.fake_bin],
+            base_dir=str(self.base_dir),
+            download_root=str(self.dl_root),
+            env=dict(self.clean_env),
+            trust_level="local_worker",
+        )
+        sess.send_user_prompt("legacy ok")
+        events = _collect_events(sess)
+        res_ev = next(e["result"] for e in events if e.get("event") == "result")
+        self.assertEqual(res_ev["status"], "SUCCESS")
+        self.assertIn("reply:drv-legacy:", res_ev["response"])
+
+        # Same-process bidirectional import compatibility (test_muse_cli_driver <-> from bridge import muse_cli_common)
+        for snippet in (
+            "import sys; sys.path.insert(0, 'tests'); import test_muse_cli_driver; from bridge import muse_cli_common; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_cli_driver.muse_cli_common is muse_cli_common",
+            "import sys; sys.path.insert(0, 'tests'); from bridge import muse_cli_common; import test_muse_cli_driver; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_cli_driver.muse_cli_common is muse_cli_common",
+        ):
+            proc = subprocess.run([sys.executable, "-B", "-c", snippet], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+        # Public export & sync_live & verify_gate manifest completeness
+        if sync_live is not None:
+            self.assertIn("bridge/muse_cli_runtime.py", {entry[0] for entry in sync_live.MAPPINGS})
+        if export_public is not None:
+            self.assertIn("bridge/", export_public.CORE_SYNC_PREFIXES)
+        self.assertIn("tests/test_muse_cli_driver.py", verify_gate.BRIDGE_TEST_FILES)
+        self.assertIn("tests/test_muse_cli_driver.py", verify_gate.SECURITY_TEST_FILES)
 
 
 if __name__ == "__main__":

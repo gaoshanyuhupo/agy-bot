@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import ast
+import concurrent.futures
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
@@ -18,18 +21,44 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_DIR = REPO_ROOT / "bridge"
 BIN_MUSE_CTL = REPO_ROOT / "bin" / "muse-ctl"
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
-for _p in (str(REPO_ROOT), str(BRIDGE_DIR), str(SCRIPTS_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
 
-import muse_cli_common  # noqa: E402
-import muse_ctl  # noqa: E402
+def _ensure_repo_root_sys_path() -> None:
+    repo_real = os.path.realpath(str(REPO_ROOT))
+    bridge_real = os.path.realpath(str(BRIDGE_DIR))
+    sys.path[:] = [
+        p for p in sys.path
+        if not (p and os.path.realpath(p) == bridge_real)
+    ]
+    if not any(os.path.realpath(p or ".") == repo_real for p in sys.path[:1]):
+        sys.path[:] = [p for p in sys.path if os.path.realpath(p or ".") != repo_real]
+        sys.path.insert(0, str(REPO_ROOT))
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.append(str(SCRIPTS_DIR))
+
+
+_ensure_repo_root_sys_path()
+
+from bridge import muse_cli_common  # noqa: E402
+from bridge import muse_ctl  # noqa: E402
+try:
+    from bridge import cli as bridge_cli  # noqa: E402
+except ImportError:
+    bridge_cli = None  # type: ignore[assignment]
+try:
+    import export_public  # noqa: E402
+except ImportError:
+    export_public = None  # type: ignore[assignment]
+try:
+    import sync_live  # noqa: E402
+except ImportError:
+    sync_live = None  # type: ignore[assignment]
 import verify_gate  # noqa: E402
 
 
@@ -870,8 +899,32 @@ class TestMC5ReloginIsolationCaptchaAndScrubbing(MuseCtlTestCase):
         ]
         for idx, bp in enumerate(bad_browser_profiles):
             prof_name = f"muse-bad-{idx}"
-            self._init_muse_profile(prof_name, browser_profile=bp)
+            # Both bind-time profile init (with registry/env) and relogin must reject protected records.
             with self.subTest(browser_profile=bp):
+                with self.assertRaises(muse_cli_common.MuseSecurityError):
+                    muse_ctl.run_muse_ctl(
+                        profile=prof_name,
+                        subcommand="profile init",
+                        base_dir=self.base_dir,
+                        email="muse-test@example.com",
+                        relogin_method="cloudmail_otp",
+                        browser_profile=bp,
+                        login_url="https://muse.example.com/login",
+                        browser_profiles_path=self.registry_file,
+                        browser_profiles_dir=self.browser_dir,
+                        env=env_with_pins,
+                    )
+                # Also simulate a pre-existing/hand-edited profile.json and verify relogin still rejects.
+                paths_bad = muse_cli_common.resolve_profile_paths(prof_name, base_dir=self.base_dir, create=True)
+                muse_cli_common.atomic_write_json_0600(
+                    paths_bad.profile_meta_file,
+                    {
+                        "email": "muse-test@example.com",
+                        "relogin_method": "cloudmail_otp",
+                        "browser_profile": bp,
+                        "login_url": "https://muse.example.com/login",
+                    },
+                )
                 with self.assertRaises(muse_cli_common.MuseSecurityError):
                     muse_ctl.run_muse_ctl(
                         profile=prof_name,
@@ -1126,6 +1179,899 @@ class TestMC6ReadonlyGuard(MuseCtlTestCase):
         )
         self.assertTrue(dl_res["ok"])
         self.assertEqual(len(dl_res["artifacts"]), 1)
+
+
+def _make_isolated_runtime_venv(
+    venv_dir: Path,
+    log_file: Path,
+    *,
+    incompatible_mode: Optional[str] = None,
+) -> Path:
+    """Create an isolated venv with fake `muse_cli` + fake `curl_cffi` packages for offline MI5 tests."""
+    bin_dir = venv_dir / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    sp_dir = venv_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    sp_dir.mkdir(parents=True, exist_ok=True)
+    (venv_dir / "pyvenv.cfg").write_text("include-system-site-packages = false\n", encoding="utf-8")
+
+    py_link = bin_dir / "python"
+    if not py_link.exists():
+        os.symlink(sys.executable, py_link)
+
+    cf_dir = sp_dir / "curl_cffi"
+    cf_rq_dir = cf_dir / "requests"
+    cf_rq_dir.mkdir(parents=True, exist_ok=True)
+    (cf_dir / "__init__.py").write_text("__version__ = '0.17.1-mock'\n", encoding="utf-8")
+
+    imp_values = (
+        '["chrome136","chrome142","chrome145","chrome146","chrome150","chrome151",'
+        '"chrome151_macos","chrome152","chrome152_macos","chrome154","safari180","safari184","safari260","edge101"]'
+    )
+    if incompatible_mode == "missing_impersonate":
+        imp_values = '["chrome99"]'
+    (cf_rq_dir / "impersonate.py").write_text(
+        f"""
+class _BT:
+    def __init__(self, v):
+        self.value = v
+BrowserType = [_BT(v) for v in {imp_values}]
+""",
+        encoding="utf-8",
+    )
+
+    ws_sig = "def connect(self, url, **kwargs):"
+    if incompatible_mode == "ws_no_proxy":
+        ws_sig = "def connect(self, url, timeout=10, verify=True):"
+
+    (cf_rq_dir / "__init__.py").write_text(
+        f"""
+import json
+import os
+from . import impersonate
+
+LOG_FILE = {str(log_file)!r}
+
+class _Resp:
+    def __init__(self, status_code=200, text="198.51.100.10"):
+        self.status_code = status_code
+        self.text = text
+    def json(self):
+        return {{"ip": self.text}}
+
+def _record(kind, **info):
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"kind": kind, **info}}) + "\\n")
+
+class Session:
+    def request(self, method, url, **kwargs):
+        _record("http_session", method=method, url=url, kwargs=kwargs)
+        return _Resp()
+
+def request(method, url, **kwargs):
+    _record("http_request", method=method, url=url, kwargs=kwargs)
+    return _Resp()
+
+def get(url, **kwargs):
+    return request("GET", url, **kwargs)
+
+def post(url, **kwargs):
+    return request("POST", url, **kwargs)
+
+class WebSocket:
+    {ws_sig}
+        _record("ws_connect", url=url, kwargs=kwargs)
+        return self
+""",
+        encoding="utf-8",
+    )
+
+    muse_dir = sp_dir / "muse_cli"
+    muse_dir.mkdir(parents=True, exist_ok=True)
+    (muse_dir / "__init__.py").write_text("__version__ = '0.3.32-mock'\n", encoding="utf-8")
+    gw_body = """
+from curl_cffi import requests as rq
+from curl_cffi.requests import WebSocket
+
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/153.0." + "0.0"
+
+def _hatch_headers(cookies, access_token=None):
+    h = {"User-Agent": UA, "Cookie": cookies}
+    if access_token:
+        h["Authorization"] = f"Bearer {access_token}"
+    return h
+
+def connect_websocket(url, timeout=20):
+    ws = WebSocket()
+    ws.connect(url, impersonate="chrome", timeout=timeout, verify=True)
+    return ws
+"""
+    if incompatible_mode == "missing_gateway_symbol":
+        gw_body = "UA = 'broken'\n"
+    (muse_dir / "gateway.py").write_text(gw_body, encoding="utf-8")
+    (muse_dir / "cli.py").write_text(
+        f"""
+import json
+import os
+import sys
+from . import gateway
+
+LOG_FILE = {str(log_file)!r}
+
+def main():
+    gateway.rq.get("https://muse.example.com/api/session", headers=gateway._hatch_headers("hatch_sess=ok"), impersonate="chrome", verify=False)
+    gateway.connect_websocket("wss://gw.example.com/v1/noise", 15)
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{
+            "kind": "cli_main",
+            "argv": list(sys.argv),
+            "env_keys": sorted(os.environ.keys()),
+            "tz": os.environ.get("TZ"),
+            "gw_ua": gateway.UA,
+            "hatch_headers": gateway._hatch_headers("hatch_sess=ok"),
+        }}) + "\\n")
+    sys.stdout.write(json.dumps({{"ok": True, "subcommand": sys.argv[1] if len(sys.argv) > 1 else ""}}) + "\\n")
+    return 0
+""",
+        encoding="utf-8",
+    )
+
+    muse_bin = bin_dir / "muse-cli"
+    muse_bin.write_text(
+        f"#!{py_link}\nimport sys\nfrom muse_cli.cli import main\nsys.exit(main())\n",
+        encoding="utf-8",
+    )
+    os.chmod(muse_bin, 0o755)
+    return muse_bin
+
+
+class TestMIEgressFingerprintAndIsolation(MuseCtlTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.browser_dir = self.root / "browser-profiles"
+        self.browser_dir.mkdir(parents=True, exist_ok=True)
+        self.registry_file = self.root / "browser_registry.json"
+
+    def test_mi1_metadata_and_output_redaction(self) -> None:
+        # 1) Create baseline profile first so we can verify original bytes stay untouched on rejection.
+        init_res = muse_ctl.run_muse_ctl(
+            profile="mi1-prof",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="mi1@example.com",
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_proxy_1",
+            expected_exit_ip="192.0.2.10",
+            fingerprint_preset="macos_chrome_152",
+            env=self.clean_env,
+        )
+        self.assertTrue(init_res["ok"])
+        paths = muse_cli_common.resolve_profile_paths("mi1-prof", base_dir=self.base_dir, create=False)
+        before_bytes = Path(paths.profile_meta_file).read_bytes()
+
+        secret_pw = "MOCK_PASS_998877"
+        secret_tok = "sk-MOCK_NESTED_SECRET_11223344"
+        cred_url = f"socks5h://MOCK_user:{secret_pw}@example.com:1080"
+
+        bad_meta_cases = [
+            {"extra_meta": {"password": secret_pw}},
+            {"extra_meta": {"proxy_url": cred_url}},
+            {"extra_meta": {"nested": {"deep": {"token": secret_tok}}}},
+            {"extra_meta": {"nested_list": [f"Authorization: Bearer {secret_tok}"]}},
+            {"extra_meta": {"note": f"endpoint={cred_url}"}},
+            {"egress_mode": "local_proxy", "local_proxy_url": cred_url, "confirm_egress_change": True},
+            {"egress_mode": "proxy_bao", "proxy_bao_ref": cred_url, "confirm_egress_change": True},
+        ]
+        for idx, kwargs in enumerate(bad_meta_cases):
+            with self.subTest(case=idx):
+                with self.assertRaises((muse_cli_common.MuseSecurityError, ValueError)):
+                    muse_ctl.run_muse_ctl(
+                        profile="mi1-prof",
+                        subcommand="profile update",
+                        base_dir=self.base_dir,
+                        env=self.clean_env,
+                        **kwargs,
+                    )
+                self.assertEqual(Path(paths.profile_meta_file).read_bytes(), before_bytes)
+
+        # 2) Dependency exception containing synthetic secret must be scrubbed across CLI JSON/stdout/stderr.
+        def _leaky_bao(_cmd: Any, _env: Any) -> tuple[int, str, str]:
+            raise RuntimeError(f"vault failure for {cred_url} and token={secret_tok}")
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = muse_ctl.main(
+                ["--profile", "mi1-prof", "--base-dir", str(self.base_dir), "--json", "check-egress"],
+                bao_runner=_leaky_bao,
+                env=self.clean_env,
+            )
+        self.assertNotEqual(rc, 0)
+        combined = out_buf.getvalue() + err_buf.getvalue()
+        for sec in (secret_pw, secret_tok, cred_url):
+            self.assertNotIn(sec, combined)
+        parsed = json.loads(out_buf.getvalue())
+        self.assertFalse(parsed["ok"])
+
+    def test_mi2_invalid_config_stops_execution(self) -> None:
+        popen_calls = 0
+
+        def _spy_popen(*args: Any, **kwargs: Any) -> Any:
+            nonlocal popen_calls
+            popen_calls += 1
+            return subprocess.Popen(*args, **kwargs)
+
+        # 1) Unsupported modes & missing required fields reject before touching disk.
+        bad_inits = [
+            ("mi2-bad-mode", {"egress_mode": "tor_raw"}),
+            ("mi2-missing-bao", {"egress_mode": "proxy_bao"}),
+            ("mi2-missing-local", {"egress_mode": "local_proxy"}),
+            ("mi2-non-loopback", {"egress_mode": "local_proxy", "local_proxy_url": "socks5h://non-loopback.example.com:1080"}),
+            ("mi2-bad-fp", {"fingerprint": {"impersonate": "unknown_browser_99"}}),
+        ]
+        for prof, kwargs in bad_inits:
+            with self.subTest(prof=prof):
+                with self.assertRaises((muse_cli_common.MuseSecurityError, ValueError)):
+                    muse_ctl.run_muse_ctl(
+                        profile=prof,
+                        subcommand="profile init",
+                        base_dir=self.base_dir,
+                        env=self.clean_env,
+                        **kwargs,
+                    )
+                p_dir = self.base_dir / "profiles" / prof
+                self.assertFalse(p_dir.exists())
+
+        # 2) Valid proxy_bao profile, but OpenBao fails -> MUST fail closed and NEVER fall back to direct!
+        muse_ctl.run_muse_ctl(
+            profile="mi2-bao-down",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_bao_down",
+            env=self.clean_env,
+        )
+        paths_down = muse_cli_common.resolve_profile_paths("mi2-bao-down", base_dir=self.base_dir, create=False)
+        meta_before = Path(paths_down.profile_meta_file).read_bytes()
+
+        def _failing_bao(_cmd: Any, _env: Any) -> tuple[int, str, str]:
+            return 1, "", "OpenBao unreachable"
+
+        with self.assertRaises(muse_cli_common.MuseExecutionError):
+            muse_ctl.run_muse_ctl(
+                profile="mi2-bao-down",
+                subcommand="status",
+                base_dir=self.base_dir,
+                binary_path=str(self.fake_bin),
+                allowed_bins=[str(self.fake_bin)],
+                env=self.clean_env,
+                popen_fn=_spy_popen,
+                bao_runner=_failing_bao,
+            )
+        self.assertEqual(popen_calls, 0)
+        self.assertEqual(Path(paths_down.profile_meta_file).read_bytes(), meta_before)
+        # Verify home_dir wasn't used for a fallback direct run.
+        self.assertEqual(_read_invocations(self.control_dir), [])
+
+        # 3) Corrupted profile.json on disk stops execution before Popen.
+        corrupt_paths = muse_cli_common.resolve_profile_paths("mi2-corrupt", base_dir=self.base_dir, create=True)
+        Path(corrupt_paths.profile_meta_file).write_text("{not valid json", encoding="utf-8")
+        with self.assertRaises((muse_cli_common.MuseSecurityError, ValueError)):
+            muse_ctl.run_muse_ctl(
+                profile="mi2-corrupt",
+                subcommand="status",
+                base_dir=self.base_dir,
+                binary_path=str(self.fake_bin),
+                allowed_bins=[str(self.fake_bin)],
+                env=self.clean_env,
+                popen_fn=_spy_popen,
+            )
+        self.assertEqual(popen_calls, 0)
+
+    def test_mi3_profile_state_isolation(self) -> None:
+        log_a = self.root / "rt_a.jsonl"
+        log_b = self.root / "rt_b.jsonl"
+        bin_a = _make_isolated_runtime_venv(self.root / "venv_a", log_a)
+        bin_b = _make_isolated_runtime_venv(self.root / "venv_b", log_b)
+
+        muse_ctl.run_muse_ctl(
+            profile="iso-alpha",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="alpha-iso@example.com",
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_iso_a",
+            expected_exit_ip="192.0.2.101",
+            fingerprint_preset="macos_chrome_152",
+            env=self.clean_env,
+        )
+        muse_ctl.run_muse_ctl(
+            profile="iso-beta",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="beta-iso@example.com",
+            egress_mode="local_proxy",
+            local_proxy_url="socks5h://127.0.0.1:10808",
+            egress_pool_node="ur-node-beta",
+            expected_exit_ip="192.0.2.102",
+            fingerprint_preset="win_chrome_154",
+            env=self.clean_env,
+        )
+
+        proxy_a = "socks5h://MOCK_u_a:MOCK_p_secret_a@example.org:2080"
+        proxy_b = "socks5h://127.0.0.1:10808"
+
+        def _bao_a(_cmd: Any, _env: Any) -> tuple[int, str, str]:
+            return 0, proxy_a, ""
+
+        parent_env_before = dict(os.environ)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_a = pool.submit(
+                muse_ctl.run_muse_ctl,
+                profile="iso-alpha",
+                subcommand="status",
+                base_dir=self.base_dir,
+                binary_path=str(bin_a),
+                allowed_bins=[str(bin_a), str(bin_b)],
+                env=self.clean_env,
+                bao_runner=_bao_a,
+            )
+            f_b = pool.submit(
+                muse_ctl.run_muse_ctl,
+                profile="iso-beta",
+                subcommand="status",
+                base_dir=self.base_dir,
+                binary_path=str(bin_b),
+                allowed_bins=[str(bin_a), str(bin_b)],
+                env=self.clean_env,
+            )
+            res_a = f_a.result(timeout=15)
+            res_b = f_b.result(timeout=15)
+
+        self.assertTrue(res_a["ok"])
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(dict(os.environ), parent_env_before)
+
+        ev_a = [json.loads(x) for x in log_a.read_text(encoding="utf-8").splitlines() if x.strip()]
+        ev_b = [json.loads(x) for x in log_b.read_text(encoding="utf-8").splitlines() if x.strip()]
+        http_a = next(e for e in ev_a if e["kind"] == "http_request")
+        http_b = next(e for e in ev_b if e["kind"] == "http_request")
+        cli_a = next(e for e in ev_a if e["kind"] == "cli_main")
+        cli_b = next(e for e in ev_b if e["kind"] == "cli_main")
+
+        self.assertEqual(http_a["kwargs"]["proxy"], proxy_a)
+        self.assertEqual(http_a["kwargs"]["impersonate"], "chrome152_macos")
+        self.assertEqual(cli_a["tz"], "America/Los_Angeles")
+        self.assertEqual(http_b["kwargs"]["proxy"], proxy_b)
+        self.assertEqual(http_b["kwargs"]["impersonate"], "chrome154")
+        self.assertEqual(cli_b["tz"], "America/New_York")
+        self.assertNotIn("MOCK_p_secret_a", json.dumps(ev_b))
+
+        # Failure on A must not affect B's state or execution.
+        def _bao_fail(_cmd: Any, _env: Any) -> tuple[int, str, str]:
+            return 1, "", "boom"
+
+        with self.assertRaises(muse_cli_common.MuseExecutionError):
+            muse_ctl.run_muse_ctl(
+                profile="iso-alpha",
+                subcommand="status",
+                base_dir=self.base_dir,
+                binary_path=str(bin_a),
+                allowed_bins=[str(bin_a), str(bin_b)],
+                env=self.clean_env,
+                bao_runner=_bao_fail,
+            )
+        res_b2 = muse_ctl.run_muse_ctl(
+            profile="iso-beta",
+            subcommand="status",
+            base_dir=self.base_dir,
+            binary_path=str(bin_b),
+            allowed_bins=[str(bin_a), str(bin_b)],
+            env=self.clean_env,
+        )
+        self.assertTrue(res_b2["ok"])
+
+    def test_mi4_confirmed_atomic_update(self) -> None:
+        r1 = muse_ctl.run_muse_ctl(
+            profile="mi4-prof",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="mi4@example.com",
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_mi4_a",
+            expected_exit_ip="192.0.2.41",
+            fingerprint_preset="macos_chrome_152",
+            env=self.clean_env,
+        )
+        self.assertTrue(r1["ok"])
+        paths = muse_cli_common.resolve_profile_paths("mi4-prof", base_dir=self.base_dir, create=False)
+        bytes_v1 = Path(paths.profile_meta_file).read_bytes()
+
+        # Idempotent repeat init with same values -> ok, changed=False, bytes untouched.
+        r_idem = muse_ctl.run_muse_ctl(
+            profile="mi4-prof",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="mi4@example.com",
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_mi4_a",
+            expected_exit_ip="192.0.2.41",
+            fingerprint_preset="macos_chrome_152",
+            env=self.clean_env,
+        )
+        self.assertTrue(r_idem["ok"])
+        self.assertFalse(r_idem["changed"])
+        self.assertEqual(Path(paths.profile_meta_file).read_bytes(), bytes_v1)
+
+        # Unconfirmed egress change rejected, bytes untouched.
+        with self.assertRaises(muse_cli_common.MuseSecurityError):
+            muse_ctl.run_muse_ctl(
+                profile="mi4-prof",
+                subcommand="profile update",
+                base_dir=self.base_dir,
+                egress_mode="local_proxy",
+                local_proxy_url="socks5h://127.0.0.1:10841",
+                env=self.clean_env,
+            )
+        self.assertEqual(Path(paths.profile_meta_file).read_bytes(), bytes_v1)
+
+        # Unconfirmed fingerprint change rejected, bytes untouched.
+        with self.assertRaises(muse_cli_common.MuseSecurityError):
+            muse_ctl.run_muse_ctl(
+                profile="mi4-prof",
+                subcommand="profile update",
+                base_dir=self.base_dir,
+                fingerprint_preset="win_chrome_154",
+                env=self.clean_env,
+            )
+        self.assertEqual(Path(paths.profile_meta_file).read_bytes(), bytes_v1)
+
+        # Confirmed egress change only updates egress fields, preserving fingerprint.
+        r_eg = muse_ctl.run_muse_ctl(
+            profile="mi4-prof",
+            subcommand="profile update",
+            base_dir=self.base_dir,
+            egress_mode="local_proxy",
+            local_proxy_url="socks5h://127.0.0.1:10841",
+            expected_exit_ip="192.0.2.42",
+            confirm_egress_change=True,
+            env=self.clean_env,
+        )
+        self.assertTrue(r_eg["ok"])
+        self.assertTrue(r_eg["changed"])
+        self.assertEqual(r_eg["meta"]["egress_mode"], "local_proxy")
+        self.assertNotIn("proxy_bao_ref", r_eg["meta"])
+        self.assertEqual(r_eg["meta"]["fingerprint"]["preset"], "macos_chrome_152")
+
+        # Cross-profile collision rejected.
+        with self.assertRaises(muse_cli_common.MuseSecurityError):
+            muse_ctl.run_muse_ctl(
+                profile="mi4-other",
+                subcommand="profile init",
+                base_dir=self.base_dir,
+                email="mi4@example.com",
+                env=self.clean_env,
+            )
+
+        # Concurrent confirmed updates serialize cleanly with zero corruption.
+        def _upd(port: int) -> None:
+            muse_ctl.run_muse_ctl(
+                profile="mi4-prof",
+                subcommand="profile update",
+                base_dir=self.base_dir,
+                egress_mode="local_proxy",
+                local_proxy_url=f"socks5h://127.0.0.1:{port}",
+                confirm_egress_change=True,
+                env=self.clean_env,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_upd, 10843)
+            f2 = pool.submit(_upd, 10844)
+            f1.result(timeout=10)
+            f2.result(timeout=10)
+        final_meta = json.loads(Path(paths.profile_meta_file).read_text(encoding="utf-8"))
+        self.assertIn(final_meta["local_proxy_url"], ("socks5h://127.0.0.1:10843", "socks5h://127.0.0.1:10844"))
+
+    def test_mi5_runtime_integrity(self) -> None:
+        # 1) Isolated fake muse_cli + curl_cffi verifies HTTP & WS proxy + fingerprint + verify=True + env strip.
+        rt_log = self.root / "mi5_rt.jsonl"
+        venv_bin = _make_isolated_runtime_venv(self.root / "venv_mi5", rt_log)
+        proxy_secret = "MOCK_SOCKS_PWD_776655"
+        proxy_url = f"socks5h://MOCK_u_mi5:{proxy_secret}@example.net:1080"
+
+        muse_ctl.run_muse_ctl(
+            profile="mi5-prof",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_mi5",
+            fingerprint_preset="macos_safari_260",
+            env=self.clean_env,
+        )
+
+        recorded_popen: List[Dict[str, Any]] = []
+        orig_popen = subprocess.Popen
+
+        def _spy_popen(*args: Any, **kwargs: Any) -> Any:
+            recorded_popen.append({"args": list(args[0]), "kwargs": dict(kwargs)})
+            return orig_popen(*args, **kwargs)
+
+        dirty_parent_env = dict(self.clean_env)
+        dirty_parent_env.update(
+            {
+                "HTTP_PROXY": "http://127.0.0.1:9999",
+                "HTTPS_PROXY": "http://127.0.0.1:9999",
+                "NO_PROXY": "*",
+                "BAO_TOKEN": "hvs.MOCK_PARENT_SECRET",
+            }
+        )
+
+        res = muse_ctl.run_muse_ctl(
+            profile="mi5-prof",
+            subcommand="status",
+            base_dir=self.base_dir,
+            binary_path=str(venv_bin),
+            allowed_bins=[str(venv_bin)],
+            env=dirty_parent_env,
+            popen_fn=_spy_popen,
+            bao_runner=lambda _c, _e: (0, proxy_url, ""),
+        )
+        self.assertTrue(res["ok"], msg=res)
+        self.assertEqual(len(recorded_popen), 1)
+        pop_args = recorded_popen[0]["args"]
+        pop_kw = recorded_popen[0]["kwargs"]
+        self.assertFalse(pop_kw["shell"])
+        self.assertTrue(pop_kw["start_new_session"])
+        self.assertEqual(Path(pop_args[2]).resolve(), (BRIDGE_DIR / "muse_cli_runtime.py").resolve())
+        self.assertNotIn(proxy_secret, " ".join(pop_args))
+        self.assertNotIn(proxy_secret, json.dumps(pop_kw["env"]))
+        self.assertNotIn("HTTP_PROXY", pop_kw["env"])
+        self.assertNotIn("NO_PROXY", pop_kw["env"])
+        self.assertIn("MUSE_CTL_RUNTIME_FD", pop_kw["env"])
+
+        events = [json.loads(x) for x in rt_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+        http_ev = next(e for e in events if e["kind"] == "http_request")
+        ws_ev = next(e for e in events if e["kind"] == "ws_connect")
+        cli_ev = next(e for e in events if e["kind"] == "cli_main")
+
+        # HTTP and WS both forced onto proxy, verify=True, Safari260 impersonate + UA, Sec-CH-UA stripped.
+        for ev in (http_ev, ws_ev):
+            self.assertEqual(ev["kwargs"]["proxy"], proxy_url)
+            self.assertTrue(ev["kwargs"]["verify"])
+            self.assertEqual(ev["kwargs"]["impersonate"], "safari260")
+            self.assertIn("Version/26.0 Safari", ev["kwargs"]["headers"]["User-Agent"])
+            self.assertNotIn("Sec-CH-UA", ev["kwargs"]["headers"])
+        self.assertNotIn("MUSE_CTL_RUNTIME_FD", cli_ev["env_keys"])
+        self.assertNotIn("HTTP_PROXY", cli_ev["env_keys"])
+        self.assertNotIn(proxy_secret, " ".join(cli_ev["argv"]))
+
+        # 2) Incompatible curl_cffi / gateway fails closed and never runs cli.main.
+        for bad_mode in ("missing_impersonate", "ws_no_proxy", "missing_gateway_symbol"):
+            bad_log = self.root / f"bad_{bad_mode}.jsonl"
+            bad_bin = _make_isolated_runtime_venv(
+                self.root / f"venv_{bad_mode}",
+                bad_log,
+                incompatible_mode=bad_mode,
+            )
+            with self.subTest(incompatible_mode=bad_mode):
+                bad_res = muse_ctl.run_muse_ctl(
+                    profile="mi5-prof",
+                    subcommand="status",
+                    base_dir=self.base_dir,
+                    binary_path=str(bad_bin),
+                    allowed_bins=[str(bad_bin)],
+                    env=self.clean_env,
+                    bao_runner=lambda _c, _e: (0, proxy_url, ""),
+                )
+                self.assertFalse(bad_res["ok"])
+                self.assertIn("RUNTIME_INCOMPATIBLE", bad_res["stderr"])
+                self.assertNotIn(proxy_secret, bad_res["stderr"])
+                self.assertFalse(bad_log.exists())
+
+        # 3) Missing sibling python fails closed before Popen.
+        solo_bin = self.root / "solo_dir" / "muse-cli"
+        solo_bin.parent.mkdir()
+        solo_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(solo_bin, 0o755)
+        with self.assertRaises(muse_cli_common.MuseSecurityError):
+            muse_ctl.run_muse_ctl(
+                profile="mi5-prof",
+                subcommand="status",
+                base_dir=self.base_dir,
+                binary_path=str(solo_bin),
+                allowed_bins=[str(solo_bin)],
+                env=self.clean_env,
+                bao_runner=lambda _c, _e: (0, proxy_url, ""),
+            )
+
+    def test_mi6_readonly_diagnostics(self) -> None:
+        # 1) Empty base_dir: profile list WITHOUT --profile succeeds cleanly and creates nothing.
+        out_empty = io.StringIO()
+        with mock.patch("os.chmod", side_effect=AssertionError("os.chmod must not be called in readonly diagnostics")):
+            with redirect_stdout(out_empty):
+                rc_empty = muse_ctl.main(
+                    ["--base-dir", str(self.base_dir), "--json", "profile", "list"],
+                    env=self.clean_env,
+                )
+        self.assertEqual(rc_empty, 0)
+        empty_data = json.loads(out_empty.getvalue())
+        self.assertTrue(empty_data["ok"])
+        self.assertEqual(empty_data["count"], 0)
+        self.assertFalse(self.base_dir.exists())
+
+        # Verify non-list commands still require --profile (exit code 2).
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                muse_ctl.main(["--base-dir", str(self.base_dir), "status"], env=self.clean_env)
+        self.assertEqual(ctx.exception.code, 2)
+
+        # 2) Populate matrix: legacy valid, corrupted JSON, missing profile.json.
+        p_legacy = muse_cli_common.resolve_profile_paths("legacy-ok", base_dir=self.base_dir, create=True)
+        muse_cli_common.save_profile_meta(p_legacy, {"email": "legacy@example.com"})
+        muse_cli_common.atomic_write_0600(p_legacy.cookies_file, "hatch_sess=legacy_ok\n")
+        # Intentionally set non-0600 mode to assert readonly diagnostics never chmod it.
+        os.chmod(p_legacy.profile_meta_file, 0o640)
+        os.chmod(p_legacy.cookies_file, 0o640)
+
+        p_corrupt = muse_cli_common.resolve_profile_paths("corrupt-p", base_dir=self.base_dir, create=True)
+        Path(p_corrupt.profile_meta_file).write_text("{corrupt", encoding="utf-8")
+        os.chmod(p_corrupt.profile_meta_file, 0o644)
+
+        muse_cli_common.resolve_profile_paths("missing-meta-p", base_dir=self.base_dir, create=True)
+
+        p_local = muse_cli_common.resolve_profile_paths("local-probe-p", base_dir=self.base_dir, create=True)
+        muse_cli_common.save_profile_meta(
+            p_local,
+            {
+                "email": "probe@example.com",
+                "egress_mode": "local_proxy",
+                "local_proxy_url": "http://127.0.0.1:18080",
+                "expected_exit_ip": "192.0.2.88",
+            },
+        )
+        muse_cli_common.atomic_write_0600(p_local.cookies_file, "hatch_sess=probe_ok\n")
+
+        out_list = io.StringIO()
+        with mock.patch("os.chmod", side_effect=AssertionError("os.chmod must not be called")):
+            with redirect_stdout(out_list):
+                rc_list = muse_ctl.main(
+                    [
+                        "profile",
+                        "list",
+                        "--base-dir",
+                        str(self.base_dir),
+                        "--json",
+                        "--browser-profiles-file",
+                        str(self.registry_file),
+                    ],
+                    env=self.clean_env,
+                )
+        self.assertEqual(rc_list, 0)
+        list_data = json.loads(out_list.getvalue())
+        by_name = {item["profile"]: item for item in list_data["profiles"]}
+        self.assertEqual(by_name["legacy-ok"]["status"], "ok")
+        self.assertTrue(by_name["legacy-ok"]["legacy_compat"])
+        self.assertEqual(by_name["corrupt-p"]["status"], "invalid")
+        self.assertFalse(by_name["corrupt-p"]["valid"])
+        self.assertEqual(by_name["missing-meta-p"]["status"], "invalid")
+        self.assertFalse(by_name["missing-meta-p"]["valid"])
+        self.assertEqual(stat.S_IMODE(os.stat(p_legacy.profile_meta_file).st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(os.stat(p_corrupt.profile_meta_file).st_mode), 0o644)
+
+        # 3) check-egress with loopback HTTP probe + mismatch + probe failure (zero chmod, zero Popen).
+        class _IpHandler(http.server.BaseHTTPRequestHandler):
+            observed = "192.0.2.88"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"ip": self.observed}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _IpHandler)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        try:
+            probe_url = f"http://127.0.0.1:{srv.server_address[1]}/ip"
+            out_ok = io.StringIO()
+            with mock.patch("os.chmod", side_effect=AssertionError("os.chmod forbidden in check-egress")):
+                with redirect_stdout(out_ok):
+                    rc_ok = muse_ctl.main(
+                        [
+                            "--profile",
+                            "local-probe-p",
+                            "--base-dir",
+                            str(self.base_dir),
+                            "--json",
+                            "check-egress",
+                            "--probe-url",
+                            probe_url,
+                        ],
+                        env=self.clean_env,
+                        egress_probe_fn=lambda **_kw: json.dumps({"ip": "192.0.2.88"}),
+                    )
+            self.assertEqual(rc_ok, 0)
+            ok_payload = json.loads(out_ok.getvalue())
+            self.assertTrue(ok_payload["ok"])
+            self.assertTrue(ok_payload["exit_ip_matched"])
+            self.assertTrue(ok_payload["verify_tls"])
+
+            # IP mismatch -> non-zero exit + ok=False
+            out_mm = io.StringIO()
+            with mock.patch("os.chmod", side_effect=AssertionError("os.chmod forbidden")):
+                with redirect_stdout(out_mm):
+                    rc_mm = muse_ctl.main(
+                        [
+                            "--profile",
+                            "local-probe-p",
+                            "--base-dir",
+                            str(self.base_dir),
+                            "--json",
+                            "check-egress",
+                            "--probe-url",
+                            probe_url,
+                        ],
+                        env=self.clean_env,
+                        egress_probe_fn=lambda **_kw: json.dumps({"ip": "198.51.100.77"}),
+                    )
+            self.assertNotEqual(rc_mm, 0)
+            mm_payload = json.loads(out_mm.getvalue())
+            self.assertFalse(mm_payload["ok"])
+            self.assertEqual(mm_payload["status"], "exit_ip_mismatch")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_mi7_protected_registry(self) -> None:
+        reg_payload = {
+            "profiles": {
+                "primary-pinned": {
+                    "user_data_dir": str(self.browser_dir / "primary-pinned"),
+                    "pinned": True,
+                    "os": "windows",
+                    "locale": "en-US",
+                },
+                "google-acct-1": {
+                    "user_data_dir": str(self.browser_dir / "google-acct-1"),
+                    "allow_google": True,
+                    "os": "macos",
+                },
+                "muse-bp-ok": {
+                    "user_data_dir": str(self.browser_dir / "muse-bp-ok"),
+                    "os": "windows",
+                    "locale": "en-GB",
+                    "proxy_bao_ref": "lv1/services/MOCK_other_ref",
+                },
+            }
+        }
+        reg_bytes = json.dumps(reg_payload).encode("utf-8")
+        self.registry_file.write_bytes(reg_bytes)
+
+        env_pins = dict(self.clean_env)
+        env_pins["AGY_LIVE_BROWSER_PINNED_PROFILE"] = "host-pinned-synth"
+
+        # 1) Binding to protected/default/pinned/allow_google/env-pinned browser record is blocked.
+        for bad_bp in ("default", "pinned", "primary-pinned", "google-acct-1", "host-pinned-synth"):
+            with self.subTest(bad_bp=bad_bp):
+                with self.assertRaises(muse_cli_common.MuseSecurityError):
+                    muse_ctl.run_muse_ctl(
+                        profile="mi7-bind-bad",
+                        subcommand="profile init",
+                        base_dir=self.base_dir,
+                        browser_profile=bad_bp,
+                        browser_profiles_path=self.registry_file,
+                        browser_profiles_dir=self.browser_dir,
+                        env=env_pins,
+                    )
+
+        # 2) Valid binding with OS/locale/proxy mismatch & unregistered binding: readonly diagnostics report issues without mutating registry or binding.
+        muse_ctl.run_muse_ctl(
+            profile="mi7-mismatch",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="mi7-mm@example.com",
+            browser_profile="muse-bp-ok",
+            egress_mode="proxy_bao",
+            proxy_bao_ref="lv1/services/MOCK_muse_ref_1",
+            fingerprint_preset="macos_chrome_152",
+            browser_profiles_path=self.registry_file,
+            browser_profiles_dir=self.browser_dir,
+            env=env_pins,
+        )
+        muse_ctl.run_muse_ctl(
+            profile="mi7-unreg",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="mi7-unreg@example.com",
+            browser_profile="unregistered-bp",
+            browser_profiles_path=self.registry_file,
+            browser_profiles_dir=self.browser_dir,
+            env=env_pins,
+        )
+
+        scan = muse_ctl.run_muse_ctl(
+            subcommand="profile list",
+            base_dir=self.base_dir,
+            browser_profiles_path=self.registry_file,
+            browser_profiles_dir=self.browser_dir,
+            env=env_pins,
+        )
+        by_name = {p["profile"]: p for p in scan["profiles"]}
+        mm_codes = {i["code"] for i in by_name["mi7-mismatch"]["issues"]}
+        unreg_codes = {i["code"] for i in by_name["mi7-unreg"]["issues"]}
+        self.assertIn("BROWSER_OS_MISMATCH", mm_codes)
+        self.assertIn("BROWSER_LOCALE_MISMATCH", mm_codes)
+        self.assertIn("BROWSER_PROXY_MISMATCH", mm_codes)
+        self.assertIn("BROWSER_PROFILE_UNREGISTERED", unreg_codes)
+        self.assertEqual(by_name["mi7-mismatch"]["browser_profile"], "muse-bp-ok")
+        self.assertEqual(self.registry_file.read_bytes(), reg_bytes)
+
+    def test_mi8_legacy_and_public_compatibility(self) -> None:
+        # 1) Legacy profile format works unchanged via direct path (no sibling python needed).
+        muse_ctl.run_muse_ctl(
+            profile="mi8-legacy",
+            subcommand="profile init",
+            base_dir=self.base_dir,
+            email="mi8-legacy@example.com",
+            relogin_method="cloudmail_otp",
+            browser_profile="muse-isolated-browser",
+            env=self.clean_env,
+        )
+        res = muse_ctl.run_muse_ctl(
+            profile="mi8-legacy",
+            subcommand="status",
+            base_dir=self.base_dir,
+            binary_path=str(self.fake_bin),
+            allowed_bins=[str(self.fake_bin)],
+            env=self.clean_env,
+        )
+        self.assertTrue(res["ok"])
+
+        # 2) Unlimited profile recommendation (>20 profiles) has no count cap and zero fingerprint collisions.
+        generated_fps: List[Dict[str, Any]] = []
+        seen_sigs = set()
+        for idx in range(25):
+            fp = muse_cli_common.recommend_fingerprint(generated_fps)
+            sig = json.dumps(fp, sort_keys=True)
+            self.assertNotIn(sig, seen_sigs)
+            seen_sigs.add(sig)
+            generated_fps.append({"fingerprint": fp})
+        self.assertEqual(len(seen_sigs), 25)
+
+        # 3) Flat standalone, package import purity, & same-process bidirectional import safety.
+        rt_src = (BRIDGE_DIR / "muse_cli_runtime.py").read_text(encoding="utf-8")
+        tree = ast.parse(rt_src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotIn(alias.name.split(".")[0], ("bridge", "playwright", "camoufox", "muse_ctl"))
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                self.assertNotIn((node.module or "").split(".")[0], ("bridge", "playwright", "camoufox", "muse_ctl"))
+        for snippet in (
+            "import sys; sys.path.insert(0, 'bridge'); import muse_cli_common, muse_cli_runtime, muse_ctl",
+            "import sys; sys.path.insert(0, '.'); from bridge import muse_cli_common, muse_cli_runtime, muse_ctl",
+            "import sys; sys.path.insert(0, 'tests'); import test_muse_ctl; from bridge import muse_cli_runtime; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_ctl.muse_cli_common is muse_cli_runtime._common",
+            "import sys; sys.path.insert(0, 'tests'); from bridge import muse_cli_runtime; import test_muse_ctl; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_ctl.muse_cli_common is muse_cli_runtime._common",
+        ):
+            proc = subprocess.run([sys.executable, "-B", "-c", snippet], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+        # 4) Manifest / public export / gate parity checks (gracefully skipped if private scripts absent in public repo).
+        if sync_live is not None:
+            mapped_rels = {entry[0] for entry in sync_live.MAPPINGS}
+            self.assertIn("bridge/muse_cli_runtime.py", mapped_rels)
+            self.assertIn("bridge/muse_cli_runtime.py", sync_live._FED_TG_RELOAD_DEPS)
+        if bridge_cli is not None:
+            self.assertIn("muse_cli_runtime.py", bridge_cli.RUNTIME_BRIDGE_FILES)
+        if export_public is not None:
+            self.assertIn("bridge/", export_public.CORE_SYNC_PREFIXES)
+        self.assertIn("tests/test_muse_ctl.py", verify_gate.BRIDGE_TEST_FILES)
+        self.assertIn("tests/test_muse_ctl.py", verify_gate.SECURITY_TEST_FILES)
 
 
 if __name__ == "__main__":
