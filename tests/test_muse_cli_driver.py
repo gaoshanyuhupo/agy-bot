@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import concurrent.futures
 import http.server
+import importlib
 import json
 import os
 import subprocess
@@ -37,16 +38,36 @@ def _ensure_repo_root_sys_path() -> None:
         sys.path.append(str(SCRIPTS_DIR))
 
 
+def _load_bridge_submodule(name: str) -> Any:
+    """Load a `bridge/<name>.py` module without pre-populating `sys.modules['bridge']` or leaving `BRIDGE_DIR` on `sys.path`."""
+    pkg_key = f"bridge.{name}"
+    existing = sys.modules.get(pkg_key) or sys.modules.get(name)
+    if existing is not None:
+        sys.modules.setdefault(name, existing)
+        sys.modules.setdefault(pkg_key, existing)
+        return existing
+    orig_path = list(sys.path)
+    try:
+        if str(BRIDGE_DIR) not in sys.path:
+            sys.path.append(str(BRIDGE_DIR))
+        mod = importlib.import_module(name)
+        sys.modules.setdefault(pkg_key, mod)
+        return mod
+    finally:
+        sys.path[:] = orig_path
+        _ensure_repo_root_sys_path()
+
+
 _ensure_repo_root_sys_path()
 
-from bridge import agent_driver  # noqa: E402
-from bridge import bot_bus  # noqa: E402
-from bridge import external_drivers  # noqa: E402
-from bridge import federation_hub  # noqa: E402
-from bridge import federation_registry  # noqa: E402
-from bridge import muse_cli_common  # noqa: E402
-from bridge import muse_cli_driver  # noqa: E402
-from bridge import muse_ctl  # noqa: E402
+agent_driver = _load_bridge_submodule("agent_driver")
+bot_bus = _load_bridge_submodule("bot_bus")
+external_drivers = _load_bridge_submodule("external_drivers")
+federation_hub = _load_bridge_submodule("federation_hub")
+federation_registry = _load_bridge_submodule("federation_registry")
+muse_cli_common = _load_bridge_submodule("muse_cli_common")
+muse_cli_driver = _load_bridge_submodule("muse_cli_driver")
+muse_ctl = _load_bridge_submodule("muse_ctl")
 from studio import federation_service  # noqa: E402
 
 _ensure_repo_root_sys_path()
@@ -920,7 +941,20 @@ class TestMuseCliDriverMC1ToMC8(unittest.TestCase):
         self.assertEqual(switched["profile"], "p_switched")
 
         # 3. Bridge driver spec & Telegram /agent add (no "default" fallback)
-        from bridge import bridge as tg_bridge  # lazy import inside test (package-safe)
+        existing_bridge = sys.modules.get("bridge")
+        if existing_bridge is not None and hasattr(existing_bridge, "_resolve_agent_driver_spec"):
+            tg_bridge = existing_bridge
+        elif existing_bridge is not None and hasattr(existing_bridge, "__path__"):
+            from bridge import bridge as tg_bridge
+        else:
+            orig_path = list(sys.path)
+            try:
+                if str(BRIDGE_DIR) not in sys.path:
+                    sys.path.insert(0, str(BRIDGE_DIR))
+                import bridge as tg_bridge
+            finally:
+                sys.path[:] = orig_path
+                _ensure_repo_root_sys_path()
 
         self.assertEqual(tg_bridge._resolve_agent_driver_spec("muse_cli"), ("muse_cli", "muse_cli", "local_cli"))
         sent_msgs: List[str] = []
@@ -1453,10 +1487,11 @@ class TestMuseCliDriverMIEgressAndFingerprint(unittest.TestCase):
         self.assertEqual(res_ev["status"], "SUCCESS")
         self.assertIn("reply:drv-legacy:", res_ev["response"])
 
-        # Same-process bidirectional import compatibility (test_muse_cli_driver <-> from bridge import muse_cli_common)
+        # Same-process bidirectional import compatibility (test_muse_cli_driver <-> from bridge import muse_cli_common & test_studio_phase_b_sync)
         for snippet in (
-            "import sys; sys.path.insert(0, 'tests'); import test_muse_cli_driver; from bridge import muse_cli_common; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_cli_driver.muse_cli_common is muse_cli_common",
+            "import sys; sys.path.insert(0, 'tests'); import test_muse_cli_driver; assert 'bridge' not in sys.modules; from bridge import muse_cli_common; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_cli_driver.muse_cli_common is muse_cli_common",
             "import sys; sys.path.insert(0, 'tests'); from bridge import muse_cli_common; import test_muse_cli_driver; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_cli_driver.muse_cli_common is muse_cli_common",
+            "import sys; sys.path.insert(0, 'tests'); import test_muse_cli_driver; import test_studio_phase_b_sync; assert hasattr(test_studio_phase_b_sync.bridge_mod, '_NoOpStreamer')",
         ):
             proc = subprocess.run([sys.executable, "-B", "-c", snippet], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)

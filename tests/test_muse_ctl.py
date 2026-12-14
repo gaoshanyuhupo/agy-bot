@@ -7,6 +7,7 @@ import ast
 import concurrent.futures
 import hashlib
 import http.server
+import importlib
 import importlib.util
 import io
 import json
@@ -43,12 +44,32 @@ def _ensure_repo_root_sys_path() -> None:
         sys.path.append(str(SCRIPTS_DIR))
 
 
+def _load_bridge_submodule(name: str) -> Any:
+    """Load a `bridge/<name>.py` module without pre-populating `sys.modules['bridge']` or leaving `BRIDGE_DIR` on `sys.path`."""
+    pkg_key = f"bridge.{name}"
+    existing = sys.modules.get(pkg_key) or sys.modules.get(name)
+    if existing is not None:
+        sys.modules.setdefault(name, existing)
+        sys.modules.setdefault(pkg_key, existing)
+        return existing
+    orig_path = list(sys.path)
+    try:
+        if str(BRIDGE_DIR) not in sys.path:
+            sys.path.append(str(BRIDGE_DIR))
+        mod = importlib.import_module(name)
+        sys.modules.setdefault(pkg_key, mod)
+        return mod
+    finally:
+        sys.path[:] = orig_path
+        _ensure_repo_root_sys_path()
+
+
 _ensure_repo_root_sys_path()
 
-from bridge import muse_cli_common  # noqa: E402
-from bridge import muse_ctl  # noqa: E402
+muse_cli_common = _load_bridge_submodule("muse_cli_common")
+muse_ctl = _load_bridge_submodule("muse_ctl")
 try:
-    from bridge import cli as bridge_cli  # noqa: E402
+    bridge_cli = _load_bridge_submodule("cli")
 except ImportError:
     bridge_cli = None  # type: ignore[assignment]
 try:
@@ -2055,8 +2076,9 @@ class TestMIEgressFingerprintAndIsolation(MuseCtlTestCase):
         for snippet in (
             "import sys; sys.path.insert(0, 'bridge'); import muse_cli_common, muse_cli_runtime, muse_ctl",
             "import sys; sys.path.insert(0, '.'); from bridge import muse_cli_common, muse_cli_runtime, muse_ctl",
-            "import sys; sys.path.insert(0, 'tests'); import test_muse_ctl; from bridge import muse_cli_runtime; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_ctl.muse_cli_common is muse_cli_runtime._common",
+            "import sys; sys.path.insert(0, 'tests'); import test_muse_ctl; assert 'bridge' not in sys.modules; from bridge import muse_cli_runtime; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_ctl.muse_cli_common is muse_cli_runtime._common",
             "import sys; sys.path.insert(0, 'tests'); from bridge import muse_cli_runtime; import test_muse_ctl; assert hasattr(sys.modules['bridge'], '__path__') and test_muse_ctl.muse_cli_common is muse_cli_runtime._common",
+            "import sys; sys.path.insert(0, 'tests'); import test_muse_ctl; import test_studio_phase_b_sync; assert hasattr(test_studio_phase_b_sync.bridge_mod, '_NoOpStreamer')",
         ):
             proc = subprocess.run([sys.executable, "-B", "-c", snippet], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
