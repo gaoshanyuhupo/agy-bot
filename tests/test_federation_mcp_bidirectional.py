@@ -2299,6 +2299,114 @@ class TestBidirectionalFederationMcp(unittest.TestCase):
             ):
                 self.assertNotIn(forbidden, diag_text)
 
+    def test_de13_authorize_page_referrer_policy_and_csp_form_action(self) -> None:
+        extract_origin = hub._FederationHubHandler._extract_csp_form_action_origin
+        self.assertEqual(
+            f"https://{_CHATGPT_HOST}",
+            extract_origin(f"https://{_CHATGPT_HOST}/connector_platform_oauth_redirect"),
+        )
+        self.assertEqual(
+            f"https://{_CHATGPT_HOST}:8443",
+            extract_origin(f"HTTPS://{_CHATGPT_HOST.upper()}:8443/cb?x=1"),
+        )
+        self.assertEqual("http://127.0.0.1:8080", extract_origin("http://127.0.0.1:8080/cb"))
+        self.assertEqual("http://localhost:3000", extract_origin("http://localhost:3000/cb"))
+        self.assertEqual("http://[::1]:8080", extract_origin("http://[::1]:8080/cb"))
+        for bad_uri in (
+            "",
+            f"http://{_CHATGPT_HOST}/cb",
+            f"https://{_CHATGPT_HOST}/cb; script-src 'unsafe-inline'",
+            f"https://{_CHATGPT_HOST}/cb;foo",
+            f"https://{_CHATGPT_HOST}/cb foo",
+            f"https://{_CHATGPT_HOST}/cb\tfoo",
+            f"https://{_CHATGPT_HOST}/cb\r\nX-Inject: 1",
+            f"https://{_CHATGPT_HOST}/cb\x00",
+            f"https://user:pass@{_CHATGPT_HOST}/cb",
+            f"https://user@{_CHATGPT_HOST}/cb",
+            "javascript:alert(1)",
+        ):
+            self.assertEqual("", extract_origin(bad_uri), bad_uri)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_patch = _clean_env(
+                {
+                    "AGY_BOT_BUS_DIR": tmp,
+                    "AGY_FEDERATION_HUB_PUBLIC_URL": "https://hub.example.com",
+                    "AGY_FEDERATION_HUB_ALLOWED_HOSTS": "hub.example.com",
+                }
+            )
+            with mock.patch.dict(os.environ, env_patch, clear=True):
+                seeded = _seed_cluster(tmp)
+                owner = seeded["owner"]
+                with _RunningHub(tmp, allowed_hosts=["hub.example.com"]) as rh:
+                    st_reg, _, reg = rh.request_json(
+                        "POST",
+                        "/oauth/register",
+                        body={"redirect_uris": [_DEFAULT_OAUTH_REDIRECT_URI]},
+                    )
+                    self.assertEqual(201, st_reg)
+                    cid = reg["client_id"]
+                    _, challenge = _make_pkce_pair()
+
+                    st_get, h_get, _ = rh.raw_request(
+                        "GET",
+                        "/oauth/authorize?"
+                        + urlencode(
+                            {
+                                "response_type": "code",
+                                "client_id": cid,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_challenge": challenge,
+                                "code_challenge_method": "S256",
+                                "state": "de13",
+                            }
+                        ),
+                    )
+                    self.assertEqual(200, st_get)
+                    self.assertEqual("same-origin", h_get.get("referrer-policy"))
+                    expected_csp = (
+                        "default-src 'none'; style-src 'unsafe-inline'; "
+                        f"form-action 'self' https://{_CHATGPT_HOST}"
+                    )
+                    self.assertEqual(expected_csp, h_get.get("content-security-policy"))
+                    self.assertNotIn("/connector/oauth/callback", h_get.get("content-security-policy", ""))
+
+                    pairing = oauth.create_pairing_code(
+                        "dot", bus_dir=tmp, owner_auth=owner, env=_clean_env()
+                    )
+                    form_bytes = urlencode(
+                        {
+                            "response_type": "code",
+                            "client_id": cid,
+                            "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                            "code_challenge": challenge,
+                            "code_challenge_method": "S256",
+                            "state": "de13",
+                            "pairing_code": pairing["pairing_code"],
+                        }
+                    ).encode("utf-8")
+
+                    st_null, _, raw_null = rh.raw_request(
+                        "POST",
+                        "/oauth/authorize",
+                        body_bytes=form_bytes,
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Host": "hub.example.com", "Origin": "null"},
+                    )
+                    self.assertEqual(403, st_null)
+                    self.assertEqual("ORIGIN_FORBIDDEN", json.loads(raw_null.decode("utf-8")).get("error"))
+
+                    st_302, h_302, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/authorize",
+                        body_bytes=form_bytes,
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Host": "hub.example.com", "Origin": "https://hub.example.com"},
+                    )
+                    self.assertEqual(302, st_302)
+                    self.assertEqual("no-referrer", h_302.get("referrer-policy"))
+                    self.assertTrue(h_302.get("location", "").startswith(_DEFAULT_OAUTH_REDIRECT_URI))
+
 
 if __name__ == "__main__":
     unittest.main()

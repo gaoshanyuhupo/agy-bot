@@ -4980,25 +4980,61 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
         self.wfile.flush()
 
+    @staticmethod
+    def _extract_csp_form_action_origin(redirect_uri: str) -> str:
+        """Return a sanitized CSP form-action origin for `redirect_uri`, or '' fail-closed."""
+        if not isinstance(redirect_uri, str) or not redirect_uri:
+            return ""
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in redirect_uri):
+            return ""
+        if any(ch in redirect_uri for ch in (";", "'", '"')):
+            return ""
+        try:
+            parsed = urlsplit(redirect_uri)
+            _ = parsed.port
+        except ValueError:
+            return ""
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return ""
+        scheme = (parsed.scheme or "").lower()
+        hostname = parsed.hostname or ""
+        netloc = parsed.netloc or ""
+        if not hostname or not netloc:
+            return ""
+        if scheme == "https":
+            return f"https://{netloc.lower()}"
+        if scheme == "http" and is_loopback_host(hostname):
+            return f"http://{netloc.lower()}"
+        return ""
+
     def _send_html(
         self,
         status: int,
         html_body: str,
         *,
+        form_action_origins: Sequence[str] = (),
         extra_headers: Optional[Dict[str, str]] = None,
         close_conn: bool = False,
     ) -> None:
         st_int = int(status)
         self._last_diag = (st_int, "")
         body = str(html_body or "").encode("utf-8")
+        form_sources: List[str] = ["'self'"]
+        seen_origins = {"'self'"}
+        for raw_origin in form_action_origins:
+            clean_origin = self._extract_csp_form_action_origin(raw_origin)
+            if clean_origin and clean_origin not in seen_origins:
+                seen_origins.add(clean_origin)
+                form_sources.append(clean_origin)
+        csp_value = f"default-src 'none'; style-src 'unsafe-inline'; form-action {' '.join(form_sources)}"
         self.send_response(st_int)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+        self.send_header("Content-Security-Policy", csp_value)
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(str(k), str(v))
@@ -5954,7 +5990,15 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     q_params = dict(parse_qsl(split.query, keep_blank_values=True))
                     validated = self.server.oauth.validate_authorize_params(q_params)
                     html_doc = self.server.oauth.render_authorize_html(validated)
-                    self._send_html(200, html_doc, close_conn=close_conn)
+                    redirect_origin = self._extract_csp_form_action_origin(
+                        validated.get("redirect_uri", "")
+                    )
+                    self._send_html(
+                        200,
+                        html_doc,
+                        form_action_origins=((redirect_origin,) if redirect_origin else ()),
+                        close_conn=close_conn,
+                    )
                     return True
                 if self.command == "POST":
                     params = self._parse_oauth_params(raw_body)
