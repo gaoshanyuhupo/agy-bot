@@ -92,7 +92,8 @@ EVENT_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                 "event": {"type": "string"},
                 "subscription_id": {"type": "string"},
                 "agent_id": {"type": "string"},
-                "timestamp": {"type": "number"},
+                "timestamp": {"type": "string", "format": "date-time"},
+                "cursor": {"type": ["string", "null"]},
                 "data": {
                     "type": "object",
                     "properties": {
@@ -127,7 +128,8 @@ EVENT_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
                 "event": {"type": "string"},
                 "subscription_id": {"type": "string"},
                 "agent_id": {"type": "string"},
-                "timestamp": {"type": "number"},
+                "timestamp": {"type": "string", "format": "date-time"},
+                "cursor": {"type": ["string", "null"]},
                 "data": {
                     "type": "object",
                     "properties": {
@@ -420,7 +422,7 @@ def sign_standard_webhook(
     digest = hmac.new(key_bytes, signed_msg, hashlib.sha256).digest()
     sig_b64 = base64.b64encode(digest).decode("ascii")
     headers = {
-        "Content-Type": "application/json; charset=utf-8",
+        "Content-Type": "application/json",
         "webhook-id": wid,
         "webhook-timestamp": ts,
         "webhook-signature": f"v1,{sig_b64}",
@@ -481,8 +483,13 @@ def _default_http_post(
     timeout_sec: float = DEFAULT_HTTP_TIMEOUT_SEC,
 ) -> Tuple[int, bytes]:
     req = urllib.request.Request(url, data=body, method="POST")
+    lower_keys = {str(k).lower() for k in headers.keys()}
     for k, v in headers.items():
         req.add_header(k, v)
+    if "user-agent" not in lower_keys:
+        req.add_header("User-Agent", "AGY-Federation-Hub/1.0")
+    if "accept" not in lower_keys:
+        req.add_header("Accept", "application/json")
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirectHandler(),
@@ -499,6 +506,76 @@ def _default_http_post(
 
 def _format_utc_iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_arguments(raw_args: Any) -> Tuple[Dict[str, Any], str]:
+    if raw_args is None:
+        args_dict: Dict[str, Any] = {}
+    elif isinstance(raw_args, Mapping):
+        args_dict = dict(raw_args)
+    else:
+        raise McpEventsError(400, "INVALID_PARAMS", "arguments must be an object", rpc_code=-32602)
+    try:
+        canonical = json.dumps(args_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise McpEventsError(400, "INVALID_PARAMS", "arguments must be JSON-serializable", rpc_code=-32602) from exc
+    return args_dict, canonical
+
+
+def _compute_subscription_id(
+    actor_id: str,
+    clean_url: str,
+    event_name: str,
+    canonical_args: str,
+) -> str:
+    key_blob = json.dumps(
+        [actor_id, clean_url, event_name, canonical_args],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(key_blob).hexdigest()[:20]
+    return f"sub_{digest}"
+
+
+def _emit_challenge_diag(
+    outcome: str,
+    http_status: int,
+    host: str,
+    event_name: str,
+) -> None:
+    rec = {
+        "event": "mcp_events_challenge_diag",
+        "outcome": str(outcome),
+        "http_status": int(http_status),
+        "host": str(host),
+        "event_name": str(event_name),
+    }
+    try:
+        print(json.dumps(rec, ensure_ascii=False, separators=(",", ":")), file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _resolve_delivery_url(
+    delivery: Mapping[str, Any],
+    *,
+    allowed_hosts: Sequence[str],
+) -> Tuple[str, str, int]:
+    raw_url = delivery.get("url")
+    raw_cb_url = delivery.get("callbackUrl")
+    if raw_url is not None and raw_cb_url is not None:
+        clean_u1, h1, p1 = validate_webhook_url(raw_url, allowed_hosts=allowed_hosts)
+        clean_u2, _h2, _p2 = validate_webhook_url(raw_cb_url, allowed_hosts=allowed_hosts)
+        if clean_u1 != clean_u2:
+            raise McpEventsError(
+                400,
+                "INVALID_DELIVERY_URL_CONFLICT",
+                "delivery.url and delivery.callbackUrl must match when both are provided",
+                rpc_code=-32602,
+            )
+        return clean_u1, h1, p1
+    target_raw_url = raw_cb_url if raw_cb_url is not None else raw_url
+    return validate_webhook_url(target_raw_url, allowed_hosts=allowed_hosts)
 
 
 def _validate_positive_int_param(params: Mapping[str, Any], key: str) -> Optional[int]:
@@ -807,12 +884,17 @@ class McpEventsManager:
         delivery = params.get("delivery")
         if not isinstance(delivery, Mapping):
             raise McpEventsError(400, "INVALID_DELIVERY", "delivery must be an object", rpc_code=-32602)
-        if str(delivery.get("mode") or "").strip().lower() != "webhook":
+        raw_mode = delivery.get("mode")
+        if raw_mode is None:
+            eff_mode = "webhook"
+        elif isinstance(raw_mode, str):
+            eff_mode = raw_mode.strip().lower()
+        else:
+            eff_mode = ""
+        if eff_mode != "webhook":
             raise McpEventsError(400, "INVALID_DELIVERY_MODE", "delivery.mode must be 'webhook'", rpc_code=-32602)
 
-        if "arguments" in params and params["arguments"] is not None:
-            if not isinstance(params["arguments"], Mapping):
-                raise McpEventsError(400, "INVALID_PARAMS", "arguments must be an object", rpc_code=-32602)
+        args_dict, canonical_args = _normalize_arguments(params.get("arguments"))
         ttl_ms = _validate_positive_int_param(params, "ttlMs")
         _validate_positive_int_param(params, "maxAgeMs")
         if "cursor" in params and params["cursor"] is not None:
@@ -831,23 +913,10 @@ class McpEventsManager:
         clean_secret, _key_bytes = validate_webhook_secret(delivery.get("secret"))
         extra_sec = [clean_secret]
         try:
-            raw_url = delivery.get("url")
-            raw_cb_url = delivery.get("callbackUrl")
-            if raw_url is not None and raw_cb_url is not None:
-                clean_u1, h1, p1 = validate_webhook_url(raw_url, allowed_hosts=allowed_hosts)
-                clean_u2, _h2, _p2 = validate_webhook_url(raw_cb_url, allowed_hosts=allowed_hosts)
-                if clean_u1 != clean_u2:
-                    raise McpEventsError(
-                        400,
-                        "INVALID_DELIVERY_URL_CONFLICT",
-                        "delivery.url and delivery.callbackUrl must match when both are provided",
-                        rpc_code=-32602,
-                    )
-                clean_url, hostname, port = clean_u1, h1, p1
-            else:
-                target_raw_url = raw_cb_url if raw_cb_url is not None else raw_url
-                clean_url, hostname, port = validate_webhook_url(target_raw_url, allowed_hosts=allowed_hosts)
+            clean_url, hostname, port = _resolve_delivery_url(delivery, allowed_hosts=allowed_hosts)
             resolve_and_validate_public_ips(hostname, port, resolver=self._dns_resolver)
+
+            sub_id = _compute_subscription_id(actor_id, clean_url, event_name, canonical_args)
 
             # Check quota BEFORE performing outbound challenge (do not hold lock across HTTP call)
             if os.path.isfile(self.subscriptions_path):
@@ -855,8 +924,11 @@ class McpEventsManager:
                     cur_st = self._load_state_unlocked()
                     cur_count = sum(
                         1
-                        for s in (cur_st.get("subscriptions") or {}).values()
-                        if isinstance(s, dict) and s.get("agent_id") == actor_id and s.get("active", True)
+                        for sid, s in (cur_st.get("subscriptions") or {}).items()
+                        if sid != sub_id
+                        and isinstance(s, dict)
+                        and s.get("agent_id") == actor_id
+                        and s.get("active", True)
                     )
                     if cur_count >= self.max_subscriptions_per_agent:
                         raise McpEventsError(
@@ -866,19 +938,16 @@ class McpEventsManager:
                             rpc_code=-32000,
                         )
 
-            sub_id = f"sub_{secrets.token_urlsafe(12)}"
             challenge = secrets.token_urlsafe(24)
             challenge_payload = {
-                "type": "mcp.events.challenge",
+                "type": "verification",
                 "challenge": challenge,
-                "subscription_id": sub_id,
-                "event": event_name,
-                "agent_id": actor_id,
             }
             hdrs, body_bytes = sign_standard_webhook(
                 clean_secret,
                 challenge_payload,
                 subscription_id=sub_id,
+                webhook_id=f"msg_verification_{secrets.token_hex(12)}",
             )
 
             try:
@@ -891,6 +960,7 @@ class McpEventsManager:
             except McpEventsError:
                 raise
             except Exception as exc:
+                _emit_challenge_diag("net_error", 0, hostname, event_name)
                 safe_err = federation_registry.redact_secrets(str(exc), extra_secrets=extra_sec)
                 raise McpEventsError(
                     400,
@@ -900,6 +970,7 @@ class McpEventsManager:
                 ) from exc
 
             if 300 <= status < 400:
+                _emit_challenge_diag("redirect", status, hostname, event_name)
                 raise McpEventsError(
                     400,
                     "WEBHOOK_REDIRECT_REJECTED",
@@ -907,6 +978,7 @@ class McpEventsManager:
                     rpc_code=-32000,
                 )
             if not (200 <= status < 300):
+                _emit_challenge_diag("http_error", status, hostname, event_name)
                 raise McpEventsError(
                     400,
                     "WEBHOOK_CHALLENGE_FAILED",
@@ -916,6 +988,7 @@ class McpEventsManager:
             try:
                 resp_obj = json.loads((resp_bytes or b"").decode("utf-8"))
             except Exception as exc:
+                _emit_challenge_diag("invalid_json", status, hostname, event_name)
                 raise McpEventsError(
                     400,
                     "WEBHOOK_CHALLENGE_INVALID",
@@ -924,12 +997,14 @@ class McpEventsManager:
                 ) from exc
             resp_challenge = resp_obj.get("challenge") if isinstance(resp_obj, dict) else None
             if not isinstance(resp_challenge, str) or not hmac.compare_digest(resp_challenge, challenge):
+                _emit_challenge_diag("mismatch", status, hostname, event_name)
                 raise McpEventsError(
                     400,
                     "WEBHOOK_CHALLENGE_MISMATCH",
                     "Webhook challenge echo mismatch",
                     rpc_code=-32000,
                 )
+            _emit_challenge_diag("ok", status, hostname, event_name)
 
             # Persist only AFTER challenge succeeds, re-checking quota and live agent atomically
             now = time.time()
@@ -939,10 +1014,14 @@ class McpEventsManager:
                 if not isinstance(ag, dict) or ag.get("revoked") or not ag.get("enabled", True):
                     raise McpEventsError(401, "UNAUTHORIZED", "Agent disabled or revoked", rpc_code=-32001)
                 st = self._load_state_unlocked()
+                existing_rec = (st.get("subscriptions") or {}).get(sub_id)
                 cur_count = sum(
                     1
-                    for s in (st.get("subscriptions") or {}).values()
-                    if isinstance(s, dict) and s.get("agent_id") == actor_id and s.get("active", True)
+                    for sid, s in (st.get("subscriptions") or {}).items()
+                    if sid != sub_id
+                    and isinstance(s, dict)
+                    and s.get("agent_id") == actor_id
+                    and s.get("active", True)
                 )
                 if cur_count >= self.max_subscriptions_per_agent:
                     raise McpEventsError(
@@ -951,6 +1030,11 @@ class McpEventsManager:
                         f"Maximum {self.max_subscriptions_per_agent} active subscriptions reached",
                         rpc_code=-32000,
                     )
+                created_at = (
+                    existing_rec.get("created_at")
+                    if isinstance(existing_rec, dict) and existing_rec.get("created_at") is not None
+                    else now
+                )
                 sub_rec = {
                     "subscription_id": sub_id,
                     "agent_id": actor_id,
@@ -959,8 +1043,10 @@ class McpEventsManager:
                     "url": clean_url,
                     "hostname": hostname,
                     "port": port,
+                    "arguments": args_dict,
                     "secret": clean_secret,
-                    "created_at": now,
+                    "created_at": created_at,
+                    "updated_at": now,
                     "active": True,
                 }
                 st["subscriptions"][sub_id] = sub_rec
@@ -983,6 +1069,8 @@ class McpEventsManager:
                 "subscriptionId": sub_id,
                 "status": "active",
                 "refreshBefore": refresh_before,
+                "cursor": None,
+                "truncated": False,
                 "subscription": _sanitize_subscription_public(sub_rec),
             }
         except McpEventsError as exc:
@@ -1004,49 +1092,107 @@ class McpEventsManager:
             raise McpEventsError(403, "EVENT_FORBIDDEN", reason, rpc_code=-32003)
         if not isinstance(params, Mapping):
             raise McpEventsError(400, "INVALID_PARAMS", "events/unsubscribe params must be an object", rpc_code=-32602)
-        has_id = "id" in params and params.get("id") is not None
-        has_sub_id = "subscription_id" in params and params.get("subscription_id") is not None
-        raw_id = str(params.get("id") or "").strip() if has_id else ""
-        raw_sub_id = str(params.get("subscription_id") or "").strip() if has_sub_id else ""
-        if has_id and has_sub_id and raw_id != raw_sub_id:
-            raise McpEventsError(
-                400,
-                "INVALID_SUBSCRIPTION_ID_CONFLICT",
-                "params.id and params.subscription_id must match when both are provided",
-                rpc_code=-32602,
-            )
-        sub_id = raw_sub_id or raw_id
-        if not _SUB_ID_RE.fullmatch(sub_id):
-            raise McpEventsError(400, "INVALID_SUBSCRIPTION_ID", "Invalid subscription_id", rpc_code=-32602)
 
         actor_id = str(auth.get("actor_id") or "")
-        if not os.path.isfile(self.subscriptions_path):
-            raise McpEventsError(404, "SUBSCRIPTION_NOT_FOUND", f"Subscription not found: {sub_id}", rpc_code=-32004)
-
-        with self._state_lock():
-            st = self._load_state_unlocked()
-            subs = st.get("subscriptions") or {}
-            rec = subs.get(sub_id)
-            if not isinstance(rec, dict) or not rec.get("active", True):
-                raise McpEventsError(404, "SUBSCRIPTION_NOT_FOUND", f"Subscription not found: {sub_id}", rpc_code=-32004)
-            if rec.get("agent_id") != actor_id:
-                self._audit(
-                    "mcp_events_unsubscribe",
-                    actor_id=actor_id,
-                    action="events/unsubscribe",
-                    outcome="denied",
-                    http_status=403,
-                    reason="CROSS_AGENT_FORBIDDEN",
-                    detail={"subscription_id": sub_id},
-                )
+        has_id = "id" in params and params.get("id") is not None
+        has_sub_id = "subscription_id" in params and params.get("subscription_id") is not None
+        if has_id or has_sub_id:
+            raw_id = str(params.get("id") or "").strip() if has_id else ""
+            raw_sub_id = str(params.get("subscription_id") or "").strip() if has_sub_id else ""
+            if has_id and has_sub_id and raw_id != raw_sub_id:
                 raise McpEventsError(
-                    403,
-                    "CROSS_AGENT_FORBIDDEN",
-                    f"CROSS_AGENT_FORBIDDEN: subscription {sub_id!r} does not belong to {actor_id!r}",
-                    rpc_code=-32003,
+                    400,
+                    "INVALID_SUBSCRIPTION_ID_CONFLICT",
+                    "params.id and params.subscription_id must match when both are provided",
+                    rpc_code=-32602,
                 )
-            subs.pop(sub_id, None)
-            self._write_state_unlocked(st)
+            sub_id = raw_sub_id or raw_id
+            if not _SUB_ID_RE.fullmatch(sub_id):
+                raise McpEventsError(400, "INVALID_SUBSCRIPTION_ID", "Invalid subscription_id", rpc_code=-32602)
+
+            if not os.path.isfile(self.subscriptions_path):
+                raise McpEventsError(404, "SUBSCRIPTION_NOT_FOUND", f"Subscription not found: {sub_id}", rpc_code=-32004)
+
+            with self._state_lock():
+                st = self._load_state_unlocked()
+                subs = st.get("subscriptions") or {}
+                rec = subs.get(sub_id)
+                if not isinstance(rec, dict) or not rec.get("active", True):
+                    raise McpEventsError(404, "SUBSCRIPTION_NOT_FOUND", f"Subscription not found: {sub_id}", rpc_code=-32004)
+                if rec.get("agent_id") != actor_id:
+                    self._audit(
+                        "mcp_events_unsubscribe",
+                        actor_id=actor_id,
+                        action="events/unsubscribe",
+                        outcome="denied",
+                        http_status=403,
+                        reason="CROSS_AGENT_FORBIDDEN",
+                        detail={"subscription_id": sub_id},
+                    )
+                    raise McpEventsError(
+                        403,
+                        "CROSS_AGENT_FORBIDDEN",
+                        f"CROSS_AGENT_FORBIDDEN: subscription {sub_id!r} does not belong to {actor_id!r}",
+                        rpc_code=-32003,
+                    )
+                subs.pop(sub_id, None)
+                self._write_state_unlocked(st)
+
+            self._audit(
+                "mcp_events_unsubscribe",
+                actor_id=actor_id,
+                action="events/unsubscribe",
+                outcome="allowed",
+                http_status=200,
+                detail={"subscription_id": sub_id},
+            )
+            return {
+                "resultType": "complete",
+                "ok": True,
+                "id": sub_id,
+                "subscription_id": sub_id,
+                "unsubscribed": True,
+            }
+
+        has_name = "name" in params and params.get("name") is not None
+        has_delivery = "delivery" in params and params.get("delivery") is not None
+        if not (has_name and has_delivery):
+            raise McpEventsError(400, "INVALID_SUBSCRIPTION_ID", "Invalid subscription_id", rpc_code=-32602)
+
+        event_name = str(params.get("name") or "").strip()
+        if event_name not in VALID_EVENT_NAMES:
+            raise McpEventsError(
+                400,
+                "INVALID_EVENT_NAME",
+                f"Unsupported event name: {event_name!r}",
+                rpc_code=-32602,
+            )
+        delivery = params.get("delivery")
+        if not isinstance(delivery, Mapping):
+            raise McpEventsError(400, "INVALID_DELIVERY", "delivery must be an object", rpc_code=-32602)
+        _args_dict, canonical_args = _normalize_arguments(params.get("arguments"))
+
+        cfg_ok, allowed_hosts = parse_allowed_webhook_hosts(self._eff_env())
+        if not cfg_ok or not allowed_hosts:
+            raise McpEventsError(
+                403,
+                "WEBHOOK_HOST_FORBIDDEN",
+                "MCP Events allowed webhook hosts configuration is disabled or invalid (fail-closed)",
+                rpc_code=-32003,
+            )
+        clean_url, _hostname, _port = _resolve_delivery_url(delivery, allowed_hosts=allowed_hosts)
+        sub_id = _compute_subscription_id(actor_id, clean_url, event_name, canonical_args)
+
+        unsubscribed = False
+        if os.path.isfile(self.subscriptions_path):
+            with self._state_lock():
+                st = self._load_state_unlocked()
+                subs = st.get("subscriptions") or {}
+                rec = subs.get(sub_id)
+                if isinstance(rec, dict) and rec.get("active", True) and rec.get("agent_id") == actor_id:
+                    subs.pop(sub_id, None)
+                    self._write_state_unlocked(st)
+                    unsubscribed = True
 
         self._audit(
             "mcp_events_unsubscribe",
@@ -1054,14 +1200,14 @@ class McpEventsManager:
             action="events/unsubscribe",
             outcome="allowed",
             http_status=200,
-            detail={"subscription_id": sub_id},
+            detail={"subscription_id": sub_id, "unsubscribed": unsubscribed, "by": "composite_key"},
         )
         return {
             "resultType": "complete",
             "ok": True,
+            "unsubscribed": unsubscribed,
             "id": sub_id,
             "subscription_id": sub_id,
-            "unsubscribed": True,
         }
 
     def enqueue_event(
@@ -1103,6 +1249,12 @@ class McpEventsManager:
                             and sub.get("agent_id") == clean_aid
                             and sub.get("name") == event_name
                         ):
+                            sub_args = sub.get("arguments")
+                            sub_team_id = sub_args.get("team_id") if isinstance(sub_args, Mapping) else None
+                            if isinstance(sub_team_id, str) and sub_team_id:
+                                ev_team_id = payload.get("team_id") if isinstance(payload, Mapping) else None
+                                if ev_team_id is not None and ev_team_id != sub_team_id:
+                                    continue
                             matched.append(dict(sub))
         except Exception:
             return 0
@@ -1194,10 +1346,11 @@ class McpEventsManager:
             "eventId": event_id,
             "name": event_name,
             "occurredAt": occurred_at,
+            "timestamp": occurred_at,
+            "cursor": None,
             "event": event_name,
             "subscription_id": sub_id,
             "agent_id": agent_id,
-            "timestamp": occurred_ts,
             "data": dict(task.get("payload") or {}),
         }
 
