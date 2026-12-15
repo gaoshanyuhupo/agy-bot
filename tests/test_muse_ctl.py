@@ -89,6 +89,7 @@ def _make_fake_muse_cli(bin_dir: Path, control_dir: Path) -> Path:
     control_dir.mkdir(parents=True, exist_ok=True)
     script_path = bin_dir / "muse-cli"
     script = f"""#!{sys.executable}
+import fcntl
 import json
 import os
 import subprocess
@@ -99,6 +100,7 @@ CONTROL_DIR = {str(control_dir)!r}
 LOG_FILE = os.path.join(CONTROL_DIR, "invocations.jsonl")
 ACTIVE_DIR = os.path.join(CONTROL_DIR, "active")
 PEAK_FILE = os.path.join(CONTROL_DIR, "peak_concurrency.txt")
+PEAK_LOCK_FILE = os.path.join(CONTROL_DIR, "peak_concurrency.lock")
 GRANDCHILD_PID_FILE = os.path.join(CONTROL_DIR, "grandchild.pid")
 MODE_FILE = os.path.join(CONTROL_DIR, "mode.json")
 os.makedirs(ACTIVE_DIR, exist_ok=True)
@@ -113,17 +115,19 @@ my_marker = os.path.join(ACTIVE_DIR, f"{{os.getpid()}}_{{time.monotonic_ns()}}")
 with open(my_marker, "w", encoding="utf-8") as fh:
     fh.write("1")
 try:
-    cur = len(os.listdir(ACTIVE_DIR))
-    prev_peak = 0
-    if os.path.exists(PEAK_FILE):
-        try:
-            with open(PEAK_FILE, "r", encoding="utf-8") as fh:
-                prev_peak = int(fh.read().strip() or "0")
-        except Exception:
-            prev_peak = 0
-    if cur > prev_peak:
-        with open(PEAK_FILE, "w", encoding="utf-8") as fh:
-            fh.write(str(cur))
+    with open(PEAK_LOCK_FILE, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        cur = len(os.listdir(ACTIVE_DIR))
+        prev_peak = 0
+        if os.path.exists(PEAK_FILE):
+            try:
+                with open(PEAK_FILE, "r", encoding="utf-8") as fh:
+                    prev_peak = int(fh.read().strip() or "0")
+            except Exception:
+                prev_peak = 0
+        if cur > prev_peak:
+            with open(PEAK_FILE, "w", encoding="utf-8") as fh:
+                fh.write(str(cur))
 
     rec = {{
         "argv": sys.argv[1:],
@@ -140,6 +144,19 @@ try:
         gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         with open(GRANDCHILD_PID_FILE, "w", encoding="utf-8") as fh:
             fh.write(str(gc.pid))
+    wait_for_concurrency = int(mode.get("wait_for_concurrency") or 0)
+    if wait_for_concurrency > 1:
+        barrier_timeout = float(mode.get("barrier_timeout_sec") or 5.0)
+        barrier_deadline = time.monotonic() + barrier_timeout
+        while time.monotonic() < barrier_deadline:
+            try:
+                with open(PEAK_FILE, "r", encoding="utf-8") as fh:
+                    cur_peak = int(fh.read().strip() or "0")
+            except Exception:
+                cur_peak = 0
+            if cur_peak >= wait_for_concurrency:
+                break
+            time.sleep(0.01)
     if sleep_sec > 0:
         time.sleep(sleep_sec)
 
@@ -544,7 +561,10 @@ class TestMC3LockingAndProcessLifecycle(MuseCtlTestCase):
         self.assertEqual(peak, 1)
 
     def test_mc3_different_profiles_run_concurrently_concurrency_2(self) -> None:
-        _set_fake_mode(self.control_dir, {"sleep_sec": 0.3})
+        _set_fake_mode(
+            self.control_dir,
+            {"wait_for_concurrency": 2, "barrier_timeout_sec": 5.0},
+        )
         errors: List[Exception] = []
 
         def _worker(prof: str) -> None:
@@ -590,8 +610,14 @@ class TestMC3LockingAndProcessLifecycle(MuseCtlTestCase):
         child_pid = int(invs[0]["pid"])
         gc_pid = int((self.control_dir / "grandchild.pid").read_text(encoding="utf-8").strip())
         # Verify both child and grandchild are dead.
-        time.sleep(0.1)
+        deadline = time.monotonic() + 2.0
         for pid in (child_pid, gc_pid):
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
 
@@ -629,7 +655,13 @@ class TestMC3LockingAndProcessLifecycle(MuseCtlTestCase):
             timer.cancel()
 
         gc_pid = int((self.control_dir / "grandchild.pid").read_text(encoding="utf-8").strip())
-        time.sleep(0.1)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
         with self.assertRaises(ProcessLookupError):
             os.kill(gc_pid, 0)
 

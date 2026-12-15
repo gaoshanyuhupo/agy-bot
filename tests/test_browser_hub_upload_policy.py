@@ -539,8 +539,15 @@ class UploadStagingLeaseAndQuotaTests(unittest.TestCase):
         lease.commit()
         staged_path = Path(lease.paths[0])
         self.assertTrue(staged_path.is_file())
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and staged_path.exists():
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            stats = mgr.stats()
+            if (
+                not staged_path.exists()
+                and stats["active_leases"] == 0
+                and stats["reserved_bytes"] == 0
+            ):
+                break
             time.sleep(0.02)
         self.assertFalse(staged_path.exists())
         self.assertEqual(mgr.stats()["active_leases"], 0)
