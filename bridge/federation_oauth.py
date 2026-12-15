@@ -40,7 +40,7 @@ import sys
 import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 if __package__:
     from . import federation_registry  # type: ignore
@@ -71,6 +71,7 @@ DEFAULT_AUTH_CODE_TTL_SEC = 120.0
 DEFAULT_ACCESS_TOKEN_TTL_SEC = 3600.0
 DEFAULT_REFRESH_TOKEN_TTL_SEC = 30.0 * 24.0 * 3600.0
 DEFAULT_SCOPES: Tuple[str, ...] = ("mcp:tools", "mcp:events")
+ALLOWED_OAUTH_SCOPES: Tuple[str, ...] = ("mcp:tools", "mcp:events", "offline_access")
 
 _STATE_FILENAME = "oauth_state.json"
 _LOCK_FILENAME = "oauth.lock"
@@ -210,7 +211,7 @@ def build_authorization_server_metadata(public_base: str) -> Dict[str, Any]:
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
         "scopes_supported": list(DEFAULT_SCOPES),
     }
 
@@ -280,11 +281,11 @@ def _normalize_scope(raw_scope: Any) -> str:
     parts = [p for p in raw_scope.strip().split() if p]
     if not parts:
         return " ".join(DEFAULT_SCOPES)
-    allowed = set(DEFAULT_SCOPES)
+    allowed = set(ALLOWED_OAUTH_SCOPES)
     for p in parts:
         if p not in allowed:
             raise OAuthError(400, "invalid_scope", f"Unsupported scope: {p!r}")
-    # Preserve deterministic order without duplicates
+    # Preserve deterministic order without duplicates; never inject mcp:* when only offline_access was requested.
     seen: set[str] = set()
     clean: List[str] = []
     for p in parts:
@@ -292,6 +293,64 @@ def _normalize_scope(raw_scope: Any) -> str:
             seen.add(p)
             clean.append(p)
     return " ".join(clean)
+
+
+def parse_basic_client_auth(authorization_header: Optional[str]) -> Optional[Tuple[str, str]]:
+    """Parse RFC 6749 §2.3.1 Authorization: Basic credentials without leaking secrets."""
+    raw = str(authorization_header or "").strip()
+    if not raw:
+        return None
+    parts = raw.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "basic":
+        raise OAuthError(
+            401,
+            "invalid_client",
+            "Unsupported Authorization scheme for token endpoint",
+            headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+        )
+    b64_token = parts[1].strip()
+    if not b64_token or len(b64_token) > 4096:
+        raise OAuthError(
+            401,
+            "invalid_client",
+            "Malformed Basic authorization header",
+            headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+        )
+    try:
+        decoded_bytes = base64.b64decode(b64_token.encode("ascii"), validate=True)
+        decoded_str = decoded_bytes.decode("utf-8")
+    except Exception as exc:
+        raise OAuthError(
+            401,
+            "invalid_client",
+            "Malformed Basic authorization credentials",
+            headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+        ) from exc
+    if ":" not in decoded_str:
+        raise OAuthError(
+            401,
+            "invalid_client",
+            "Malformed Basic authorization credentials",
+            headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+        )
+    enc_id, enc_secret = decoded_str.split(":", 1)
+    client_id = unquote_plus(enc_id)
+    client_secret = unquote_plus(enc_secret)
+    if not client_id or any(ch in client_id for ch in ("\r", "\n", "\x00")):
+        raise OAuthError(
+            401,
+            "invalid_client",
+            "Invalid client_id in Basic authorization header",
+            headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+        )
+    if not client_secret or any(ch in client_secret for ch in ("\r", "\n", "\x00")):
+        raise OAuthError(
+            401,
+            "invalid_client",
+            "Invalid client_secret in Basic authorization header",
+            headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+        )
+    return client_id, client_secret
 
 
 def _empty_state() -> Dict[str, Any]:
@@ -475,11 +534,11 @@ class OAuthManager:
                 clean_uris.append(clean_u)
 
         auth_method = str(body.get("token_endpoint_auth_method") or "none").strip()
-        if auth_method not in ("none", "client_secret_post"):
+        if auth_method not in ("none", "client_secret_post", "client_secret_basic"):
             raise OAuthError(
                 400,
                 "invalid_client_metadata",
-                "token_endpoint_auth_method must be 'none' or 'client_secret_post'",
+                "token_endpoint_auth_method must be 'none', 'client_secret_post', or 'client_secret_basic'",
             )
 
         grant_types = body.get("grant_types")
@@ -510,7 +569,11 @@ class OAuthManager:
         scope_str = _normalize_scope(body.get("scope"))
         now = time.time()
         client_id = f"cli_{secrets.token_urlsafe(16)}"
-        client_secret = f"cs_{secrets.token_urlsafe(24)}" if auth_method == "client_secret_post" else ""
+        client_secret = (
+            f"cs_{secrets.token_urlsafe(24)}"
+            if auth_method in ("client_secret_post", "client_secret_basic")
+            else ""
+        )
         client_rec = {
             "client_id": client_id,
             "client_name": client_name,
@@ -753,26 +816,98 @@ class OAuthManager:
         }
 
     # ---------------------------------------------------------------- Token (`POST /oauth/token`)
-    def _verify_client_auth(self, client: Mapping[str, Any], params: Mapping[str, Any]) -> None:
+    def _verify_client_auth(
+        self,
+        client: Mapping[str, Any],
+        params: Mapping[str, Any],
+        *,
+        basic_auth: Optional[Tuple[str, str]] = None,
+    ) -> None:
         method = str(client.get("token_endpoint_auth_method") or "none")
+        body_secret = str(params.get("client_secret") or "")
+        has_body_secret = "client_secret" in params and body_secret != ""
+        body_client_id = str(params.get("client_id") or "").strip()
+
+        if basic_auth is not None and has_body_secret:
+            raise OAuthError(
+                401,
+                "invalid_client",
+                "Multiple client authentication methods are not allowed",
+                headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+            )
+
         if method == "none":
+            if basic_auth is not None or has_body_secret:
+                raise OAuthError(401, "invalid_client", "Public client must not send client credentials")
             return
+
         if method == "client_secret_post":
-            raw_secret = str(params.get("client_secret") or "")
+            if basic_auth is not None:
+                raise OAuthError(
+                    401,
+                    "invalid_client",
+                    "Client requires client_secret_post authentication",
+                )
             expected_hash = str(client.get("client_secret_hash") or "")
-            if not raw_secret or not expected_hash or not hmac.compare_digest(_sha256_hex(raw_secret), expected_hash):
+            if not body_secret or not expected_hash or not hmac.compare_digest(_sha256_hex(body_secret), expected_hash):
                 raise OAuthError(401, "invalid_client", "Invalid client credentials")
             return
+
+        if method == "client_secret_basic":
+            if has_body_secret:
+                raise OAuthError(
+                    401,
+                    "invalid_client",
+                    "Client requires client_secret_basic authentication",
+                    headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+                )
+            if basic_auth is None:
+                raise OAuthError(
+                    401,
+                    "invalid_client",
+                    "Missing Basic authorization header",
+                    headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+                )
+            basic_cid, basic_secret = basic_auth
+            expected_cid = str(client.get("client_id") or "")
+            expected_hash = str(client.get("client_secret_hash") or "")
+            if body_client_id and not hmac.compare_digest(body_client_id, basic_cid):
+                raise OAuthError(
+                    401,
+                    "invalid_client",
+                    "client_id mismatch",
+                    headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+                )
+            if (
+                not expected_cid
+                or not hmac.compare_digest(basic_cid, expected_cid)
+                or not expected_hash
+                or not hmac.compare_digest(_sha256_hex(basic_secret), expected_hash)
+            ):
+                raise OAuthError(
+                    401,
+                    "invalid_client",
+                    "Invalid client credentials",
+                    headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+                )
+            return
+
         raise OAuthError(401, "invalid_client", "Unsupported client auth method")
 
-    def exchange_token(self, params: Mapping[str, Any]) -> Dict[str, Any]:
+    def exchange_token(
+        self,
+        params: Mapping[str, Any],
+        *,
+        authorization_header: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if not isinstance(params, Mapping):
             raise OAuthError(400, "invalid_request", "Token request body must be an object or form")
+        basic_auth = parse_basic_client_auth(authorization_header)
         grant_type = str(params.get("grant_type") or "").strip()
         if grant_type == "authorization_code":
-            return self._exchange_authorization_code(params)
+            return self._exchange_authorization_code(params, basic_auth=basic_auth)
         if grant_type == "refresh_token":
-            return self._exchange_refresh_token(params)
+            return self._exchange_refresh_token(params, basic_auth=basic_auth)
         raise OAuthError(400, "unsupported_grant_type", f"Unsupported grant_type: {grant_type!r}")
 
     def _issue_token_pair_unlocked(
@@ -825,9 +960,25 @@ class OAuthManager:
                 if isinstance(rec, dict) and rec.get("family_id") == family_id and rec.get("revoked_at") is None:
                     rec["revoked_at"] = now
 
-    def _exchange_authorization_code(self, params: Mapping[str, Any]) -> Dict[str, Any]:
+    def _exchange_authorization_code(
+        self,
+        params: Mapping[str, Any],
+        *,
+        basic_auth: Optional[Tuple[str, str]] = None,
+    ) -> Dict[str, Any]:
         raw_code = str(params.get("code") or "").strip()
-        client_id = str(params.get("client_id") or "").strip()
+        body_client_id = str(params.get("client_id") or "").strip()
+        if basic_auth is not None:
+            if body_client_id and not hmac.compare_digest(body_client_id, basic_auth[0]):
+                raise OAuthError(
+                    401,
+                    "invalid_client",
+                    "client_id mismatch",
+                    headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+                )
+            client_id = basic_auth[0]
+        else:
+            client_id = body_client_id
         redirect_uri = str(params.get("redirect_uri") or "").strip()
         code_verifier = str(params.get("code_verifier") or "").strip()
 
@@ -845,7 +996,7 @@ class OAuthManager:
             client = st["clients"].get(client_id)
             if not isinstance(client, dict):
                 raise OAuthError(401, "invalid_client", "Unknown client_id")
-            self._verify_client_auth(client, params)
+            self._verify_client_auth(client, params, basic_auth=basic_auth)
 
             c_rec = st["auth_codes"].get(code_hash)
             if not isinstance(c_rec, dict):
@@ -892,9 +1043,25 @@ class OAuthManager:
             self._write_state_unlocked(st)
         return tokens
 
-    def _exchange_refresh_token(self, params: Mapping[str, Any]) -> Dict[str, Any]:
+    def _exchange_refresh_token(
+        self,
+        params: Mapping[str, Any],
+        *,
+        basic_auth: Optional[Tuple[str, str]] = None,
+    ) -> Dict[str, Any]:
         raw_refresh = str(params.get("refresh_token") or "").strip()
         req_client_id = str(params.get("client_id") or "").strip()
+        if basic_auth is not None:
+            if req_client_id and not hmac.compare_digest(req_client_id, basic_auth[0]):
+                raise OAuthError(
+                    401,
+                    "invalid_client",
+                    "client_id mismatch",
+                    headers={"WWW-Authenticate": 'Basic realm="federation-hub"'},
+                )
+            eff_req_cid = basic_auth[0]
+        else:
+            eff_req_cid = req_client_id
         if not raw_refresh:
             raise OAuthError(400, "invalid_request", "refresh_token is required")
 
@@ -912,9 +1079,13 @@ class OAuthManager:
             client = st["clients"].get(bound_cid)
             if not isinstance(client, dict):
                 raise OAuthError(401, "invalid_client", "Client no longer registered")
-            if req_client_id and not hmac.compare_digest(req_client_id, bound_cid):
-                raise OAuthError(400, "invalid_grant", "client_id mismatch")
-            self._verify_client_auth(client, params)
+            if eff_req_cid and not hmac.compare_digest(eff_req_cid, bound_cid):
+                raise OAuthError(
+                    401 if basic_auth is not None else 400,
+                    "invalid_client" if basic_auth is not None else "invalid_grant",
+                    "client_id mismatch",
+                )
+            self._verify_client_auth(client, params, basic_auth=basic_auth)
 
             family_id = str(rt_rec.get("family_id") or "")
             fam = st["families"].get(family_id)
@@ -1018,11 +1189,18 @@ class OAuthManager:
             if bound_aid != expected_aid:
                 return None
 
+        raw_scope = str(at_rec.get("scope") or "").strip()
+        scope_tokens = [tok for tok in raw_scope.split() if tok]
+        if not any(s in ("mcp:tools", "mcp:events") for s in scope_tokens):
+            return None
+
         sanitized = self._verify_active_agent(bound_aid)
         if sanitized is None:
             return None
         sanitized["token_scope"] = federation_registry.TOKEN_SCOPE_FULL
         sanitized["auth_method"] = "oauth2"
+        sanitized["oauth_scope"] = raw_scope
+        sanitized["oauth_scopes"] = scope_tokens
         sanitized["oauth_client_id"] = str(at_rec.get("client_id") or "")
         sanitized["oauth_family_id"] = family_id
         return sanitized

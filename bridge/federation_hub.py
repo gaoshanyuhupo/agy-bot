@@ -4741,6 +4741,19 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             return 200, {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method in ("events/list", "events/subscribe", "events/unsubscribe"):
+            agent_rec = auth.get("agent") if isinstance(auth.get("agent"), dict) else {}
+            if agent_rec.get("auth_method") == "oauth2":
+                oauth_scopes = set(agent_rec.get("oauth_scopes") or ())
+                if "mcp:events" not in oauth_scopes:
+                    return 403, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": "INSUFFICIENT_SCOPE: mcp:events scope is required",
+                            "data": {"code": "INSUFFICIENT_SCOPE"},
+                        },
+                    }
             try:
                 if method == "events/list":
                     ev_res = self.mcp_events.list_events(auth)
@@ -4763,6 +4776,21 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                         "data": {"code": exc.error_code},
                     },
                 }
+
+        if method in ("tools/list", "tools/call"):
+            agent_rec = auth.get("agent") if isinstance(auth.get("agent"), dict) else {}
+            if agent_rec.get("auth_method") == "oauth2":
+                oauth_scopes = set(agent_rec.get("oauth_scopes") or ())
+                if "mcp:tools" not in oauth_scopes:
+                    return 403, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": "INSUFFICIENT_SCOPE: mcp:tools scope is required",
+                            "data": {"code": "INSUFFICIENT_SCOPE"},
+                        },
+                    }
 
         if method == "tools/list":
             allowed = _permitted_mcp_tools(auth)
@@ -4916,12 +4944,26 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         close_conn: bool = False,
         extra_secrets: Sequence[str] = (),
         redact_body: bool = True,
+        diag_error_code: str = "",
     ) -> None:
+        st_int = int(status)
+        err_code = str(diag_error_code or "")
+        if not err_code and st_int >= 400 and isinstance(payload, dict):
+            raw_err = payload.get("error")
+            if isinstance(raw_err, str):
+                err_code = raw_err[:64]
+            elif isinstance(raw_err, dict):
+                err_data = raw_err.get("data")
+                if isinstance(err_data, dict) and isinstance(err_data.get("code"), str):
+                    err_code = err_data["code"][:64]
+                elif raw_err.get("code") is not None:
+                    err_code = str(raw_err.get("code"))[:64]
+        self._last_diag = (st_int, err_code)
         raw_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if redact_body:
             raw_text = federation_registry.redact_secrets(raw_text, extra_secrets=extra_secrets)
         body = raw_text.encode("utf-8")
-        self.send_response(int(status))
+        self.send_response(st_int)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -4934,7 +4976,8 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.close_connection = True
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
         self.wfile.flush()
 
     def _send_html(
@@ -4943,9 +4986,12 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         html_body: str,
         *,
         extra_headers: Optional[Dict[str, str]] = None,
+        close_conn: bool = False,
     ) -> None:
+        st_int = int(status)
+        self._last_diag = (st_int, "")
         body = str(html_body or "").encode("utf-8")
-        self.send_response(int(status))
+        self.send_response(st_int)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
@@ -4956,8 +5002,34 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(str(k), str(v))
+        if close_conn:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+        self.wfile.flush()
+
+    def _send_no_content(
+        self,
+        status: int = 204,
+        *,
+        extra_headers: Optional[Dict[str, str]] = None,
+        close_conn: bool = False,
+    ) -> None:
+        st_int = int(status)
+        self._last_diag = (st_int, "")
+        self.send_response(st_int)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(str(k), str(v))
+        if close_conn:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
         self.wfile.flush()
 
     def _resolve_public_base(self) -> str:
@@ -4976,6 +5048,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         exc: federation_oauth.OAuthError,
         *,
         extra_secrets: Sequence[str] = (),
+        close_conn: bool = False,
     ) -> None:
         hdrs = {"Pragma": "no-cache", **exc.headers}
         self._send_json(
@@ -4988,7 +5061,9 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 ),
             },
             extra_headers=hdrs,
+            close_conn=close_conn,
             extra_secrets=extra_secrets,
+            diag_error_code=exc.error,
         )
 
     def _parse_oauth_params(self, raw_body: bytes) -> Dict[str, Any]:
@@ -5082,6 +5157,21 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 )
                 raise HubError(403, "ORIGIN_FORBIDDEN", "Cross-origin request rejected")
 
+    def _has_body_framing(self) -> bool:
+        te_vals = [v.strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if v.strip()]
+        if te_vals:
+            return True
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if not cl_vals:
+            return False
+        if len(cl_vals) > 1:
+            return True
+        try:
+            cl = int(cl_vals[0].strip())
+        except ValueError:
+            return True
+        return cl != 0
+
     def _read_request_body(
         self,
         *,
@@ -5106,7 +5196,15 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             else self.server.max_body_bytes
         )
         oversize_code = "BODY_TOO_LARGE" if oversize_status == 400 else "PAYLOAD_TOO_LARGE"
-        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        te_vals = [v.strip().lower() for v in (self.headers.get_all("Transfer-Encoding") or []) if v.strip()]
+        te = ", ".join(te_vals)
+        if te_vals and "chunked" not in te:
+            raise HubError(
+                400,
+                "UNSUPPORTED_TRANSFER_ENCODING",
+                "Only Transfer-Encoding: chunked is supported",
+                headers={"Connection": "close"},
+            )
         if "chunked" in te:
             chunks: List[bytes] = []
             total = 0
@@ -5205,7 +5303,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 return None
         return None
 
-    def _authenticate(self, path_only: str, raw_body: bytes) -> Tuple[Dict[str, Any], str]:
+    def _verify_bearer_credentials(self, path_only: str) -> Tuple[Dict[str, Any], str]:
         unauth_hdrs = self._unauth_headers(path_only)
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         if not auth_hdr:
@@ -5275,6 +5373,20 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 extra_secrets=[raw_token],
             )
             raise HubError(401, "UNAUTHORIZED", "Agent is disabled, revoked, or unauthorized", headers=unauth_hdrs)
+        return auth, raw_token
+
+    def _authenticate(
+        self,
+        path_only: str,
+        raw_body: bytes,
+        *,
+        pre_auth: Optional[Tuple[Dict[str, Any], str]] = None,
+    ) -> Tuple[Dict[str, Any], str]:
+        if pre_auth is not None:
+            auth, raw_token = pre_auth
+        else:
+            auth, raw_token = self._verify_bearer_credentials(path_only)
+        aid = str(auth["actor_id"])
 
         # Per-agent sliding-window rate limit BEFORE recording into shared Nonce cache
         # so a flooding agent cannot evict legitimate agents' replay nonces.
@@ -5777,18 +5889,37 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 pass
         return raw_token
 
-    def _handle_oauth_public_route(self, split: Any, path_only: str, raw_body: bytes) -> bool:
-        if self.command == "GET" and path_only in (
+    def _handle_oauth_public_route(
+        self,
+        split: Any,
+        path_only: str,
+        raw_body: bytes,
+        *,
+        close_conn: bool = False,
+    ) -> bool:
+        if self.command in ("GET", "HEAD") and path_only in (
             "/.well-known/oauth-protected-resource",
             "/.well-known/oauth-protected-resource/hub/mcp",
         ):
             pub_base = self._resolve_public_base()
-            self._send_json(200, federation_oauth.build_protected_resource_metadata(pub_base))
+            self._send_json(
+                200,
+                federation_oauth.build_protected_resource_metadata(pub_base),
+                close_conn=close_conn,
+            )
             return True
 
-        if self.command == "GET" and path_only == "/.well-known/oauth-authorization-server":
+        if self.command in ("GET", "HEAD") and path_only in (
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/hub/mcp",
+            "/.well-known/openid-configuration",
+        ):
             pub_base = self._resolve_public_base()
-            self._send_json(200, federation_oauth.build_authorization_server_metadata(pub_base))
+            self._send_json(
+                200,
+                federation_oauth.build_authorization_server_metadata(pub_base),
+                close_conn=close_conn,
+            )
             return True
 
         if self.command == "POST" and path_only == "/oauth/register":
@@ -5804,7 +5935,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     detail={"client_id": reg.get("client_id"), "redirect_uris": reg.get("redirect_uris")},
                     extra_secrets=sec_list,
                 )
-                self._send_json(201, reg, redact_body=False)
+                self._send_json(201, reg, close_conn=close_conn, redact_body=False)
             except federation_oauth.OAuthError as exc:
                 self.server.audit.record(
                     "oauth_register",
@@ -5813,17 +5944,17 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     http_status=exc.http_status,
                     reason=exc.error,
                 )
-                self._send_oauth_error(exc)
+                self._send_oauth_error(exc, close_conn=close_conn)
             return True
 
         if path_only == "/oauth/authorize":
             extra_sec: List[str] = []
             try:
-                if self.command == "GET":
+                if self.command in ("GET", "HEAD"):
                     q_params = dict(parse_qsl(split.query, keep_blank_values=True))
                     validated = self.server.oauth.validate_authorize_params(q_params)
                     html_doc = self.server.oauth.render_authorize_html(validated)
-                    self._send_html(200, html_doc)
+                    self._send_html(200, html_doc, close_conn=close_conn)
                     return True
                 if self.command == "POST":
                     params = self._parse_oauth_params(raw_body)
@@ -5842,12 +5973,16 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                         detail={"client_id": approved.get("client_id")},
                         extra_secrets=extra_sec,
                     )
+                    self._last_diag = (302, "")
                     self.send_response(302)
                     self.send_header("Location", str(approved["redirect_to"]))
                     self.send_header("Content-Length", "0")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Referrer-Policy", "no-referrer")
                     self.send_header("X-Content-Type-Options", "nosniff")
+                    if close_conn:
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
                     self.end_headers()
                     self.wfile.flush()
                     return True
@@ -5860,17 +5995,29 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     reason=exc.error,
                     extra_secrets=extra_sec,
                 )
-                self._send_oauth_error(exc, extra_secrets=extra_sec)
+                self._send_oauth_error(exc, extra_secrets=extra_sec, close_conn=close_conn)
                 return True
 
         if self.command == "POST" and path_only == "/oauth/token":
             extra_sec = []
+            auth_hdr = self.headers.get("Authorization")
+            if auth_hdr:
+                extra_sec.append(auth_hdr)
+                try:
+                    parsed_basic = federation_oauth.parse_basic_client_auth(auth_hdr)
+                    if parsed_basic and parsed_basic[1]:
+                        extra_sec.append(parsed_basic[1])
+                except federation_oauth.OAuthError:
+                    pass
             try:
                 params = self._parse_oauth_params(raw_body)
                 for skey in ("code", "code_verifier", "refresh_token", "client_secret"):
                     if params.get(skey):
                         extra_sec.append(str(params[skey]))
-                tok_resp = self.server.oauth.exchange_token(params)
+                tok_resp = self.server.oauth.exchange_token(
+                    params,
+                    authorization_header=auth_hdr,
+                )
                 audit_sec = list(extra_sec)
                 for skey in ("access_token", "refresh_token"):
                     if tok_resp.get(skey):
@@ -5883,7 +6030,13 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     detail={"grant_type": str(params.get("grant_type") or "")},
                     extra_secrets=audit_sec,
                 )
-                self._send_json(200, tok_resp, extra_headers={"Pragma": "no-cache"}, redact_body=False)
+                self._send_json(
+                    200,
+                    tok_resp,
+                    extra_headers={"Pragma": "no-cache"},
+                    close_conn=close_conn,
+                    redact_body=False,
+                )
             except federation_oauth.OAuthError as exc:
                 self.server.audit.record(
                     "oauth_token",
@@ -5893,22 +6046,101 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     reason=exc.error,
                     extra_secrets=extra_sec,
                 )
-                self._send_oauth_error(exc, extra_secrets=extra_sec)
+                self._send_oauth_error(exc, extra_secrets=extra_sec, close_conn=close_conn)
             return True
 
         return False
 
+    @staticmethod
+    def _options_allow_header(path_only: str) -> str:
+        if path_only == "/hub/mcp":
+            return "POST, OPTIONS"
+        if path_only == "/hub/v1/health" or path_only.startswith("/.well-known/"):
+            return "GET, HEAD, OPTIONS"
+        if path_only in ("/oauth/register", "/oauth/token"):
+            return "POST, OPTIONS"
+        if path_only == "/oauth/authorize":
+            return "GET, HEAD, POST, OPTIONS"
+        return "GET, POST, OPTIONS"
+
+    def _emit_diag_log(self, path_only: str) -> None:
+        if not (
+            path_only == "/hub/mcp"
+            or path_only.startswith("/.well-known/")
+            or path_only.startswith("/oauth/")
+        ):
+            return
+        try:
+            status, error_code = getattr(self, "_last_diag", (0, ""))
+            raw_ct = (self.headers.get("Content-Type") or "").strip()
+            ct_media = raw_ct.split(";", 1)[0].strip().lower()[:64]
+            has_te = bool((self.headers.get("Transfer-Encoding") or "").strip())
+            raw_auth = (self.headers.get("Authorization") or "").strip()
+            if not raw_auth:
+                auth_scheme = "none"
+            else:
+                scheme_tok = raw_auth.split(None, 1)[0].lower()
+                if scheme_tok == "bearer":
+                    auth_scheme = "Bearer"
+                elif scheme_tok == "basic":
+                    auth_scheme = "Basic"
+                else:
+                    auth_scheme = "other"
+            has_origin = bool((self.headers.get("Origin") or "").strip())
+            safe_path = federation_registry.redact_secrets(
+                str(path_only or "/").replace("\r", "").replace("\n", "")[:160]
+            )
+            safe_method = "".join(ch for ch in str(self.command or "").upper() if ch.isalnum())[:16] or "UNKNOWN"
+            safe_err = "".join(
+                ch for ch in str(error_code or "") if ch.isalnum() or ch in ("_", "-")
+            )[:64]
+            rec = {
+                "event": "hub_http_diag",
+                "method": safe_method,
+                "path_only": safe_path,
+                "status": int(status),
+                "error_code": safe_err,
+                "ct_media": "".join(ch for ch in ct_media if ch.isalnum() or ch in ("/", "+", "-", "."))[:64],
+                "has_te": has_te,
+                "auth_scheme": auth_scheme,
+                "has_origin": has_origin,
+            }
+            sys.stderr.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
     def _dispatch_request(self) -> None:
         raw_token = ""
         path_only = "/"
+        body_drained = False
+        self._last_diag = (0, "")
         try:
             split = urlsplit(self.path)
             path_only = split.path or "/"
+            body_drained = not self._has_body_framing()
             self._check_query_tokens(split.query)
             self._check_host_and_origin(allow_same_origin_oauth=(path_only == "/oauth/authorize"))
             if path_only.startswith(PIPELINE_ASSETS_PREFIX):
                 raw_token = self._handle_pipeline_asset(split)
+                body_drained = True
                 return
+
+            if self.command == "OPTIONS":
+                self._read_request_body()
+                body_drained = True
+                self._send_no_content(
+                    204,
+                    extra_headers={"Allow": self._options_allow_header(path_only)},
+                    close_conn=(not body_drained),
+                )
+                return
+
+            pre_auth: Optional[Tuple[Dict[str, Any], str]] = None
+            if path_only == "/hub/mcp":
+                pre_auth = self._verify_bearer_credentials(path_only)
+                raw_token = pre_auth[1]
+
             is_progress_req = (
                 self.command == "POST"
                 and path_only.startswith("/hub/v1/jobs/")
@@ -5926,21 +6158,29 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 )
             else:
                 raw_body = self._read_request_body()
+            body_drained = True
 
-            if self.command == "GET" and path_only == "/hub/v1/health":
+            if self.command in ("GET", "HEAD") and path_only == "/hub/v1/health":
                 self._send_json(200, {"ok": True, "service": "agy-federation-hub"})
                 return
 
-            if self._handle_oauth_public_route(split, path_only, raw_body):
+            if self._handle_oauth_public_route(split, path_only, raw_body, close_conn=(not body_drained)):
                 return
 
-            auth, raw_token = self._authenticate(path_only, raw_body)
+            auth, raw_token = self._authenticate(path_only, raw_body, pre_auth=pre_auth)
 
-            if self.command == "POST" and path_only == "/hub/mcp":
-                body = self._parse_json_body(raw_body)
-                code, resp = self.server.op_mcp(auth, body, raw_token=raw_token)
-                self._send_json(code, resp, extra_secrets=([raw_token] if raw_token else ()))
-                return
+            if path_only == "/hub/mcp":
+                if self.command == "POST":
+                    body = self._parse_json_body(raw_body)
+                    code, resp = self.server.op_mcp(auth, body, raw_token=raw_token)
+                    self._send_json(code, resp, extra_secrets=([raw_token] if raw_token else ()))
+                    return
+                raise HubError(
+                    405,
+                    "METHOD_NOT_ALLOWED",
+                    f"{self.command} is not supported on /hub/mcp; use POST",
+                    headers={"Allow": "POST"},
+                )
 
             if self.command == "GET":
                 if path_only == "/hub/v1/me":
@@ -6052,7 +6292,8 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             raise HubError(404, "NOT_FOUND", f"Endpoint not found: {self.command} {path_only}")
         except HubError as exc:
             close_conn = (
-                exc.http_status == 413
+                (not body_drained)
+                or exc.http_status == 413
                 or exc.headers.get("Connection", "").lower() == "close"
                 or (self.command == "PUT" and path_only.startswith(PIPELINE_ASSETS_PREFIX))
             )
@@ -6067,6 +6308,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 extra_headers=extra_h,
                 close_conn=close_conn,
                 extra_secrets=([raw_token] if raw_token else ()),
+                diag_error_code=exc.error_code,
             )
         except Exception as exc:
             safe_err = federation_registry.redact_secrets(
@@ -6076,11 +6318,20 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(
                 500,
                 {"ok": False, "error": "INTERNAL_ERROR", "message": safe_err},
-                close_conn=(self.command == "PUT" and path_only.startswith(PIPELINE_ASSETS_PREFIX)),
+                close_conn=(not body_drained) or (self.command == "PUT" and path_only.startswith(PIPELINE_ASSETS_PREFIX)),
                 extra_secrets=([raw_token] if raw_token else ()),
+                diag_error_code="INTERNAL_ERROR",
             )
+        finally:
+            self._emit_diag_log(path_only)
 
     def do_GET(self) -> None:
+        self._dispatch_request()
+
+    def do_HEAD(self) -> None:
+        self._dispatch_request()
+
+    def do_OPTIONS(self) -> None:
         self._dispatch_request()
 
     def do_POST(self) -> None:

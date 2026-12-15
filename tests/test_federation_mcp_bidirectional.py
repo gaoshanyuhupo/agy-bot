@@ -18,6 +18,7 @@ import base64
 import concurrent.futures
 import hashlib
 import http.client
+import io
 import json
 import os
 import socket
@@ -31,7 +32,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_DIR = REPO_ROOT / "bridge"
@@ -1686,6 +1687,617 @@ class TestBidirectionalFederationMcp(unittest.TestCase):
                         p for p in bot_bus.pop_inbox_packets("coord_lead") if p.get("type") == "batch_done"
                     ]
                     self.assertEqual(1, len(batch_pkts))
+
+    def test_de9_chunked_keepalive_desync_and_unauth_mcp_probe_401(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_patch = _clean_env(
+                {
+                    "AGY_BOT_BUS_DIR": tmp,
+                    "AGY_FEDERATION_HUB_PUBLIC_URL": "https://hub.example.com",
+                    "AGY_FEDERATION_HUB_ALLOWED_HOSTS": "hub.example.com",
+                }
+            )
+            with mock.patch.dict(os.environ, env_patch, clear=True):
+                seeded = _seed_cluster(tmp)
+                with _RunningHub(tmp, allowed_hosts=["hub.example.com"]) as rh:
+                    assert rh.server is not None
+                    port = rh.server.bound_port
+
+                    # 1. Raw TCP: unauth POST /hub/mcp + chunked 0\r\n\r\n + no Content-Type (keep-alive default)
+                    # Must return 401 + WWW-Authenticate + Connection: close, with NO trailing 400 Bad request syntax.
+                    for auth_line in (b"", b"Authorization: Basic invalidbase64==\r\n"):
+                        raw_req = (
+                            b"POST /hub/mcp HTTP/1.1\r\n"
+                            + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                            + auth_line
+                            + b"Transfer-Encoding: chunked\r\n"
+                            + b"\r\n"
+                            + b"0\r\n\r\n"
+                        )
+                        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+                            s.sendall(raw_req)
+                            chunks: List[bytes] = []
+                            while True:
+                                part = s.recv(4096)
+                                if not part:
+                                    break
+                                chunks.append(part)
+                        resp_text = b"".join(chunks).decode("utf-8", errors="replace")
+                        self.assertEqual(1, resp_text.count("HTTP/1."), resp_text)
+                        head_part, _, body_part = resp_text.partition("\r\n\r\n")
+                        self.assertIn("401 Unauthorized", head_part)
+                        self.assertIn(
+                            'Bearer resource_metadata="https://hub.example.com/.well-known/oauth-protected-resource"',
+                            head_part,
+                        )
+                        self.assertIn("connection: close", head_part.lower())
+                        self.assertNotIn("Bad request syntax", resp_text)
+                        parsed_401 = json.loads(body_part)
+                        self.assertEqual("UNAUTHORIZED", parsed_401.get("error"))
+
+                    # 2. Raw TCP: POST /hub/v1/dispatch + chunked + invalid Content-Type -> 415 + Connection: close, no desync
+                    tok_lead = seeded["tokens"]["lead"]
+                    bad_ct_req = (
+                        b"POST /hub/v1/dispatch HTTP/1.1\r\n"
+                        + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                        + f"Authorization: Bearer {tok_lead}\r\n".encode("ascii")
+                        + b"Content-Type: text/plain\r\n"
+                        + b"Transfer-Encoding: chunked\r\n"
+                        + b"\r\n"
+                        + b"5\r\nhello\r\n0\r\n\r\n"
+                    )
+                    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+                        s.sendall(bad_ct_req)
+                        chunks_415: List[bytes] = []
+                        while True:
+                            part = s.recv(4096)
+                            if not part:
+                                break
+                            chunks_415.append(part)
+                    resp_415 = b"".join(chunks_415).decode("utf-8", errors="replace")
+                    self.assertEqual(1, resp_415.count("HTTP/1."), resp_415)
+                    head_415, _, body_415 = resp_415.partition("\r\n\r\n")
+                    self.assertIn("415 Unsupported Media Type", head_415)
+                    self.assertIn("connection: close", head_415.lower())
+                    self.assertNotIn("Bad request syntax", resp_415)
+                    self.assertEqual("UNSUPPORTED_MEDIA_TYPE", json.loads(body_415).get("error"))
+
+                    # Also verify positive Content-Length + invalid Content-Type closes cleanly without desync
+                    bad_cl_req = (
+                        b"POST /hub/v1/dispatch HTTP/1.1\r\n"
+                        + f"Host: 127.0.0.1:{port}\r\n".encode("ascii")
+                        + f"Authorization: Bearer {tok_lead}\r\n".encode("ascii")
+                        + b"Content-Type: text/plain\r\n"
+                        + b"Content-Length: 12\r\n"
+                        + b"\r\n"
+                        + b'{"x":"hello"'
+                    )
+                    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+                        s.sendall(bad_cl_req)
+                        chunks_cl: List[bytes] = []
+                        while True:
+                            part = s.recv(4096)
+                            if not part:
+                                break
+                            chunks_cl.append(part)
+                    resp_cl = b"".join(chunks_cl).decode("utf-8", errors="replace")
+                    self.assertEqual(1, resp_cl.count("HTTP/1."), resp_cl)
+                    self.assertIn("415 Unsupported Media Type", resp_cl)
+                    self.assertIn("connection: close", resp_cl.lower())
+
+    def test_de10_mcp_streamable_methods_head_options_and_discovery_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_patch = _clean_env(
+                {
+                    "AGY_BOT_BUS_DIR": tmp,
+                    "AGY_FEDERATION_HUB_PUBLIC_URL": "https://hub.example.com",
+                    "AGY_FEDERATION_HUB_ALLOWED_HOSTS": "hub.example.com",
+                }
+            )
+            with mock.patch.dict(os.environ, env_patch, clear=True):
+                seeded = _seed_cluster(tmp)
+                tok_dot = seeded["tokens"]["dot"]
+                with _RunningHub(tmp, allowed_hosts=["hub.example.com"]) as rh:
+                    assert rh.server is not None
+                    expected_www = (
+                        'Bearer resource_metadata="https://hub.example.com/.well-known/oauth-protected-resource"'
+                    )
+
+                    # 1. Unauthenticated GET / DELETE / HEAD /hub/mcp -> 401 + WWW-Authenticate
+                    for m in ("GET", "DELETE", "HEAD"):
+                        st_u, h_u, raw_u = rh.raw_request(m, "/hub/mcp")
+                        self.assertEqual(401, st_u, m)
+                        self.assertEqual(expected_www, h_u.get("www-authenticate"), m)
+                        if m == "HEAD":
+                            self.assertEqual(b"", raw_u)
+
+                    # 2. Authenticated GET / DELETE / HEAD /hub/mcp -> 405 + Allow: POST
+                    for m in ("GET", "DELETE", "HEAD"):
+                        st_a, h_a, raw_a = rh.raw_request(m, "/hub/mcp", token=tok_dot)
+                        self.assertEqual(405, st_a, m)
+                        self.assertEqual("POST", h_a.get("allow"), m)
+                        if m == "HEAD":
+                            self.assertEqual(b"", raw_a)
+
+                    # 3. HEAD on /hub/v1/health & /.well-known/* over keep-alive connection -> 200 empty body
+                    conn = http.client.HTTPConnection("127.0.0.1", rh.server.bound_port, timeout=5.0)
+                    try:
+                        for head_path in (
+                            "/hub/v1/health",
+                            "/.well-known/oauth-protected-resource",
+                            "/.well-known/oauth-protected-resource/hub/mcp",
+                            "/.well-known/oauth-authorization-server",
+                            "/.well-known/oauth-authorization-server/hub/mcp",
+                            "/.well-known/openid-configuration",
+                        ):
+                            conn.request("HEAD", head_path, headers={"Host": "hub.example.com"})
+                            r = conn.getresponse()
+                            body_h = r.read()
+                            self.assertEqual(200, r.status, head_path)
+                            self.assertEqual(b"", body_h, head_path)
+                        # Verify keep-alive connection remains healthy after HEAD
+                        conn.request("GET", "/hub/v1/health", headers={"Host": "hub.example.com"})
+                        r_after = conn.getresponse()
+                        self.assertEqual(200, r_after.status)
+                        self.assertTrue(json.loads(r_after.read().decode("utf-8"))["ok"])
+                    finally:
+                        conn.close()
+
+                    # 4. OAuth discovery aliases return identical metadata with client_secret_basic & unchanged scopes
+                    st_a1, _, asm1 = rh.request_json("GET", "/.well-known/oauth-authorization-server")
+                    st_a2, _, asm2 = rh.request_json("GET", "/.well-known/oauth-authorization-server/hub/mcp")
+                    st_a3, _, asm3 = rh.request_json("GET", "/.well-known/openid-configuration")
+                    self.assertEqual((200, 200, 200), (st_a1, st_a2, st_a3))
+                    self.assertEqual(asm1, asm2)
+                    self.assertEqual(asm1, asm3)
+                    self.assertEqual(
+                        ["none", "client_secret_post", "client_secret_basic"],
+                        asm1["token_endpoint_auth_methods_supported"],
+                    )
+                    self.assertEqual(["mcp:tools", "mcp:events"], asm1["scopes_supported"])
+
+                    # 5. OPTIONS returns 204 + Allow (never 501) and preserves Host/Origin CSRF checks
+                    st_opt, h_opt, raw_opt = rh.raw_request("OPTIONS", "/hub/mcp")
+                    self.assertEqual(204, st_opt)
+                    self.assertIn("POST", h_opt.get("allow", ""))
+                    self.assertEqual(b"", raw_opt)
+
+                    st_bad_origin, _, b_orig = rh.request_json(
+                        "OPTIONS",
+                        "/hub/mcp",
+                        headers={"Origin": "https://evil.example.com"},
+                    )
+                    self.assertEqual(403, st_bad_origin)
+                    self.assertEqual("ORIGIN_FORBIDDEN", b_orig.get("error"))
+
+                    st_bad_host, _, b_host = rh.request_json(
+                        "OPTIONS",
+                        "/hub/mcp",
+                        headers={"Host": "evil.example.com"},
+                    )
+                    self.assertEqual(403, st_bad_host)
+                    self.assertEqual("INVALID_HOST_HEADER", b_host.get("error"))
+
+    def test_de11_oauth_client_secret_basic_and_offline_access_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_patch = _clean_env(
+                {
+                    "AGY_BOT_BUS_DIR": tmp,
+                    "AGY_FEDERATION_HUB_PUBLIC_URL": "https://hub.example.com",
+                    "AGY_FEDERATION_HUB_ALLOWED_HOSTS": "hub.example.com",
+                }
+            )
+            with mock.patch.dict(os.environ, env_patch, clear=True):
+                seeded = _seed_cluster(tmp)
+                owner = seeded["owner"]
+                with _RunningHub(tmp, allowed_hosts=["hub.example.com"]) as rh:
+                    # 1. DCR with client_secret_basic issues client_secret
+                    st_reg, _, reg_basic = rh.request_json(
+                        "POST",
+                        "/oauth/register",
+                        body={
+                            "client_name": "basic-client",
+                            "redirect_uris": [_DEFAULT_OAUTH_REDIRECT_URI],
+                            "token_endpoint_auth_method": "client_secret_basic",
+                        },
+                    )
+                    self.assertEqual(201, st_reg, reg_basic)
+                    cid_b = reg_basic["client_id"]
+                    csec_b = reg_basic["client_secret"]
+                    self.assertEqual("client_secret_basic", reg_basic["token_endpoint_auth_method"])
+                    self.assertTrue(csec_b.startswith("cs_"))
+
+                    def _basic_hdr(cid: str, sec: str) -> str:
+                        pair = f"{quote_plus(cid)}:{quote_plus(sec)}".encode("utf-8")
+                        return "Basic " + base64.b64encode(pair).decode("ascii")
+
+                    # 2. Authorize with mcp:tools mcp:events offline_access
+                    verifier, challenge = _make_pkce_pair()
+                    pairing = oauth.create_pairing_code("dot", bus_dir=tmp, owner_auth=owner, env=_clean_env())
+                    st_302, h_302, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/authorize",
+                        body_bytes=urlencode(
+                            {
+                                "response_type": "code",
+                                "client_id": cid_b,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_challenge": challenge,
+                                "code_challenge_method": "S256",
+                                "state": "basic-st",
+                                "scope": "mcp:tools mcp:events offline_access",
+                                "pairing_code": pairing["pairing_code"],
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                    )
+                    self.assertEqual(302, st_302)
+                    auth_code = dict(parse_qsl(urlsplit(h_302["location"]).query))["code"]
+
+                    # 3. Wrong Basic secret -> 401 invalid_client (auth_code remains unconsumed)
+                    st_bad_pw, _, b_bad_pw = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": auth_code,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": _basic_hdr(cid_b, "cs_wrong_secret")},
+                    )
+                    self.assertEqual(401, st_bad_pw)
+                    self.assertEqual("invalid_client", json.loads(b_bad_pw.decode("utf-8")).get("error"))
+
+                    # 4. Downgrade/mixing attempts on client_secret_basic fail closed (401)
+                    for mix_form, mix_hdrs in (
+                        (
+                            {
+                                "grant_type": "authorization_code",
+                                "code": auth_code,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "client_id": cid_b,
+                                "client_secret": csec_b,
+                                "code_verifier": verifier,
+                            },
+                            None,
+                        ),
+                        (
+                            {
+                                "grant_type": "authorization_code",
+                                "code": auth_code,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "client_secret": csec_b,
+                                "code_verifier": verifier,
+                            },
+                            {"Authorization": _basic_hdr(cid_b, csec_b)},
+                        ),
+                    ):
+                        st_mix, _, _ = rh.raw_request(
+                            "POST",
+                            "/oauth/token",
+                            body_bytes=urlencode(mix_form).encode("utf-8"),
+                            content_type="application/x-www-form-urlencoded",
+                            headers=mix_hdrs,
+                        )
+                        self.assertEqual(401, st_mix)
+
+                    # 5. Valid Basic Auth exchange (with client_id omitted from POST body)
+                    st_tok, _, raw_tok = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": auth_code,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": _basic_hdr(cid_b, csec_b)},
+                    )
+                    self.assertEqual(200, st_tok, raw_tok)
+                    tok1 = json.loads(raw_tok.decode("utf-8"))
+                    self.assertEqual("mcp:tools mcp:events offline_access", tok1["scope"])
+                    self.assertEqual(200, rh.mcp("tools/list", token=tok1["access_token"])[0])
+
+                    # 6. Refresh token rotation via Basic Auth + wrong password does not revoke family
+                    st_rf_bad, _, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "refresh_token",
+                                "refresh_token": tok1["refresh_token"],
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": _basic_hdr(cid_b, "cs_bad")},
+                    )
+                    self.assertEqual(401, st_rf_bad)
+
+                    st_rf_ok, _, raw_rf_ok = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "refresh_token",
+                                "refresh_token": tok1["refresh_token"],
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": _basic_hdr(cid_b, csec_b)},
+                    )
+                    self.assertEqual(200, st_rf_ok, raw_rf_ok)
+                    tok2 = json.loads(raw_rf_ok.decode("utf-8"))
+                    self.assertNotEqual(tok1["refresh_token"], tok2["refresh_token"])
+                    self.assertEqual(200, rh.mcp("tools/list", token=tok2["access_token"])[0])
+
+                    # Reuse of rotated refresh token revokes family
+                    st_reuse, _, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "refresh_token",
+                                "refresh_token": tok1["refresh_token"],
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": _basic_hdr(cid_b, csec_b)},
+                    )
+                    self.assertEqual(400, st_reuse)
+                    self.assertEqual(401, rh.mcp("tools/list", token=tok2["access_token"])[0])
+
+                    # 7. Auth method mismatch fail-closed for client_secret_post and none clients
+                    _, _, reg_post = rh.request_json(
+                        "POST",
+                        "/oauth/register",
+                        body={
+                            "redirect_uris": [_DEFAULT_OAUTH_REDIRECT_URI],
+                            "token_endpoint_auth_method": "client_secret_post",
+                        },
+                    )
+                    _, _, reg_none = rh.request_json(
+                        "POST",
+                        "/oauth/register",
+                        body={
+                            "redirect_uris": [_DEFAULT_OAUTH_REDIRECT_URI],
+                            "token_endpoint_auth_method": "none",
+                        },
+                    )
+                    for bad_cid, bad_sec in (
+                        (reg_post["client_id"], reg_post["client_secret"]),
+                        (reg_none["client_id"], "cs_spurious"),
+                    ):
+                        p_x = oauth.create_pairing_code("dot", bus_dir=tmp, owner_auth=owner, env=_clean_env())
+                        v_x, c_x = _make_pkce_pair()
+                        _, hx, _ = rh.raw_request(
+                            "POST",
+                            "/oauth/authorize",
+                            body_bytes=urlencode(
+                                {
+                                    "response_type": "code",
+                                    "client_id": bad_cid,
+                                    "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                    "code_challenge": c_x,
+                                    "code_challenge_method": "S256",
+                                    "pairing_code": p_x["pairing_code"],
+                                }
+                            ).encode("utf-8"),
+                            content_type="application/x-www-form-urlencoded",
+                        )
+                        code_x = dict(parse_qsl(urlsplit(hx["location"]).query))["code"]
+                        st_mismatch, _, _ = rh.raw_request(
+                            "POST",
+                            "/oauth/token",
+                            body_bytes=urlencode(
+                                {
+                                    "grant_type": "authorization_code",
+                                    "code": code_x,
+                                    "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                    "code_verifier": v_x,
+                                }
+                            ).encode("utf-8"),
+                            content_type="application/x-www-form-urlencoded",
+                            headers={"Authorization": _basic_hdr(bad_cid, bad_sec)},
+                        )
+                        self.assertEqual(401, st_mismatch)
+
+                    # 8. offline_access scope: allowed, never invents mcp:*, rejects unknown scopes
+                    self.assertEqual("offline_access", oauth._normalize_scope("offline_access"))
+                    self.assertEqual("mcp:tools offline_access", oauth._normalize_scope("mcp:tools offline_access"))
+                    with self.assertRaises(oauth.OAuthError):
+                        oauth._normalize_scope("unknown_scope")
+
+                    # Client requesting ONLY offline_access must NOT receive mcp:* access
+                    p_off = oauth.create_pairing_code("dot", bus_dir=tmp, owner_auth=owner, env=_clean_env())
+                    v_off, c_off = _make_pkce_pair()
+                    st_off_auth, h_off_auth, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/authorize",
+                        body_bytes=urlencode(
+                            {
+                                "response_type": "code",
+                                "client_id": cid_b,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_challenge": c_off,
+                                "code_challenge_method": "S256",
+                                "scope": "offline_access",
+                                "pairing_code": p_off["pairing_code"],
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                    )
+                    self.assertEqual(302, st_off_auth)
+                    code_off = dict(parse_qsl(urlsplit(h_off_auth["location"]).query))["code"]
+                    st_off_tok, _, raw_off_tok = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code_off,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_verifier": v_off,
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": _basic_hdr(cid_b, csec_b)},
+                    )
+                    self.assertEqual(200, st_off_tok)
+                    tok_off = json.loads(raw_off_tok.decode("utf-8"))
+                    self.assertEqual("offline_access", tok_off["scope"])
+                    self.assertEqual(401, rh.mcp("tools/list", token=tok_off["access_token"])[0])
+
+                    # Client requesting mcp:tools + offline_access gets tools/list (200) but not events/list (403)
+                    p_t_off = oauth.create_pairing_code("dot", bus_dir=tmp, owner_auth=owner, env=_clean_env())
+                    v_t_off, c_t_off = _make_pkce_pair()
+                    _, h_t_off, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/authorize",
+                        body_bytes=urlencode(
+                            {
+                                "response_type": "code",
+                                "client_id": cid_b,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_challenge": c_t_off,
+                                "code_challenge_method": "S256",
+                                "scope": "mcp:tools offline_access",
+                                "pairing_code": p_t_off["pairing_code"],
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                    )
+                    code_t_off = dict(parse_qsl(urlsplit(h_t_off["location"]).query))["code"]
+                    _, _, raw_t_off = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code_t_off,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_verifier": v_t_off,
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": _basic_hdr(cid_b, csec_b)},
+                    )
+                    tok_t_off = json.loads(raw_t_off.decode("utf-8"))
+                    self.assertEqual("mcp:tools offline_access", tok_t_off["scope"])
+                    self.assertEqual(200, rh.mcp("tools/list", token=tok_t_off["access_token"])[0])
+                    st_ev_denied, _, b_ev_denied = rh.mcp("events/list", token=tok_t_off["access_token"])
+                    self.assertEqual(403, st_ev_denied)
+                    self.assertEqual("INSUFFICIENT_SCOPE", b_ev_denied["error"]["data"]["code"])
+
+    def test_de12_diagnostic_stderr_logs_zero_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_patch = _clean_env(
+                {
+                    "AGY_BOT_BUS_DIR": tmp,
+                    "AGY_FEDERATION_HUB_PUBLIC_URL": "https://hub.example.com",
+                    "AGY_FEDERATION_HUB_ALLOWED_HOSTS": "hub.example.com",
+                }
+            )
+            stderr_buf = io.StringIO()
+            with mock.patch.dict(os.environ, env_patch, clear=True), mock.patch("sys.stderr", stderr_buf):
+                seeded = _seed_cluster(tmp)
+                owner = seeded["owner"]
+                with _RunningHub(tmp, allowed_hosts=["hub.example.com"]) as rh:
+                    rh.request_json("GET", "/.well-known/oauth-authorization-server/hub/mcp")
+                    rh.mcp("tools/list", token=None)
+
+                    _, _, reg = rh.request_json(
+                        "POST",
+                        "/oauth/register",
+                        body={
+                            "redirect_uris": [_DEFAULT_OAUTH_REDIRECT_URI],
+                            "token_endpoint_auth_method": "client_secret_basic",
+                        },
+                    )
+                    cid = reg["client_id"]
+                    csec = reg["client_secret"]
+                    verifier, challenge = _make_pkce_pair()
+                    pairing = oauth.create_pairing_code("dot", bus_dir=tmp, owner_auth=owner, env=_clean_env())
+                    _, h_302, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/authorize",
+                        body_bytes=urlencode(
+                            {
+                                "response_type": "code",
+                                "client_id": cid,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_challenge": challenge,
+                                "code_challenge_method": "S256",
+                                "pairing_code": pairing["pairing_code"],
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                    )
+                    code = dict(parse_qsl(urlsplit(h_302["location"]).query))["code"]
+                    basic_b64 = base64.b64encode(f"{cid}:{csec}".encode("utf-8")).decode("ascii")
+                    _, _, raw_tok = rh.raw_request(
+                        "POST",
+                        "/oauth/token",
+                        body_bytes=urlencode(
+                            {
+                                "grant_type": "authorization_code",
+                                "code": code,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_verifier": verifier,
+                            }
+                        ).encode("utf-8"),
+                        content_type="application/x-www-form-urlencoded",
+                        headers={"Authorization": f"Basic {basic_b64}"},
+                    )
+                    tok = json.loads(raw_tok.decode("utf-8"))
+                    rh.mcp("tools/list", token=tok["access_token"])
+                    rh.request_json("GET", "/hub/mcp?foo=bar", token=None)
+
+            diag_text = stderr_buf.getvalue()
+            diag_lines = [ln for ln in diag_text.splitlines() if ln.strip()]
+            self.assertGreaterEqual(len(diag_lines), 6)
+            expected_keys = {
+                "event",
+                "method",
+                "path_only",
+                "status",
+                "error_code",
+                "ct_media",
+                "has_te",
+                "auth_scheme",
+                "has_origin",
+            }
+            for ln in diag_lines:
+                obj = json.loads(ln)
+                self.assertEqual(expected_keys, set(obj.keys()), obj)
+                self.assertIn(obj["auth_scheme"], ("Bearer", "Basic", "other", "none"))
+                self.assertNotIn("?", obj["path_only"])
+                self.assertIsInstance(obj["has_te"], bool)
+                self.assertIsInstance(obj["has_origin"], bool)
+            for forbidden in (
+                "agy_pair_",
+                "agy_oac_",
+                "agy_oat_",
+                "agy_ort_",
+                "cs_",
+                "code_verifier",
+                "Basic ",
+                basic_b64,
+                verifier,
+                pairing["pairing_code"],
+                code,
+                csec,
+                tok["access_token"],
+                tok["refresh_token"],
+                "foo=bar",
+            ):
+                self.assertNotIn(forbidden, diag_text)
 
 
 if __name__ == "__main__":
