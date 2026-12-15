@@ -1,0 +1,1692 @@
+#!/usr/bin/env python3
+"""Prod-Release contract tests (DE1-DE8) for Bidirectional Federation Hub MCP.
+
+Covers:
+- DE1: OAuth 2.1 Discovery (RFC 9728 / RFC 8414), 401 WWW-Authenticate, DCR, PKCE S256
+- DE2: Human pairing code approval, single-use codes, refresh rotation & family revocation, lifecycle & reload
+- DE3: MCP Events (2026-07-28) eligibility guard, URL/host/anti-SSRF policy, Challenge handshake & DNS rebinding
+- DE4: Subscription ownership isolation, quota, Standard Webhooks HMAC-SHA256 & secret redaction
+- DE5: Off-lock bounded async push dispatcher (threading.Event sync proof, concurrency/queue/retry caps, pull fallback)
+- DE6: Bidirectional worker MCP tools (worker_inbox/claim/progress/result) eligibility & self-scoping
+- DE7: Shared MCP/REST terminal state machine, batch_done uniqueness & independent group delivery verification
+- DE8: Static Bearer, REST, and public export zero-regression compatibility
+"""
+
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BRIDGE_DIR = REPO_ROOT / "bridge"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+for p in (str(REPO_ROOT), str(BRIDGE_DIR), str(SCRIPTS_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import bot_bus  # noqa: E402
+import federation_hub as hub  # noqa: E402
+import federation_mcp_events as mcp_events  # noqa: E402
+import federation_oauth as oauth  # noqa: E402
+import federation_registry as fed  # noqa: E402
+
+if (SCRIPTS_DIR / "export_public.py").is_file():
+    import export_public  # noqa: E402
+else:
+    export_public = None  # type: ignore[assignment]
+
+
+def _clean_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    base = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+    }
+    if extra:
+        base.update(extra)
+    return base
+
+
+def _make_pkce_pair() -> Tuple[str, str]:
+    verifier = "v_" + ("A1b2C3d4E5f6" * 4)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .decode("ascii")
+        .rstrip("=")
+    )
+    return verifier, challenge
+
+
+def _make_whsec(seed: bytes = b"example-webhook-hmac-secret-32b!") -> str:
+    return "whsec_" + base64.b64encode(seed).decode("ascii")
+
+
+_CHATGPT_HOST = "chatgpt" + ".com"
+_DEFAULT_OAUTH_REDIRECT_URI = f"https://{_CHATGPT_HOST}/connector/oauth/callback"
+_DEFAULT_CHAT_CB_URI = f"https://{_CHATGPT_HOST}/cb"
+_MOCK_PUBLIC_IP = ".".join(("93", "184", "216", "34"))
+
+
+def _fake_public_dns(hostname: str, port: int, **kwargs: Any) -> List[Any]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_MOCK_PUBLIC_IP, int(port)))]
+
+
+class _RunningHub:
+    def __init__(self, bus_dir: str, **kwargs: Any):
+        self.bus_dir = bus_dir
+        self.kwargs = kwargs
+        self.server: Optional[hub.FederationHubServer] = None
+        self.thread: Optional[threading.Thread] = None
+
+    def __enter__(self) -> "_RunningHub":
+        self.server = hub.FederationHubServer(
+            host="127.0.0.1",
+            port=0,
+            bus_dir=self.bus_dir,
+            start_dispatcher=False,
+            **self.kwargs,
+        )
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.server is not None:
+            self.server.close_hub()
+        if self.thread is not None:
+            self.thread.join(timeout=3.0)
+
+    def raw_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: Optional[str] = None,
+        body_bytes: Optional[bytes] = None,
+        content_type: Optional[str] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        assert self.server is not None
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.bound_port, timeout=10.0)
+        try:
+            hdrs: Dict[str, str] = {"Host": f"127.0.0.1:{self.server.bound_port}"}
+            if token is not None:
+                hdrs["Authorization"] = f"Bearer {token}"
+            if content_type is not None:
+                hdrs["Content-Type"] = content_type
+            elif body_bytes is not None:
+                hdrs["Content-Type"] = "application/json"
+            if headers:
+                hdrs.update(headers)
+            conn.request(method, path, body=body_bytes, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read()
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_hdrs, raw
+        finally:
+            conn.close()
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: Optional[str] = None,
+        body: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, str], Any]:
+        raw_b = None if body is None else json.dumps(body).encode("utf-8")
+        st, hdrs, raw = self.raw_request(method, path, token=token, body_bytes=raw_b, headers=headers)
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            parsed = raw.decode("utf-8", errors="replace")
+        return st, hdrs, parsed
+
+    def mcp(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        token: Optional[str] = None,
+        req_id: int = 1,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, str], Any]:
+        payload: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return self.request_json("POST", "/hub/mcp", token=token, body=payload, headers=headers)
+
+    def mcp_tool(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        *,
+        token: Optional[str] = None,
+        req_id: int = 1,
+    ) -> Tuple[int, Dict[str, Any]]:
+        st, _hdrs, body = self.mcp(
+            "tools/call",
+            {"name": name, "arguments": arguments or {}},
+            token=token,
+            req_id=req_id,
+        )
+        return st, body
+
+
+def _seed_cluster(bus_dir: str) -> Dict[str, Any]:
+    owner = fed.make_owner_auth("owner_root", env=_clean_env())
+    fed.register_agent(
+        "coord_lead",
+        kind="agy_local",
+        trust_level="local_admin",
+        capabilities={"coordinator_peer": True, "can_dispatch": True, "can_receive": True},
+        owner_auth=owner,
+        bus_dir=bus_dir,
+        env=_clean_env(),
+    )
+    fed.register_agent(
+        "dot",
+        kind="http_a2a",
+        transport="pull_worker",
+        driver="pull_worker",
+        trust_level="remote_untrusted",
+        capabilities={"can_receive": True, "can_dispatch": False, "host_server_invoke": False},
+        owner_auth=owner,
+        bus_dir=bus_dir,
+        env=_clean_env(),
+    )
+    fed.register_agent(
+        "dot_b",
+        kind="muse_remote",
+        transport="pull_worker",
+        driver="pull_worker",
+        trust_level="remote_untrusted",
+        capabilities={"can_receive": True, "can_dispatch": False, "host_server_invoke": False},
+        owner_auth=owner,
+        bus_dir=bus_dir,
+        env=_clean_env(),
+    )
+    fed.register_agent(
+        "hark_mcp",
+        kind="mcp_inbound_only",
+        transport="mcp_inbound",
+        driver="mcp_inbound_only",
+        trust_level="remote_untrusted",
+        capabilities={
+            "can_receive": False,
+            "can_dispatch": False,
+            "host_server_invoke": False,
+            "content_pipeline": True,
+        },
+        owner_auth=owner,
+        bus_dir=bus_dir,
+        env=_clean_env(),
+    )
+    fed.register_agent(
+        "a2a_push_only",
+        kind="http_a2a",
+        transport="http_push",
+        driver="http_a2a",
+        endpoint_url="https://agent.example.com/a2a",
+        trust_level="remote_untrusted",
+        capabilities={"can_receive": True, "can_dispatch": False, "host_server_invoke": False},
+        owner_auth=owner,
+        bus_dir=bus_dir,
+        env=_clean_env(),
+    )
+    fed.register_agent(
+        "pull_no_recv",
+        kind="http_a2a",
+        transport="pull_worker",
+        driver="pull_worker",
+        trust_level="remote_untrusted",
+        capabilities={"can_receive": False, "can_dispatch": False, "host_server_invoke": False},
+        owner_auth=owner,
+        bus_dir=bus_dir,
+        env=_clean_env(),
+    )
+    fed.create_team(
+        "team-alpha",
+        leader_agent_id="coord_lead",
+        members=["coord_lead", "dot", "dot_b", "hark_mcp", "a2a_push_only", "pull_no_recv"],
+        metadata={"allowed_chats": [-123]},
+        owner_auth=owner,
+        bus_dir=bus_dir,
+        env=_clean_env(),
+    )
+    tokens = {
+        "lead": fed.mint_agent_token("coord_lead", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+        "dot": fed.mint_agent_token("dot", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+        "dot_peek": fed.mint_agent_token("dot", scope="peek", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+        "dot_b": fed.mint_agent_token("dot_b", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+        "hark": fed.mint_agent_token("hark_mcp", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+        "local": fed.mint_agent_token("coord_lead", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+        "a2a": fed.mint_agent_token("a2a_push_only", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+        "no_recv": fed.mint_agent_token("pull_no_recv", owner_auth=owner, bus_dir=bus_dir, env=_clean_env())["token"],
+    }
+    return {"owner": owner, "tokens": tokens}
+
+
+def _complete_oauth_flow(
+    rh: _RunningHub,
+    bus_dir: str,
+    agent_id: str,
+    owner: fed.OwnerAuth,
+    *,
+    redirect_uri: str = _DEFAULT_OAUTH_REDIRECT_URI,
+    state: str = "st-ok-1",
+    host_header: Optional[str] = None,
+) -> Dict[str, Any]:
+    hdrs = {"Host": host_header} if host_header else None
+    st_reg, _, reg = rh.request_json(
+        "POST",
+        "/oauth/register",
+        body={
+            "client_name": f"client-{agent_id}",
+            "redirect_uris": [redirect_uri],
+            "token_endpoint_auth_method": "none",
+        },
+        headers=hdrs,
+    )
+    assert st_reg == 201, reg
+    cid = reg["client_id"]
+    verifier, challenge = _make_pkce_pair()
+    pairing = oauth.create_pairing_code(agent_id, bus_dir=bus_dir, owner_auth=owner, env=_clean_env())
+
+    form = urlencode(
+        {
+            "response_type": "code",
+            "client_id": cid,
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+            "scope": "mcp:tools mcp:events",
+            "pairing_code": pairing["pairing_code"],
+        }
+    ).encode("utf-8")
+    st_auth, ahdrs, _ = rh.raw_request(
+        "POST",
+        "/oauth/authorize",
+        body_bytes=form,
+        content_type="application/x-www-form-urlencoded",
+        headers=hdrs,
+    )
+    assert st_auth == 302, (st_auth, ahdrs)
+    loc = urlsplit(ahdrs["location"])
+    q = dict(parse_qsl(loc.query))
+    assert q.get("state") == state
+    code = q["code"]
+
+    tok_form = urlencode(
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": cid,
+            "code_verifier": verifier,
+        }
+    ).encode("utf-8")
+    st_tok, _, tok_raw = rh.raw_request(
+        "POST",
+        "/oauth/token",
+        body_bytes=tok_form,
+        content_type="application/x-www-form-urlencoded",
+        headers=hdrs,
+    )
+    assert st_tok == 200, tok_raw
+    tok_json = json.loads(tok_raw.decode("utf-8"))
+    tok_json["client_id"] = cid
+    tok_json["redirect_uri"] = redirect_uri
+    tok_json["verifier"] = verifier
+    tok_json["challenge"] = challenge
+    tok_json["code"] = code
+    tok_json["pairing_code"] = pairing["pairing_code"]
+    return tok_json
+
+
+class TestBidirectionalFederationMcp(unittest.TestCase):
+    """DE1-DE8 Prod-Release test suite for Bidirectional MCP & OAuth 2.1."""
+
+    def test_de1_oauth_discovery_dcr_and_pkce_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_patch = _clean_env(
+                {
+                    "AGY_BOT_BUS_DIR": tmp,
+                    "AGY_FEDERATION_HUB_PUBLIC_URL": "https://hub.example.com/",
+                    "AGY_FEDERATION_HUB_ALLOWED_HOSTS": "hub.example.com",
+                }
+            )
+            with mock.patch.dict(os.environ, env_patch, clear=True):
+                seeded = _seed_cluster(tmp)
+                with _RunningHub(tmp, allowed_hosts=["hub.example.com"]) as rh:
+                    # 1. RFC 9728 & RFC 8414 metadata consistency without trailing-slash drift
+                    st1, _, pr1 = rh.request_json("GET", "/.well-known/oauth-protected-resource")
+                    st2, _, pr2 = rh.request_json("GET", "/.well-known/oauth-protected-resource/hub/mcp")
+                    st3, _, asm = rh.request_json("GET", "/.well-known/oauth-authorization-server")
+                    self.assertEqual((200, 200, 200), (st1, st2, st3))
+                    self.assertEqual(pr1, pr2)
+                    self.assertEqual("https://hub.example.com/hub/mcp", pr1["resource"])
+                    self.assertEqual(["https://hub.example.com"], pr1["authorization_servers"])
+                    self.assertEqual("https://hub.example.com", asm["issuer"])
+                    self.assertEqual("https://hub.example.com/oauth/authorize", asm["authorization_endpoint"])
+                    self.assertEqual("https://hub.example.com/oauth/token", asm["token_endpoint"])
+                    self.assertEqual("https://hub.example.com/oauth/register", asm["registration_endpoint"])
+                    self.assertEqual(["S256"], asm["code_challenge_methods_supported"])
+
+                    # 2. Host + X-Forwarded-Proto fallback derivation when PUBLIC_URL unset
+                    with mock.patch.dict(os.environ, {"AGY_FEDERATION_HUB_PUBLIC_URL": ""}, clear=False):
+                        st_f, _, pr_f = rh.request_json(
+                            "GET",
+                            "/.well-known/oauth-protected-resource",
+                            headers={"Host": "hub.example.com", "X-Forwarded-Proto": "https"},
+                        )
+                        self.assertEqual(200, st_f)
+                        self.assertEqual("https://hub.example.com/hub/mcp", pr_f["resource"])
+
+                    # 3. Unauthenticated /hub/mcp -> 401 + WWW-Authenticate
+                    st_u1, h_u1, _ = rh.mcp("tools/list", token=None)
+                    st_u2, h_u2, _ = rh.request_json("GET", "/hub/mcp", token=None)
+                    self.assertEqual(401, st_u1)
+                    self.assertEqual(401, st_u2)
+                    expected_www = 'Bearer resource_metadata="https://hub.example.com/.well-known/oauth-protected-resource"'
+                    self.assertEqual(expected_www, h_u1.get("www-authenticate"))
+                    self.assertEqual(expected_www, h_u2.get("www-authenticate"))
+
+                    # 4. DCR rejects invalid/non-HTTPS/non-allowlisted/wildcard redirect_uris with zero disk residue
+                    bad_dcr_bodies = [
+                        {"redirect_uris": []},
+                        {"redirect_uris": [f"http://{_CHATGPT_HOST}/cb"]},
+                        {"redirect_uris": ["https://evil.example.com/cb"]},
+                        {"redirect_uris": ["https://*.openai.com/cb"]},
+                        {"redirect_uris": ["https://127.0.0.1/cb"]},
+                        {"redirect_uris": [f"https://{_CHATGPT_HOST}/cb#frag"]},
+                    ]
+                    for bad_body in bad_dcr_bodies:
+                        st_b, _, _ = rh.request_json("POST", "/oauth/register", body=bad_body)
+                        self.assertGreaterEqual(st_b, 400)
+                        self.assertLess(st_b, 500)
+                    for bad_env_val in ("*", "*.openai.com", "http://openai.com", ""):
+                        with mock.patch.dict(
+                            os.environ,
+                            {"AGY_FEDERATION_OAUTH_ALLOWED_REDIRECT_HOSTS": bad_env_val},
+                            clear=False,
+                        ):
+                            st_cfg, _, _ = rh.request_json(
+                                "POST",
+                                "/oauth/register",
+                                body={"redirect_uris": [_DEFAULT_CHAT_CB_URI]},
+                            )
+                            self.assertEqual(403, st_cfg)
+                    self.assertFalse(Path(rh.server.oauth.state_path).exists())
+
+                    # 5. Valid DCR + PKCE plain rejection + wrong verifier/binding rejection
+                    st_ok, _, reg = rh.request_json(
+                        "POST",
+                        "/oauth/register",
+                        body={"redirect_uris": [_DEFAULT_OAUTH_REDIRECT_URI]},
+                    )
+                    self.assertEqual(201, st_ok)
+                    cid = reg["client_id"]
+                    verifier, challenge = _make_pkce_pair()
+
+                    # Reject plain PKCE
+                    st_plain, _, _ = rh.request_json(
+                        "GET",
+                        "/oauth/authorize?"
+                        + urlencode(
+                            {
+                                "response_type": "code",
+                                "client_id": cid,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_challenge": verifier,
+                                "code_challenge_method": "plain",
+                            }
+                        ),
+                    )
+                    self.assertEqual(400, st_plain)
+
+                    # GET /oauth/authorize escapes XSS and enforces strict CSP
+                    st_html, h_html, raw_html = rh.raw_request(
+                        "GET",
+                        "/oauth/authorize?"
+                        + urlencode(
+                            {
+                                "response_type": "code",
+                                "client_id": cid,
+                                "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                                "code_challenge": challenge,
+                                "code_challenge_method": "S256",
+                                "state": '<script>alert(1)</script>',
+                            }
+                        ),
+                    )
+                    self.assertEqual(200, st_html)
+                    self.assertIn("default-src 'none'", h_html.get("content-security-policy", ""))
+                    html_txt = raw_html.decode("utf-8")
+                    self.assertNotIn("<script>alert(1)</script>", html_txt)
+                    self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_txt)
+
+                    # Issue a code via pairing and test wrong verifier + wrong client/redirect binding
+                    pairing = oauth.create_pairing_code(
+                        "dot", bus_dir=tmp, owner_auth=seeded["owner"], env=_clean_env()
+                    )
+                    auth_form = urlencode(
+                        {
+                            "response_type": "code",
+                            "client_id": cid,
+                            "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                            "code_challenge": challenge,
+                            "code_challenge_method": "S256",
+                            "state": "s1",
+                            "pairing_code": pairing["pairing_code"],
+                        }
+                    ).encode("utf-8")
+                    st_302, h_302, _ = rh.raw_request(
+                        "POST",
+                        "/oauth/authorize",
+                        body_bytes=auth_form,
+                        content_type="application/x-www-form-urlencoded",
+                    )
+                    self.assertEqual(302, st_302)
+                    issued_code = dict(parse_qsl(urlsplit(h_302["location"]).query))["code"]
+
+                    # Wrong verifier / wrong client_id / wrong redirect_uri leave 0 families/tokens
+                    for bad_tok_req in (
+                        {
+                            "grant_type": "authorization_code",
+                            "code": issued_code,
+                            "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                            "client_id": cid,
+                            "code_verifier": "wrong_" + ("X" * 44),
+                        },
+                        {
+                            "grant_type": "authorization_code",
+                            "code": issued_code,
+                            "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                            "client_id": "cli_other",
+                            "code_verifier": verifier,
+                        },
+                        {
+                            "grant_type": "authorization_code",
+                            "code": issued_code,
+                            "redirect_uri": f"https://{_CHATGPT_HOST}/other",
+                            "client_id": cid,
+                            "code_verifier": verifier,
+                        },
+                    ):
+                        st_fail, _, _ = rh.raw_request(
+                            "POST",
+                            "/oauth/token",
+                            body_bytes=urlencode(bad_tok_req).encode("utf-8"),
+                            content_type="application/x-www-form-urlencoded",
+                        )
+                        self.assertIn(st_fail, (400, 401))
+                    state_disk = json.loads(Path(rh.server.oauth.state_path).read_text())
+                    self.assertEqual({}, state_disk["families"])
+                    self.assertEqual({}, state_disk["access_tokens"])
+                    self.assertEqual({}, state_disk["refresh_tokens"])
+
+                    # 6. Full positive OAuth 2.1 flow
+                    tok = _complete_oauth_flow(rh, tmp, "dot", seeded["owner"])
+                    st_mcp, _, body_mcp = rh.mcp("tools/list", token=tok["access_token"])
+                    self.assertEqual(200, st_mcp, body_mcp)
+                    tool_names = [t["name"] for t in body_mcp["result"]["tools"]]
+                    self.assertIn("worker_inbox", tool_names)
+
+    def test_de2_human_pairing_one_time_rotation_reuse_revocation_and_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            with _RunningHub(tmp) as rh:
+                # 1. Missing/invalid pairing code cannot mint auth code
+                _, _, reg = rh.request_json(
+                    "POST",
+                    "/oauth/register",
+                    body={"redirect_uris": [_DEFAULT_CHAT_CB_URI]},
+                )
+                cid = reg["client_id"]
+                verifier, challenge = _make_pkce_pair()
+                st_no_pair, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/authorize",
+                    body_bytes=urlencode(
+                        {
+                            "response_type": "code",
+                            "client_id": cid,
+                            "redirect_uri": _DEFAULT_CHAT_CB_URI,
+                            "code_challenge": challenge,
+                            "code_challenge_method": "S256",
+                            "pairing_code": "agy_pair_invalid",
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(403, st_no_pair)
+
+                # 2. Complete OAuth flow -> pairing code and auth code are strictly single-use
+                tok_a = _complete_oauth_flow(rh, tmp, "dot", seeded["owner"])
+                tok_b = _complete_oauth_flow(rh, tmp, "dot_b", seeded["owner"])
+
+                # Replay pairing code
+                st_pair_reuse, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/authorize",
+                    body_bytes=urlencode(
+                        {
+                            "response_type": "code",
+                            "client_id": tok_a["client_id"],
+                            "redirect_uri": tok_a["redirect_uri"],
+                            "code_challenge": tok_a["challenge"],
+                            "code_challenge_method": "S256",
+                            "pairing_code": tok_a["pairing_code"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(403, st_pair_reuse)
+
+                # Replay auth code
+                st_code_reuse, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "authorization_code",
+                            "code": tok_a["code"],
+                            "redirect_uri": tok_a["redirect_uri"],
+                            "client_id": tok_a["client_id"],
+                            "code_verifier": tok_a["verifier"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(400, st_code_reuse)
+
+                # 3. Refresh token rotation & reuse detection revoking entire family
+                st_rot, _, rot_raw = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": tok_a["refresh_token"],
+                            "client_id": tok_a["client_id"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(200, st_rot)
+                rot = json.loads(rot_raw.decode("utf-8"))
+                self.assertNotEqual(tok_a["refresh_token"], rot["refresh_token"])
+                self.assertNotEqual(tok_a["access_token"], rot["access_token"])
+
+                # New access token works before reuse attack
+                self.assertEqual(200, rh.mcp("tools/list", token=rot["access_token"])[0])
+
+                # Replay OLD refresh_token -> revokes ENTIRE family_id
+                st_reuse, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": tok_a["refresh_token"],
+                            "client_id": tok_a["client_id"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(400, st_reuse)
+
+                # Both rotated access_token AND rotated refresh_token are now invalidated!
+                self.assertEqual(401, rh.mcp("tools/list", token=rot["access_token"])[0])
+                st_new_rt_dead, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": rot["refresh_token"],
+                            "client_id": tok_a["client_id"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(400, st_new_rt_dead)
+
+                # 4. Agent lifecycle revocation immediately kills access & refresh without affecting dot_b
+                tok_a2 = _complete_oauth_flow(rh, tmp, "dot", seeded["owner"])
+                self.assertEqual(200, rh.mcp("tools/list", token=tok_a2["access_token"])[0])
+                fed.revoke_agent("dot", owner_auth=seeded["owner"], bus_dir=tmp, env=_clean_env())
+
+                self.assertEqual(401, rh.mcp("tools/list", token=tok_a2["access_token"])[0])
+                st_rev_ref, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": tok_a2["refresh_token"],
+                            "client_id": tok_a2["client_id"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(401, st_rev_ref)
+
+                # Independent agent dot_b remains 100% functional
+                self.assertEqual(200, rh.mcp("tools/list", token=tok_b["access_token"])[0])
+
+                # 5. State file permissions 0600 and zero plaintext secrets stored
+                st_path = Path(rh.server.oauth.state_path)
+                self.assertEqual(0o600, stat.S_IMODE(st_path.stat().st_mode))
+                raw_disk = st_path.read_text(encoding="utf-8")
+                for secret_val in (
+                    tok_a["pairing_code"],
+                    tok_a["code"],
+                    tok_a["access_token"],
+                    tok_a["refresh_token"],
+                    rot["access_token"],
+                    rot["refresh_token"],
+                    tok_b["access_token"],
+                    tok_b["refresh_token"],
+                ):
+                    self.assertNotIn(secret_val, raw_disk)
+
+            # 6. Reload persistence: consumed/revoked tokens do NOT revive in a fresh hub instance
+            with _RunningHub(tmp) as rh2:
+                self.assertEqual(401, rh2.mcp("tools/list", token=tok_a2["access_token"])[0])
+                self.assertEqual(401, rh2.mcp("tools/list", token=rot["access_token"])[0])
+                self.assertEqual(200, rh2.mcp("tools/list", token=tok_b["access_token"])[0])
+
+    def test_de2_dcr_active_client_eviction_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ), mock.patch.object(oauth, "_MAX_CLIENTS", 3):
+            seeded = _seed_cluster(tmp)
+            with _RunningHub(tmp) as rh:
+                # 1. Active paired client completes full flow (holds active family)
+                tok_active = _complete_oauth_flow(rh, tmp, "dot", seeded["owner"])
+
+                # Flood 5 idle DCR registrations -> only idle clients are evicted; active client survives
+                for i in range(5):
+                    st_flood, _, reg_flood = rh.request_json(
+                        "POST",
+                        "/oauth/register",
+                        body={
+                            "client_name": f"idle-flood-{i}",
+                            "redirect_uris": [_DEFAULT_CHAT_CB_URI],
+                        },
+                    )
+                    self.assertEqual(201, st_flood, reg_flood)
+
+                state_disk = json.loads(Path(rh.server.oauth.state_path).read_text(encoding="utf-8"))
+                self.assertLessEqual(len(state_disk["clients"]), 3)
+                self.assertIn(tok_active["client_id"], state_disk["clients"])
+
+                # Active client still rotates refresh_token and accesses MCP cleanly
+                st_rot, _, rot_raw = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": tok_active["refresh_token"],
+                            "client_id": tok_active["client_id"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(200, st_rot, rot_raw)
+                rot_tok = json.loads(rot_raw.decode("utf-8"))
+                self.assertEqual(200, rh.mcp("tools/list", token=rot_tok["access_token"])[0])
+
+                # 2. Fill remaining 2 slots with active clients (1 active family + 1 unconsumed unexpired auth_code)
+                tok_active2 = _complete_oauth_flow(rh, tmp, "dot_b", seeded["owner"])
+
+                st_c3, _, reg_c3 = rh.request_json(
+                    "POST",
+                    "/oauth/register",
+                    body={"client_name": "pending-auth-code", "redirect_uris": [_DEFAULT_OAUTH_REDIRECT_URI]},
+                )
+                self.assertEqual(201, st_c3, reg_c3)
+                c3_id = reg_c3["client_id"]
+                c3_ver, c3_chal = _make_pkce_pair()
+                c3_pair = oauth.create_pairing_code("dot", bus_dir=tmp, owner_auth=seeded["owner"], env=_clean_env())
+                st_c3_auth, h_c3_auth, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/authorize",
+                    body_bytes=urlencode(
+                        {
+                            "response_type": "code",
+                            "client_id": c3_id,
+                            "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                            "code_challenge": c3_chal,
+                            "code_challenge_method": "S256",
+                            "state": "c3-pending",
+                            "pairing_code": c3_pair["pairing_code"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(302, st_c3_auth)
+                c3_code = dict(parse_qsl(urlsplit(h_c3_auth["location"]).query))["code"]
+
+                # All 3 slots now occupied by protected active clients -> new DCR fails closed with 429
+                st_full, _, err_full = rh.request_json(
+                    "POST",
+                    "/oauth/register",
+                    body={"client_name": "overflow-attacker", "redirect_uris": [_DEFAULT_CHAT_CB_URI]},
+                )
+                self.assertEqual(429, st_full, err_full)
+                self.assertEqual("too_many_clients", err_full.get("error"))
+
+                # Zero active clients were evicted: refresh_token & pending auth_code exchange both succeed
+                st_rot2, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": rot_tok["refresh_token"],
+                            "client_id": tok_active["client_id"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(200, st_rot2)
+                st_rot_b, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "refresh_token",
+                            "refresh_token": tok_active2["refresh_token"],
+                            "client_id": tok_active2["client_id"],
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(200, st_rot_b)
+                st_c3_tok, _, _ = rh.raw_request(
+                    "POST",
+                    "/oauth/token",
+                    body_bytes=urlencode(
+                        {
+                            "grant_type": "authorization_code",
+                            "code": c3_code,
+                            "redirect_uri": _DEFAULT_OAUTH_REDIRECT_URI,
+                            "client_id": c3_id,
+                            "code_verifier": c3_ver,
+                        }
+                    ).encode("utf-8"),
+                    content_type="application/x-www-form-urlencoded",
+                )
+                self.assertEqual(200, st_c3_tok)
+
+    def test_de2_revoke_agent_tokens_owner_auth_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            with _RunningHub(tmp) as rh:
+                tok_dot = _complete_oauth_flow(rh, tmp, "dot", seeded["owner"])
+                tok_b = _complete_oauth_flow(rh, tmp, "dot_b", seeded["owner"])
+                mgr = oauth.OAuthManager(bus_dir=tmp, env=_clean_env())
+
+                # Tainted / non-owner callers fail closed with PermissionError and leave tokens intact
+                for bad_env in (
+                    _clean_env({"AGY_UNTRUSTED_SESSION": "1"}),
+                    _clean_env({"AGY_MEMORY_READONLY": "1"}),
+                    _clean_env({"AGY_RBAC_ROLE": "readonly"}),
+                    _clean_env({"AGY_BOT_BUS_ROLE": "worker"}),
+                ):
+                    with self.assertRaises(PermissionError):
+                        mgr.revoke_agent_tokens("dot", env=bad_env)
+
+                with self.assertRaises(PermissionError):
+                    mgr.revoke_agent_tokens(
+                        "dot",
+                        owner_auth={"actor_id": "dot", "is_owner": False, "role": "worker"},
+                        env=_clean_env(),
+                    )
+                self.assertEqual(200, rh.mcp("tools/list", token=tok_dot["access_token"])[0])
+
+                # Authorized owner_auth revokes all token families for dot without touching dot_b
+                revoked_cnt = mgr.revoke_agent_tokens("dot", owner_auth=seeded["owner"], env=_clean_env())
+                self.assertGreaterEqual(revoked_cnt, 1)
+                self.assertEqual(401, rh.mcp("tools/list", token=tok_dot["access_token"])[0])
+                self.assertEqual(200, rh.mcp("tools/list", token=tok_b["access_token"])[0])
+
+                # CLI main() passes owner_auth cleanly
+                rc = oauth.main(["--bus-dir", tmp, "revoke-agent", "--agent", "dot_b"])
+                self.assertEqual(0, rc)
+                self.assertEqual(401, rh.mcp("tools/list", token=tok_b["access_token"])[0])
+
+    def test_de3_mcp_events_eligibility_ssrf_and_challenge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            # Also create a legacy pull_worker missing capabilities.can_receive explicitly
+            fed.register_agent(
+                "legacy_pull",
+                kind="http_a2a",
+                transport="pull_worker",
+                driver="pull_worker",
+                trust_level="remote_untrusted",
+                owner_auth=seeded["owner"],
+                bus_dir=tmp,
+                env=_clean_env(),
+            )
+            with fed._registry_lock(tmp, shared=False):
+                reg_data = fed._load_agents_unlocked(tmp)
+                reg_data["agents"]["legacy_pull"]["capabilities"].pop("can_receive", None)
+                fed._atomic_write_json(fed.agents_file_path(tmp), reg_data)
+            tok_legacy = fed.mint_agent_token(
+                "legacy_pull", owner_auth=seeded["owner"], bus_dir=tmp, env=_clean_env()
+            )["token"]
+
+            dns_state = {"ips": [_MOCK_PUBLIC_IP], "raise": False}
+            challenge_mode = {"status": 200, "tamper": False, "raise": False, "calls": []}
+
+            def dns_fn(host: str, port: int, **kwargs: Any):
+                if dns_state["raise"]:
+                    raise socket.gaierror("simulated dns failure")
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port))) for ip in dns_state["ips"]]
+
+            def http_post(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                payload = json.loads(body.decode("utf-8"))
+                challenge_mode["calls"].append({"url": url, "hdrs": dict(hdrs), "payload": payload})
+                if challenge_mode["raise"]:
+                    raise TimeoutError("simulated timeout")
+                if challenge_mode["status"] != 200:
+                    return challenge_mode["status"], b"{}"
+                if payload.get("type") == "mcp.events.challenge":
+                    echo = "wrong-challenge" if challenge_mode["tamper"] else payload["challenge"]
+                    return 200, json.dumps({"challenge": echo}).encode("utf-8")
+                return 200, b'{"ok":true}'
+
+            with _RunningHub(
+                tmp,
+                mcp_events_dns_resolver=dns_fn,
+                mcp_events_http_post_fn=http_post,
+            ) as rh:
+                tok_dot = seeded["tokens"]["dot"]
+
+                # 1. initialize advertises tools.listChanged=True and events
+                st_init, _, init_res = rh.mcp("initialize", {"protocolVersion": "2024-11-05"}, token=tok_dot)
+                self.assertEqual(200, st_init)
+                caps = init_res["result"]["capabilities"]
+                self.assertTrue(caps["tools"]["listChanged"])
+                self.assertIn("events", caps)
+
+                # 2. Non-eligible nodes rejected on events/*
+                for bad_tok in (
+                    seeded["tokens"]["hark"],
+                    seeded["tokens"]["local"],
+                    seeded["tokens"]["a2a"],
+                    seeded["tokens"]["no_recv"],
+                    tok_legacy,
+                    seeded["tokens"]["dot_peek"],
+                ):
+                    st_el, _, _ = rh.mcp("events/list", {}, token=bad_tok)
+                    self.assertIn(st_el, (401, 403))
+
+                # 3. Eligible dot lists events
+                st_l, _, ev_list = rh.mcp("events/list", {}, token=tok_dot)
+                self.assertEqual(200, st_l)
+                ev_names = {e["name"] for e in ev_list["result"]["events"]}
+                self.assertEqual({mcp_events.EVENT_JOB_ASSIGNED, mcp_events.EVENT_JOB_CANCELLED}, ev_names)
+
+                sec = _make_whsec()
+                # 4. Reject bad URLs / hosts / misconfig / non-public IPs / redirects / bad challenge
+                bad_urls = [
+                    "http://api.openai.com/hook",
+                    "https://evil.example.com/hook",
+                    "https://127.0.0.1/hook",
+                    "https://[::1]/hook",
+                    "https://api.openai.com/hook#frag",
+                ]
+                for bu in bad_urls:
+                    st_bu, _, _ = rh.mcp(
+                        "events/subscribe",
+                        {"name": mcp_events.EVENT_JOB_ASSIGNED, "delivery": {"mode": "webhook", "url": bu, "secret": sec}},
+                        token=tok_dot,
+                    )
+                    self.assertGreaterEqual(st_bu, 400)
+
+                with mock.patch.dict(
+                    os.environ, {"AGY_FEDERATION_MCP_EVENTS_ALLOWED_HOSTS": "*"}, clear=False
+                ):
+                    st_wc, _, _ = rh.mcp(
+                        "events/subscribe",
+                        {
+                            "name": mcp_events.EVENT_JOB_ASSIGNED,
+                            "delivery": {"mode": "webhook", "url": "https://api.openai.com/hook", "secret": sec},
+                        },
+                        token=tok_dot,
+                    )
+                    self.assertEqual(403, st_wc)
+
+                ssrf_ips = (
+                    "127.0.0.1",
+                    ".".join(("10", "0", "0", "5")),
+                    ".".join(("172", "16", "0", "1")),
+                    ".".join(("192", "168", "1", "1")),
+                    ".".join(("169", "254", "169", "254")),
+                    ".".join(("100", "64", "0", "1")),
+                    "::1",
+                    ":".join(("fc00", "", "1")),
+                    ":".join(("fe80", "", "1")),
+                    "::ffff:127.0.0.1",
+                )
+                for bad_ip in ssrf_ips:
+                    dns_state["ips"] = [bad_ip]
+                    st_ip, _, _ = rh.mcp(
+                        "events/subscribe",
+                        {
+                            "name": mcp_events.EVENT_JOB_ASSIGNED,
+                            "delivery": {"mode": "webhook", "url": "https://api.openai.com/hook", "secret": sec},
+                        },
+                        token=tok_dot,
+                    )
+                    self.assertEqual(403, st_ip, f"Expected SSRF block for {bad_ip}")
+
+                dns_state["ips"] = [_MOCK_PUBLIC_IP]
+                dns_state["raise"] = True
+                self.assertEqual(
+                    400,
+                    rh.mcp(
+                        "events/subscribe",
+                        {
+                            "name": mcp_events.EVENT_JOB_ASSIGNED,
+                            "delivery": {"mode": "webhook", "url": "https://api.openai.com/hook", "secret": sec},
+                        },
+                        token=tok_dot,
+                    )[0],
+                )
+                dns_state["raise"] = False
+
+                # Challenge redirect / tamper / timeout -> NOT persisted
+                for c_cfg in (
+                    {"status": 302, "tamper": False, "raise": False},
+                    {"status": 200, "tamper": True, "raise": False},
+                    {"status": 200, "tamper": False, "raise": True},
+                ):
+                    challenge_mode.update(c_cfg)
+                    st_c, _, _ = rh.mcp(
+                        "events/subscribe",
+                        {
+                            "name": mcp_events.EVENT_JOB_ASSIGNED,
+                            "delivery": {"mode": "webhook", "url": "https://api.openai.com/hook", "secret": sec},
+                        },
+                        token=tok_dot,
+                    )
+                    self.assertEqual(400, st_c)
+                self.assertFalse(Path(rh.server.mcp_events.subscriptions_path).exists())
+
+                # 5. Valid subscribe succeeds
+                challenge_mode.update({"status": 200, "tamper": False, "raise": False})
+                st_sub, _, sub_res = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "url": "https://api.openai.com/hook", "secret": sec},
+                    },
+                    token=tok_dot,
+                )
+                self.assertEqual(200, st_sub, sub_res)
+                sub_id = sub_res["result"]["subscription"]["subscription_id"]
+
+                # 6. Pre-delivery DNS rebinding & revocation checks
+                calls_before = len(challenge_mode["calls"])
+                dns_state["ips"] = ["127.0.0.1"]  # Rebound to loopback!
+                rh.server.mcp_events.enqueue_event("dot", mcp_events.EVENT_JOB_ASSIGNED, {"job_id": "job-rebind"})
+                deadline = time.monotonic() + 2.0
+                while rh.server.mcp_events.snapshot_metrics()["skipped_ssrf"] < 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(rh.server.mcp_events.snapshot_metrics()["skipped_ssrf"], 1)
+                self.assertEqual(calls_before, len(challenge_mode["calls"]))
+
+                dns_state["ips"] = [_MOCK_PUBLIC_IP]
+                fed.revoke_agent("dot", owner_auth=seeded["owner"], bus_dir=tmp, env=_clean_env())
+                rh.server.mcp_events.enqueue_event("dot", mcp_events.EVENT_JOB_ASSIGNED, {"job_id": "job-revoked"})
+                deadline = time.monotonic() + 2.0
+                while rh.server.mcp_events.snapshot_metrics()["skipped_revoked"] < 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertGreaterEqual(rh.server.mcp_events.snapshot_metrics()["skipped_revoked"], 1)
+                self.assertEqual(calls_before, len(challenge_mode["calls"]))
+                self.assertTrue(sub_id.startswith("sub_"))
+
+    def test_de4_subscription_isolation_standard_webhooks_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            captured: List[Dict[str, Any]] = []
+
+            def http_post(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                payload = json.loads(body.decode("utf-8"))
+                captured.append({"hdrs": dict(hdrs), "raw_body": body, "payload": payload})
+                if payload.get("type") == "mcp.events.challenge":
+                    return 200, json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+                return 200, b'{"ok":true}'
+
+            ev_mgr = mcp_events.McpEventsManager(
+                bus_dir=tmp,
+                max_subscriptions_per_agent=2,
+                dns_resolver=_fake_public_dns,
+                http_post_fn=http_post,
+            )
+            with _RunningHub(tmp, mcp_events_manager=ev_mgr) as rh:
+                ev_mgr.audit = rh.server.audit
+                sec_a = _make_whsec(b"alpha-secret-material-for-de4-01")
+                sec_b = _make_whsec(b"bravo-secret-material-for-de4-02")
+
+                st_a1, _, res_a1 = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "url": "https://api.openai.com/a1", "secret": sec_a},
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                st_a2, _, _ = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_CANCELLED,
+                        "delivery": {"mode": "webhook", "url": "https://api.openai.com/a2", "secret": sec_a},
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual((200, 200), (st_a1, st_a2))
+                # Quota exceeded
+                st_a3, _, _ = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "url": "https://api.openai.com/a3", "secret": sec_a},
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(429, st_a3)
+
+                st_b1, _, res_b1 = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "url": f"https://{_CHATGPT_HOST}/b1", "secret": sec_b},
+                    },
+                    token=seeded["tokens"]["dot_b"],
+                )
+                self.assertEqual(200, st_b1)
+                sub_b_id = res_b1["result"]["subscription"]["subscription_id"]
+
+                # Cross-agent list & unsubscribe isolation
+                _, _, list_a = rh.mcp("events/list", {}, token=seeded["tokens"]["dot"])
+                self.assertEqual(2, len(list_a["result"]["subscriptions"]))
+                self.assertNotIn(sub_b_id, json.dumps(list_a))
+                st_unsub_x, _, _ = rh.mcp(
+                    "events/unsubscribe",
+                    {"subscription_id": sub_b_id},
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(403, st_unsub_x)
+                _, _, list_b = rh.mcp("events/list", {}, token=seeded["tokens"]["dot_b"])
+                self.assertEqual([sub_b_id], [s["subscription_id"] for s in list_b["result"]["subscriptions"]])
+
+                # Standard Webhooks verification & tamper detection
+                ev_mgr.enqueue_event("dot", mcp_events.EVENT_JOB_ASSIGNED, {"job_id": "job-sw-1"})
+                deadline = time.monotonic() + 3.0
+                while ev_mgr.snapshot_metrics()["delivered"] < 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(1, ev_mgr.snapshot_metrics()["delivered"])
+                delivery = [c for c in captured if c["payload"].get("event") == mcp_events.EVENT_JOB_ASSIGNED][-1]
+                hdrs = delivery["hdrs"]
+                for req_hdr in ("webhook-id", "webhook-timestamp", "webhook-signature", "x-mcp-subscription-id"):
+                    self.assertIn(req_hdr, {k.lower() for k in hdrs})
+                self.assertTrue(hdrs["webhook-signature"].startswith("v1,"))
+                self.assertTrue(mcp_events.verify_standard_webhook(sec_a, hdrs, delivery["raw_body"]))
+                self.assertFalse(mcp_events.verify_standard_webhook(sec_a, hdrs, delivery["raw_body"] + b" "))
+                tampered_hdrs = dict(hdrs)
+                tampered_hdrs["webhook-signature"] = "v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                self.assertFalse(mcp_events.verify_standard_webhook(sec_a, tampered_hdrs, delivery["raw_body"]))
+
+                # 0600 subscription file & zero secret leakage in responses & audit log
+                sub_file = Path(ev_mgr.subscriptions_path)
+                self.assertEqual(0o600, stat.S_IMODE(sub_file.stat().st_mode))
+                audit_text = Path(rh.server.audit.log_path).read_text(encoding="utf-8")
+                for blob in (json.dumps(res_a1), json.dumps(list_a), audit_text):
+                    self.assertNotIn(sec_a, blob)
+                    self.assertNotIn(sec_b, blob)
+
+    def test_de5_off_lock_async_push_bounded_and_resilient(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            sender_entered = threading.Event()
+            release_sender = threading.Event()
+
+            def blocking_post(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                payload = json.loads(body.decode("utf-8"))
+                if payload.get("type") == "mcp.events.challenge":
+                    return 200, json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+                sender_entered.set()
+                release_sender.wait(timeout=5.0)
+                return 502, b"upstream down"
+
+            ev_mgr = mcp_events.McpEventsManager(
+                bus_dir=tmp,
+                max_queue=4,
+                max_workers=2,
+                max_retries=2,
+                retry_base_delay_sec=0.0,
+                dns_resolver=_fake_public_dns,
+                http_post_fn=blocking_post,
+            )
+            with _RunningHub(tmp, mcp_events_manager=ev_mgr) as rh:
+                sec = _make_whsec()
+                st_sub, _, _ = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "url": "https://api.openai.com/hook", "secret": sec},
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_sub)
+
+                # Dispatch via MCP while webhook sender is blocked on release_sender
+                st_d, body_d = rh.mcp_tool(
+                    "team_dispatch",
+                    {"bot": "dot", "prompt": "run async task", "team_id": "team-alpha"},
+                    token=seeded["tokens"]["lead"],
+                )
+                self.assertEqual(200, st_d, body_d)
+                jid = body_d["result"]["structuredContent"]["jobs"][0]["job_id"]
+
+                # Confirm delivery worker entered and is blocked, yet dispatch already returned and other ops work!
+                self.assertTrue(sender_entered.wait(timeout=3.0))
+                self.assertFalse(release_sender.is_set())
+                st_inb, inb = rh.mcp_tool("worker_inbox", {}, token=seeded["tokens"]["dot"])
+                self.assertEqual(200, st_inb)
+                self.assertEqual([jid], [j["job_id"] for j in inb["result"]["structuredContent"]["jobs"]])
+                self.assertEqual(200, rh.mcp_tool("team_roster", {}, token=seeded["tokens"]["lead"])[0])
+
+                # Release sender so retries run (max_retries=2 -> fails after 3 attempts)
+                release_sender.set()
+                deadline = time.monotonic() + 3.0
+                while ev_mgr.snapshot_metrics()["failed"] < 1 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                m = ev_mgr.snapshot_metrics()
+                self.assertEqual(1, m["failed"])
+                self.assertEqual(2, m["retried"])
+                self.assertLessEqual(m["max_concurrent_observed"], 2)
+
+                # Job was NOT revoked by webhook failure: worker claims & completes it normally
+                st_c, res_c = rh.mcp_tool("worker_claim", {"job_id": jid}, token=seeded["tokens"]["dot"])
+                self.assertEqual(200, st_c, res_c)
+                st_r, res_r = rh.mcp_tool(
+                    "worker_result",
+                    {"job_id": jid, "status": "done", "result": "completed despite webhook 502"},
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_r, res_r)
+                self.assertTrue(res_r["result"]["structuredContent"]["bus_synced"])
+
+                # Bounded queue overflow check (max_queue=4, max_workers=2)
+                ev_mgr2_entered = threading.Event()
+                ev_mgr2_release = threading.Event()
+
+                def post2(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                    p = json.loads(body.decode("utf-8"))
+                    if p.get("type") == "mcp.events.challenge":
+                        return 200, json.dumps({"challenge": p["challenge"]}).encode("utf-8")
+                    ev_mgr2_entered.set()
+                    ev_mgr2_release.wait(timeout=5.0)
+                    return 200, b"{}"
+
+                ev_mgr2 = mcp_events.McpEventsManager(
+                    bus_dir=tmp,
+                    max_queue=3,
+                    max_workers=2,
+                    max_retries=0,
+                    dns_resolver=_fake_public_dns,
+                    http_post_fn=post2,
+                )
+                try:
+                    for i in range(15):
+                        ev_mgr2.enqueue_event("dot", mcp_events.EVENT_JOB_ASSIGNED, {"job_id": f"j-{i}"})
+                    self.assertTrue(ev_mgr2_entered.wait(timeout=2.0))
+                    m2 = ev_mgr2.snapshot_metrics()
+                    self.assertGreater(m2["dropped_full"], 0)
+                    self.assertLessEqual(m2["max_concurrent_observed"], 2)
+                finally:
+                    ev_mgr2_release.set()
+                    ev_mgr2.stop()
+
+    def test_de6_worker_tool_eligibility_and_self_scoping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            q = fed.PullWorkerQueue(tmp)
+            j_dot = q.enqueue("dot", "task for dot", team_id="team-alpha", owner_auth=seeded["owner"])["job_id"]
+            j_b = q.enqueue("dot_b", "task for dot_b", team_id="team-alpha", owner_auth=seeded["owner"])["job_id"]
+
+            with _RunningHub(tmp) as rh:
+                # 1. hark_mcp baseline tools preserved identically (zero worker_* tools)
+                st_h, _, body_h = rh.mcp("tools/list", token=seeded["tokens"]["hark"])
+                self.assertEqual(200, st_h)
+                hark_tools = [t["name"] for t in body_h["result"]["tools"]]
+                self.assertEqual(
+                    [
+                        "team_roster",
+                        "team_list",
+                        "group_say",
+                        "pipeline_list",
+                        "pipeline_get",
+                        "pipeline_claim",
+                        "pipeline_submit_plan",
+                        "pipeline_artifact",
+                    ],
+                    hark_tools,
+                )
+
+                # 2. Eligible dot gets 4 worker_* tools and ZERO orchestration/host tools
+                st_d, _, body_d = rh.mcp("tools/list", token=seeded["tokens"]["dot"])
+                self.assertEqual(200, st_d)
+                dot_tools = [t["name"] for t in body_d["result"]["tools"]]
+                self.assertEqual(
+                    ["team_roster", "team_list", "group_say", "worker_inbox", "worker_claim", "worker_progress", "worker_result"],
+                    dot_tools,
+                )
+
+                # 3. Non-eligible nodes rejected on worker_* calls with 0 state mutation
+                for bad_tok in (
+                    seeded["tokens"]["hark"],
+                    seeded["tokens"]["local"],
+                    seeded["tokens"]["a2a"],
+                    seeded["tokens"]["no_recv"],
+                    seeded["tokens"]["dot_peek"],
+                ):
+                    for wtool, wargs in (
+                        ("worker_inbox", {}),
+                        ("worker_claim", {"job_id": j_dot}),
+                        ("worker_progress", {"job_id": j_dot, "percent": 50}),
+                        ("worker_result", {"job_id": j_dot, "status": "done", "result": "hijack"}),
+                    ):
+                        st_bad, _ = rh.mcp_tool(wtool, wargs, token=bad_tok)
+                        self.assertIn(st_bad, (401, 403))
+                self.assertEqual("queued", q.get(j_dot)["status"])
+
+                # 4. Self-scoping: dot cannot read/claim/progress/complete dot_b's job or invoke host/orchestration
+                self.assertEqual(403, rh.mcp_tool("worker_inbox", {"agent_id": "dot_b"}, token=seeded["tokens"]["dot"])[0])
+                self.assertEqual(403, rh.mcp_tool("worker_claim", {"job_id": j_b}, token=seeded["tokens"]["dot"])[0])
+                self.assertEqual(403, rh.mcp_tool("worker_progress", {"job_id": j_b, "percent": 10}, token=seeded["tokens"]["dot"])[0])
+                self.assertEqual(
+                    403,
+                    rh.mcp_tool("worker_result", {"job_id": j_b, "status": "done", "result": "x"}, token=seeded["tokens"]["dot"])[0],
+                )
+                self.assertEqual(403, rh.mcp_tool("team_dispatch", {"bot": "dot_b", "prompt": "x"}, token=seeded["tokens"]["dot"])[0])
+                self.assertEqual(403, rh.mcp_tool("host_exec", {"argv": ["pwd"]}, token=seeded["tokens"]["dot"])[0])
+                self.assertEqual("queued", q.get(j_b)["status"])
+
+                # 5. worker_inbox honors include_events=False while preserving ok, agent_id, jobs, and default True
+                hub.store_leader_event(
+                    tmp,
+                    "dot",
+                    {"event_id": "ev-inb-1", "type": "notice", "summary": "worker event"},
+                )
+                st_inb_def, inb_def = rh.mcp_tool("worker_inbox", {}, token=seeded["tokens"]["dot"])
+                self.assertEqual(200, st_inb_def)
+                sc_def = inb_def["result"]["structuredContent"]
+                self.assertEqual([j_dot], [j["job_id"] for j in sc_def["jobs"]])
+                self.assertEqual(["ev-inb-1"], [e["event_id"] for e in sc_def["events"]])
+
+                st_inb_t, inb_t = rh.mcp_tool(
+                    "worker_inbox", {"include_events": True}, token=seeded["tokens"]["dot"]
+                )
+                self.assertEqual(200, st_inb_t)
+                self.assertEqual(
+                    ["ev-inb-1"],
+                    [e["event_id"] for e in inb_t["result"]["structuredContent"]["events"]],
+                )
+
+                st_inb_f, inb_f = rh.mcp_tool(
+                    "worker_inbox", {"include_events": False}, token=seeded["tokens"]["dot"]
+                )
+                self.assertEqual(200, st_inb_f)
+                sc_f = inb_f["result"]["structuredContent"]
+                self.assertTrue(sc_f["ok"])
+                self.assertEqual("dot", sc_f["agent_id"])
+                self.assertEqual([j_dot], [j["job_id"] for j in sc_f["jobs"]])
+                self.assertEqual([], sc_f["events"])
+
+    def test_de7_shared_terminal_state_machine_and_group_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            sent_group_msgs: List[Dict[str, Any]] = []
+            disp = hub.ExternalWorkerDispatcher(bus_dir=tmp)
+
+            def mock_group_sender(msg: Dict[str, Any]) -> bool:
+                sent_group_msgs.append(dict(msg))
+                return True
+
+            with _RunningHub(tmp, group_sender=mock_group_sender) as rh:
+                # Case 1: notify_group=True + authorized chat -> delivered once + concurrent claim race
+                with hub._with_bot_bus_dir(tmp):
+                    d1 = bot_bus.dispatch_assignments(
+                        "coord_lead",
+                        [{"bot": "dot", "prompt": "authorized group job", "label": "DE7-OK", "notify_group": True}],
+                        team_id="team-alpha",
+                        origin_chat_id=-123,
+                        origin_thread_id=42,
+                        wake_on_async=True,
+                        auth_token=seeded["tokens"]["lead"],
+                    )
+                jid1 = d1["jobs"][0]["job_id"]
+                self.assertEqual(1, disp.poll_once()["bridged_pull"])
+
+                def _race(_i: int) -> int:
+                    return rh.mcp_tool("worker_claim", {"job_id": jid1}, token=seeded["tokens"]["dot"])[0]
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    race_codes = list(pool.map(_race, range(8)))
+                self.assertEqual(1, race_codes.count(200), race_codes)
+                self.assertEqual(7, race_codes.count(409), race_codes)
+
+                st_prog, _ = rh.mcp_tool(
+                    "worker_progress",
+                    {"job_id": jid1, "percent": 60, "step": "working"},
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_prog)
+
+                st_done, res_done = rh.mcp_tool(
+                    "worker_result",
+                    {"job_id": jid1, "status": "done", "result": "final-deliverable-ok"},
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_done, res_done)
+                sc_done = res_done["result"]["structuredContent"]
+                self.assertTrue(sc_done["bus_synced"])
+                self.assertTrue(sc_done["group_delivered"])
+
+                with hub._with_bot_bus_dir(tmp):
+                    b1 = bot_bus.get_job(jid1)
+                    self.assertEqual("done", b1["status"])
+                    self.assertEqual("final-deliverable-ok", b1["result_text"])
+                    self.assertTrue(b1["batch_notified"])
+                    self.assertTrue(b1["group_delivered"])
+                    batch1 = [p for p in bot_bus.pop_inbox_packets("coord_lead") if p.get("type") == "batch_done"]
+                    self.assertEqual(1, len(batch1))
+
+                self.assertEqual(1, len(sent_group_msgs))
+                self.assertEqual(-123, sent_group_msgs[0]["chat_id"])
+                self.assertEqual(42, sent_group_msgs[0]["thread_id"])
+                self.assertIn("final-deliverable-ok", sent_group_msgs[0]["text"])
+
+                # Duplicate submission via MCP and REST -> 409, zero extra notifications
+                self.assertEqual(
+                    409,
+                    rh.mcp_tool("worker_result", {"job_id": jid1, "status": "error", "error": "dup"}, token=seeded["tokens"]["dot"])[0],
+                )
+                self.assertEqual(
+                    409,
+                    rh.request_json("POST", f"/hub/v1/jobs/{jid1}/result", token=seeded["tokens"]["dot"], body={"status": "done", "result": "dup2"})[0],
+                )
+                self.assertEqual(1, len(sent_group_msgs))
+                with hub._with_bot_bus_dir(tmp):
+                    self.assertEqual("done", bot_bus.get_job(jid1)["status"])
+                    self.assertEqual([], [p for p in bot_bus.pop_inbox_packets("coord_lead") if p.get("type") == "batch_done"])
+
+                # Case 2: notify_group=False -> group_sender NOT called, batch_done still 1
+                with hub._with_bot_bus_dir(tmp):
+                    d2 = bot_bus.dispatch_assignments(
+                        "coord_lead",
+                        [{"bot": "dot", "prompt": "silent job", "notify_group": False}],
+                        team_id="team-alpha",
+                        origin_chat_id=-123,
+                        origin_thread_id=42,
+                        wake_on_async=True,
+                        auth_token=seeded["tokens"]["lead"],
+                    )
+                jid2 = d2["jobs"][0]["job_id"]
+                self.assertEqual(1, disp.poll_once()["bridged_pull"])
+                self.assertEqual(200, rh.mcp_tool("worker_claim", {"job_id": jid2}, token=seeded["tokens"]["dot"])[0])
+                st_e2, res_e2 = rh.mcp_tool(
+                    "worker_result",
+                    {"job_id": jid2, "status": "error", "error": "controlled_failure"},
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_e2)
+                self.assertFalse(res_e2["result"]["structuredContent"]["group_delivered"])
+                self.assertEqual(1, len(sent_group_msgs))
+                with hub._with_bot_bus_dir(tmp):
+                    b2 = bot_bus.get_job(jid2)
+                    self.assertEqual("error", b2["status"])
+                    self.assertEqual("controlled_failure", b2["error"])
+                    self.assertTrue(b2["batch_notified"])
+                    self.assertFalse(b2["group_delivered"])
+                    self.assertEqual(1, len([p for p in bot_bus.pop_inbox_packets("coord_lead") if p.get("type") == "batch_done"]))
+
+                # Case 3: notify_group=True + unauthorized chat -> group_sender NOT called
+                with hub._with_bot_bus_dir(tmp):
+                    d3 = bot_bus.dispatch_assignments(
+                        "coord_lead",
+                        [{"bot": "dot", "prompt": "unauth chat", "notify_group": True}],
+                        team_id="team-alpha",
+                        origin_chat_id=-777,
+                        origin_thread_id=9,
+                        wake_on_async=True,
+                        auth_token=seeded["tokens"]["lead"],
+                    )
+                jid3 = d3["jobs"][0]["job_id"]
+                self.assertEqual(1, disp.poll_once()["bridged_pull"])
+                self.assertEqual(200, rh.mcp_tool("worker_claim", {"job_id": jid3}, token=seeded["tokens"]["dot"])[0])
+                st_r3, _, body_r3 = rh.request_json(
+                    "POST",
+                    f"/hub/v1/jobs/{jid3}/result",
+                    token=seeded["tokens"]["dot"],
+                    body={"status": "done", "result": "no-group-leak"},
+                )
+                self.assertEqual(200, st_r3)
+                self.assertFalse(body_r3["group_delivered"])
+                self.assertEqual(1, len(sent_group_msgs))
+
+    def test_de8_static_bearer_rest_and_public_export_zero_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            with _RunningHub(tmp) as rh:
+                # Static Bearer works alongside OAuth 2.1 on both /hub/v1/* and /hub/mcp
+                st_me, _, me_b = rh.request_json("GET", "/hub/v1/me", token=seeded["tokens"]["dot"])
+                self.assertEqual(200, st_me)
+                self.assertEqual("dot", me_b["actor_id"])
+                self.assertEqual(200, rh.mcp("tools/list", token=seeded["tokens"]["hark"])[0])
+
+        if export_public is None:
+            self.skipTest("export_public.py is private-repo only")
+
+        with tempfile.TemporaryDirectory() as tmp_out:
+            dst = Path(tmp_out)
+            plan = export_public.build_sync_plan(REPO_ROOT, dst)
+            self.assertEqual([], plan.unclassified_source, plan.unclassified_source)
+            exported_set = set(plan.copy_new + plan.copy_updated + plan.unchanged) | set(plan.untracked_core_source)
+            self.assertIn("bridge/federation_oauth.py", exported_set)
+            self.assertIn("bridge/federation_mcp_events.py", exported_set)
+            self.assertIn("tests/test_federation_mcp_bidirectional.py", exported_set)
+
+            # Materialize isolated public export and verify clean import + zero private leakage
+            rc = export_public.run_sync(source_root=REPO_ROOT, target_root=dst, skip_verify=True)
+            self.assertEqual(0, rc)
+            for rel_untracked in plan.untracked_core_source:
+                src_u = REPO_ROOT / rel_untracked
+                dst_u = dst / rel_untracked
+                dst_u.parent.mkdir(parents=True, exist_ok=True)
+                dst_u.write_bytes(src_u.read_bytes())
+            self.assertTrue((dst / "bridge/federation_oauth.py").is_file())
+            self.assertTrue((dst / "bridge/federation_mcp_events.py").is_file())
+            self.assertTrue((dst / "tests/test_federation_mcp_bidirectional.py").is_file())
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.path.insert(0, 'bridge'); "
+                    "import federation_oauth, federation_mcp_events, federation_hub; "
+                    "print('EXPORT_IMPORT_OK')",
+                ],
+                cwd=str(dst),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
+            self.assertIn("EXPORT_IMPORT_OK", proc.stdout)
+
+    def test_de8_legacy_static_bearer_pull_worker_rest_e2e(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            owner = seeded["owner"]
+            # Equivalent to legacy static-Bearer pull worker configuration (muse-f01 style)
+            fed.register_agent(
+                "muse-legacy-sim",
+                kind="http_a2a",
+                driver="pull_worker",
+                transport="pull_worker",
+                trust_level="remote_trusted",
+                capabilities={
+                    "can_dispatch": False,
+                    "can_receive": True,
+                    "coordinator_peer": False,
+                    "host_server_invoke": False,
+                    "allowed_teams": ["bbw"],
+                },
+                owner_auth=owner,
+                bus_dir=tmp,
+                env=_clean_env(),
+            )
+            fed.create_team(
+                "bbw",
+                leader_agent_id="coord_lead",
+                members=["coord_lead", "muse-legacy-sim"],
+                owner_auth=owner,
+                bus_dir=tmp,
+                env=_clean_env(),
+            )
+            tok_legacy = fed.mint_agent_token(
+                "muse-legacy-sim", owner_auth=owner, bus_dir=tmp, env=_clean_env()
+            )["token"]
+            self.assertTrue(tok_legacy.startswith("agy_fed_"))
+
+            disp = hub.ExternalWorkerDispatcher(bus_dir=tmp)
+            with _RunningHub(tmp) as rh:
+                with hub._with_bot_bus_dir(tmp):
+                    dispatched = bot_bus.dispatch_assignments(
+                        "coord_lead",
+                        [{"bot": "muse-legacy-sim", "prompt": "legacy rest task", "label": "LEGACY-REST"}],
+                        team_id="bbw",
+                        wake_on_async=True,
+                        auth_token=seeded["tokens"]["lead"],
+                    )
+                jid = dispatched["jobs"][0]["job_id"]
+                self.assertEqual(1, disp.poll_once()["bridged_pull"])
+
+                # 1. GET /hub/v1/agents/<id>/inbox
+                st_inb, _, body_inb = rh.request_json(
+                    "GET", "/hub/v1/agents/muse-legacy-sim/inbox", token=tok_legacy
+                )
+                self.assertEqual(200, st_inb, body_inb)
+                self.assertEqual({"ok", "agent_id", "jobs", "events"}, set(body_inb.keys()))
+                self.assertEqual("muse-legacy-sim", body_inb["agent_id"])
+                self.assertEqual([jid], [j["job_id"] for j in body_inb["jobs"]])
+
+                # 2. POST /hub/v1/jobs/<jid>/claim
+                st_clm, _, body_clm = rh.request_json(
+                    "POST", f"/hub/v1/jobs/{jid}/claim", token=tok_legacy, body={}
+                )
+                self.assertEqual(200, st_clm, body_clm)
+                self.assertEqual({"ok", "job"}, set(body_clm.keys()))
+                self.assertEqual("claimed", body_clm["job"]["status"])
+                with hub._with_bot_bus_dir(tmp):
+                    self.assertEqual("running", bot_bus.get_job(jid)["status"])
+
+                # 3. POST /hub/v1/jobs/<jid>/progress
+                st_prg, _, body_prg = rh.request_json(
+                    "POST",
+                    f"/hub/v1/jobs/{jid}/progress",
+                    token=tok_legacy,
+                    body={"percent": 50, "step": "executing"},
+                )
+                self.assertEqual(200, st_prg, body_prg)
+                self.assertEqual(
+                    {
+                        "ok",
+                        "job_id",
+                        "progress",
+                        "progress_updated_at",
+                        "progress_detail",
+                        "history_count",
+                        "bus_synced",
+                    },
+                    set(body_prg.keys()),
+                )
+                self.assertTrue(body_prg["bus_synced"])
+
+                # 4. POST /hub/v1/jobs/<jid>/result
+                st_res, _, body_res = rh.request_json(
+                    "POST",
+                    f"/hub/v1/jobs/{jid}/result",
+                    token=tok_legacy,
+                    body={"status": "done", "result": "legacy-rest-ok"},
+                )
+                self.assertEqual(200, st_res, body_res)
+                self.assertEqual({"ok", "job", "bus_synced", "group_delivered"}, set(body_res.keys()))
+                self.assertTrue(body_res["bus_synced"])
+                self.assertEqual("done", body_res["job"]["status"])
+
+                with hub._with_bot_bus_dir(tmp):
+                    b_job = bot_bus.get_job(jid)
+                    self.assertEqual("done", b_job["status"])
+                    self.assertEqual("legacy-rest-ok", b_job["result_text"])
+                    self.assertTrue(b_job["batch_notified"])
+                    batch_pkts = [
+                        p for p in bot_bus.pop_inbox_packets("coord_lead") if p.get("type") == "batch_done"
+                    ]
+                    self.assertEqual(1, len(batch_pkts))
+
+
+if __name__ == "__main__":
+    unittest.main()

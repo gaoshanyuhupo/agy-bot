@@ -42,6 +42,8 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "federation_registry.py",
     "content_pipeline.py",
     "federation_hub.py",
+    "federation_oauth.py",
+    "federation_mcp_events.py",
     "federation_mcp_stdio.py",
     "federation_tg_bridge.py",
     "live_streamer.py",

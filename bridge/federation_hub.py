@@ -52,6 +52,8 @@ if __package__:
     from . import bot_bus  # type: ignore
     from . import content_pipeline  # type: ignore
     from . import external_drivers  # type: ignore
+    from . import federation_mcp_events  # type: ignore
+    from . import federation_oauth  # type: ignore
     from . import federation_registry, team_mirrors  # type: ignore
     from . import muse_cli_common  # type: ignore
 else:
@@ -62,6 +64,8 @@ else:
     import bot_bus  # type: ignore
     import content_pipeline  # type: ignore
     import external_drivers  # type: ignore
+    import federation_mcp_events  # type: ignore
+    import federation_oauth  # type: ignore
     import federation_registry  # type: ignore
     import muse_cli_common  # type: ignore
     import team_mirrors  # type: ignore
@@ -1718,6 +1722,7 @@ class ExternalWorkerDispatcher:
         driver_kwargs_factory: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = None,
         batch_done_callback: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], None]] = None,
         audit_logger: Optional[AuditLogger] = None,
+        mcp_events_manager: Optional[federation_mcp_events.McpEventsManager] = None,
     ):
         self.bus_dir = federation_registry._resolve_bus_dir(bus_dir)
         self.poll_interval = max(0.02, float(poll_interval or 0.2))
@@ -1728,6 +1733,7 @@ class ExternalWorkerDispatcher:
         self.driver_kwargs_factory = driver_kwargs_factory
         self.batch_done_callback = batch_done_callback
         self.audit = audit_logger or AuditLogger(self.bus_dir)
+        self.mcp_events_manager = mcp_events_manager
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -1878,6 +1884,19 @@ class ExternalWorkerDispatcher:
                     if isinstance(res_p, dict) and res_p.get("status") == "cancelled":
                         pull_is_cancelled = True
                         cancelled_cnt += 1
+                        if self.mcp_events_manager is not None:
+                            target_aid = str(res_p.get("target_agent_id") or "")
+                            if target_aid:
+                                self.mcp_events_manager.enqueue_event(
+                                    target_aid,
+                                    federation_mcp_events.EVENT_JOB_CANCELLED,
+                                    {
+                                        "job_id": jid,
+                                        "team_id": str(res_p.get("team_id") or job.get("team_id") or ""),
+                                        "reason": cancel_reason,
+                                    },
+                                    dedup_id=jid,
+                                )
                 except Exception:
                     pass
             # M2-B8: Atomically converge running/queued bot_bus job to cancelled & emit batch_done once
@@ -2024,6 +2043,19 @@ class ExternalWorkerDispatcher:
                     )
                     self._bridged_pull_jobs.add(jid)
                     stats["bridged_pull"] += 1
+                    if self.mcp_events_manager is not None:
+                        self.mcp_events_manager.enqueue_event(
+                            target_id,
+                            federation_mcp_events.EVENT_JOB_ASSIGNED,
+                            {
+                                "job_id": jid,
+                                "team_id": str(job.get("team_id") or ""),
+                                "from_agent_id": str(job.get("from_bot") or ""),
+                                "label": bot_bus.sanitize_job_label(job.get("label")),
+                                "created_at": job.get("created_at"),
+                            },
+                            dedup_id=jid,
+                        )
                 except Exception:
                     pass
                 continue
@@ -2337,6 +2369,9 @@ def _permitted_mcp_tools(auth: Dict[str, Any]) -> List[str]:
     host_ok, _ = check_host_server_eligibility(auth)
     if host_ok:
         tools.extend(["host_exec", "host_files", "host_services", "host_invoke_agent"])
+    worker_ok, _ = federation_mcp_events.check_bidirectional_pull_eligibility(auth)
+    if worker_ok:
+        tools.extend(["worker_inbox", "worker_claim", "worker_progress", "worker_result"])
     return tools
 
 
@@ -2553,6 +2588,58 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "required": ["action", "topic_id"],
         },
     },
+    "worker_inbox": {
+        "name": "worker_inbox",
+        "description": "Fetch pending jobs and events assigned to the authenticated pull worker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_events": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    "worker_claim": {
+        "name": "worker_claim",
+        "description": "Atomically claim a specific job or the next queued job for the authenticated pull worker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+            },
+        },
+    },
+    "worker_progress": {
+        "name": "worker_progress",
+        "description": "Report bounded, redacted live progress on a claimed job owned by the authenticated pull worker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "percent": {"type": "number"},
+                "step": {"type": "string"},
+                "message": {"type": "string"},
+                "completed": {"type": "integer"},
+                "total": {"type": "integer"},
+            },
+            "required": ["job_id"],
+        },
+    },
+    "worker_result": {
+        "name": "worker_result",
+        "description": "Submit terminal completion (done/error) for a claimed job, syncing bot_bus and group delivery.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "status": {"type": "string", "enum": ["done", "error"]},
+                "result": {"type": ["string", "object", "array"]},
+                "result_text": {"type": "string"},
+                "error": {"type": "string"},
+                "attachments": {"type": "array", "items": {"type": ["string", "object"]}},
+            },
+            "required": ["job_id", "status"],
+        },
+    },
 }
 
 
@@ -2591,9 +2678,15 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         stream_idle_timeout_sec: float = DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
         gdrive_sync_fn: Optional[Callable[[str, str], Dict[str, Any]]] = None,
         enable_gdrive_sync: Optional[bool] = None,
+        group_sender: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        oauth_manager: Optional[federation_oauth.OAuthManager] = None,
+        mcp_events_manager: Optional[federation_mcp_events.McpEventsManager] = None,
+        mcp_events_dns_resolver: Optional[Callable[..., Any]] = None,
+        mcp_events_http_post_fn: Optional[Callable[..., Tuple[int, bytes]]] = None,
         env: Optional[Mapping[str, str]] = None,
     ):
         e = os.environ if env is None else env
+        self._explicit_env = dict(env) if env is not None else None
         eff_host = host if host is not None else (str(e.get("AGY_FEDERATION_HUB_HOST") or "").strip() or DEFAULT_HUB_HOST)
         eff_port = int(port if port is not None else (str(e.get("AGY_FEDERATION_HUB_PORT") or "").strip() or DEFAULT_HUB_PORT))
         validate_bind_host(eff_host, allow_non_loopback=allow_non_loopback, env=e)
@@ -2662,16 +2755,29 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         )
         self._sync_futures_lock = threading.Lock()
         self._sync_futures: set[concurrent.futures.Future[Any]] = set()
+        self.group_sender = group_sender
+        self.oauth = oauth_manager or federation_oauth.OAuthManager(bus_dir=self.bus_dir, env=env)
+        self.mcp_events = mcp_events_manager or federation_mcp_events.McpEventsManager(
+            bus_dir=self.bus_dir,
+            env=env,
+            dns_resolver=mcp_events_dns_resolver,
+            http_post_fn=mcp_events_http_post_fn,
+            audit_logger=self.audit,
+        )
         self.dispatcher: Optional[ExternalWorkerDispatcher] = None
         if start_dispatcher:
             self.dispatcher = ExternalWorkerDispatcher(
                 bus_dir=self.bus_dir,
                 poll_interval=dispatcher_poll_interval,
                 audit_logger=self.audit,
+                mcp_events_manager=self.mcp_events,
             )
 
         super().__init__((eff_host, eff_port), _FederationHubHandler)
         self.bound_port = int(self.server_address[1])
+
+    def _eff_env(self) -> Mapping[str, str]:
+        return os.environ if self._explicit_env is None else self._explicit_env
 
     def start_background_dispatcher(self) -> None:
         if self.dispatcher is not None:
@@ -2683,6 +2789,10 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
 
     def close_hub(self) -> None:
         self.stop_background_dispatcher()
+        try:
+            self.mcp_events.stop()
+        except Exception:
+            pass
         try:
             self._sync_executor.shutdown(wait=False, cancel_futures=False)
         except Exception:
@@ -2950,6 +3060,64 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             raise HubError(400, "INVALID_DISPATCH", str(exc), rpc_code=-32602) from exc
 
         job_ids = [j["job_id"] for j in created["jobs"]]
+        # Off-lock pre-bridge (when MCP event subscription is active) & async event emission
+        pull_q = federation_registry.PullWorkerQueue(self.bus_dir)
+        owner_ctx = federation_registry.OwnerAuth(
+            actor_id="federation_dispatcher",
+            is_owner=True,
+            role="owner",
+            trust_level="local_admin",
+            agent_origin="local_owner",
+        )
+        for job in created["jobs"]:
+            jid = str(job.get("job_id") or "")
+            target_id = str(job.get("target_bot") or "")
+            if not jid or not target_id:
+                continue
+            target_agent = federation_registry.get_agent(target_id, bus_dir=self.bus_dir)
+            if not isinstance(target_agent, dict):
+                continue
+            t_trans = str(target_agent.get("transport") or "").strip().lower()
+            t_drv = str(target_agent.get("driver") or "").strip().lower()
+            if t_trans != "pull_worker" and t_drv != "pull_worker":
+                continue
+            if self.mcp_events.has_active_subscription(target_id, federation_mcp_events.EVENT_JOB_ASSIGNED):
+                try:
+                    if pull_q.get(jid) is None:
+                        chat, thread = _pull_reply_ids(self.bus_dir, job, target_agent)
+                        pull_q.enqueue(
+                            target_id,
+                            str(job.get("prompt") or ""),
+                            job_id=jid,
+                            team_id=str(job.get("team_id") or ""),
+                            from_agent_id=str(job.get("from_bot") or ""),
+                            metadata={
+                                "bridged_from_bot_bus": True,
+                                "label": bot_bus.sanitize_job_label(job.get("label")),
+                                "reply_chat_id": chat,
+                                "reply_thread_id": thread,
+                                "group_id": str(job.get("group_id") or ""),
+                                "trust_level": str(job.get("trust_level") or "remote_trusted"),
+                                "tainted": bool(job.get("tainted") or job.get("untrusted")),
+                            },
+                            owner_auth=owner_ctx,
+                            env={},
+                        )
+                except Exception:
+                    pass
+                self.mcp_events.enqueue_event(
+                    target_id,
+                    federation_mcp_events.EVENT_JOB_ASSIGNED,
+                    {
+                        "job_id": jid,
+                        "team_id": str(job.get("team_id") or ""),
+                        "from_agent_id": str(job.get("from_bot") or ""),
+                        "label": bot_bus.sanitize_job_label(job.get("label")),
+                        "created_at": job.get("created_at"),
+                    },
+                    dedup_id=jid,
+                )
+
         self.audit.record(
             "dispatch",
             actor_id=actor,
@@ -3100,6 +3268,19 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 )
             except PermissionError as exc:
                 raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", str(exc), rpc_code=-32003) from exc
+            if isinstance(cancelled_p, dict) and cancelled_p.get("status") == "cancelled":
+                t_aid = str(cancelled_p.get("target_agent_id") or "")
+                if t_aid:
+                    self.mcp_events.enqueue_event(
+                        t_aid,
+                        federation_mcp_events.EVENT_JOB_CANCELLED,
+                        {
+                            "job_id": clean_jid,
+                            "team_id": str(cancelled_p.get("team_id") or ""),
+                            "reason": str(reason or "cancelled_by_coordinator"),
+                        },
+                        dedup_id=clean_jid,
+                    )
             self.audit.record(
                 "job_cancel",
                 actor_id=actor,
@@ -3113,9 +3294,9 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
 
         # Synchronize cancellation to PullWorkerQueue if bridged & converge bot_bus atomically (M2-B8)
         pull_q = federation_registry.PullWorkerQueue(self.bus_dir)
+        cancelled_pull = None
         if pull_q.get(clean_jid) is not None:
             cancel_reason = str(reason or "cancelled_by_coordinator")
-            cancelled_pull = None
             try:
                 cancelled_pull = pull_q.cancel(
                     clean_jid,
@@ -3138,6 +3319,33 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                         )
                         if isinstance(finished, dict):
                             job = finished
+
+        if isinstance(cancelled_pull, dict) and cancelled_pull.get("status") == "cancelled":
+            t_aid = str(cancelled_pull.get("target_agent_id") or "")
+            if t_aid:
+                self.mcp_events.enqueue_event(
+                    t_aid,
+                    federation_mcp_events.EVENT_JOB_CANCELLED,
+                    {
+                        "job_id": clean_jid,
+                        "team_id": str(cancelled_pull.get("team_id") or job.get("team_id") or ""),
+                        "reason": str(reason or "cancelled_by_coordinator"),
+                    },
+                    dedup_id=clean_jid,
+                )
+        elif job.get("target_transport") == "pull_worker" or job.get("target_driver") == "pull_worker":
+            t_aid = str(job.get("target_bot") or "")
+            if t_aid:
+                self.mcp_events.enqueue_event(
+                    t_aid,
+                    federation_mcp_events.EVENT_JOB_CANCELLED,
+                    {
+                        "job_id": clean_jid,
+                        "team_id": str(job.get("team_id") or ""),
+                        "reason": str(reason or "cancelled_by_coordinator"),
+                    },
+                    dedup_id=clean_jid,
+                )
 
         self.audit.record(
             "job_cancel",
@@ -3782,6 +3990,37 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             "bus_synced": bus_synced,
         }
 
+    def _resolve_local_group_delivery_bot(self, from_bot: str) -> str:
+        """Resolve an active local Telegram bridge bot handle for fallback group delivery."""
+        ok_ag, agents_map, _ = federation_registry.read_agents_map_readonly_no_symlink(self.bus_dir)
+        agents_map = agents_map if ok_ag else {}
+
+        def _is_local(handle: str) -> bool:
+            if not handle:
+                return False
+            ag = agents_map.get(handle)
+            if isinstance(ag, dict) and str(ag.get("kind") or "").strip().lower() != "agy_local":
+                return False
+            return True
+
+        cfg_raw = bot_bus._load_team_config_unlocked()
+        c_bots = cfg_raw.get("bots") if isinstance(cfg_raw.get("bots"), dict) else {}
+        roster_raw = bot_bus._read_json(bot_bus._roster_file(), {"bots": {}})
+        r_bots = roster_raw.get("bots") if isinstance(roster_raw.get("bots"), dict) else {}
+
+        clean_from = bot_bus.normalize_handle(from_bot)
+        if clean_from and (clean_from in c_bots or clean_from in r_bots) and _is_local(clean_from):
+            return clean_from
+        for handle in sorted(c_bots.keys()):
+            entry = c_bots.get(handle)
+            if (
+                isinstance(entry, dict)
+                and str(entry.get("role") or "").strip().lower() == "coordinator"
+                and _is_local(handle)
+            ):
+                return handle
+        return ""
+
     def op_pull_result(
         self,
         auth: Dict[str, Any],
@@ -3800,6 +4039,11 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         status = str(body.get("status") or "").strip().lower()
         if status not in ("done", "error"):
             raise HubError(400, "INVALID_STATUS", "`status` must be 'done' or 'error'", rpc_code=-32602)
+        if "attachments" in body and body["attachments"] is not None:
+            try:
+                federation_registry.reject_plaintext_secrets(body["attachments"], path="result.attachments")
+            except ValueError as exc:
+                raise HubError(400, "INVALID_ATTACHMENTS", str(exc), rpc_code=-32602) from exc
         result_text = _extract_pull_result_text(body)
         raw_err = body.get("error")
         if raw_err is None:
@@ -3873,11 +4117,58 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 raise HubError(409, "JOB_STATE_CONFLICT", msg, rpc_code=-32009) from exc
             raise HubError(400, "INVALID_RESULT", msg, rpc_code=-32602) from exc
 
-        # Synchronize terminal completion to bot_bus (and emit batch_done once)
+        # Synchronize terminal completion to bot_bus (optional authorized group delivery + batch_done once)
         bus_synced = False
+        group_delivered = False
         with _with_bot_bus_dir(self.bus_dir):
             bus_job = bot_bus.get_job(clean_jid)
             if isinstance(bus_job, dict) and bus_job.get("status") not in bot_bus.TERMINAL_STATUSES:
+                agent_rec = auth.get("agent") if isinstance(auth.get("agent"), dict) else {"agent_id": actor}
+                reply_chat, reply_thread = _pull_reply_ids(self.bus_dir, bus_job, agent_rec)
+                if reply_chat is not None and not bus_job.get("group_delivered"):
+                    icon = "✅" if status == "done" else "⚠️"
+                    lbl = bot_bus.sanitize_job_label(bus_job.get("label"))
+                    body_raw = result_text if status == "done" else (error_text or result_text or "(no output)")
+                    safe_body = federation_registry.redact_secrets(body_raw, extra_secrets=extra_sec)
+                    header = f"{icon} [@{actor}]" + (f" 【{lbl}】" if lbl else "") + f" ({clean_jid})\n"
+                    group_text = f"{header}{safe_body}"
+                    if callable(self.group_sender):
+                        try:
+                            send_res = self.group_sender(
+                                {
+                                    "chat_id": reply_chat,
+                                    "thread_id": reply_thread,
+                                    "job_id": clean_jid,
+                                    "agent_id": actor,
+                                    "from_bot": str(bus_job.get("from_bot") or ""),
+                                    "team_id": str(bus_job.get("team_id") or ""),
+                                    "status": status,
+                                    "label": lbl,
+                                    "result_text": safe_body if status == "done" else "",
+                                    "error": safe_body if status != "done" else "",
+                                    "text": group_text,
+                                }
+                            )
+                            group_delivered = send_res is not False
+                        except Exception:
+                            group_delivered = False
+                    else:
+                        deliver_bot = self._resolve_local_group_delivery_bot(str(bus_job.get("from_bot") or ""))
+                        if deliver_bot:
+                            try:
+                                bot_bus.enqueue_broadcast(
+                                    deliver_bot,
+                                    reply_chat,
+                                    group_text,
+                                    thread_id=reply_thread,
+                                    from_bot=actor,
+                                )
+                                group_delivered = True
+                            except Exception:
+                                group_delivered = False
+                    if group_delivered:
+                        bot_bus.update_job(clean_jid, group_delivered=True)
+
                 bot_bus.finish_job(
                     clean_jid,
                     status=status,
@@ -3893,11 +4184,21 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             action="result",
             outcome="allowed",
             http_status=200,
-            detail={"job_id": clean_jid, "status": status, "bus_synced": bus_synced},
+            detail={
+                "job_id": clean_jid,
+                "status": status,
+                "bus_synced": bus_synced,
+                "group_delivered": group_delivered,
+            },
             extra_secrets=extra_sec,
         )
         self.record_presence(auth, "result")
-        return {"ok": True, "job": completed, "bus_synced": bus_synced}
+        return {
+            "ok": True,
+            "job": completed,
+            "bus_synced": bus_synced,
+            "group_delivered": group_delivered,
+        }
 
     def _scrub_pipeline_error(self, msg: str) -> str:
         out = str(msg or "")
@@ -4428,7 +4729,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": True}},
+                    "capabilities": {"tools": {"listChanged": True}, "events": {}},
                     "serverInfo": {"name": "agy-federation-hub", "version": "1.0.0"},
                 },
             }
@@ -4438,6 +4739,30 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
 
         if method == "ping":
             return 200, {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method in ("events/list", "events/subscribe", "events/unsubscribe"):
+            try:
+                if method == "events/list":
+                    ev_res = self.mcp_events.list_events(auth)
+                elif method == "events/subscribe":
+                    ev_res = self.mcp_events.subscribe(auth, params)
+                else:
+                    ev_res = self.mcp_events.unsubscribe(auth, params)
+                return 200, {"jsonrpc": "2.0", "id": req_id, "result": ev_res}
+            except federation_mcp_events.McpEventsError as exc:
+                safe_msg = federation_registry.redact_secrets(
+                    exc.message,
+                    extra_secrets=([raw_token] if raw_token else ()),
+                )
+                return exc.http_status, {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": exc.rpc_code,
+                        "message": safe_msg,
+                        "data": {"code": exc.error_code},
+                    },
+                }
 
         if method == "tools/list":
             allowed = _permitted_mcp_tools(auth)
@@ -4518,6 +4843,28 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                     res = self.op_pipeline_submit_plan(auth, targs, raw_token=raw_token)
                 elif tname == "pipeline_artifact":
                     res = self.op_pipeline_artifact(auth, targs, raw_token=raw_token)
+                elif tname == "worker_inbox":
+                    actor_id = str(auth.get("actor_id") or "")
+                    req_aid = targs.get("agent_id")
+                    if req_aid is not None and str(req_aid).strip() and str(req_aid).strip().lower() != actor_id:
+                        raise HubError(
+                            403,
+                            "CROSS_AGENT_FORBIDDEN",
+                            f"CROSS_AGENT_FORBIDDEN: agent {actor_id!r} cannot read inbox of {req_aid!r}",
+                            rpc_code=-32003,
+                        )
+                    res = self.op_pull_inbox(auth, actor_id, raw_token=raw_token)
+                    if targs.get("include_events") is False:
+                        res = {**res, "events": []}
+                elif tname == "worker_claim":
+                    res = self.op_pull_claim(auth, targs.get("job_id"), raw_token=raw_token)
+                elif tname == "worker_progress":
+                    jid_arg = str(targs.get("job_id") or "")
+                    prog_body = {k: v for k, v in targs.items() if k != "job_id"}
+                    res = self.op_pull_progress(auth, jid_arg, prog_body, raw_token=raw_token)
+                elif tname == "worker_result":
+                    jid_arg = str(targs.get("job_id") or "")
+                    res = self.op_pull_result(auth, jid_arg, targs, raw_token=raw_token)
                 else:
                     raise HubError(404, "UNKNOWN_TOOL", f"Unknown tool: {tname}", rpc_code=-32602)
             except HubError as exc:
@@ -4568,9 +4915,11 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         extra_headers: Optional[Dict[str, str]] = None,
         close_conn: bool = False,
         extra_secrets: Sequence[str] = (),
+        redact_body: bool = True,
     ) -> None:
         raw_text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        raw_text = federation_registry.redact_secrets(raw_text, extra_secrets=extra_secrets)
+        if redact_body:
+            raw_text = federation_registry.redact_secrets(raw_text, extra_secrets=extra_secrets)
         body = raw_text.encode("utf-8")
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -4587,6 +4936,79 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
         self.wfile.flush()
+
+    def _send_html(
+        self,
+        status: int,
+        html_body: str,
+        *,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        body = str(html_body or "").encode("utf-8")
+        self.send_response(int(status))
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(str(k), str(v))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+
+    def _resolve_public_base(self) -> str:
+        try:
+            return federation_oauth.resolve_public_base_url(
+                self.headers,
+                env=self.server._eff_env(),
+                fallback_host=self.server.bind_host,
+                fallback_port=self.server.bound_port,
+            )
+        except federation_oauth.OAuthError as exc:
+            raise HubError(exc.http_status, exc.error.upper(), exc.description) from exc
+
+    def _send_oauth_error(
+        self,
+        exc: federation_oauth.OAuthError,
+        *,
+        extra_secrets: Sequence[str] = (),
+    ) -> None:
+        hdrs = {"Pragma": "no-cache", **exc.headers}
+        self._send_json(
+            exc.http_status,
+            {
+                "error": exc.error,
+                "error_description": federation_registry.redact_secrets(
+                    exc.description,
+                    extra_secrets=extra_secrets,
+                ),
+            },
+            extra_headers=hdrs,
+            extra_secrets=extra_secrets,
+        )
+
+    def _parse_oauth_params(self, raw_body: bytes) -> Dict[str, Any]:
+        raw_ct = (self.headers.get("Content-Type") or "").strip()
+        media_type = raw_ct.split(";", 1)[0].strip().lower()
+        if media_type == "application/x-www-form-urlencoded":
+            if not raw_body:
+                return {}
+            try:
+                decoded = raw_body.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise federation_oauth.OAuthError(400, "invalid_request", "Invalid UTF-8 form body") from exc
+            out: Dict[str, Any] = {}
+            for k, v in parse_qsl(decoded, keep_blank_values=True):
+                out[k] = v
+            return out
+        try:
+            return self._parse_json_body(raw_body)
+        except HubError as exc:
+            raise federation_oauth.OAuthError(exc.http_status, "invalid_request", exc.message) from exc
 
     def _check_query_tokens(self, query_str: str) -> None:
         if not query_str:
@@ -4619,7 +5041,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     "Credentials must be passed in Authorization header, never in URL query string",
                 )
 
-    def _check_host_and_origin(self) -> None:
+    def _check_host_and_origin(self, *, allow_same_origin_oauth: bool = False) -> None:
         raw_host = self.headers.get("Host") or ""
         parsed_host = _extract_host_without_port(raw_host)
         if not parsed_host or parsed_host not in self.server.allowed_hosts:
@@ -4642,6 +5064,13 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 o_ok = True
             elif parsed_o.scheme.lower() in ("http", "https") and is_loopback_host(parsed_o.hostname):
                 o_ok = True
+            elif allow_same_origin_oauth:
+                try:
+                    pub_base = self._resolve_public_base().rstrip("/").lower()
+                    if norm_origin == pub_base:
+                        o_ok = True
+                except HubError:
+                    pass
             if not o_ok:
                 self.server.audit.record(
                     "csrf_origin_rejected",
@@ -4658,16 +5087,17 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
         *,
         max_bytes_override: Optional[int] = None,
         oversize_status: int = 413,
+        allowed_media_types: Sequence[str] = ("application/json",),
     ) -> bytes:
         method = self.command.upper()
         if method in ("POST", "PUT", "PATCH"):
             raw_ct = (self.headers.get("Content-Type") or "").strip()
             media_type = raw_ct.split(";", 1)[0].strip().lower()
-            if media_type != "application/json":
+            if media_type not in allowed_media_types:
                 raise HubError(
                     415,
                     "UNSUPPORTED_MEDIA_TYPE",
-                    "Content-Type must be application/json",
+                    f"Content-Type must be one of: {', '.join(allowed_media_types)}",
                 )
 
         max_bytes = (
@@ -4766,7 +5196,17 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             )
         return body
 
+    def _unauth_headers(self, path_only: str) -> Optional[Dict[str, str]]:
+        if path_only == "/hub/mcp":
+            try:
+                pub_base = self._resolve_public_base()
+                return {"WWW-Authenticate": federation_oauth.build_www_authenticate_header(pub_base)}
+            except Exception:
+                return None
+        return None
+
     def _authenticate(self, path_only: str, raw_body: bytes) -> Tuple[Dict[str, Any], str]:
+        unauth_hdrs = self._unauth_headers(path_only)
         auth_hdr = (self.headers.get("Authorization") or "").strip()
         if not auth_hdr:
             self.server.audit.record(
@@ -4776,7 +5216,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 http_status=401,
                 reason="MISSING_AUTHORIZATION",
             )
-            raise HubError(401, "UNAUTHORIZED", "Missing Authorization Bearer token")
+            raise HubError(401, "UNAUTHORIZED", "Missing Authorization Bearer token", headers=unauth_hdrs)
 
         parts = auth_hdr.split(None, 1)
         if len(parts) != 2 or parts[0].lower() != "bearer":
@@ -4788,7 +5228,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 reason="INVALID_AUTH_SCHEME",
                 extra_secrets=[auth_hdr],
             )
-            raise HubError(401, "UNAUTHORIZED", "Authorization header must use Bearer scheme")
+            raise HubError(401, "UNAUTHORIZED", "Authorization header must use Bearer scheme", headers=unauth_hdrs)
 
         raw_token = parts[1].strip()
         is_peek_route = (
@@ -4814,7 +5254,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 reason="INVALID_OR_REVOKED_TOKEN",
                 extra_secrets=[raw_token],
             )
-            raise HubError(401, "UNAUTHORIZED", "Invalid, expired, or revoked federation token")
+            raise HubError(401, "UNAUTHORIZED", "Invalid, expired, or revoked federation token", headers=unauth_hdrs)
 
         aid = str(verified_agent["agent_id"])
         auth = federation_registry.resolve_actor_authority(
@@ -4834,7 +5274,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 reason=str(auth.get("reason") or "UNAUTHORIZED"),
                 extra_secrets=[raw_token],
             )
-            raise HubError(401, "UNAUTHORIZED", "Agent is disabled, revoked, or unauthorized")
+            raise HubError(401, "UNAUTHORIZED", "Agent is disabled, revoked, or unauthorized", headers=unauth_hdrs)
 
         # Per-agent sliding-window rate limit BEFORE recording into shared Nonce cache
         # so a flooding agent cannot evict legitimate agents' replay nonces.
@@ -5337,6 +5777,127 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 pass
         return raw_token
 
+    def _handle_oauth_public_route(self, split: Any, path_only: str, raw_body: bytes) -> bool:
+        if self.command == "GET" and path_only in (
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/hub/mcp",
+        ):
+            pub_base = self._resolve_public_base()
+            self._send_json(200, federation_oauth.build_protected_resource_metadata(pub_base))
+            return True
+
+        if self.command == "GET" and path_only == "/.well-known/oauth-authorization-server":
+            pub_base = self._resolve_public_base()
+            self._send_json(200, federation_oauth.build_authorization_server_metadata(pub_base))
+            return True
+
+        if self.command == "POST" and path_only == "/oauth/register":
+            try:
+                body = self._parse_json_body(raw_body)
+                reg = self.server.oauth.register_client(body)
+                sec_list = [str(reg.get("client_secret") or "")] if reg.get("client_secret") else []
+                self.server.audit.record(
+                    "oauth_register",
+                    action="POST /oauth/register",
+                    outcome="allowed",
+                    http_status=201,
+                    detail={"client_id": reg.get("client_id"), "redirect_uris": reg.get("redirect_uris")},
+                    extra_secrets=sec_list,
+                )
+                self._send_json(201, reg, redact_body=False)
+            except federation_oauth.OAuthError as exc:
+                self.server.audit.record(
+                    "oauth_register",
+                    action="POST /oauth/register",
+                    outcome="denied",
+                    http_status=exc.http_status,
+                    reason=exc.error,
+                )
+                self._send_oauth_error(exc)
+            return True
+
+        if path_only == "/oauth/authorize":
+            extra_sec: List[str] = []
+            try:
+                if self.command == "GET":
+                    q_params = dict(parse_qsl(split.query, keep_blank_values=True))
+                    validated = self.server.oauth.validate_authorize_params(q_params)
+                    html_doc = self.server.oauth.render_authorize_html(validated)
+                    self._send_html(200, html_doc)
+                    return True
+                if self.command == "POST":
+                    params = self._parse_oauth_params(raw_body)
+                    for skey in ("pairing_code", "code"):
+                        if params.get(skey):
+                            extra_sec.append(str(params[skey]))
+                    approved = self.server.oauth.approve_authorization(params)
+                    if approved.get("code"):
+                        extra_sec.append(str(approved["code"]))
+                    self.server.audit.record(
+                        "oauth_authorize",
+                        actor_id=str(approved.get("agent_id") or ""),
+                        action="POST /oauth/authorize",
+                        outcome="allowed",
+                        http_status=302,
+                        detail={"client_id": approved.get("client_id")},
+                        extra_secrets=extra_sec,
+                    )
+                    self.send_response(302)
+                    self.send_header("Location", str(approved["redirect_to"]))
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.flush()
+                    return True
+            except federation_oauth.OAuthError as exc:
+                self.server.audit.record(
+                    "oauth_authorize",
+                    action=f"{self.command} /oauth/authorize",
+                    outcome="denied",
+                    http_status=exc.http_status,
+                    reason=exc.error,
+                    extra_secrets=extra_sec,
+                )
+                self._send_oauth_error(exc, extra_secrets=extra_sec)
+                return True
+
+        if self.command == "POST" and path_only == "/oauth/token":
+            extra_sec = []
+            try:
+                params = self._parse_oauth_params(raw_body)
+                for skey in ("code", "code_verifier", "refresh_token", "client_secret"):
+                    if params.get(skey):
+                        extra_sec.append(str(params[skey]))
+                tok_resp = self.server.oauth.exchange_token(params)
+                audit_sec = list(extra_sec)
+                for skey in ("access_token", "refresh_token"):
+                    if tok_resp.get(skey):
+                        audit_sec.append(str(tok_resp[skey]))
+                self.server.audit.record(
+                    "oauth_token",
+                    action="POST /oauth/token",
+                    outcome="allowed",
+                    http_status=200,
+                    detail={"grant_type": str(params.get("grant_type") or "")},
+                    extra_secrets=audit_sec,
+                )
+                self._send_json(200, tok_resp, extra_headers={"Pragma": "no-cache"}, redact_body=False)
+            except federation_oauth.OAuthError as exc:
+                self.server.audit.record(
+                    "oauth_token",
+                    action="POST /oauth/token",
+                    outcome="denied",
+                    http_status=exc.http_status,
+                    reason=exc.error,
+                    extra_secrets=extra_sec,
+                )
+                self._send_oauth_error(exc, extra_secrets=extra_sec)
+            return True
+
+        return False
+
     def _dispatch_request(self) -> None:
         raw_token = ""
         path_only = "/"
@@ -5344,7 +5905,7 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             split = urlsplit(self.path)
             path_only = split.path or "/"
             self._check_query_tokens(split.query)
-            self._check_host_and_origin()
+            self._check_host_and_origin(allow_same_origin_oauth=(path_only == "/oauth/authorize"))
             if path_only.startswith(PIPELINE_ASSETS_PREFIX):
                 raw_token = self._handle_pipeline_asset(split)
                 return
@@ -5353,16 +5914,24 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 and path_only.startswith("/hub/v1/jobs/")
                 and path_only.endswith("/progress")
             )
+            is_oauth_form_req = self.command == "POST" and path_only in ("/oauth/authorize", "/oauth/token")
             if is_progress_req:
                 raw_body = self._read_request_body(
                     max_bytes_override=PROGRESS_BODY_MAX_BYTES,
                     oversize_status=400,
+                )
+            elif is_oauth_form_req:
+                raw_body = self._read_request_body(
+                    allowed_media_types=("application/json", "application/x-www-form-urlencoded"),
                 )
             else:
                 raw_body = self._read_request_body()
 
             if self.command == "GET" and path_only == "/hub/v1/health":
                 self._send_json(200, {"ok": True, "service": "agy-federation-hub"})
+                return
+
+            if self._handle_oauth_public_route(split, path_only, raw_body):
                 return
 
             auth, raw_token = self._authenticate(path_only, raw_body)

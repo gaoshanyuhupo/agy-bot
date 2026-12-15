@@ -153,6 +153,8 @@ _PLAINTEXT_SECRET_VALUE_RES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("slack_token", re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{12,}\b")),
     ("telegram_bot_token", re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{25,}\b")),
     ("federation_token", re.compile(r"(?<![A-Za-z0-9])agy_fed_[A-Za-z0-9._-]{12,}")),
+    ("federation_oauth_token", re.compile(r"(?<![A-Za-z0-9])agy_(?:oat|ort|oac|pair)_[A-Za-z0-9._-]{12,}")),
+    ("webhook_secret", re.compile(r"(?<![A-Za-z0-9])whsec_[A-Za-z0-9+/=_-]{12,}")),
     ("auth_header_scheme", re.compile(r"(?i)^\s*(?:bearer|basic)\s+\S+")),
     ("inline_bearer", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")),
     (
@@ -1664,9 +1666,25 @@ def verify_agent_token(
         )
     if not allowed_set:
         return None
-    if not isinstance(raw_token, str) or not raw_token.startswith(TOKEN_PREFIX):
+    if not isinstance(raw_token, str):
         return None
     if any(ch in raw_token for ch in ("\r", "\n", "\x00", " ")):
+        return None
+    if raw_token.startswith("agy_oat_"):
+        try:
+            if __package__:
+                from . import federation_oauth as _fed_oauth  # type: ignore
+            else:
+                import federation_oauth as _fed_oauth  # type: ignore
+            return _fed_oauth.verify_oauth_access_token_for_registry(
+                raw_token,
+                agent_id=agent_id,
+                bus_dir=bus_dir,
+                allowed_scopes=tuple(allowed_set),
+            )
+        except Exception:
+            return None
+    if not raw_token.startswith(TOKEN_PREFIX):
         return None
     rest = raw_token[len(TOKEN_PREFIX) :]
     parts = rest.split(".", 2)
