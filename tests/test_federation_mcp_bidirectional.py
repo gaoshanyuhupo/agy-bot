@@ -297,6 +297,7 @@ def _complete_oauth_flow(
     redirect_uri: str = _DEFAULT_OAUTH_REDIRECT_URI,
     state: str = "st-ok-1",
     host_header: Optional[str] = None,
+    scope: str = "mcp:tools mcp:events",
 ) -> Dict[str, Any]:
     hdrs = {"Host": host_header} if host_header else None
     st_reg, _, reg = rh.request_json(
@@ -322,7 +323,7 @@ def _complete_oauth_flow(
             "code_challenge": challenge,
             "code_challenge_method": "S256",
             "state": state,
-            "scope": "mcp:tools mcp:events",
+            "scope": scope,
             "pairing_code": pairing["pairing_code"],
         }
     ).encode("utf-8")
@@ -2406,6 +2407,469 @@ class TestBidirectionalFederationMcp(unittest.TestCase):
                     self.assertEqual(302, st_302)
                     self.assertEqual("no-referrer", h_302.get("referrer-policy"))
                     self.assertTrue(h_302.get("location", "").startswith(_DEFAULT_OAUTH_REDIRECT_URI))
+
+    def test_de14_mcp_2026_07_28_server_discover_and_capability_gating(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            owner = seeded["owner"]
+            fed.register_agent(
+                "guest_ro",
+                kind="http_a2a",
+                transport="pull_worker",
+                driver="pull_worker",
+                trust_level="readonly_guest",
+                capabilities={"can_receive": True, "can_dispatch": False},
+                owner_auth=owner,
+                bus_dir=tmp,
+                env=_clean_env(),
+            )
+            tok_guest = fed.mint_agent_token("guest_ro", owner_auth=owner, bus_dir=tmp, env=_clean_env())["token"]
+
+            with _RunningHub(tmp) as rh:
+                # 1. Unauthenticated & forged Bearer rejected with 401 + WWW-Authenticate
+                for tok_bad in (None, "forged-invalid-token"):
+                    st_u, h_u, _ = rh.mcp(
+                        "server/discover",
+                        {},
+                        token=tok_bad,
+                    )
+                    self.assertEqual(401, st_u)
+                    self.assertIn("www-authenticate", h_u)
+
+                # OAuth2 tokens: full (mcp:tools mcp:events) vs tools-only (mcp:tools)
+                oauth_full = _complete_oauth_flow(rh, tmp, "dot", owner, state="de14-full")
+                oauth_tools_only = _complete_oauth_flow(
+                    rh, tmp, "dot_b", owner, state="de14-tools", scope="mcp:tools"
+                )
+
+                # 2. Eligible callers (static Bearer + OAuth2 with mcp:events)
+                for tok in (seeded["tokens"]["dot"], oauth_full["access_token"]):
+                    st_d, _, res_d = rh.mcp("server/discover", {}, token=tok)
+                    self.assertEqual(200, st_d)
+                    r_d = res_d["result"]
+                    self.assertEqual("complete", r_d["resultType"])
+                    self.assertEqual(["2026-07-28", "2025-03-26", "2024-11-05"], r_d["supportedVersions"])
+                    self.assertEqual({"listChanged": True}, r_d["capabilities"]["tools"])
+                    self.assertEqual({}, r_d["capabilities"]["events"])
+                    self.assertEqual({}, r_d["capabilities"]["extensions"]["io.modelcontextprotocol/events"])
+                    self.assertIn("name", r_d["serverInfo"])
+                    self.assertIn("version", r_d["serverInfo"])
+                    self.assertEqual(r_d["serverInfo"], r_d["_meta"]["io.modelcontextprotocol/serverInfo"])
+
+                    for proto in ("2026-07-28", "2024-11-05"):
+                        st_i, _, res_i = rh.mcp("initialize", {"protocolVersion": proto}, token=tok)
+                        self.assertEqual(200, st_i)
+                        r_i = res_i["result"]
+                        self.assertEqual(proto, r_i["protocolVersion"])
+                        self.assertEqual({"listChanged": True}, r_i["capabilities"]["tools"])
+                        self.assertEqual({}, r_i["capabilities"]["events"])
+                        self.assertEqual({}, r_i["capabilities"]["extensions"]["io.modelcontextprotocol/events"])
+                        self.assertIn("name", r_i["serverInfo"])
+
+                # 3. Ineligible / missing mcp:events scope callers must NOT see events extension
+                for bad_tok, expected_code in (
+                    (seeded["tokens"]["hark"], "EVENT_FORBIDDEN"),
+                    (seeded["tokens"]["local"], "EVENT_FORBIDDEN"),
+                    (seeded["tokens"]["no_recv"], "EVENT_FORBIDDEN"),
+                    (tok_guest, "EVENT_FORBIDDEN"),
+                    (oauth_tools_only["access_token"], "INSUFFICIENT_SCOPE"),
+                ):
+                    st_d, _, res_d = rh.mcp("server/discover", {}, token=bad_tok)
+                    self.assertEqual(200, st_d)
+                    caps_d = res_d["result"]["capabilities"]
+                    self.assertNotIn("events", caps_d)
+                    self.assertNotIn("io.modelcontextprotocol/events", caps_d.get("extensions") or {})
+
+                    st_i, _, res_i = rh.mcp("initialize", {"protocolVersion": "2026-07-28"}, token=bad_tok)
+                    self.assertEqual(200, st_i)
+                    caps_i = res_i["result"]["capabilities"]
+                    self.assertNotIn("events", caps_i)
+                    self.assertNotIn("io.modelcontextprotocol/events", caps_i.get("extensions") or {})
+
+                    for ev_method in ("events/list", "events/subscribe", "events/unsubscribe"):
+                        st_e, _, res_e = rh.mcp(ev_method, {}, token=bad_tok)
+                        self.assertEqual(403, st_e)
+                        self.assertEqual(-32003, res_e["error"]["code"])
+                        self.assertEqual(expected_code, res_e["error"]["data"]["code"])
+
+                    if expected_code == "EVENT_FORBIDDEN":
+                        st_tl, _, res_tl = rh.mcp("tools/list", {}, token=bad_tok)
+                        self.assertEqual(200, st_tl)
+                        tool_names = {t["name"] for t in res_tl["result"]["tools"]}
+                        self.assertFalse(any(n.startswith("worker_") for n in tool_names))
+
+    def test_de15_events_list_sep3415_schema_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+
+            def http_post(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                payload = json.loads(body.decode("utf-8"))
+                return 200, json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+
+            ev_mgr = mcp_events.McpEventsManager(
+                bus_dir=tmp,
+                dns_resolver=_fake_public_dns,
+                http_post_fn=http_post,
+            )
+            with _RunningHub(tmp, mcp_events_manager=ev_mgr) as rh:
+                ev_mgr.audit = rh.server.audit
+                sec = _make_whsec(b"de15-secret-material-for-events-list!")
+                st_sub, _, _ = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "callbackUrl": f"https://{_CHATGPT_HOST}/cb", "secret": sec},
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_sub)
+
+                st_l, _, res_l = rh.mcp("events/list", {}, token=seeded["tokens"]["dot"])
+                self.assertEqual(200, st_l)
+                r_l = res_l["result"]
+                self.assertEqual("complete", r_l["resultType"])
+                by_name = {ev["name"]: ev for ev in r_l["events"]}
+                self.assertIn(mcp_events.EVENT_JOB_ASSIGNED, by_name)
+                self.assertIn(mcp_events.EVENT_JOB_CANCELLED, by_name)
+                for ev_name in (mcp_events.EVENT_JOB_ASSIGNED, mcp_events.EVENT_JOB_CANCELLED):
+                    ev = by_name[ev_name]
+                    self.assertIsInstance(ev["title"], str)
+                    self.assertTrue(ev["title"].strip())
+                    self.assertIsInstance(ev["description"], str)
+                    self.assertTrue(ev["description"].strip())
+                    self.assertEqual(["webhook"], ev["delivery"])
+                    self.assertEqual("object", ev["inputSchema"]["type"])
+                    self.assertIn("team_id", ev["inputSchema"]["properties"])
+                    self.assertEqual("object", ev["payloadSchema"]["type"])
+                    self.assertIsInstance(ev["payloadSchema"]["properties"], dict)
+
+                self.assertEqual(1, len(r_l["subscriptions"]))
+                blob = json.dumps(res_l)
+                self.assertNotIn("secret", blob)
+                self.assertNotIn("whsec_", blob)
+
+                st_bad, _, res_bad = rh.mcp("events/list", {}, token=seeded["tokens"]["hark"])
+                self.assertEqual(403, st_bad)
+                self.assertEqual(-32003, res_bad["error"]["code"])
+
+    def test_de16_events_subscribe_sep3415_callback_url_and_params(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            challenge_calls = 0
+
+            def http_post(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                nonlocal challenge_calls
+                challenge_calls += 1
+                payload = json.loads(body.decode("utf-8"))
+                return 200, json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+
+            ev_mgr = mcp_events.McpEventsManager(
+                bus_dir=tmp,
+                dns_resolver=_fake_public_dns,
+                http_post_fn=http_post,
+            )
+            with _RunningHub(tmp, mcp_events_manager=ev_mgr) as rh:
+                ev_mgr.audit = rh.server.audit
+                sec = _make_whsec(b"de16-secret-material-callback-url!!")
+
+                # Conflicting url and callbackUrl -> 400 -32602, 0 challenges
+                st_c, _, res_c = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {
+                            "mode": "webhook",
+                            "url": f"https://{_CHATGPT_HOST}/cb1",
+                            "callbackUrl": f"https://{_CHATGPT_HOST}/cb2",
+                            "secret": sec,
+                        },
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(400, st_c)
+                self.assertEqual(-32602, res_c["error"]["code"])
+                self.assertEqual(0, challenge_calls)
+
+                # Invalid optional SEP-3415 parameters -> 400 -32602, 0 challenges
+                for bad_params in (
+                    {"ttlMs": False},
+                    {"ttlMs": 0},
+                    {"ttlMs": -5},
+                    {"maxAgeMs": True},
+                    {"maxAgeMs": 0},
+                    {"arguments": "not-a-dict"},
+                    {"cursor": 123},
+                ):
+                    p = {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "callbackUrl": f"https://{_CHATGPT_HOST}/cb", "secret": sec},
+                        **bad_params,
+                    }
+                    st_p, _, res_p = rh.mcp("events/subscribe", p, token=seeded["tokens"]["dot"])
+                    self.assertEqual(400, st_p, bad_params)
+                    self.assertEqual(-32602, res_p["error"]["code"], bad_params)
+                    self.assertEqual(0, challenge_calls)
+
+                # callbackUrl SSRF / security rejections -> 400/403, 0 challenges
+                for bad_cb in (
+                    f"http://{_CHATGPT_HOST}/cb",
+                    "https://127.0.0.1/cb",
+                    f"https://user:pass@{_CHATGPT_HOST}/cb",
+                    f"https://{_CHATGPT_HOST}/cb#frag",
+                    "https://evil.example.com/cb",
+                ):
+                    st_s, _, _ = rh.mcp(
+                        "events/subscribe",
+                        {
+                            "name": mcp_events.EVENT_JOB_ASSIGNED,
+                            "delivery": {"mode": "webhook", "callbackUrl": bad_cb, "secret": sec},
+                        },
+                        token=seeded["tokens"]["dot"],
+                    )
+                    self.assertIn(st_s, (400, 403), bad_cb)
+                    self.assertEqual(0, challenge_calls)
+
+                self.assertEqual([], ev_mgr.list_subscriptions("dot"))
+
+                # Valid callbackUrl + SEP-3415 params -> 200
+                before_ts = datetime.now(timezone.utc)
+                cb_url = f"https://{_CHATGPT_HOST}/sep3415/hook"
+                st_ok, _, res_ok = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "callbackUrl": cb_url, "secret": sec},
+                        "arguments": {"team_id": "team-alpha"},
+                        "ttlMs": 60000,
+                        "cursor": "cur-0",
+                        "maxAgeMs": 5000,
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_ok)
+                self.assertEqual(1, challenge_calls)
+                r_ok = res_ok["result"]
+                self.assertEqual("complete", r_ok["resultType"])
+                self.assertRegex(r_ok["id"], r"^sub_")
+                self.assertEqual(r_ok["id"], r_ok["subscriptionId"])
+                self.assertEqual("active", r_ok["status"])
+                self.assertTrue(r_ok["refreshBefore"].endswith("Z"))
+                parsed_rb = datetime.fromisoformat(r_ok["refreshBefore"].replace("Z", "+00:00"))
+                self.assertGreater(parsed_rb, before_ts)
+                self.assertEqual(r_ok["id"], r_ok["subscription"]["subscription_id"])
+                self.assertEqual(cb_url, r_ok["subscription"]["delivery"]["url"])
+
+                # Both url and callbackUrl matching -> 200
+                st_both, _, res_both = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_CANCELLED,
+                        "delivery": {"mode": "webhook", "url": cb_url, "callbackUrl": cb_url, "secret": sec},
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(200, st_both)
+                self.assertEqual("complete", res_both["result"]["resultType"])
+
+                audit_text = Path(rh.server.audit.log_path).read_text(encoding="utf-8")
+                for blob in (json.dumps(res_ok), json.dumps(res_both), audit_text):
+                    self.assertNotIn("whsec_", blob)
+                    self.assertNotIn(seeded["tokens"]["dot"], blob)
+
+    def test_de17_events_unsubscribe_sep3415_id_and_cross_agent_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+
+            def http_post(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                payload = json.loads(body.decode("utf-8"))
+                return 200, json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+
+            ev_mgr = mcp_events.McpEventsManager(
+                bus_dir=tmp,
+                dns_resolver=_fake_public_dns,
+                http_post_fn=http_post,
+            )
+            with _RunningHub(tmp, mcp_events_manager=ev_mgr) as rh:
+                ev_mgr.audit = rh.server.audit
+                sec = _make_whsec(b"de17-secret-material-unsubscribe!!")
+                _, _, r_a = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "callbackUrl": f"https://{_CHATGPT_HOST}/a", "secret": sec},
+                    },
+                    token=seeded["tokens"]["dot"],
+                )
+                _, _, r_b = rh.mcp(
+                    "events/subscribe",
+                    {
+                        "name": mcp_events.EVENT_JOB_ASSIGNED,
+                        "delivery": {"mode": "webhook", "callbackUrl": f"https://{_CHATGPT_HOST}/b", "secret": sec},
+                    },
+                    token=seeded["tokens"]["dot_b"],
+                )
+                sub_a = r_a["result"]["id"]
+                sub_b = r_b["result"]["id"]
+
+                # Conflicting id and subscription_id -> 400 -32602, both remain active
+                st_conf, _, res_conf = rh.mcp(
+                    "events/unsubscribe",
+                    {"id": sub_a, "subscription_id": sub_b},
+                    token=seeded["tokens"]["dot"],
+                )
+                self.assertEqual(400, st_conf)
+                self.assertEqual(-32602, res_conf["error"]["code"])
+                self.assertEqual(1, len(ev_mgr.list_subscriptions("dot")))
+                self.assertEqual(1, len(ev_mgr.list_subscriptions("dot_b")))
+
+                # Cross-agent unsubscribe via params.id -> 403 CROSS_AGENT_FORBIDDEN
+                st_x, _, res_x = rh.mcp("events/unsubscribe", {"id": sub_b}, token=seeded["tokens"]["dot"])
+                self.assertEqual(403, st_x)
+                self.assertEqual(-32003, res_x["error"]["code"])
+                self.assertEqual("CROSS_AGENT_FORBIDDEN", res_x["error"]["data"]["code"])
+                self.assertEqual(1, len(ev_mgr.list_subscriptions("dot_b")))
+
+                # Valid unsubscribe via params.id -> 200
+                st_u, _, res_u = rh.mcp("events/unsubscribe", {"id": sub_a}, token=seeded["tokens"]["dot"])
+                self.assertEqual(200, st_u)
+                r_u = res_u["result"]
+                self.assertEqual("complete", r_u["resultType"])
+                self.assertIs(True, r_u["ok"])
+                self.assertIs(True, r_u["unsubscribed"])
+                self.assertEqual(sub_a, r_u["id"])
+                self.assertEqual(sub_a, r_u["subscription_id"])
+
+                # Second unsubscribe -> 404 SUBSCRIPTION_NOT_FOUND & removed from events/list
+                st_u2, _, res_u2 = rh.mcp("events/unsubscribe", {"id": sub_a}, token=seeded["tokens"]["dot"])
+                self.assertEqual(404, st_u2)
+                self.assertEqual("SUBSCRIPTION_NOT_FOUND", res_u2["error"]["data"]["code"])
+                _, _, list_a = rh.mcp("events/list", {}, token=seeded["tokens"]["dot"])
+                self.assertEqual([], list_a["result"]["subscriptions"])
+
+    def test_de18_outbound_webhook_sep3415_payload_and_conditional_result_type(self) -> None:
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            seeded = _seed_cluster(tmp)
+            deliveries: List[Dict[str, Any]] = []
+            delivery_attempts = 0
+
+            def http_post(url: str, hdrs: Dict[str, str], body: bytes, **kwargs: Any) -> Tuple[int, bytes]:
+                nonlocal delivery_attempts
+                payload = json.loads(body.decode("utf-8"))
+                if payload.get("type") == "mcp.events.challenge":
+                    return 200, json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+                delivery_attempts += 1
+                deliveries.append({"hdrs": dict(hdrs), "raw_body": body, "payload": payload})
+                if delivery_attempts == 1:
+                    return 500, b"transient"
+                return 200, b"ok"
+
+            ev_mgr = mcp_events.McpEventsManager(
+                bus_dir=tmp,
+                max_retries=1,
+                retry_base_delay_sec=0.01,
+                dns_resolver=_fake_public_dns,
+                http_post_fn=http_post,
+            )
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                with _RunningHub(tmp, mcp_events_manager=ev_mgr) as rh:
+                    ev_mgr.audit = rh.server.audit
+                    sec = _make_whsec(b"de18-secret-material-webhook-id!!")
+                    st_sub, _, res_sub = rh.mcp(
+                        "events/subscribe",
+                        {
+                            "name": mcp_events.EVENT_JOB_ASSIGNED,
+                            "delivery": {"mode": "webhook", "callbackUrl": f"https://{_CHATGPT_HOST}/ev", "secret": sec},
+                        },
+                        token=seeded["tokens"]["dot"],
+                    )
+                    self.assertEqual(200, st_sub)
+                    sub_id = res_sub["result"]["id"]
+
+                    ev_mgr.enqueue_event("dot", mcp_events.EVENT_JOB_ASSIGNED, {"job_id": "job-de18-1"})
+                    deadline = time.monotonic() + 3.0
+                    while ev_mgr.snapshot_metrics()["delivered"] < 1 and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertEqual(1, ev_mgr.snapshot_metrics()["delivered"])
+                    self.assertEqual(2, len(deliveries))
+
+                    for d in deliveries:
+                        hdrs = {k.lower(): v for k, v in d["hdrs"].items()}
+                        p = d["payload"]
+                        self.assertTrue(mcp_events.verify_standard_webhook(sec, d["hdrs"], d["raw_body"]))
+                        self.assertTrue(p["eventId"])
+                        self.assertEqual(hdrs["webhook-id"], p["eventId"])
+                        self.assertEqual(mcp_events.EVENT_JOB_ASSIGNED, p["name"])
+                        self.assertEqual(p["name"], p["event"])
+                        self.assertTrue(p["occurredAt"].endswith("Z"))
+                        datetime.fromisoformat(p["occurredAt"].replace("Z", "+00:00"))
+                        self.assertIn("timestamp", p)
+                        self.assertEqual(sub_id, p["subscription_id"])
+                        self.assertEqual("dot", p["agent_id"])
+                        self.assertEqual({"job_id": "job-de18-1"}, p["data"])
+
+                    # Conditional resultType for MCP 2026-07-28 vs MCP 1.x
+                    meta_2026 = {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+                    st_tl2, _, res_tl2 = rh.mcp("tools/list", meta_2026, token=seeded["tokens"]["dot"])
+                    self.assertEqual(200, st_tl2)
+                    self.assertEqual("complete", res_tl2["result"]["resultType"])
+                    self.assertIn("tools", res_tl2["result"])
+
+                    st_tc2, _, res_tc2 = rh.mcp(
+                        "tools/call",
+                        {"name": "team_roster", "arguments": {}, **meta_2026},
+                        token=seeded["tokens"]["dot"],
+                    )
+                    self.assertEqual(200, st_tc2)
+                    self.assertEqual("complete", res_tc2["result"]["resultType"])
+                    self.assertIn("content", res_tc2["result"])
+                    self.assertIn("structuredContent", res_tc2["result"])
+
+                    st_tl1, _, res_tl1 = rh.mcp("tools/list", {}, token=seeded["tokens"]["hark"])
+                    self.assertEqual(200, st_tl1)
+                    self.assertNotIn("resultType", res_tl1["result"])
+
+                    st_tc1, _, res_tc1 = rh.mcp(
+                        "tools/call",
+                        {"name": "team_roster", "arguments": {}},
+                        token=seeded["tokens"]["hark"],
+                    )
+                    self.assertEqual(200, st_tc1)
+                    self.assertNotIn("resultType", res_tc1["result"])
+
+            diag_lines = [
+                json.loads(line)
+                for line in stderr_buf.getvalue().splitlines()
+                if line.strip().startswith("{") and '"hub_http_diag"' in line
+            ]
+            self.assertGreaterEqual(len(diag_lines), 1)
+            expected_diag_keys = {
+                "event",
+                "method",
+                "path_only",
+                "status",
+                "error_code",
+                "ct_media",
+                "has_te",
+                "auth_scheme",
+                "has_origin",
+            }
+            for rec in diag_lines:
+                self.assertEqual(expected_diag_keys, set(rec.keys()))
 
 
 if __name__ == "__main__":

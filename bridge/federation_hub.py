@@ -2343,6 +2343,27 @@ def _filter_jobs_for_auth(jobs: List[Dict[str, Any]], auth: Dict[str, Any]) -> L
     return out
 
 
+def _caller_has_mcp_events_capability(auth: Mapping[str, Any]) -> bool:
+    """Return True iff caller is an eligible pull_worker with mcp:events scope (when OAuth2)."""
+    ok, _ = federation_mcp_events.check_bidirectional_pull_eligibility(auth)
+    if not ok:
+        return False
+    agent_rec = auth.get("agent") if isinstance(auth.get("agent"), Mapping) else {}
+    if agent_rec.get("auth_method") == "oauth2":
+        oauth_scopes = set(agent_rec.get("oauth_scopes") or ())
+        if "mcp:events" not in oauth_scopes:
+            return False
+    return True
+
+
+def _is_mcp_2026_07_28_request(params: Mapping[str, Any]) -> bool:
+    """Return True when request carries MCP 2026-07-28 protocolVersion _meta."""
+    meta = params.get("_meta")
+    if not isinstance(meta, Mapping):
+        return False
+    return str(meta.get("io.modelcontextprotocol/protocolVersion") or "").strip() == "2026-07-28"
+
+
 def _permitted_mcp_tools(auth: Dict[str, Any]) -> List[str]:
     if not auth.get("authorized") or not auth.get("token_verified"):
         return []
@@ -4722,14 +4743,36 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         method = str(payload.get("method") or "").strip()
         params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
 
+        if method == "server/discover":
+            caps: Dict[str, Any] = {"tools": {"listChanged": True}}
+            if _caller_has_mcp_events_capability(auth):
+                caps["events"] = {}
+                caps["extensions"] = {"io.modelcontextprotocol/events": {}}
+            server_info = {"name": "agy-federation-hub", "version": "1.0.0"}
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resultType": "complete",
+                    "supportedVersions": ["2026-07-28", "2025-03-26", "2024-11-05"],
+                    "capabilities": caps,
+                    "serverInfo": server_info,
+                    "_meta": {"io.modelcontextprotocol/serverInfo": dict(server_info)},
+                },
+            }
+
         if method == "initialize":
             proto = str(params.get("protocolVersion") or "2024-11-05")
+            caps = {"tools": {"listChanged": True}}
+            if _caller_has_mcp_events_capability(auth):
+                caps["events"] = {}
+                caps["extensions"] = {"io.modelcontextprotocol/events": {}}
             return 200, {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": True}, "events": {}},
+                    "capabilities": caps,
                     "serverInfo": {"name": "agy-federation-hub", "version": "1.0.0"},
                 },
             }
@@ -4795,7 +4838,10 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         if method == "tools/list":
             allowed = _permitted_mcp_tools(auth)
             schemas = [_ALL_MCP_TOOL_SCHEMAS[name] for name in allowed if name in _ALL_MCP_TOOL_SCHEMAS]
-            return 200, {"jsonrpc": "2.0", "id": req_id, "result": {"tools": schemas}}
+            list_res: Dict[str, Any] = {"tools": schemas}
+            if _is_mcp_2026_07_28_request(params):
+                list_res["resultType"] = "complete"
+            return 200, {"jsonrpc": "2.0", "id": req_id, "result": list_res}
 
         if method == "tools/call":
             tname = str(params.get("name") or "").strip()
@@ -4910,14 +4956,17 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                     },
                 }
 
+            call_res: Dict[str, Any] = {
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                "isError": False,
+                "structuredContent": res,
+            }
+            if _is_mcp_2026_07_28_request(params):
+                call_res["resultType"] = "complete"
             return 200, {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
-                    "isError": False,
-                    "structuredContent": res,
-                },
+                "result": call_res,
             }
 
         return 404, {

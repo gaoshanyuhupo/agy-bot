@@ -31,6 +31,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import copy
 import fcntl
 import hashlib
 import hmac
@@ -47,6 +48,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
@@ -68,19 +70,80 @@ VALID_EVENT_NAMES: Tuple[str, ...] = (
     EVENT_JOB_ASSIGNED,
     EVENT_JOB_CANCELLED,
 )
-EVENT_DEFINITIONS: Tuple[Dict[str, str], ...] = (
+EVENT_DEFINITIONS: Tuple[Dict[str, Any], ...] = (
     {
         "name": EVENT_JOB_ASSIGNED,
+        "title": "Federation Job Assigned",
         "description": "Emitted when a new job is assigned to this pull worker agent.",
+        "delivery": ["webhook"],
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "team_id": {"type": "string", "description": "Optional team filter."},
+            },
+            "additionalProperties": True,
+        },
+        "payloadSchema": {
+            "type": "object",
+            "properties": {
+                "eventId": {"type": "string"},
+                "name": {"type": "string"},
+                "occurredAt": {"type": "string", "format": "date-time"},
+                "event": {"type": "string"},
+                "subscription_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "timestamp": {"type": "number"},
+                "data": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string"},
+                        "team_id": {"type": "string"},
+                        "from": {"type": "string"},
+                        "to": {"type": "string"},
+                        "label": {"type": "string"},
+                    },
+                },
+            },
+        },
     },
     {
         "name": EVENT_JOB_CANCELLED,
+        "title": "Federation Job Cancelled",
         "description": "Emitted when a job assigned to this pull worker agent is cancelled.",
+        "delivery": ["webhook"],
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "team_id": {"type": "string", "description": "Optional team filter."},
+            },
+            "additionalProperties": True,
+        },
+        "payloadSchema": {
+            "type": "object",
+            "properties": {
+                "eventId": {"type": "string"},
+                "name": {"type": "string"},
+                "occurredAt": {"type": "string", "format": "date-time"},
+                "event": {"type": "string"},
+                "subscription_id": {"type": "string"},
+                "agent_id": {"type": "string"},
+                "timestamp": {"type": "number"},
+                "data": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": {"type": "string"},
+                        "team_id": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                },
+            },
+        },
     },
 )
 
 DEFAULT_ALLOWED_WEBHOOK_HOSTS: Tuple[str, ...] = ("openai.com", "chatgpt" + ".com")
 DEFAULT_MAX_SUBSCRIPTIONS_PER_AGENT = 8
+DEFAULT_SUBSCRIPTION_TTL_SEC = 86400.0
 DEFAULT_MAX_QUEUE = 256
 DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_RETRIES = 2
@@ -434,6 +497,24 @@ def _default_http_post(
         return status, b""
 
 
+def _format_utc_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _validate_positive_int_param(params: Mapping[str, Any], key: str) -> Optional[int]:
+    if key not in params or params[key] is None:
+        return None
+    val = params[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise McpEventsError(
+            400,
+            "INVALID_PARAMS",
+            f"{key} must be a positive integer",
+            rpc_code=-32602,
+        )
+    return int(val)
+
+
 def _sanitize_subscription_public(sub: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         "subscription_id": str(sub.get("subscription_id") or ""),
@@ -687,7 +768,8 @@ class McpEventsManager:
         aid = str(auth.get("actor_id") or "")
         subs = self.list_subscriptions(aid)
         return {
-            "events": [dict(d) for d in EVENT_DEFINITIONS],
+            "resultType": "complete",
+            "events": [copy.deepcopy(d) for d in EVENT_DEFINITIONS],
             "subscriptions": subs,
         }
 
@@ -728,6 +810,15 @@ class McpEventsManager:
         if str(delivery.get("mode") or "").strip().lower() != "webhook":
             raise McpEventsError(400, "INVALID_DELIVERY_MODE", "delivery.mode must be 'webhook'", rpc_code=-32602)
 
+        if "arguments" in params and params["arguments"] is not None:
+            if not isinstance(params["arguments"], Mapping):
+                raise McpEventsError(400, "INVALID_PARAMS", "arguments must be an object", rpc_code=-32602)
+        ttl_ms = _validate_positive_int_param(params, "ttlMs")
+        _validate_positive_int_param(params, "maxAgeMs")
+        if "cursor" in params and params["cursor"] is not None:
+            if not isinstance(params["cursor"], str):
+                raise McpEventsError(400, "INVALID_PARAMS", "cursor must be a string", rpc_code=-32602)
+
         cfg_ok, allowed_hosts = parse_allowed_webhook_hosts(self._eff_env())
         if not cfg_ok or not allowed_hosts:
             raise McpEventsError(
@@ -740,7 +831,22 @@ class McpEventsManager:
         clean_secret, _key_bytes = validate_webhook_secret(delivery.get("secret"))
         extra_sec = [clean_secret]
         try:
-            clean_url, hostname, port = validate_webhook_url(delivery.get("url"), allowed_hosts=allowed_hosts)
+            raw_url = delivery.get("url")
+            raw_cb_url = delivery.get("callbackUrl")
+            if raw_url is not None and raw_cb_url is not None:
+                clean_u1, h1, p1 = validate_webhook_url(raw_url, allowed_hosts=allowed_hosts)
+                clean_u2, _h2, _p2 = validate_webhook_url(raw_cb_url, allowed_hosts=allowed_hosts)
+                if clean_u1 != clean_u2:
+                    raise McpEventsError(
+                        400,
+                        "INVALID_DELIVERY_URL_CONFLICT",
+                        "delivery.url and delivery.callbackUrl must match when both are provided",
+                        rpc_code=-32602,
+                    )
+                clean_url, hostname, port = clean_u1, h1, p1
+            else:
+                target_raw_url = raw_cb_url if raw_cb_url is not None else raw_url
+                clean_url, hostname, port = validate_webhook_url(target_raw_url, allowed_hosts=allowed_hosts)
             resolve_and_validate_public_ips(hostname, port, resolver=self._dns_resolver)
 
             # Check quota BEFORE performing outbound challenge (do not hold lock across HTTP call)
@@ -869,7 +975,16 @@ class McpEventsManager:
                 detail={"subscription_id": sub_id, "event": event_name, "host": hostname},
                 extra_secrets=extra_sec,
             )
-            return {"subscription": _sanitize_subscription_public(sub_rec)}
+            ttl_sec = (ttl_ms / 1000.0) if ttl_ms is not None else DEFAULT_SUBSCRIPTION_TTL_SEC
+            refresh_before = _format_utc_iso(now + ttl_sec)
+            return {
+                "resultType": "complete",
+                "id": sub_id,
+                "subscriptionId": sub_id,
+                "status": "active",
+                "refreshBefore": refresh_before,
+                "subscription": _sanitize_subscription_public(sub_rec),
+            }
         except McpEventsError as exc:
             self._audit(
                 "mcp_events_subscribe",
@@ -889,7 +1004,18 @@ class McpEventsManager:
             raise McpEventsError(403, "EVENT_FORBIDDEN", reason, rpc_code=-32003)
         if not isinstance(params, Mapping):
             raise McpEventsError(400, "INVALID_PARAMS", "events/unsubscribe params must be an object", rpc_code=-32602)
-        sub_id = str(params.get("subscription_id") or "").strip()
+        has_id = "id" in params and params.get("id") is not None
+        has_sub_id = "subscription_id" in params and params.get("subscription_id") is not None
+        raw_id = str(params.get("id") or "").strip() if has_id else ""
+        raw_sub_id = str(params.get("subscription_id") or "").strip() if has_sub_id else ""
+        if has_id and has_sub_id and raw_id != raw_sub_id:
+            raise McpEventsError(
+                400,
+                "INVALID_SUBSCRIPTION_ID_CONFLICT",
+                "params.id and params.subscription_id must match when both are provided",
+                rpc_code=-32602,
+            )
+        sub_id = raw_sub_id or raw_id
         if not _SUB_ID_RE.fullmatch(sub_id):
             raise McpEventsError(400, "INVALID_SUBSCRIPTION_ID", "Invalid subscription_id", rpc_code=-32602)
 
@@ -930,7 +1056,13 @@ class McpEventsManager:
             http_status=200,
             detail={"subscription_id": sub_id},
         )
-        return {"ok": True, "subscription_id": sub_id, "unsubscribed": True}
+        return {
+            "resultType": "complete",
+            "ok": True,
+            "id": sub_id,
+            "subscription_id": sub_id,
+            "unsubscribed": True,
+        }
 
     def enqueue_event(
         self,
@@ -1055,11 +1187,17 @@ class McpEventsManager:
         agent_id = str(task.get("agent_id") or "")
         sub_id = str(task.get("subscription_id") or "")
         event_name = str(task.get("event_name") or "")
+        event_id = f"msg_{secrets.token_hex(12)}"
+        occurred_ts = time.time()
+        occurred_at = _format_utc_iso(occurred_ts)
         event_payload = {
+            "eventId": event_id,
+            "name": event_name,
+            "occurredAt": occurred_at,
             "event": event_name,
             "subscription_id": sub_id,
             "agent_id": agent_id,
-            "timestamp": time.time(),
+            "timestamp": occurred_ts,
             "data": dict(task.get("payload") or {}),
         }
 
@@ -1104,6 +1242,7 @@ class McpEventsManager:
                     secret,
                     event_payload,
                     subscription_id=sub_id,
+                    webhook_id=event_id,
                 )
                 status, _resp = self._http_post_fn(
                     clean_url,
