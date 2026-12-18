@@ -94,22 +94,33 @@ export function AccountDiagnostic({ error }: { error: string }) {
   );
 }
 
-export function AccountSourceDetails({ account }: { account: GoogleAccountItem }) {
+export function AccountSourceDetails({ account, embedded = false }: { account: GoogleAccountItem; embedded?: boolean }) {
+  const grid = (
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5">
+      {(Object.keys(SOURCE_LABELS) as AccountSourceName[]).map((name) => {
+        const source = account.sources?.[name];
+        return <div key={name} className="rounded border border-slate-700 p-2" data-source={name} data-source-current={sourceIsCurrent(source)}>
+          <strong>{SOURCE_LABELS[name]}：{sourceReason(source)}</strong>
+          <div>最后成功：{formatAccountTime(source?.succeeded_at)}</div>
+          <div>最近尝试：{formatAccountTime(source?.attempted_at)}</div>
+          <div>来源：{source?.source_kind || "未确认"}{source?.source_version ? ` · ${source.source_version}` : ""}</div>
+          {source?.next_attempt_at && <div>最早重试：{formatAccountTime(source.next_attempt_at)}</div>}
+        </div>;
+      })}
+    </div>
+  );
+  if (embedded) {
+    return (
+      <div className="text-xs text-slate-400 space-y-1.5">
+        <div className="font-medium text-slate-300">身份 / 令牌 / 档位 / 额度 / 目录来源状态</div>
+        {grid}
+      </div>
+    );
+  }
   return (
     <details className="text-xs text-slate-400 space-y-2">
       <summary className="cursor-pointer">身份 / 令牌 / 档位 / 额度 / 目录来源状态</summary>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
-        {(Object.keys(SOURCE_LABELS) as AccountSourceName[]).map((name) => {
-          const source = account.sources?.[name];
-          return <div key={name} className="rounded border border-slate-700 p-2" data-source={name} data-source-current={sourceIsCurrent(source)}>
-            <strong>{SOURCE_LABELS[name]}：{sourceReason(source)}</strong>
-            <div>最后成功：{formatAccountTime(source?.succeeded_at)}</div>
-            <div>最近尝试：{formatAccountTime(source?.attempted_at)}</div>
-            <div>来源：{source?.source_kind || "未确认"}{source?.source_version ? ` · ${source.source_version}` : ""}</div>
-            {source?.next_attempt_at && <div>最早重试：{formatAccountTime(source.next_attempt_at)}</div>}
-          </div>;
-        })}
-      </div>
+      {grid}
     </details>
   );
 }
@@ -187,7 +198,72 @@ export function QuotaMiniBar({ label, pct, resetAt, poolHint, hasQuota = true, s
   );
 }
 
-export function AccountQuotaDetails({ account }: { account: GoogleAccountItem }) {
+function bucketFractionPct(bucket: AccountQuotaBucket): number | null {
+  const fraction = bucket.fraction;
+  return fraction && ["explicit", "schema_default"].includes(fraction.state) && typeof fraction.value === "number"
+    ? fraction.value * 100
+    : null;
+}
+
+export function AccountQuotaCompact({ account }: { account: GoogleAccountItem }) {
+  const quota = account.quota_summary;
+  const source = account.sources?.quota;
+  const current = accountQuotaIsCurrent(account);
+  const reason = accountRestrictionReason(account) || sourceReason(source);
+  const groups = quota.groups || [];
+  const entries = groups.flatMap((group, groupIndex) => {
+    const groupLabel = group.display_name || group.name || group.group_id || "";
+    return group.buckets.map((bucket, bucketIndex) => {
+      const bucketLabel = bucket.display_name || bucket.name || bucket.bucket_id || bucket.id || "未命名额度桶";
+      const label = groupLabel && groupLabel !== bucketLabel && !bucketLabel.includes(groupLabel)
+        ? `${groupLabel} · ${bucketLabel}`
+        : bucketLabel;
+      return {
+        key: `${group.group_id || group.name || groupIndex}-${bucket.bucket_id || bucket.id || bucketIndex}`,
+        label,
+        pct: bucketFractionPct(bucket),
+        resetAt: bucket.reset_at || bucket.reset_time,
+        disabled: bucket.disabled,
+        fractionState: bucket.fraction?.state || ("missing" as const),
+      };
+    });
+  });
+
+  if (entries.length > 0) {
+    return (
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" data-quota-compact={current ? "current" : "historical"}>
+        {entries.map((entry) => (
+          <QuotaMiniBar
+            key={entry.key}
+            label={entry.label}
+            pct={entry.pct}
+            resetAt={entry.resetAt}
+            source={source}
+            historical={!current}
+            disabled={entry.disabled}
+            fractionState={entry.fractionState}
+            historyReason={reason}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  if (quota.has_quota) {
+    return (
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" data-quota-compact="historical">
+        <QuotaMiniBar label="Gemini 5h（旧摘要）" pct={quota.gemini_5h_pct} resetAt={quota.gemini_5h_reset_at} source={source} historical />
+        <QuotaMiniBar label="Gemini weekly（旧摘要）" pct={quota.gemini_weekly_pct} resetAt={quota.gemini_weekly_reset_at} source={source} historical />
+        <QuotaMiniBar label="Claude / GPT 5h（旧摘要）" pct={quota.claude_gpt_5h_pct} resetAt={quota.claude_gpt_5h_reset_at} source={source} historical />
+        <QuotaMiniBar label="Claude / GPT weekly（旧摘要）" pct={quota.claude_gpt_weekly_pct} resetAt={quota.claude_gpt_weekly_reset_at} source={source} historical />
+      </div>
+    );
+  }
+
+  return <p className="text-xs text-slate-400">额度本次未返回 / 未确认</p>;
+}
+
+export function AccountQuotaDetails({ account, embedded = false }: { account: GoogleAccountItem; embedded?: boolean }) {
   const quota = account.quota_summary;
   const source = account.sources?.quota;
   const current = accountQuotaIsCurrent(account);
@@ -198,7 +274,7 @@ export function AccountQuotaDetails({ account }: { account: GoogleAccountItem })
     <div className="text-xs text-slate-300">{group.display_name || group.name || group.group_id || "未命名分组"}{group.mapping_evidence ? ` · 映射：${group.mapping_evidence}` : ""}</div>
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">{group.buckets.map((bucket, bucketIndex) => {
       const fraction = bucket.fraction;
-      const pct = fraction && ["explicit", "schema_default"].includes(fraction.state) && typeof fraction.value === "number" ? fraction.value * 100 : null;
+      const pct = bucketFractionPct(bucket);
       return <div key={`${bucket.bucket_id || bucket.id}-${bucketIndex}`}>
         <QuotaMiniBar label={bucket.display_name || bucket.name || bucket.bucket_id || bucket.id || "未命名额度桶"} pct={pct} resetAt={bucket.reset_at || bucket.reset_time} source={source} historical={!current} disabled={bucket.disabled} fractionState={fraction?.state || "missing"} historyReason={reason} />
         <div className="text-[11px] text-slate-400">窗口（原始）：{bucket.window_raw || bucket.window || "未返回"} · 桶：{bucket.bucket_id || bucket.id || "未返回"}
@@ -216,16 +292,15 @@ export function AccountQuotaDetails({ account }: { account: GoogleAccountItem })
   </div>;
   return <section className="space-y-2" aria-label="额度观察">
     <div className="text-xs text-slate-400">额度最后成功：{formatAccountTime(source?.succeeded_at || quota.last_success_at)} · {reason} · 共享池不得相加为总额度</div>
-    {current ? content : <details className="text-slate-400"><summary className="cursor-pointer text-xs">查看上次观测（历史数据，不代表当前可用额度）</summary><div className="space-y-3 pt-2">{content}</div></details>}
+    {current ? content : embedded ? <div className="space-y-2"><div className="text-xs text-slate-400">上次观测（历史数据，不代表当前可用额度）</div>{content}</div> : <details className="text-slate-400"><summary className="cursor-pointer text-xs">查看上次观测（历史数据，不代表当前可用额度）</summary><div className="space-y-3 pt-2">{content}</div></details>}
   </section>;
 }
 
-export function AccountCatalogDetails({ account }: { account: GoogleAccountItem }) {
+export function AccountCatalogDetails({ account, embedded = false }: { account: GoogleAccountItem; embedded?: boolean }) {
   const catalog = account.catalog;
   const source = account.sources?.catalog;
-  return <details className="text-xs text-slate-400">
-    <summary className="cursor-pointer">模型目录：{sourceReason(source)} · 授权未确认不等于可调用</summary>
-    <div className="pt-2 space-y-2">
+  const body = (
+    <div className="pt-1.5 space-y-2">
       <div>目录观测：{formatAccountTime(catalog?.observed_at || source?.observed_at)} · 来源：{source?.source_kind || "未确认"}</div>
       {!catalog?.models.length && <p>本次未返回 / 未采集模型目录；不能据此断定无模型权益。</p>}
       {catalog?.models.map((model) => <div key={model.id} className="rounded border border-slate-700 p-2" data-model-disabled={model.disabled === true}>
@@ -235,5 +310,17 @@ export function AccountCatalogDetails({ account }: { account: GoogleAccountItem 
         <div>观测：{formatAccountTime(model.observed_at || catalog.observed_at)}{model.quota_bucket_refs?.length ? ` · 共享额度桶：${model.quota_bucket_refs.join(", ")}` : " · 未返回模型额度映射"}</div>
       </div>)}
     </div>
+  );
+  if (embedded) {
+    return (
+      <div className="text-xs text-slate-400">
+        <div className="font-medium text-slate-300">模型目录：{sourceReason(source)} · 授权未确认不等于可调用</div>
+        {body}
+      </div>
+    );
+  }
+  return <details className="text-xs text-slate-400">
+    <summary className="cursor-pointer">模型目录：{sourceReason(source)} · 授权未确认不等于可调用</summary>
+    {body}
   </details>;
 }

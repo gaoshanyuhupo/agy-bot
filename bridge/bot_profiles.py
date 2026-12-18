@@ -1312,6 +1312,180 @@ def list_cid_owners(*, bus_dir: str | Path | None = None) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Trusted Session Origin Registry (`BUS_DIR/session_origins.json`)
+# ---------------------------------------------------------------------------
+
+_VALID_SESSION_SOURCES: frozenset[str] = frozenset({"tg", "web", "room", "bus", "unknown"})
+_VALID_SESSION_KINDS: frozenset[str] = frozenset({
+    "interactive",
+    "web",
+    "fast_group_reply",
+    "scheduled",
+    "bus_job",
+    "canary",
+    "subagent",
+    "internal",
+    "test",
+})
+
+
+def session_origins_path(bus_dir: str | Path | None = None) -> Path:
+    return resolve_bus_dir(bus_dir) / "session_origins.json"
+
+
+def _read_session_origins_unlocked(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {"version": 1, "origins": {}}
+    try:
+        st = os.lstat(str(path))
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return {"version": 1, "origins": {}}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(path), flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > 4 * 1024 * 1024:
+                return {"version": 1, "origins": {}}
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                fd = -1
+                data = json.load(fh)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if isinstance(data, dict) and isinstance(data.get("origins"), dict):
+            return {"version": 1, "origins": dict(data["origins"])}
+    except Exception:
+        pass
+    return {"version": 1, "origins": {}}
+
+
+def register_session_origin(
+    cid: str,
+    *,
+    bot_handle: str = "",
+    scope_key: str = "",
+    chat_id: int | None = None,
+    thread_id: int | None = None,
+    source: str = "",
+    session_kind: str = "interactive",
+    explicit_project_id: str = "",
+    bus_dir: str | Path | None = None,
+    max_entries: int = 5000,
+) -> bool:
+    """Atomically and idempotently record trusted origin metadata for `cid` in `BUS_DIR/session_origins.json`."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid or "/" in clean_cid or "\\" in clean_cid or "\x00" in clean_cid or len(clean_cid) > 96:
+        return False
+    norm_bot = normalize_bot_handle(bot_handle) if bot_handle else ""
+    clean_skey = _CTRL_CHARS_RE.sub("", str(scope_key or "").strip())[:128]
+    clean_src = str(source or "").strip().lower()
+    if clean_src not in _VALID_SESSION_SOURCES:
+        clean_src = ""
+    clean_kind = str(session_kind or "interactive").strip().lower()
+    if clean_kind not in _VALID_SESSION_KINDS:
+        clean_kind = "interactive"
+    clean_proj = _CTRL_CHARS_RE.sub("", str(explicit_project_id or "").strip())[:64]
+
+    norm_cid_int: int | None = None
+    if chat_id is not None and not isinstance(chat_id, bool):
+        try:
+            c_int = int(chat_id)
+            if c_int != 0:
+                norm_cid_int = c_int
+        except (TypeError, ValueError):
+            norm_cid_int = None
+
+    norm_tid_int: int | None = None
+    if thread_id is not None and not isinstance(thread_id, bool):
+        try:
+            t_int = int(thread_id)
+            if t_int > 0:
+                norm_tid_int = t_int
+        except (TypeError, ValueError):
+            norm_tid_int = None
+
+    bdir = resolve_bus_dir(bus_dir)
+    _ensure_dir_0700(bdir)
+    target = bdir / "session_origins.json"
+    _assert_not_symlink(target)
+    lock_p = bdir / ".session_origins.json.lock"
+    _assert_not_symlink(lock_p)
+    fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = _read_session_origins_unlocked(target)
+                origins: dict[str, Any] = data["origins"]
+                now = int(time.time())
+                prev = origins.get(clean_cid)
+                prev_dict = dict(prev) if isinstance(prev, dict) else {}
+
+                eff_bot = norm_bot or str(prev_dict.get("bot_handle") or "")
+                eff_skey = str(prev_dict.get("scope_key") or "") or clean_skey
+                eff_chat_id = prev_dict.get("chat_id") if isinstance(prev_dict.get("chat_id"), int) and not isinstance(prev_dict.get("chat_id"), bool) else norm_cid_int
+                eff_tid = prev_dict.get("thread_id") if isinstance(prev_dict.get("thread_id"), int) and not isinstance(prev_dict.get("thread_id"), bool) else norm_tid_int
+                eff_src = str(prev_dict.get("source") or "") or clean_src
+                eff_kind = str(prev_dict.get("session_kind") or "") or clean_kind
+                if clean_kind in ("fast_group_reply", "scheduled", "canary", "subagent", "internal", "test"):
+                    eff_kind = clean_kind
+                # Preserve existing explicit_project_id unless not yet set
+                eff_proj = str(prev_dict.get("explicit_project_id") or "") or clean_proj
+
+                entry: dict[str, Any] = {
+                    "bot_handle": eff_bot,
+                    "scope_key": eff_skey,
+                    "chat_id": eff_chat_id,
+                    "thread_id": eff_tid,
+                    "source": eff_src,
+                    "session_kind": eff_kind,
+                    "explicit_project_id": eff_proj,
+                    "updated_at": now,
+                }
+                origins[clean_cid] = entry
+                if len(origins) > max_entries:
+                    ordered = sorted(
+                        origins.items(),
+                        key=lambda kv: int((kv[1] or {}).get("updated_at") or 0)
+                        if isinstance(kv[1], dict)
+                        else 0,
+                    )
+                    for drop_k, _ in ordered[: len(origins) - max_entries]:
+                        origins.pop(drop_k, None)
+                tmp = bdir / f".session_origins.json.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+                tfd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(tfd, "w", encoding="utf-8") as wf:
+                        json.dump(data, wf, indent=2, ensure_ascii=False)
+                        wf.flush()
+                        os.fsync(wf.fileno())
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, target)
+                    os.chmod(target, 0o600)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                return True
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        return False
+
+
+def list_session_origins(*, bus_dir: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read-only snapshot of trusted `BUS_DIR/session_origins.json` entries (zero disk writes)."""
+    target = session_origins_path(bus_dir)
+    if not target.exists():
+        return {}
+    data = _read_session_origins_unlocked(target)
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in (data.get("origins") or {}).items():
+        if isinstance(v, dict):
+            out[str(k)] = dict(v)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Compact Prompt Renderer (`[ACB_BOT_PROFILE rev=<n> handle=<h> role=<r>]`)
 # ---------------------------------------------------------------------------
 

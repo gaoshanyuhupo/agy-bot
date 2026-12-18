@@ -593,7 +593,7 @@ class StudioWorkspaceFilesService:
                 {"ok": False, "source": "studio_api", "error": "非法的 project_id 参数"},
                 status=400,
             )
-        proj = self.data_sources.resolve_allowed_project(raw_pid)
+        proj = self.data_sources.resolve_allowed_project(raw_pid, include_merged=True)
         if not proj or not proj.get("workdir"):
             return None, None, "", web.json_response(
                 {"ok": False, "source": "studio_api", "error": "未找到对应的白名单项目"},

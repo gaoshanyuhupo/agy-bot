@@ -10,6 +10,13 @@ import {
   type ProjectsLoadStatus,
 } from "../workspaceMetaRefresh";
 import {
+  formatSessionDisplayTitle,
+  resolveSessionDisplayTitle,
+  resolveSessionSourceBadge,
+  sortSidebarProjectGroups,
+  sortSidebarSessions,
+} from "../sessionSidebarHelpers";
+import {
   type ReactNode,
   useCallback,
   useEffect,
@@ -184,12 +191,6 @@ const FORBIDDEN_RECORD_KEYS = new Set<string>(["__proto__", "prototype", "constr
 const NATIVE_PROVIDER_ID = "native";
 const ALL_PROVIDERS_ID = "__all__";
 const MODEL_PROVIDER_PREFIX_RE = /^\[([^\]]+)\]\s*(.+)$/;
-const INTERNAL_NOISE_LINE_RE =
-  /^\s*\[(?:AGY_MEMORY_READONLY|ACB_COORDINATOR_ROLE|ACB_FAST_GROUP_CHAT|ACB_TEAM_DELEGATION|ACB_SCHEDULED_TASK|群聊近期上下文|TG\b)/i;
-const LEADING_WRAPPER_TAG_RE =
-  /^\s*\[(?:AGY_MEMORY_READONLY[^\]]*|ACB_COORDINATOR_ROLE[^\]]*|ACB_FAST_GROUP_CHAT[^\]]*|ACB_TEAM_DELEGATION[^\]]*|ACB_SCHEDULED_TASK[^\]]*|TG[^\]]*)\]\s*/i;
-const WRAPPER_META_ONLY_RE =
-  /^(?:(?:bot|role|job|from|to|label|chat_id|topic_id)=[^\s]+\s*)+$/i;
 
 interface ParsedModelOption {
   id: string;
@@ -337,45 +338,6 @@ function parseModelOption(m: ModelOption): ParsedModelOption {
 
 function formatProviderLabel(provider: string): string {
   return provider === NATIVE_PROVIDER_ID ? "AGY 原生" : provider;
-}
-
-function formatSessionDisplayTitle(item: SessionSummaryItem): string {
-  const rawTitle = (item.title || "").trim();
-  const rawPreview = (item.preview || "").trim();
-  if (rawTitle && !INTERNAL_NOISE_LINE_RE.test(rawTitle)) {
-    return rawTitle;
-  }
-
-  const sourceText = rawPreview || rawTitle;
-  if (sourceText) {
-    const lines = sourceText.split(/\r?\n/);
-    for (const rawLine of lines) {
-      let line = rawLine.trim();
-      if (!line) continue;
-      if (/^\[群聊近期上下文/.test(line)) continue;
-      let guard = 0;
-      while (LEADING_WRAPPER_TAG_RE.test(line) && guard < 4) {
-        line = line.replace(LEADING_WRAPPER_TAG_RE, "").trim();
-        guard += 1;
-      }
-      if (!line) continue;
-      if (/^\[(?:ACB_|AGY_MEMORY_READONLY|群聊近期上下文)/i.test(line)) continue;
-      if (WRAPPER_META_ONLY_RE.test(line)) continue;
-      if (/^bot=@?\S+/i.test(line)) {
-        const afterMeta = line.replace(/^(?:(?:bot|role|job|from|to)=[^\s]+\s*)+/i, "").trim();
-        if (!afterMeta) continue;
-        line = afterMeta;
-      }
-      return line.slice(0, 80);
-    }
-  }
-
-  const firstLine = (rawTitle || rawPreview).trim();
-  if (/^\[群聊近期上下文/.test(firstLine)) return "群聊上下文会话";
-  if (/^\[ACB_FAST_GROUP_CHAT/i.test(firstLine)) return "群聊快捷会话";
-  if (/^\[ACB_COORDINATOR_ROLE/i.test(firstLine)) return "协调器会话";
-  if (/^\[AGY_MEMORY_READONLY/i.test(firstLine)) return "只读上下文会话";
-  return rawTitle || item.cid.slice(0, 10);
 }
 
 const VALID_PANE_KINDS: ReadonlySet<PaneKind> = new Set<PaneKind>([
@@ -1627,7 +1589,8 @@ export function ChatPane({
     setSessionsLoading(true);
     try {
       const res = await fetchSessions({
-        limit: 100,
+        limit: 200,
+        per_project_limit: 25,
       });
       if (!mountedRef.current || sessionsSeqRef.current !== seq) return;
       setSessions(res.sessions || []);
@@ -1824,19 +1787,14 @@ export function ChatPane({
     }
 
     const sortSessions = (arr: SessionSummaryItem[]) =>
-      [...arr].sort((a, b) => {
-        const aPinned = pinnedSessionCidSet.has(a.cid) ? 0 : 1;
-        const bPinned = pinnedSessionCidSet.has(b.cid) ? 0 : 1;
-        if (aPinned !== bPinned) return aPinned - bPinned;
-        return (b.updated_at || "").localeCompare(a.updated_at || "");
-      });
+      sortSidebarSessions(arr, pinnedSessionCidSet);
 
-    const groups: ProjectSessionGroup[] = [];
+    const unsortedGroups: ProjectSessionGroup[] = [];
     for (const [pid, bucket] of formalBuckets.entries()) {
       const sorted = sortSessions(bucket.sessions);
       if (hasNarrowFilter && sorted.length === 0) continue;
       const displayName = projectRenames[pid] || bucket.rawName;
-      groups.push({
+      unsortedGroups.push({
         id: pid,
         name: displayName,
         rawName: bucket.rawName,
@@ -1851,12 +1809,7 @@ export function ChatPane({
       });
     }
 
-    groups.sort((a, b) => {
-      if (a.latestUpdatedAt !== b.latestUpdatedAt) {
-        return b.latestUpdatedAt.localeCompare(a.latestUpdatedAt);
-      }
-      return a.name.localeCompare(b.name);
-    });
+    const groups: ProjectSessionGroup[] = sortSidebarProjectGroups(unsortedGroups);
 
     if (tempSessions.length > 0) {
       const sortedTemp = sortSessions(tempSessions);
@@ -3689,8 +3642,8 @@ export function ChatPane({
                         ) : (
                           visibleSessions.map((item) => {
                             const selected = !isTeamMode && activeCid === item.cid;
-                            const originalTitle = formatSessionDisplayTitle(item);
-                            const displayTitle = sessionRenames[item.cid] || originalTitle;
+                            const displayTitle = resolveSessionDisplayTitle(item, sessionRenames);
+                            const sourceBadge = resolveSessionSourceBadge(item);
                             const isPinned = pinnedSessionCidSet.has(item.cid);
                             const isUnread = unreadSessionCidSet.has(item.cid);
                             const isArchived = archivedSessionCidSet.has(item.cid);
@@ -3712,7 +3665,7 @@ export function ChatPane({
                                 <button
                                   type="button"
                                   onClick={() => handleSelectSession(item)}
-                                  title={`${displayTitle}${relTime ? ` · ${relTime}` : ""}`}
+                                  title={`${displayTitle} · ${sourceBadge.label}${relTime ? ` · ${relTime}` : ""}`}
                                   className="flex-1 min-w-0 flex items-center gap-1.5 text-left cursor-pointer"
                                 >
                                   {isPinned && (
@@ -3736,6 +3689,12 @@ export function ChatPane({
                                     }`}
                                   >
                                     {displayTitle}
+                                  </span>
+                                  <span
+                                    data-testid="session-source-badge"
+                                    className={`shrink-0 rounded px-1 py-0.5 text-[10px] leading-none border ${sourceBadge.className}`}
+                                  >
+                                    {sourceBadge.label}
                                   </span>
                                 </button>
 
@@ -4648,7 +4607,6 @@ export function ChatPane({
                   onEditImage={composerAtts.beginAnnotation}
                 />
                 {composerAtts.annotationModal}
-                <VoiceInputButton sessionKey={activeCid || ""} draft={draft} onDraftChange={setDraft} disabled={isReadonly || interrupting} />
 
                 <textarea
                   ref={composerTextareaRef}
@@ -4809,6 +4767,7 @@ export function ChatPane({
                           上传中
                         </span>
                       )}
+                      <VoiceInputButton sessionKey={activeCid || ""} draft={draft} onDraftChange={setDraft} disabled={isReadonly || interrupting} />
                       {streaming ? (
                         <>
                           {isLocalStreaming && (

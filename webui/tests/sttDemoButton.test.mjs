@@ -127,3 +127,19 @@ for(const boundary of ['cleanup','sessionKey','disabled','effectReplay']){
   });
  }
 }
+
+test('W1-C6 VoiceInputButton sits after textarea and directly left of interrupt/send buttons in RoomPanel and WorkspaceView',async()=>{
+ for(const [file,sendMarker] of [['RoomPanel.tsx','handleSend("interrupt")'],['WorkspaceView.tsx','handleSend("interrupt")']]){
+  const text=await readFile(new URL(`../src/components/${file}`,import.meta.url),'utf8');
+  const taIdx=text.indexOf('<textarea');
+  const mlAutoIdx=text.indexOf('ml-auto',taIdx);
+  const voiceIdx=text.indexOf('<VoiceInputButton',taIdx);
+  const sendIdx=text.indexOf(sendMarker,mlAutoIdx);
+  assert.ok(taIdx>=0&&voiceIdx>taIdx,`${file}: VoiceInputButton must appear after textarea`);
+  assert.ok(mlAutoIdx>taIdx&&voiceIdx>mlAutoIdx,`${file}: VoiceInputButton must be inside ml-auto send bar`);
+  assert.ok(sendIdx>voiceIdx,`${file}: VoiceInputButton must be left of ${sendMarker}`);
+ }
+ assert.match(source,/role="alert"[^>]*absolute/);
+ assert.match(source,/<select[\s\S]*?\bh-8\b/);
+ assert.match(source,/<button[\s\S]*?\bh-8\b/);
+});

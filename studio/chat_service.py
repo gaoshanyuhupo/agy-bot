@@ -520,10 +520,25 @@ class StudioChatService:
             limit = int(request.query.get("limit", "30"))
         except ValueError:
             limit = 30
+        per_proj_raw = request.query.get("per_project_limit")
+        per_proj: int | None = None
+        if per_proj_raw is not None and per_proj_raw.strip():
+            try:
+                per_proj = int(per_proj_raw.strip())
+            except ValueError:
+                per_proj = None
         bot_q = request.query.get("bot")
         source_q = request.query.get("source")
         q_val = request.query.get("q")
-        data = self.data_sources.get_sessions(limit=limit, bot=bot_q, source=source_q, q=q_val)
+        project_q = request.query.get("project_id")
+        data = self.data_sources.get_sessions(
+            limit=limit,
+            bot=bot_q,
+            source=source_q,
+            q=q_val,
+            project_id=project_q,
+            per_project_limit=per_proj,
+        )
         return web.json_response(data)
 
     async def handle_get_session_messages(self, request: web.Request) -> web.Response:

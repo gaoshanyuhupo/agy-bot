@@ -3402,5 +3402,168 @@ class TestEligibilityLocationContract(unittest.TestCase):
         self.assertEqual(rec["last_error"], google_accounts.ELIGIBILITY_LOCATION_ERROR)
 
 
+class TestIsolatedAcpTokenFallbackAndSelfHeal(unittest.TestCase):
+    def test_c1_isolated_acp_refresh_initialize_session_new_fallback_and_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_acp_fallback_") as tmp:
+            root = Path(tmp) / "accounts"
+            host_tok = Path(tmp) / "host" / "antigravity-oauth-token"
+            host_tok.parent.mkdir(parents=True, exist_ok=True)
+            host_orig = _make_token_bytes("host@example.com", tag="HOST_ORIG")
+            host_tok.write_bytes(host_orig)
+
+            mgr = google_accounts.GoogleAccountManager(
+                root_dir=root,
+                host_token_path=host_tok,
+                auto_adopt_host=False,
+            )
+            mgr.add_account("acct1", alias="Acct 1")
+
+            class _SeqAcpProc:
+                def __init__(self, target_token_path: Path, mode: str) -> None:
+                    self._tpath = target_token_path
+                    self._mode = mode
+                    self.stdin_writes: list[str] = []
+                    self.stdin = self._Stdin(self)
+                    self.stdout = io.StringIO(
+                        '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+                        '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}\n'
+                    )
+                    self.stderr = None
+                    self._rc = None
+
+                class _Stdin:
+                    def __init__(self, outer: "_SeqAcpProc") -> None:
+                        self._outer = outer
+                        self.closed = False
+
+                    def write(self, data: str) -> int:
+                        self._outer.stdin_writes.append(data)
+                        doc = json.loads(data)
+                        if self._outer._mode == "init" and doc["method"] == "initialize":
+                            self._outer._tpath.write_bytes(_make_token_bytes("u@example.com", tag="INIT_OK"))
+                        elif self._outer._mode == "session_new" and doc["method"] == "session/new":
+                            self._outer._tpath.write_bytes(_make_token_bytes("u@example.com", tag="SNEW_OK"))
+                        return len(data)
+
+                    def flush(self) -> None:
+                        pass
+
+                    def close(self) -> None:
+                        self.closed = True
+
+                def poll(self):
+                    return self._rc
+
+                def terminate(self):
+                    self._rc = 0
+
+                def kill(self):
+                    self._rc = -9
+
+                def wait(self, timeout=None):
+                    self._rc = 0
+                    return 0
+
+            # 1) Renewed on initialize -> never sends session/new or session/prompt
+            expired_bytes = _make_token_bytes("u@example.com", tag="EXP1", expiry="2000-01-01T00:00:00Z")
+            mgr.token_path_for("acct1").write_bytes(expired_bytes)
+            mgr.token_path_for("acct1").chmod(0o600)
+            mgr.register_logged_in_account("acct1", token_doc=json.loads(expired_bytes))
+            seen_methods: list[list[str]] = []
+
+            def make_popen(mode: str):
+                def _spawn(cmd, **kwargs):
+                    p = _SeqAcpProc(Path(cmd[3]) / "antigravity-acp" / "antigravity-oauth-token", mode)
+                    seen_methods.append([])
+                    orig_write = p.stdin.write
+
+                    def _wrap_write(data: str) -> int:
+                        seen_methods[-1].append(json.loads(data)["method"])
+                        return orig_write(data)
+
+                    p.stdin.write = _wrap_write  # type: ignore[method-assign]
+                    return p
+                return _spawn
+
+            with mock.patch("os.killpg"):
+                mgr._popen_fn = make_popen("init")
+                res_init = mgr.refresh_token_isolated("acct1")
+            self.assertEqual(res_init["token"]["access_token"], _mock_access_token("INIT_OK"))
+            self.assertEqual(seen_methods[-1], ["initialize"])
+            self.assertEqual(stat.S_IMODE(mgr.token_path_for("acct1").stat().st_mode), 0o600)
+
+            # 2) Initialize leaves token expired -> falls back to session/new (0 LLM tokens)
+            mgr.token_path_for("acct1").write_bytes(expired_bytes)
+            mgr.token_path_for("acct1").chmod(0o600)
+            with mock.patch("os.killpg"):
+                mgr._popen_fn = make_popen("session_new")
+                res_snew = mgr.refresh_token_isolated("acct1")
+            self.assertEqual(res_snew["token"]["access_token"], _mock_access_token("SNEW_OK"))
+            self.assertEqual(seen_methods[-1], ["initialize", "session/new"])
+            self.assertNotIn("session/prompt", seen_methods[-1])
+            self.assertEqual(json.loads(mgr.token_path_for("acct1").read_text())["token"]["access_token"],
+                             _mock_access_token("SNEW_OK"))
+
+            # 3) Both initialize and session/new leave token expired -> fail closed without committing
+            mgr.token_path_for("acct1").write_bytes(expired_bytes)
+            mgr.token_path_for("acct1").chmod(0o600)
+            with mock.patch("os.killpg"):
+                mgr._popen_fn = make_popen("fail")
+                with self.assertRaises(google_accounts.AccountError):
+                    mgr.refresh_token_isolated("acct1")
+            self.assertEqual(seen_methods[-1], ["initialize", "session/new"])
+            self.assertEqual(mgr.token_path_for("acct1").read_bytes(), expired_bytes)
+            self.assertEqual(host_tok.read_bytes(), host_orig)
+
+    def test_c2_sync_host_and_scheduled_renewal_token_source_self_healing(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ga_token_heal_") as tmp:
+            root = Path(tmp) / "accounts"
+            host_tok = Path(tmp) / "host" / "antigravity-oauth-token"
+            host_tok.parent.mkdir(parents=True, exist_ok=True)
+            mgr = google_accounts.GoogleAccountManager(
+                root_dir=root, host_token_path=host_tok, auto_adopt_host=False,
+            )
+            mgr.add_account("a")
+            valid_bytes = _make_token_bytes("a@example.com", tag="VALID")
+            mgr.token_path_for("a").write_bytes(valid_bytes)
+            mgr.token_path_for("a").chmod(0o600)
+            mgr.register_logged_in_account("a", token_doc=json.loads(valid_bytes))
+            with mgr._exclusive_lock():
+                reg = mgr._load_registry_locked()
+                reg["active_account_id"] = "a"
+                google_accounts._set_source_outcome(reg["accounts"]["a"], "token", "transient_error", now=time.time())
+                mgr._save_registry_locked(reg)
+
+            # Expired host token copies bytes on identity match but MUST NOT mark token source success
+            expired_host = _make_token_bytes("a@example.com", tag="HOST_EXP", expiry="2000-01-01T00:00:00Z")
+            host_tok.write_bytes(expired_host)
+            res_exp = mgr.sync_host_to_active_slot()
+            self.assertEqual(res_exp["status"], "synced")
+            self.assertEqual(mgr.get_account("a")["sources"]["token"]["outcome"], "transient_error")
+
+            # Non-expiring host token heals transient_error -> success/fresh
+            fresh_host = _make_token_bytes("a@example.com", tag="HOST_FRESH")
+            host_tok.write_bytes(fresh_host)
+            res_fresh = mgr.sync_host_to_active_slot()
+            self.assertEqual(res_fresh["status"], "synced")
+            tok_view = mgr.get_account("a")["sources"]["token"]
+            self.assertEqual(tok_view["outcome"], "success")
+            self.assertEqual(tok_view["freshness"], "fresh")
+
+            # Scheduled renewal heals transient_error/rate_limited/unknown when slot token is valid
+            for outcome in ("transient_error", "rate_limited", "unknown"):
+                with mgr._exclusive_lock():
+                    reg = mgr._load_registry_locked()
+                    google_accounts._set_source_outcome(reg["accounts"]["a"], "token", outcome, now=time.time())
+                    snapshot = google_accounts._account_lifecycle_snapshot(reg["accounts"]["a"])
+                    mgr._save_registry_locked(reg)
+                with mock.patch.object(mgr, "refresh_token_isolated", side_effect=AssertionError("unexpected ACP")):
+                    r = mgr._renew_token_scheduled("a", snapshot)
+                self.assertEqual(r["status"], "valid")
+                view = mgr.get_account("a")["sources"]["token"]
+                self.assertEqual(view["outcome"], "success", outcome)
+                self.assertEqual(view["freshness"], "fresh", outcome)
+
+
 if __name__ == "__main__":
     unittest.main()

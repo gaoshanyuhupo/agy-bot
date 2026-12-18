@@ -56,6 +56,7 @@ if __package__:
     from . import federation_oauth  # type: ignore
     from . import federation_registry, team_mirrors  # type: ignore
     from . import muse_cli_common  # type: ignore
+    from . import stream_redaction  # type: ignore
 else:
     _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
     if _THIS_DIR not in sys.path:
@@ -68,6 +69,7 @@ else:
     import federation_oauth  # type: ignore
     import federation_registry  # type: ignore
     import muse_cli_common  # type: ignore
+    import stream_redaction  # type: ignore
     import team_mirrors  # type: ignore
 
 DEFAULT_HUB_HOST = "127.0.0.1"
@@ -2284,6 +2286,12 @@ class ExternalWorkerDispatcher:
                     if driver_name == "muse_cli":
                         final_text = muse_cli_common.scrub_muse_secrets(final_text)
                         final_err = muse_cli_common.scrub_muse_secrets(final_err)
+                    else:
+                        final_err = stream_redaction.redact_secrets_only(final_err)
+                    eff_m = str(job.get("model") or "").strip() or "default"
+                    if not final_err.startswith(f"[model={eff_m}"):
+                        drv_tag = f" [driver={driver_name}]" if driver_name else ""
+                        final_err = f"[model={eff_m}]{drv_tag} {final_err}"
                     bot_bus.finish_job(
                         jid,
                         status="error",
@@ -2980,6 +2988,15 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             visible_pull_jobs,
             is_global_unscoped=is_global_unscoped,
         )
+        for _r in scoped_roster:
+            if _r.get("model") is None:
+                _r["model"] = (
+                    _r.get("effective_model")
+                    or _r.get("configured_model")
+                    or _r.get("default_model")
+                    or _r.get("active_model")
+                    or ""
+                )
 
         scoped_jobs = [
             self._summarize_job_with_federation(

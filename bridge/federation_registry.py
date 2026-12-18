@@ -2806,6 +2806,8 @@ def list_effective_roster(
             continue
         pres_summary = summarize_agent_presence(ag, presence_map.get(aid), now_ts=eff_now)
         role = "coordinator" if caps.get("coordinator_peer") else ("peer" if led_by.get(aid) else "worker")
+        meta = ag.get("metadata") if isinstance(ag.get("metadata"), dict) else {}
+        meta_model = str(meta.get("effective_model") or meta.get("configured_model") or meta.get("model") or "").strip()
         roster_items.append(
             {
                 "handle": aid,
@@ -2816,6 +2818,9 @@ def list_effective_roster(
                 "transport": ag.get("transport"),
                 "profile": ag.get("profile") or "",
                 "role": role,
+                "model": meta_model,
+                "configured_model": str(meta.get("configured_model") or "").strip(),
+                "effective_model": meta_model,
                 "federated": True,
                 "online": is_enabled,
                 "enabled": pres_summary["enabled"],
@@ -2924,6 +2929,14 @@ def enrich_roster_with_visible_jobs(
             item["queue_depth"] = q_cnt
             item["current_job"] = None
             item["running_priority"] = None
+        if item.get("model") is None:
+            item["model"] = (
+                item.get("effective_model")
+                or item.get("configured_model")
+                or item.get("default_model")
+                or item.get("active_model")
+                or ""
+            )
         out.append(item)
     return out
 

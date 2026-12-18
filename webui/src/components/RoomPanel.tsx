@@ -2140,7 +2140,6 @@ export function RoomPanel({
             onEditImage={composerAtts.beginAnnotation}
           />
           {composerAtts.annotationModal}
-          <VoiceInputButton sessionKey={effectiveRoomId} draft={draft} onDraftChange={setDraft} disabled={isReadonly || sending} />
 
           <textarea
             rows={2}
@@ -2247,6 +2246,7 @@ export function RoomPanel({
                     上传中
                   </span>
                 )}
+                <VoiceInputButton sessionKey={effectiveRoomId} draft={draft} onDraftChange={setDraft} disabled={isReadonly || sending} />
                 {hasBusyBotOrDispatch && (
                   <button
                     type="button"

@@ -40,7 +40,7 @@ import type {
 } from "../types";
 
 import {
-  AccountCatalogDetails, AccountDiagnostic, AccountQuotaDetails, AccountSourceDetails, AccountTierDetails,
+  AccountCatalogDetails, AccountDiagnostic, AccountQuotaCompact, AccountQuotaDetails, AccountSourceDetails, AccountTierDetails,
   accountQuotaIsCurrent, accountRefreshWarning, accountTierLabel, refreshReceiptMessage,
 } from "./GoogleAccountStatus";
 
@@ -434,8 +434,11 @@ export function GoogleAccountsPanel({
         ? { groupLabel: "Gemini", target: recGemini, reason: snapshot?.recommendation?.gemini?.reason || "" }
         : null;
 
+  const freshUniqueCount = accounts.filter((acct) => !acct.is_duplicate && accountQuotaIsCurrent(acct)).length;
+  const totalUniqueCount = snapshot?.by_plan?.total_unique_accounts ?? accounts.filter((acct) => !acct.is_duplicate).length;
+
   return (
-    <section className="space-y-4">
+    <section className="space-y-3">
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
@@ -622,47 +625,44 @@ export function GoogleAccountsPanel({
         </div>
       )}
 
-      {/* Multi-Plan Deduplicated Pool Summary Cards */}
-      {tiers.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {tiers.map((tier) => (
-            <div
-              key={tier.plan_tier}
-              className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold border ${planBadgeStyle(
-                    tier.plan_tier,
-                  )}`}
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  {tier.plan_label}
-                </span>
-                <span className="text-[11px] font-mono text-slate-400">
-                  独立账号 ×{tier.unique_accounts}
-                  {tier.duplicate_slots > 0 ? ` (去重 ${tier.duplicate_slots})` : ""}
-                </span>
-              </div>
-              <div className="space-y-2 text-xs text-slate-400">
-                <p>新鲜且采集成功：{accounts.filter((acct) => tier.account_ids.includes(acct.account_id) && !acct.is_duplicate && accountQuotaIsCurrent(acct)).length}/{tier.unique_accounts} 个独立账号</p>
-                <p>按账号查看实际分组与窗口；不同账号百分比不相加为官方总额度。</p>
-                {accounts.filter((acct) => tier.account_ids.includes(acct.account_id) && !acct.is_duplicate).map((acct) => <details key={acct.account_id}>
-                  <summary className="cursor-pointer">{acct.alias || acct.account_id} · {accountQuotaIsCurrent(acct) ? "新鲜观察" : "未确认 / 历史观察"}</summary>
-                  <div className="pt-2"><AccountQuotaDetails account={acct} /></div>
-                </details>)}
-              </div>
-            </div>
-          ))}
+      {/* Compact Single-Row Pool Summary Bar */}
+      {(snapshot || tiers.length > 0) && (
+        <div
+          className="rounded-xl border border-slate-800 bg-slate-900/75 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+          data-testid="accounts-summary-bar"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-slate-200 font-semibold">
+              独立账号 {totalUniqueCount}
+            </span>
+            {tiers.map((tier) => (
+              <span
+                key={tier.plan_tier}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${planBadgeStyle(
+                  tier.plan_tier,
+                )}`}
+              >
+                <ShieldCheck className="w-3 h-3" />
+                {tier.plan_label} ×{tier.unique_accounts}
+                {tier.duplicate_slots > 0 ? ` (去重 ${tier.duplicate_slots})` : ""}
+              </span>
+            ))}
+            <span className="text-slate-400 font-mono">
+              新鲜覆盖 {freshUniqueCount}/{totalUniqueCount}
+            </span>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            不同账号百分比不相加为官方总额度
+          </span>
         </div>
       )}
 
-      {/* Account List Cards */}
+      {/* Account List Cards (Quota-First Compact Grid) */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
-          <span className="text-sm font-semibold text-slate-100">已纳管 Google 账号列表</span>
+        <div className="px-3.5 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-sm font-semibold text-slate-100">已纳管 Google 账号额度总览</span>
           <span className="text-[11px] text-slate-400">
-            {canEdit ? "管理员可新增、授权、切换与校准每周重置锚点" : "只读视图（仅管理员可执行账号变更）"}
+            {canEdit ? "管理员可新增、授权、切换与校准重置锚点" : "只读视图（仅管理员可执行账号变更）"}
           </span>
         </div>
 
@@ -671,19 +671,21 @@ export function GoogleAccountsPanel({
             {loading ? "正在加载账号状态…" : "尚未添加任何 Google 账号槽位"}
           </div>
         ) : (
-          <div className="divide-y divide-slate-800/80">
+          <div className="p-3 grid grid-cols-1 xl:grid-cols-2 gap-3" data-testid="accounts-compact-grid">
             {accounts.map((acct) => {
               const isBusyThis = busyAction !== null && busyAction.endsWith(`:${acct.account_id}`);
               return (
                 <div
                   key={acct.account_id}
-                  className={`p-4 space-y-3 transition-colors ${
-                    acct.is_active ? "bg-sky-500/[0.05]" : ""
+                  className={`rounded-xl border p-3 space-y-2.5 transition-colors ${
+                    acct.is_active
+                      ? "border-sky-500/45 bg-sky-500/[0.06]"
+                      : "border-slate-800 bg-slate-950/45"
                   }`}
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-sm font-semibold text-slate-100">
                           {acct.alias || acct.account_id}
                         </span>
@@ -709,7 +711,7 @@ export function GoogleAccountsPanel({
                             title={`与 ${acct.duplicate_of} 共享同一 Google 凭据指纹，多套餐汇总已自动去重`}
                           >
                             <AlertTriangle className="w-3 h-3" />
-                            重复账号 · 同 {acct.duplicate_of}
+                            重复 · 同 {acct.duplicate_of}
                           </span>
                         )}
                         {acct.status !== "ready" && (
@@ -722,36 +724,22 @@ export function GoogleAccountsPanel({
                           </span>
                         )}
                       </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400 font-mono">
-                        <span>{acct.email_masked || "未绑定邮箱（待授权）"}</span>
-                        {acct.weekly_reset_utc && (
-                          <span className="text-slate-500">
-                            用户估计周重置锚点（非服务观察）: UTC {WEEKDAY_LABELS[acct.weekly_reset_utc.weekday % 7]}{" "}
-                            {String(acct.weekly_reset_utc.hour).padStart(2, "0")}:
-                            {String(acct.weekly_reset_utc.minute || 0).padStart(2, "0")}
-                          </span>
-                        )}
-                        {acct.last_checked_at && (
-                          <span className="text-slate-500">
-                            身份上次检查 {acct.last_checked_at.replace("T", " ").replace("Z", " UTC")}
-                          </span>
-                        )}
+                      <div className="text-[11px] text-slate-400 font-mono">
+                        {acct.email_masked || "未绑定邮箱（待授权）"}
                       </div>
-                      <AccountTierDetails account={acct} />
-                      {acct.last_error && <AccountDiagnostic error={acct.last_error} />}
                     </div>
 
                     {/* Admin Controls */}
                     {canEdit && (
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1">
                         {!acct.is_active && acct.status === "ready" && (
                           <button
                             type="button"
                             disabled={busyAction !== null}
                             onClick={() => void handleActivate(acct.account_id)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-2.5 py-1 text-xs font-medium text-white cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-50 px-2 py-1 text-[11px] font-medium text-white cursor-pointer"
                           >
-                            <UserCheck className="w-3.5 h-3.5" />
+                            <UserCheck className="w-3 h-3" />
                             设为活跃
                           </button>
                         )}
@@ -760,26 +748,27 @@ export function GoogleAccountsPanel({
                             type="button"
                             disabled={busyAction !== null}
                             onClick={() => void handleRefreshOne(acct.account_id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-2.5 py-1 text-xs text-slate-200 cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-2 py-1 text-[11px] text-slate-200 cursor-pointer"
+                            title="刷新账号事实"
                           >
                             <RefreshCw className={`w-3 h-3 ${isBusyThis ? "animate-spin" : ""}`} />
-                            刷新账号事实
+                            刷新
                           </button>
                         )}
                         <button
                           type="button"
                           disabled={busyAction !== null}
                           onClick={() => void handleStartLogin(acct)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 px-2.5 py-1 text-xs text-sky-200 cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 px-2 py-1 text-[11px] text-sky-200 cursor-pointer"
                         >
                           <KeyRound className="w-3 h-3" />
-                          {acct.status === "ready" ? "重新授权" : "登录授权"}
+                          {acct.status === "ready" ? "重授" : "登录"}
                         </button>
                         <button
                           type="button"
                           disabled={busyAction !== null}
                           onClick={() => openEditModal(acct)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-2 py-1 text-xs text-slate-300 cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-2 py-1 text-[11px] text-slate-300 cursor-pointer"
                           title="编辑别名与每周重置锚点"
                         >
                           <Pencil className="w-3 h-3" />
@@ -790,7 +779,7 @@ export function GoogleAccountsPanel({
                             type="button"
                             disabled={busyAction !== null}
                             onClick={() => void handleLogoutOne(acct.account_id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-amber-500/15 hover:text-amber-200 disabled:opacity-50 px-2 py-1 text-xs text-slate-400 cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 hover:bg-amber-500/15 hover:text-amber-200 disabled:opacity-50 px-2 py-1 text-[11px] text-slate-400 cursor-pointer"
                             title="清除本地 OAuth Token"
                           >
                             <LogOut className="w-3 h-3" />
@@ -801,7 +790,7 @@ export function GoogleAccountsPanel({
                           type="button"
                           disabled={busyAction !== null}
                           onClick={() => void handleDeleteOne(acct.account_id)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50 px-2 py-1 text-xs text-slate-400 cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-50 px-2 py-1 text-[11px] text-slate-400 cursor-pointer"
                           title="删除账号槽位"
                         >
                           <Trash2 className="w-3 h-3" />
@@ -811,9 +800,39 @@ export function GoogleAccountsPanel({
                     )}
                   </div>
 
-                  <AccountSourceDetails account={acct} />
-                  <AccountQuotaDetails account={acct} />
-                  <AccountCatalogDetails account={acct} />
+                  {/* Quota-First Compact View */}
+                  <AccountQuotaCompact account={acct} />
+
+                  {acct.last_error && <AccountDiagnostic error={acct.last_error} />}
+
+                  {/* Single Default-Closed Technical Details Drawer */}
+                  <details className="rounded-lg border border-slate-800/80 bg-slate-900/50 px-2.5 py-1.5 text-xs text-slate-400">
+                    <summary className="cursor-pointer select-none text-[11px] text-slate-400 hover:text-slate-200">
+                      技术详情与来源状态
+                    </summary>
+                    <div className="pt-2.5 mt-2 border-t border-slate-800/70 space-y-3">
+                      {(acct.last_checked_at || acct.weekly_reset_utc) && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400 font-mono">
+                          {acct.last_checked_at && (
+                            <span>
+                              身份上次检查 {acct.last_checked_at.replace("T", " ").replace("Z", " UTC")}
+                            </span>
+                          )}
+                          {acct.weekly_reset_utc && (
+                            <span>
+                              用户估计周重置锚点（非服务观察）: UTC {WEEKDAY_LABELS[acct.weekly_reset_utc.weekday % 7]}{" "}
+                              {String(acct.weekly_reset_utc.hour).padStart(2, "0")}:
+                              {String(acct.weekly_reset_utc.minute || 0).padStart(2, "0")}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <AccountTierDetails account={acct} />
+                      <AccountSourceDetails account={acct} embedded />
+                      <AccountQuotaDetails account={acct} embedded />
+                      <AccountCatalogDetails account={acct} embedded />
+                    </div>
+                  </details>
                 </div>
               );
             })}

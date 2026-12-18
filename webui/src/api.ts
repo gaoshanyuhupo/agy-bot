@@ -780,12 +780,16 @@ export function fetchEgressJob(jobId: string): Promise<EgressJobResponse> {
 
 export function fetchSessions(params?: {
   limit?: number;
+  per_project_limit?: number;
+  project_id?: string;
   bot?: string;
   source?: string;
   q?: string;
 }): Promise<SessionsResponse> {
   const q = new URLSearchParams();
   if (params?.limit) q.set("limit", String(params.limit));
+  if (params?.per_project_limit) q.set("per_project_limit", String(params.per_project_limit));
+  if (params?.project_id) q.set("project_id", params.project_id);
   if (params?.bot) q.set("bot", params.bot);
   if (params?.source && params.source !== "all") q.set("source", params.source);
   if (params?.q && params.q.trim()) q.set("q", params.q.trim());

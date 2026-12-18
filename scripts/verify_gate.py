@@ -107,6 +107,7 @@ BRIDGE_TEST_FILES: Tuple[str, ...] = (
     "tests/test_wave_c_config.py",
     "tests/test_wave_c_bridge.py",
     "tests/test_wave_c_adversarial.py",
+    "tests/test_wave2_bridge_s9.py",
 )
 
 SECURITY_TEST_FILES: Tuple[str, ...] = (

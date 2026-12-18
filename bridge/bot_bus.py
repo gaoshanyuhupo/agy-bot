@@ -427,6 +427,8 @@ def _parse_entry_model_state(entry: Dict[str, Any]) -> Tuple[str, str]:
     """
     raw_mode = str(entry.get("model_mode") or "").strip().lower()
     raw_dm = entry.get("default_model")
+    if raw_dm is None and entry.get("configured_model") is not None:
+        raw_dm = entry.get("configured_model")
     clean_dm = str(raw_dm).strip() if isinstance(raw_dm, str) else (str(raw_dm).strip() if raw_dm is not None else "")
     if clean_dm == "__follow_dm__":
         clean_dm = ""
@@ -783,6 +785,9 @@ def _merge_bot_view(handle: str, raw_roster: Dict[str, Any], raw_cfg: Dict[str, 
     else:
         effective_model = env_default_model
 
+    active_model = str(r.get("active_model") or dm_model or "").strip()
+    resolved_model = effective_model or configured_model or active_model or ""
+
     raw_rp = r.get("running_priority")
     running_prio = (
         raw_rp
@@ -803,6 +808,7 @@ def _merge_bot_view(handle: str, raw_roster: Dict[str, Any], raw_cfg: Dict[str, 
         "current_job": r.get("current_job") if online else None,
         "queue_depth": int(r.get("queue_depth") or 0) if online else 0,
         "specialty": cfg.get("specialty") if cfg.get("specialty") is not None else (r.get("specialty") or ""),
+        "model": resolved_model,
         "model_mode": model_mode,
         "configured_model": configured_model,
         "dm_model": dm_model,
@@ -812,7 +818,7 @@ def _merge_bot_view(handle: str, raw_roster: Dict[str, Any], raw_cfg: Dict[str, 
         "model_rev": int(cfg.get("model_rev") or 0),
         "default_model": effective_model,
         "default_effort": str(cfg.get("default_effort") if cfg.get("default_effort") is not None else (r.get("default_effort") or "")).strip(),
-        "active_model": str(r.get("active_model") or dm_model or "").strip(),
+        "active_model": active_model,
         "default_workdir": cfg.get("default_workdir") or r.get("workdir") or "",
         "default_project": cfg.get("default_project") if cfg.get("default_project") is not None else (r.get("project") or ""),
         "allowed_chats": list(r.get("allowed_chats") or []),
@@ -903,6 +909,15 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
             existing["last_seen_at"] = fitem.get("last_seen_at")
             existing["last_seen_age_s"] = fitem.get("last_seen_age_s")
             existing["last_action"] = str(fitem.get("last_action") or "")
+            existing["model"] = (
+                existing.get("model")
+                or existing.get("effective_model")
+                or existing.get("configured_model")
+                or existing.get("default_model")
+                or existing.get("active_model")
+                or fitem.get("model")
+                or ""
+            )
             existing.setdefault("running_job_id", fitem.get("running_job_id"))
             existing.setdefault("queued_jobs", int(fitem.get("queued_jobs") or 0))
             if not fitem.get("online"):

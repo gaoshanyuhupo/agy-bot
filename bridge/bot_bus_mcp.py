@@ -490,6 +490,15 @@ def _handle_team_roster(args: Dict[str, Any]) -> Dict[str, Any]:
         agents_map = {}
 
     roster = bot_bus.list_roster(include_offline=include_offline)
+    for _r in roster:
+        if _r.get("model") is None:
+            _r["model"] = (
+                _r.get("effective_model")
+                or _r.get("configured_model")
+                or _r.get("default_model")
+                or _r.get("active_model")
+                or ""
+            )
     raw_jobs = bot_bus.list_jobs(
         limit=(bot_bus.JOB_RETENTION_LIMIT if fed_active else 6)
     )

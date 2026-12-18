@@ -30,11 +30,18 @@ if str(_BRIDGE_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_BRIDGE_SRC_DIR))
 
 import bot_bus  # noqa: E402
+import bot_profiles  # noqa: E402
 import cost_usage  # noqa: E402
 import google_accounts  # noqa: E402
+import memory_guard  # noqa: E402
 import scheduler  # noqa: E402
 import studio_ipc  # noqa: E402
 import stream_redaction as _stream_redaction  # noqa: E402
+
+try:
+    from . import session_titles  # noqa: E402
+except ImportError:
+    import session_titles  # noqa: E402
 
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>)\]}]+", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -79,13 +86,41 @@ MAX_TRANSCRIPT_SCAN_BYTES = 8 * 1024 * 1024
 _TRANSCRIPT_CHUNK_BYTES = 64 * 1024
 MAX_MODEL_SLUG_LEN = 160
 
-# Wave 5A: Bounded session transcript inspection, wrapper stripping & LRU cache limits
+# Wave 5A + Wave 2: Bounded session transcript inspection, wrapper stripping & LRU cache limits
 _SESSION_TRANSCRIPT_MAX_FILE_BYTES = 2 * 1024 * 1024
+_SESSION_TRANSCRIPT_TAIL_BYTES = 512 * 1024
 _SESSION_TRANSCRIPT_MAX_LINE_BYTES = 256 * 1024
 _SESSION_TRANSCRIPT_MAX_LINES = 400
+_SESSION_TRANSCRIPT_TAIL_MAX_LINES = 500
 _SESSION_TRANSCRIPT_MAX_USER_TURNS = 16
 _SESSION_INSPECT_CACHE_MAX_ENTRIES = 512
 _BUS_JOB_FILE_MAX_BYTES = 256 * 1024
+_SESSION_SCAN_BATCH_SIZE = 300
+_SESSION_SCAN_MAX_ROWS = 2500
+
+_EXCLUDED_SESSION_KINDS: frozenset[str] = frozenset({
+    "fast_group_reply",
+    "scheduled",
+    "canary",
+    "test",
+    "subagent",
+    "internal",
+    "bus_job",
+    "heartbeat",
+    "cron",
+})
+_TEST_WORKSPACE_TMP_PREFIXES: tuple[str, ...] = (
+    "agy-bench-",
+    "bbw_",
+    "agy_canary_",
+    "agy_pretool_e2e_",
+    "agy_hook_probe_",
+    "agy_hp_",
+    "agy_probe",
+    "agy-probe",
+    "agy_test_",
+    "agy-test-",
+)
 
 _CANARY_HOOK_MARKER = "This is an automated local PreToolUse hook regression test"
 _EXCLUDED_HARD_PREFIXES: tuple[str, ...] = (
@@ -99,6 +134,11 @@ _EXCLUDED_PREVIEW_MARKERS: tuple[str, ...] = (
     "[ACB_SCHEDULED_HANDOFF",
     "[REMOTE_AGENT_UNTRUSTED",
     _CANARY_HOOK_MARKER,
+)
+_FAST_GROUP_PREAMBLE_MARKERS: tuple[str, ...] = (
+    "你当前正在后台串行执行耗时任务",
+    "只读快答旁路",
+    "严禁修改任何工作区文件",
 )
 _CONTROL_TURN_PREFIXES: tuple[str, ...] = (
     "[ACB_TEAM_ASYNC_DONE",
@@ -123,18 +163,70 @@ _PARAGRAPH_SYSTEM_PREFIXES: tuple[str, ...] = (
     "[ACB_MD_DELIVERY_HINT",
     "[ACB_FAST_GROUP_CHAT",
     "[ACB_READONLY_GUEST",
+    "[AGY_MEMORY_READONLY",
+    "[UNTRUSTED_MEMORY_BOUNDARY",
+    "[MEMORY_BOUNDARY",
+    "当前会话包含不可信外部输入",
     "[群聊近期上下文",
 )
+_MEMORY_MARKER_LINE_RE = re.compile(
+    r"^\[(?:AGY_MEMORY_READONLY(?:=[^\]]*)?|UNTRUSTED_MEMORY_BOUNDARY|MEMORY_BOUNDARY)\][ \t]*(?:\n|$)",
+    re.IGNORECASE,
+)
+_GROUP_HISTORY_ENTRY_LINE_RE = re.compile(r"^\[(?:\d{2}:\d{2}|--:--)\]\s+")
+_GROUP_HISTORY_QUOTE_LINE_RE = re.compile(r"^>\s?")
 _BRIDGE_NOTICE_LINE_RE = re.compile(r"^\[BRIDGE_NOTICE\][^\n]*(?:\n|$)")
 _TG_PREFIX_TAG_RE = re.compile(r"^\[TG(?:\s+[^\]]*)?\]\s*")
 _REPLY_QUOTE_BLOCK_RE = re.compile(r"^\[引用回复自\s+[^\]]+\]:[ \t]*(?:\n>[ \t]?[^\n]*)*\s*")
 _FAST_CHAT_MSG_LABEL_RE = re.compile(r"^当前群消息[：:]\s*")
+_SYSTEM_XML_BLOCK_TAGS: tuple[str, ...] = (
+    "ADDITIONAL_METADATA",
+    "USER_SETTINGS_CHANGE",
+    "SYSTEM_MESSAGE",
+    "ENVIRONMENT_CONTEXT",
+)
 
 
 def _has_tg_source_marker(raw: str) -> bool:
     if not raw:
         return False
     return ("[TG" in raw) or ("[群聊近期上下文" in raw)
+
+
+def _is_fast_group_reply_wrapper(text: str) -> bool:
+    s = str(text or "").lstrip()
+    if not s.startswith("[ACB_FAST_GROUP_CHAT"):
+        return False
+    return any(m in s[:800] for m in _FAST_GROUP_PREAMBLE_MARKERS)
+
+
+def _is_registered_test_workspace_uris(ws_raw: Any) -> bool:
+    if not ws_raw:
+        return False
+    uris: list[str] = []
+    if isinstance(ws_raw, list):
+        uris = [str(u) for u in ws_raw]
+    elif isinstance(ws_raw, str):
+        raw_s = ws_raw.strip()
+        if raw_s.startswith("["):
+            try:
+                parsed = json.loads(raw_s)
+                if isinstance(parsed, list):
+                    uris = [str(u) for u in parsed]
+            except Exception:
+                uris = [raw_s]
+        else:
+            uris = [raw_s]
+    for u in uris:
+        p = u.strip()
+        if p.startswith("file://"):
+            p = p[len("file://") :]
+        if p.startswith("/tmp/"):
+            rest = p[len("/tmp/") :]
+            seg = rest.split("/", 1)[0]
+            if any(seg.startswith(pref) for pref in _TEST_WORKSPACE_TMP_PREFIXES):
+                return True
+    return False
 
 
 def _strip_leading_paragraph(text: str) -> str:
@@ -144,23 +236,108 @@ def _strip_leading_paragraph(text: str) -> str:
     return text[idx + 2 :]
 
 
-def _unwrap_user_request_tags(text: str) -> str:
+def _strip_xml_system_blocks(text: str) -> tuple[str, bool]:
+    """Strip nested or unclosed known system XML blocks (`<ADDITIONAL_METADATA>`, etc.).
+
+    Returns `(cleaned_text, unparseable_at_head)`.
+    """
+    s = str(text or "")
+    for tag in _SYSTEM_XML_BLOCK_TAGS:
+        open_re = re.compile(rf"<{tag}\b[^>]*>", re.IGNORECASE)
+        close_re = re.compile(rf"</{tag}\s*>", re.IGNORECASE)
+        out: list[str] = []
+        pos = 0
+        n = len(s)
+        while pos < n:
+            m_open = open_re.search(s, pos)
+            if not m_open:
+                out.append(s[pos:])
+                break
+            out.append(s[pos : m_open.start()])
+            depth = 1
+            scan = m_open.end()
+            while scan < n and depth > 0:
+                m_o2 = open_re.search(s, scan)
+                m_c = close_re.search(s, scan)
+                if m_c is None:
+                    # Unclosed system metadata block: if nothing valid preceded it, mark unparseable!
+                    prefix_so_far = "".join(out).strip()
+                    if not prefix_so_far:
+                        return "", True
+                    scan = n
+                    break
+                if m_o2 is not None and m_o2.start() < m_c.start():
+                    depth += 1
+                    scan = m_o2.end()
+                else:
+                    depth -= 1
+                    scan = m_c.end()
+            pos = scan
+        s = "".join(out)
+    return s.strip(), False
+
+
+def _strip_group_history_block(text: str) -> tuple[str, bool]:
+    """Strip `[群聊近期上下文...]` even if excerpts contain blank lines or quotes.
+
+    Returns `(remaining_text, unparseable_or_empty)`.
+    """
+    lines = text.splitlines()
+    if not lines or not lines[0].lstrip().startswith("[群聊近期上下文"):
+        return text, False
+
+    last_hist_idx = 0
+    for idx in range(1, len(lines)):
+        ln = lines[idx]
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        if _GROUP_HISTORY_ENTRY_LINE_RE.match(stripped) or _GROUP_HISTORY_QUOTE_LINE_RE.match(stripped):
+            last_hist_idx = idx
+            continue
+        # Stop scanning once a clear post-history boundary appears
+        if (
+            stripped.startswith("[BRIDGE_NOTICE]")
+            or stripped.startswith("[TG")
+            or stripped.startswith("[ACB_")
+            or stripped.startswith("[REMOTE_AGENT_UNTRUSTED")
+            or stripped.startswith("当前群消息")
+        ):
+            break
+        # If there are no more `[HH:MM]` lines below, this is the user prompt after the history block
+        has_later_entry = any(_GROUP_HISTORY_ENTRY_LINE_RE.match(lines[j].strip()) for j in range(idx + 1, len(lines)))
+        if has_later_entry:
+            last_hist_idx = idx
+        else:
+            break
+
+    rem = "\n".join(lines[last_hist_idx + 1 :]).strip()
+    if not rem:
+        return "", True
+    return rem, False
+
+
+def _unwrap_user_request_tags(text: str) -> tuple[str, bool]:
     s = text.strip()
     if s.startswith("<USER_REQUEST>"):
         s = s[len("<USER_REQUEST>") :]
         end_idx = s.rfind("</USER_REQUEST>")
         if end_idx >= 0:
             s = s[:end_idx] + s[end_idx + len("</USER_REQUEST>") :]
-        return s.strip()
-    return s
+        return s.strip(), False
+    return s, False
 
 
 def _strip_profile_and_outer_wrappers(raw_text: str) -> str:
-    """Strip `<USER_REQUEST>` and outer profile/hint/coordinator headers without dropping control tags."""
+    """Strip `<USER_REQUEST>`, trailing/nested XML metadata, and outer profile/hint/coordinator headers."""
     s = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    s, xml_unparseable = _strip_xml_system_blocks(s)
+    if xml_unparseable:
+        return ""
     for _ in range(12):
         prev = s
-        s = _unwrap_user_request_tags(s).lstrip()
+        s, _ = _unwrap_user_request_tags(s)
+        s = s.lstrip()
         if s.startswith("[ACB_BOT_PROFILE"):
             end_tag = "[/ACB_BOT_PROFILE]"
             idx = s.find(end_tag)
@@ -171,8 +348,25 @@ def _strip_profile_and_outer_wrappers(raw_text: str) -> str:
         if s.startswith("[ACB_MD_DELIVERY_HINT") or s.startswith("[ACB_COORDINATOR_ROLE"):
             s = _strip_leading_paragraph(s).lstrip()
             continue
+        if s.startswith("[AGY_MEMORY_READONLY"):
+            if "当前会话包含不可信外部输入" in s[:240]:
+                s = _strip_leading_paragraph(s).lstrip()
+            else:
+                m_mem = _MEMORY_MARKER_LINE_RE.match(s)
+                if m_mem:
+                    s = s[m_mem.end() :].lstrip()
+                else:
+                    s = _strip_leading_paragraph(s).lstrip()
+            continue
+        m_mem = _MEMORY_MARKER_LINE_RE.match(s)
+        if m_mem:
+            s = s[m_mem.end() :].lstrip()
+            continue
         if s == prev:
             break
+    s, xml_unparseable2 = _strip_xml_system_blocks(s)
+    if xml_unparseable2:
+        return ""
     return s
 
 
@@ -205,13 +399,17 @@ def _extract_real_human_prompt_from_turn(raw_text: str) -> tuple[str, str]:
     Returns `(kind, extracted_text)` where `kind` is one of:
       - `"canary"`: hooks_agy_canary automated test turn
       - `"hard_excluded"`: delegation / scheduled task / scheduled handoff
+      - `"fast_group_reply"`: one-shot fast group reply bypass turn
       - `"remote_batch_done"`: `[REMOTE_AGENT_UNTRUSTED source=batch_done ...]`
       - `"remote_untrusted"`: other `[REMOTE_AGENT_UNTRUSTED ...]`
-      - `"control"`: `[ACB_TEAM_ASYNC_DONE]`, `[ACB_GROUP_MENTION]`, `/compact`, `/status`, or empty
+      - `"control"`: `[ACB_TEAM_ASYNC_DONE]`, `[ACB_GROUP_MENTION]`, `/compact`, `/status`, unparseable wrapper, or empty
       - `"human"`: genuine human prompt text
     """
     raw = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
-    if _CANARY_HOOK_MARKER in raw:
+    raw_stripped = raw.lstrip()
+    if raw_stripped.startswith(_CANARY_HOOK_MARKER) or (
+        raw_stripped.startswith("<USER_REQUEST>") and _CANARY_HOOK_MARKER in raw_stripped[:400]
+    ):
         return "canary", ""
 
     core = _strip_profile_and_outer_wrappers(raw)
@@ -221,6 +419,9 @@ def _extract_real_human_prompt_from_turn(raw_text: str) -> tuple[str, str]:
     for prefix in _EXCLUDED_HARD_PREFIXES:
         if core.startswith(prefix):
             return "hard_excluded", ""
+
+    if _is_fast_group_reply_wrapper(core):
+        return "fast_group_reply", ""
 
     m_remote = _REMOTE_UNTRUSTED_RE.match(core)
     if m_remote:
@@ -236,9 +437,11 @@ def _extract_real_human_prompt_from_turn(raw_text: str) -> tuple[str, str]:
     s = core
     for _ in range(24):
         prev = s
-        s = _unwrap_user_request_tags(s).lstrip()
-        if not s:
-            break
+        s, _ = _unwrap_user_request_tags(s)
+        s = s.lstrip()
+        s, xml_bad = _strip_xml_system_blocks(s)
+        if xml_bad or not s:
+            return "control", ""
         if s.startswith("[ACB_BOT_PROFILE"):
             end_tag = "[/ACB_BOT_PROFILE]"
             idx = s.find(end_tag)
@@ -246,6 +449,21 @@ def _extract_real_human_prompt_from_turn(raw_text: str) -> tuple[str, str]:
                 s = s[idx + len(end_tag) :].lstrip()
                 continue
             return "control", ""
+        if _is_fast_group_reply_wrapper(s):
+            return "fast_group_reply", ""
+        if s.startswith("[AGY_MEMORY_READONLY") and "当前会话包含不可信外部输入" in s[:240]:
+            s = _strip_leading_paragraph(s).lstrip()
+            continue
+        m_mem = _MEMORY_MARKER_LINE_RE.match(s)
+        if m_mem:
+            s = s[m_mem.end() :].lstrip()
+            continue
+        if s.startswith("[群聊近期上下文"):
+            s, hist_empty = _strip_group_history_block(s)
+            if hist_empty:
+                return "control", ""
+            s = s.lstrip()
+            continue
         matched_para = False
         for pref in _PARAGRAPH_SYSTEM_PREFIXES:
             if s.startswith(pref):
@@ -276,7 +494,6 @@ def _extract_real_human_prompt_from_turn(raw_text: str) -> tuple[str, str]:
     if not s:
         return "control", ""
 
-    # Re-check hard-excluded / remote / control tags in case they appeared after [群聊近期上下文] or [BRIDGE_NOTICE]
     for prefix in _EXCLUDED_HARD_PREFIXES:
         if s.startswith(prefix):
             return "hard_excluded", ""
@@ -289,6 +506,10 @@ def _extract_real_human_prompt_from_turn(raw_text: str) -> tuple[str, str]:
     for prefix in _CONTROL_TURN_PREFIXES:
         if s.startswith(prefix):
             return "control", ""
+
+    # If unclosed known system wrapper remains at start, skip turn instead of leaking
+    if re.match(r"^<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|ENVIRONMENT_CONTEXT|USER_REQUEST)\b", s, re.IGNORECASE):
+        return "control", ""
 
     stripped_att = _strip_attachment_and_context_blocks(s)
     stripped_att, _atts, _ctx = extract_message_attachments(stripped_att)
@@ -1121,6 +1342,11 @@ class StudioDataSources:
         projects_dir: Path | None = None,
         google_accounts_dir: Path | None = None,
         account_manager: Any | None = None,
+        state_files: Sequence[Path] | None = None,
+        title_cache_file: Path | None = None,
+        title_manager: session_titles.SessionTitleManager | None = None,
+        taint_file: Path | None = None,
+        workbench_state_file: Path | None = None,
     ) -> None:
         home = Path.home()
         agy_root = home / ".gemini" / "antigravity-cli"
@@ -1175,6 +1401,19 @@ class StudioDataSources:
         )
         # Bounded LRU cache keyed by (cid, filename, mtime_ns, size) for transcript inspection
         self._session_inspect_cache: OrderedDict[tuple[str, str, int, int], dict[str, Any]] = OrderedDict()
+        self.state_files = list(state_files) if state_files is not None else None
+        self._meta_file_cache: tuple[tuple[int, int], dict[str, dict[str, Any]], list[tuple[float, str, dict[str, Any]]]] | None = None
+        self._origins_cache: tuple[tuple[int, int] | None, dict[str, dict[str, Any]]] | None = None
+        self._bridge_scopes_cache: tuple[tuple[tuple[str, int, int], ...], dict[str, dict[str, Any]]] | None = None
+        self._worker_cids_cache: tuple[float, set[str]] | None = None
+        self._explicit_taint_file = Path(taint_file) if taint_file is not None else None
+        self._tainted_cids_cache: tuple[tuple[str, int, int] | None, set[str]] | None = None
+        self._explicit_workbench_state_file = Path(workbench_state_file) if workbench_state_file is not None else None
+        self._manual_renames_cache: tuple[tuple[str, int, int] | None, set[str]] | None = None
+        self.title_manager = title_manager or session_titles.SessionTitleManager(
+            cache_file=title_cache_file,
+            isolated_mode=self._isolated_mode,
+        )
 
     def read_live_browser_token(self) -> str:
         tok_path = self.live_browser_config_dir / "local.token"
@@ -1766,7 +2005,23 @@ class StudioDataSources:
             })
         return items
 
-    def get_allowed_projects(self) -> list[dict[str, str]]:
+    @staticmethod
+    def _project_sort_key(item: dict[str, str]) -> tuple[int, str, str]:
+        pid = str(item.get("id") or "")
+        name = str(item.get("name") or pid).strip().lower()
+        if pid == "bbw":
+            rank = 0
+        elif name == "agy-cli-bot":
+            rank = 1
+        elif name == "fed-chat-workspace":
+            rank = 2
+        elif pid == "default-cli-project":
+            rank = 99
+        else:
+            rank = 10
+        return (rank, name, pid)
+
+    def get_allowed_projects(self, *, include_merged: bool = False) -> list[dict[str, str]]:
         """Read server-side project whitelist from `projects_dir` (internal: includes `workdir`)."""
         items: list[dict[str, str]] = []
         seen_ids: set[str] = set()
@@ -1812,15 +2067,26 @@ class StudioDataSources:
                 "name": redact_secrets_only(name, max_len=80),
                 "workdir": wdir,
             })
+        if not include_merged and session_titles.is_unify_bbw_project_enabled():
+            has_bbw = any(p["id"] == "bbw" for p in items)
+            if has_bbw:
+                items = [p for p in items if p["id"] != "bbw-pipeline"]
+        if session_titles.is_stable_project_sort_enabled():
+            items.sort(key=self._project_sort_key)
         return items
 
-    def resolve_allowed_project(self, raw_project: str) -> dict[str, str] | None:
+    def resolve_allowed_project(
+        self,
+        raw_project: str,
+        *,
+        include_merged: bool = False,
+    ) -> dict[str, str] | None:
         """Resolve `raw_project` strictly against the server-side project whitelist."""
         q = str(raw_project or "").strip()
         if not q:
             return None
         q_low = q.lower()
-        for proj in self.get_allowed_projects():
+        for proj in self.get_allowed_projects(include_merged=include_merged):
             if proj["id"] == q or proj["id"].lower() == q_low or proj["name"].lower() == q_low:
                 return proj
         return None
@@ -2732,8 +2998,455 @@ class StudioDataSources:
             return cand, fname, st
         return None
 
+    @staticmethod
+    def _parse_iso_epoch(raw_ts: Any) -> float:
+        s = str(raw_ts or "").strip()
+        if not s:
+            return 0.0
+        try:
+            norm = s[:-1] + "+00:00" if s.endswith("Z") else s
+            # Truncate >6 fractional digits if needed for older Python compatibility
+            m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(\.\d+)?(.*)$", norm)
+            if m:
+                frac = (m.group(2) or "")[:7]
+                norm = f"{m.group(1)}{frac}{m.group(3) or ''}"
+            dt = datetime.datetime.fromisoformat(norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return 0.0
+
+    def _bbw_group_chat_ids(self) -> set[int]:
+        raw = os.environ.get("AGY_STUDIO_BBW_GROUP_CHAT_IDS", "").strip()
+        out: set[int] = set()
+        for part in raw.split(","):
+            s = part.strip()
+            if not s:
+                continue
+            try:
+                val = int(s)
+                if val < 0:
+                    out.add(val)
+            except ValueError:
+                continue
+        ok_dir, dir_fd, _ = _open_dir_chain_no_symlink_ro(self.bus_dir, ())
+        if ok_dir and dir_fd is not None:
+            try:
+                ok_f, cfg_raw, _ = _read_json_file_in_dirfd_ro(dir_fd, "team_config.json")
+                if ok_f and isinstance(cfg_raw, dict):
+                    raw_bbw = cfg_raw.get("bbw_chat_ids")
+                    if isinstance(raw_bbw, list):
+                        for item in raw_bbw:
+                            if not isinstance(item, bool):
+                                try:
+                                    v = int(item)
+                                    if v < 0:
+                                        out.add(v)
+                                except (TypeError, ValueError):
+                                    pass
+                    gmap = cfg_raw.get("group_projects")
+                    if isinstance(gmap, dict):
+                        for gk, gv in gmap.items():
+                            if str(gv or "").strip() == "bbw":
+                                try:
+                                    v = int(str(gk).strip())
+                                    if v < 0:
+                                        out.add(v)
+                                except ValueError:
+                                    pass
+            finally:
+                os.close(dir_fd)
+        return out
+
+    def _dev_group_chat_ids(self) -> set[int]:
+        raw = os.environ.get("AGY_STUDIO_DEV_GROUP_CHAT_IDS", "").strip()
+        out: set[int] = set()
+        for part in raw.split(","):
+            s = part.strip()
+            if not s:
+                continue
+            try:
+                val = int(s)
+                if val < 0:
+                    out.add(val)
+            except ValueError:
+                continue
+        mirror = self.resolve_tg_mirror()
+        if mirror.get("bound") and isinstance(mirror.get("chat_id"), int) and mirror["chat_id"] < 0:
+            out.add(int(mirror["chat_id"]))
+        return out
+
+    def _load_session_origins_ro(self) -> dict[str, dict[str, Any]]:
+        """Read-only cached snapshot of `BUS_DIR/session_origins.json`."""
+        target = self.bus_dir / "session_origins.json"
+        try:
+            st = os.lstat(target)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return {}
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._origins_cache = (None, {})
+            return {}
+        if self._origins_cache is not None and self._origins_cache[0] == sig:
+            return self._origins_cache[1]
+        origins = bot_profiles.list_session_origins(bus_dir=self.bus_dir)
+        self._origins_cache = (sig, origins)
+        return origins
+
+    def _resolve_taint_file_ro(self) -> Path:
+        if self._explicit_taint_file is not None:
+            return self._explicit_taint_file
+        env_val = os.environ.get("AGY_MEMORY_TAINT_FILE", "").strip()
+        if env_val:
+            return Path(env_val).expanduser()
+        if self._isolated_mode:
+            return self.cost_config_file.parent / "memory_taint.json"
+        return Path.home() / ".gemini" / "antigravity-cli" / "cache" / "memory_taint.json"
+
+    def _load_tainted_cids_ro(self) -> set[str]:
+        """Read-only snapshot of tainted conversation IDs via `memory_guard`."""
+        tf = self._resolve_taint_file_ro()
+        try:
+            if tf.parent.is_symlink():
+                return set()
+            st = os.lstat(tf)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return set()
+            sig: tuple[str, int, int] | None = (str(tf), st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._tainted_cids_cache = (None, set())
+            return set(memory_guard.get_tainted_cids(taint_file=tf))
+        if self._tainted_cids_cache is not None and self._tainted_cids_cache[0] == sig:
+            return self._tainted_cids_cache[1]
+        tainted = set(memory_guard.get_tainted_cids(taint_file=tf))
+        self._tainted_cids_cache = (sig, tainted)
+        return tainted
+
+    def _resolve_workbench_state_file_ro(self) -> Path:
+        if self._explicit_workbench_state_file is not None:
+            return self._explicit_workbench_state_file
+        env_val = os.environ.get("AGY_STUDIO_WORKBENCH_STATE_FILE", "").strip()
+        if env_val:
+            return Path(env_val).expanduser()
+        if self._isolated_mode:
+            return self.cost_config_file.parent / "studio_workbench_state.json"
+        return Path.home() / ".config" / "agy-tg-bridge" / "studio_workbench_state.json"
+
+    def _load_manual_session_renames_ro(self) -> set[str]:
+        """Read-only cached set of `cid`s that already have a manual rename in `sessionRenames`."""
+        wb_path = self._resolve_workbench_state_file_ro()
+        try:
+            if wb_path.parent.is_symlink():
+                return set()
+            st = os.lstat(wb_path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                return set()
+            sig: tuple[str, int, int] = (str(wb_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._manual_renames_cache = (None, set())
+            return set()
+        if self._manual_renames_cache is not None and self._manual_renames_cache[0] == sig:
+            return self._manual_renames_cache[1]
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(wb_path), flags)
+        except OSError:
+            return set()
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > 2 * 1024 * 1024:
+                return set()
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                fd = -1
+                doc = json.load(fh)
+        except Exception:
+            return set()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        state_obj = doc.get("state") if (isinstance(doc, dict) and isinstance(doc.get("state"), dict)) else doc
+        renames_raw = state_obj.get("sessionRenames") if isinstance(state_obj, dict) else None
+        out: set[str] = set()
+        if isinstance(renames_raw, dict):
+            for k, v in renames_raw.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    out.add(k.strip())
+        self._manual_renames_cache = (sig, out)
+        return out
+
+    def _load_bridge_scopes_ro(self) -> dict[str, dict[str, Any]]:
+        """Read-only cached mapping `cid -> {scope_key, chat_id, explicit_project, source}` from bridge state files."""
+        candidates: list[Path] = []
+        if self.state_files is not None:
+            candidates = list(self.state_files)
+        elif not self._isolated_mode:
+            home = Path.home()
+            try:
+                candidates = sorted(home.glob(".agy-tg-bridge*-state.json"))
+            except OSError:
+                candidates = []
+        if not candidates:
+            return {}
+
+        sig_list: list[tuple[str, int, int]] = []
+        valid_paths: list[Path] = []
+        for p in candidates:
+            try:
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 4 * 1024 * 1024:
+                    continue
+                sig_list.append((str(p), st.st_mtime_ns, st.st_size))
+                valid_paths.append(p)
+            except OSError:
+                continue
+        sig_key = tuple(sig_list)
+        if self._bridge_scopes_cache is not None and self._bridge_scopes_cache[0] == sig_key:
+            return self._bridge_scopes_cache[1]
+
+        by_cid: dict[str, dict[str, Any]] = {}
+        for p in valid_paths:
+            doc = _read_json_ro(p, None)
+            if not isinstance(doc, dict):
+                continue
+            scopes = doc.get("scopes")
+            if not isinstance(scopes, dict):
+                continue
+            for skey, sv in scopes.items():
+                if not isinstance(sv, dict):
+                    continue
+                cid = str(sv.get("conversation_id") or "").strip()
+                if not studio_ipc.is_valid_cid(cid):
+                    continue
+                sk_str = str(skey or "").strip()
+                parsed_chat_id: int | None = None
+                src = ""
+                if sk_str.startswith(("web:", "room:")):
+                    src = "web"
+                elif not sk_str.startswith(("team_mirror:", "bus:")):
+                    head = sk_str.split(":", 1)[0]
+                    try:
+                        c_int = int(head)
+                        if c_int != 0:
+                            parsed_chat_id = c_int
+                            src = "tg"
+                    except ValueError:
+                        pass
+                proj = _sanitize_slug(sv.get("project") or "", max_len=64) if sv.get("project") else ""
+                prev = by_cid.get(cid)
+                # Prefer negative group chat scope or explicit web scope over ambiguous fallback
+                if prev is None or (
+                    prev.get("chat_id") is None and parsed_chat_id is not None
+                ) or (
+                    isinstance(parsed_chat_id, int) and parsed_chat_id < 0 and not (isinstance(prev.get("chat_id"), int) and prev["chat_id"] < 0)
+                ):
+                    by_cid[cid] = {
+                        "scope_key": sk_str,
+                        "chat_id": parsed_chat_id,
+                        "explicit_project": proj,
+                        "source": src,
+                    }
+        self._bridge_scopes_cache = (sig_key, by_cid)
+        return by_cid
+
+    def _load_meta_conversations_ro(self) -> tuple[dict[str, dict[str, Any]], list[tuple[float, str, dict[str, Any]]]]:
+        """Cached read-only load & pre-sort of `meta_file` (`conversation_metadata.json`)."""
+        try:
+            st = os.lstat(self.meta_file)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return {}, []
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return {}, []
+        if self._meta_file_cache is not None and self._meta_file_cache[0] == sig:
+            return self._meta_file_cache[1], self._meta_file_cache[2]
+
+        meta_doc = _read_json_ro(self.meta_file, {})
+        convs_raw = meta_doc.get("conversations") if isinstance(meta_doc, dict) else {}
+        if not isinstance(convs_raw, dict):
+            self._meta_file_cache = (sig, {}, [])
+            return {}, []
+
+        by_cid: dict[str, dict[str, Any]] = {}
+        sortable: list[tuple[float, str, dict[str, Any]]] = []
+        for cid_k, entry in convs_raw.items():
+            cid_s = str(cid_k or "").strip()
+            if not studio_ipc.is_valid_cid(cid_s) or not isinstance(entry, dict):
+                continue
+            by_cid[cid_s] = entry
+            s = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
+            upd_s = str(s.get("UpdatedAt") or entry.get("last_modified_time") or "")
+            ts = self._parse_iso_epoch(upd_s)
+            sortable.append((ts, cid_s, entry))
+        sortable.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        self._meta_file_cache = (sig, by_cid, sortable)
+        return by_cid, sortable
+
+    def _effective_trusted_origin(
+        self,
+        cid: str,
+        *,
+        origins_map: dict[str, dict[str, Any]] | None = None,
+        bridge_scopes: dict[str, dict[str, Any]] | None = None,
+        meta_entry: dict[str, Any] | None = None,
+        db_group_id: str = "",
+        db_source: str = "",
+    ) -> dict[str, Any]:
+        orig = (origins_map or {}).get(cid)
+        b_sc = (bridge_scopes or {}).get(cid)
+        m_ent = meta_entry if isinstance(meta_entry, dict) else {}
+
+        scope_key = ""
+        chat_id: int | None = None
+        source = ""
+        session_kind = ""
+        explicit_project = ""
+
+        if isinstance(orig, dict):
+            scope_key = str(orig.get("scope_key") or "").strip()
+            raw_c = orig.get("chat_id")
+            if isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c != 0:
+                chat_id = raw_c
+            source = str(orig.get("source") or "").strip().lower()
+            session_kind = str(orig.get("session_kind") or "").strip().lower()
+            explicit_project = _sanitize_slug(orig.get("explicit_project_id") or "", max_len=64)
+
+        if isinstance(b_sc, dict):
+            if not scope_key:
+                scope_key = str(b_sc.get("scope_key") or "").strip()
+            if chat_id is None and isinstance(b_sc.get("chat_id"), int) and b_sc["chat_id"] != 0:
+                chat_id = b_sc["chat_id"]
+            if not source and b_sc.get("source"):
+                source = str(b_sc["source"]).strip().lower()
+            if not explicit_project and b_sc.get("explicit_project"):
+                explicit_project = str(b_sc["explicit_project"])
+
+        m_src = str(m_ent.get("source") or "").strip().lower()
+        if not source and m_src in ("web", "tg"):
+            source = m_src
+        if not scope_key and isinstance(m_ent.get("scope_key"), str):
+            scope_key = m_ent["scope_key"].strip()
+        if chat_id is None and isinstance(m_ent.get("chat_id"), int) and not isinstance(m_ent.get("chat_id"), bool):
+            if m_ent["chat_id"] != 0:
+                chat_id = m_ent["chat_id"]
+        if not session_kind and isinstance(m_ent.get("session_kind"), str):
+            session_kind = m_ent["session_kind"].strip().lower()
+
+        if not source and db_source.strip().lower() in ("web", "tg"):
+            source = db_source.strip().lower()
+        if chat_id is None and db_group_id:
+            try:
+                g_int = int(str(db_group_id).strip())
+                if g_int != 0:
+                    chat_id = g_int
+            except ValueError:
+                pass
+
+        return {
+            "scope_key": scope_key,
+            "chat_id": chat_id,
+            "source": source,
+            "session_kind": session_kind,
+            "explicit_project": explicit_project,
+        }
+
+    def project_session_membership(
+        self,
+        cid: str,
+        raw_project_id: str,
+        origin_info: dict[str, Any] | None = None,
+        *,
+        allowed_project_ids: set[str] | None = None,
+        bbw_group_ids: set[int] | None = None,
+        diagnose: bool = False,
+    ) -> str | tuple[str, dict[str, Any] | None]:
+        """Project Studio `project_id` under Scheme A (`bbw` unification) without mutating disk/DB.
+
+        Preserves any explicit legitimate project binding (e.g. `agy-cli-bot`) and
+        returns a conflict diagnostic when `diagnose=True`.
+        """
+        raw_pid = _sanitize_slug(raw_project_id or "", max_len=64)
+        if not session_titles.is_unify_bbw_project_enabled():
+            return (raw_pid, None) if diagnose else raw_pid
+
+        if allowed_project_ids is None:
+            allowed_project_ids = {p["id"] for p in self.get_allowed_projects(include_merged=True)}
+        bbw_exists = "bbw" in allowed_project_ids
+        if not bbw_exists:
+            return (raw_pid, None) if diagnose else raw_pid
+
+        if raw_pid == "bbw-pipeline":
+            diag = {"projected_from": "bbw-pipeline", "projected_to": "bbw", "conflict": False}
+            return ("bbw", diag) if diagnose else "bbw"
+
+        info = origin_info or {}
+        src = str(info.get("source") or "").strip().lower()
+        scope_key = str(info.get("scope_key") or "").strip()
+        chat_id = info.get("chat_id")
+        if bbw_group_ids is None:
+            bbw_group_ids = self._bbw_group_chat_ids()
+
+        is_bbw_group = (
+            src != "web"
+            and not scope_key.startswith(("web:", "room:"))
+            and isinstance(chat_id, int)
+            and not isinstance(chat_id, bool)
+            and chat_id in bbw_group_ids
+        )
+        if is_bbw_group:
+            explicit_proj = _sanitize_slug(info.get("explicit_project") or "", max_len=64)
+            if explicit_proj and allowed_project_ids and explicit_proj not in allowed_project_ids:
+                explicit_proj = ""
+            eff_bound = raw_pid if (raw_pid and raw_pid != "default-cli-project") else explicit_proj
+            if not eff_bound or eff_bound in ("default-cli-project", "bbw", "bbw-pipeline"):
+                diag = {"projected_from": raw_pid or "unset", "projected_to": "bbw", "conflict": False}
+                return ("bbw", diag) if diagnose else "bbw"
+            # Explicit binding to another legitimate project is preserved (S1)
+            diag = {
+                "conflict": True,
+                "reason": "explicit_project_preserved",
+                "kept_project_id": eff_bound,
+                "suggested_project_id": "bbw",
+                "cid": cid,
+            }
+            return (eff_bound, diag) if diagnose else eff_bound
+
+        return (raw_pid, None) if diagnose else raw_pid
+
+    def resolve_session_source_badge(
+        self,
+        *,
+        origin_info: dict[str, Any] | None = None,
+        is_tg_wrapper: bool = False,
+        bbw_group_ids: set[int] | None = None,
+        dev_group_ids: set[int] | None = None,
+    ) -> tuple[str, str, str]:
+        """Compute `(legacy_source, source_kind, source_label)` strictly from trusted origin metadata (S6)."""
+        info = origin_info or {}
+        scope_key = str(info.get("scope_key") or "").strip()
+        src = str(info.get("source") or "").strip().lower()
+        chat_id = info.get("chat_id")
+
+        if scope_key.startswith(("web:", "room:")) or src == "web":
+            return "web", "web", "Web"
+
+        if isinstance(chat_id, int) and not isinstance(chat_id, bool) and chat_id != 0:
+            b_ids = bbw_group_ids if bbw_group_ids is not None else self._bbw_group_chat_ids()
+            d_ids = dev_group_ids if dev_group_ids is not None else self._dev_group_chat_ids()
+            if chat_id in b_ids:
+                return "tg", "tg_bbw_group", "TG·BBW群"
+            if chat_id in d_ids:
+                return "tg", "tg_dev_group", "TG·开发群"
+            if chat_id > 0:
+                return "tg", "tg_dm", "TG·私聊"
+            return "tg", "unknown", "来源未知"
+
+        if src == "tg" or is_tg_wrapper:
+            return "tg", "unknown", "来源未知"
+        return "session", "unknown", "来源未知"
+
     def _inspect_session_transcript(self, cid: str) -> dict[str, Any] | None:
-        """Bounded, symlink/FIFO-safe transcript inspector with `(cid, filename, mtime_ns, size)` LRU cache."""
+        """Bounded, symlink/FIFO-safe single-open transcript inspector with `(cid, filename, mtime_ns, size)` LRU cache."""
         resolved = self._resolve_safe_transcript_path(cid)
         if resolved is None:
             return None
@@ -2750,7 +3463,10 @@ class StudioDataSources:
         except OSError:
             return None
 
-        user_turns: list[str] = []
+        head_user_turns: list[str] = []
+        tail_user_turns: list[str] = []
+        non_user_lines = 0
+        has_memory_readonly = False
         lines_scanned = 0
         bytes_read = 0
         try:
@@ -2763,20 +3479,22 @@ class StudioDataSources:
                 buf = bytearray()
                 oversized_line = False
                 eof = False
+                chunk = b""
+                start = 0
                 while (
                     not eof
                     and bytes_read < _SESSION_TRANSCRIPT_MAX_FILE_BYTES
                     and lines_scanned < _SESSION_TRANSCRIPT_MAX_LINES
-                    and len(user_turns) < _SESSION_TRANSCRIPT_MAX_USER_TURNS
+                    and len(head_user_turns) < _SESSION_TRANSCRIPT_MAX_USER_TURNS
                 ):
                     to_read = min(_TRANSCRIPT_CHUNK_BYTES, _SESSION_TRANSCRIPT_MAX_FILE_BYTES - bytes_read)
                     chunk = fh.read(to_read)
                     if not chunk:
                         eof = True
+                        start = 0
                     else:
                         bytes_read += len(chunk)
-
-                    start = 0
+                        start = 0
                     while start < len(chunk):
                         nl = chunk.find(b"\n", start)
                         if nl < 0:
@@ -2808,23 +3526,30 @@ class StudioDataSources:
                                     obj = json.loads(raw_line.decode("utf-8", errors="replace"))
                                 except Exception:
                                     obj = None
-                                if isinstance(obj, dict) and str(obj.get("type") or "") == "USER_INPUT":
-                                    user_turns.append(str(obj.get("content") or ""))
+                                if isinstance(obj, dict):
+                                    t_type = str(obj.get("type") or "")
+                                    t_content = str(obj.get("content") or "")
+                                    if "[AGY_MEMORY_READONLY=1]" in t_content:
+                                        has_memory_readonly = True
+                                    if t_type == "USER_INPUT":
+                                        head_user_turns.append(t_content)
+                                    elif t_type:
+                                        non_user_lines += 1
                         else:
                             buf.clear()
                         if (
                             lines_scanned >= _SESSION_TRANSCRIPT_MAX_LINES
-                            or len(user_turns) >= _SESSION_TRANSCRIPT_MAX_USER_TURNS
+                            or len(head_user_turns) >= _SESSION_TRANSCRIPT_MAX_USER_TURNS
                         ):
                             break
 
-                # Process trailing final line without newline
+                # Process trailing final line without newline when at EOF
                 if (
                     eof
                     and buf
                     and not oversized_line
                     and lines_scanned < _SESSION_TRANSCRIPT_MAX_LINES
-                    and len(user_turns) < _SESSION_TRANSCRIPT_MAX_USER_TURNS
+                    and len(head_user_turns) < _SESSION_TRANSCRIPT_MAX_USER_TURNS
                 ):
                     raw_line = bytes(buf)
                     if raw_line.strip():
@@ -2832,46 +3557,121 @@ class StudioDataSources:
                             obj = json.loads(raw_line.decode("utf-8", errors="replace"))
                         except Exception:
                             obj = None
-                        if isinstance(obj, dict) and str(obj.get("type") or "") == "USER_INPUT":
-                            user_turns.append(str(obj.get("content") or ""))
+                        if isinstance(obj, dict):
+                            t_type = str(obj.get("type") or "")
+                            t_content = str(obj.get("content") or "")
+                            if "[AGY_MEMORY_READONLY=1]" in t_content:
+                                has_memory_readonly = True
+                            if t_type == "USER_INPUT":
+                                head_user_turns.append(t_content)
+                            elif t_type:
+                                non_user_lines += 1
+
+                # Tail scan in the SAME single file handle when file has unread tail content
+                head_stop_offset = bytes_read - max(0, len(chunk) - start)
+                if fst.st_size > head_stop_offset and not eof:
+                    tail_start = max(head_stop_offset, fst.st_size - _SESSION_TRANSCRIPT_TAIL_BYTES)
+                    fh.seek(tail_start)
+                    tail_raw = fh.read(_SESSION_TRANSCRIPT_TAIL_BYTES)
+                    if tail_start > head_stop_offset:
+                        first_nl = tail_raw.find(b"\n")
+                        if first_nl >= 0:
+                            tail_raw = tail_raw[first_nl + 1 :]
+                        else:
+                            tail_raw = b""
+                    if tail_raw:
+                        tail_lines = tail_raw.splitlines()
+                        if len(tail_lines) > _SESSION_TRANSCRIPT_TAIL_MAX_LINES:
+                            tail_lines = tail_lines[-_SESSION_TRANSCRIPT_TAIL_MAX_LINES:]
+                        for raw_line in tail_lines:
+                            if len(raw_line) > _SESSION_TRANSCRIPT_MAX_LINE_BYTES or not raw_line.strip():
+                                continue
+                            try:
+                                obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                            except Exception:
+                                obj = None
+                            if isinstance(obj, dict):
+                                t_content = str(obj.get("content") or "")
+                                if "[AGY_MEMORY_READONLY=1]" in t_content:
+                                    has_memory_readonly = True
+                                if str(obj.get("type") or "") == "USER_INPUT":
+                                    tail_user_turns.append(t_content)
+                        if len(tail_user_turns) > _SESSION_TRANSCRIPT_MAX_USER_TURNS:
+                            tail_user_turns = tail_user_turns[-_SESSION_TRANSCRIPT_MAX_USER_TURNS:]
         except OSError:
             return None
         finally:
             if fd >= 0:
                 os.close(fd)
 
-        is_tg = any(_has_tg_source_marker(t) for t in user_turns)
-        has_worker_profile = any(bool(_WORKER_ROLE_PROFILE_RE.search(t)) for t in user_turns)
+        is_tg = any(_has_tg_source_marker(t) for t in head_user_turns) or any(
+            _has_tg_source_marker(t) for t in tail_user_turns
+        )
+        has_worker_profile = any(bool(_WORKER_ROLE_PROFILE_RE.search(t)) for t in head_user_turns)
         excluded = False
         first_kind = ""
-        human_prompt = ""
+        first_human_prompt = ""
+        latest_human_prompt = ""
+        recent_human_turns: list[str] = []
 
-        for idx, raw_turn in enumerate(user_turns):
+        for idx, raw_turn in enumerate(head_user_turns):
             kind, extracted = _extract_real_human_prompt_from_turn(raw_turn)
             if idx == 0:
                 first_kind = kind
             if kind == "canary":
                 excluded = True
                 break
-            if idx == 0 and kind in ("hard_excluded", "remote_untrusted"):
+            if idx == 0 and kind in ("hard_excluded", "remote_untrusted", "fast_group_reply"):
                 excluded = True
                 break
-            if kind == "human" and not human_prompt:
-                human_prompt = extracted
+            if kind == "human" and extracted:
+                if not first_human_prompt:
+                    first_human_prompt = extracted
+                latest_human_prompt = extracted
+                recent_human_turns.append(extracted)
+
+        if not excluded and tail_user_turns:
+            tail_human_turns: list[str] = []
+            for raw_turn in tail_user_turns:
+                kind, extracted = _extract_real_human_prompt_from_turn(raw_turn)
+                if kind == "canary":
+                    excluded = True
+                    break
+                if kind == "human" and extracted:
+                    tail_human_turns.append(extracted)
+            if tail_human_turns:
+                latest_human_prompt = tail_human_turns[-1]
+                recent_human_turns = tail_human_turns[-3:]
+
+        recent_human_turns = recent_human_turns[-3:]
+        human_prompt = latest_human_prompt or first_human_prompt
 
         if not excluded:
             if first_kind == "remote_batch_done" and not human_prompt:
                 excluded = True
             elif has_worker_profile and not human_prompt:
                 excluded = True
+            elif (len(head_user_turns) > 0 or len(tail_user_turns) > 0) and not human_prompt:
+                excluded = True
+            elif len(head_user_turns) == 0 and not human_prompt and non_user_lines > 0:
+                excluded = True
 
+        content_version = session_titles.compute_content_version(
+            recent_human_turns, fallback_text=human_prompt
+        )
         result = {
             "filename": fname,
-            "user_turns_seen": len(user_turns),
+            "user_turns_seen": len(head_user_turns) + len(tail_user_turns),
+            "has_system_shell_only": (len(head_user_turns) == 0 and not human_prompt and non_user_lines > 0),
             "excluded": excluded,
             "human_prompt": human_prompt,
+            "first_human_prompt": first_human_prompt,
+            "latest_human_prompt": human_prompt,
+            "recent_human_turns": recent_human_turns,
+            "content_version": content_version,
             "is_tg": is_tg,
             "has_worker_profile": has_worker_profile,
+            "is_tainted": has_memory_readonly,
         }
         self._session_inspect_cache[actual_key] = result
         self._session_inspect_cache.move_to_end(actual_key)
@@ -2879,10 +3679,11 @@ class StudioDataSources:
             self._session_inspect_cache.popitem(last=False)
         return result
 
-    def _lookup_session_raw_meta(self, cid: str) -> tuple[bool, str, str]:
-        """Return `(meta_excluded, db_preview, meta_preview)` for a single `cid`."""
+    def _lookup_session_raw_meta(self, cid: str) -> tuple[bool, str, str, Any]:
+        """Return `(meta_excluded, db_preview, meta_preview, workspace_uris)` for a single `cid`."""
         db_preview = ""
         meta_preview = ""
+        ws_uris: Any = None
         if self.summaries_db.is_file():
             try:
                 conn = sqlite3.connect(f"file:{self.summaries_db}?mode=ro", uri=True, timeout=1.5)
@@ -2895,22 +3696,24 @@ class StudioDataSources:
                     conn.close()
                 if row is not None:
                     db_preview = str(row[0] or "")
+                    ws_uris = row[1]
                     if studio_ipc.is_excluded_session_meta(
                         {"workspace_uris": row[1], "agent_name": row[2]}
                     ):
-                        return True, db_preview, meta_preview
+                        return True, db_preview, meta_preview, ws_uris
             except Exception:
                 pass
         if self.meta_file.is_file():
-            meta_doc = _read_json_ro(self.meta_file, {})
-            convs = meta_doc.get("conversations") if isinstance(meta_doc, dict) else {}
-            entry = convs.get(cid) if isinstance(convs, dict) else None
+            by_cid, _ = self._load_meta_conversations_ro()
+            entry = by_cid.get(cid)
             if isinstance(entry, dict):
                 if studio_ipc.is_excluded_session_meta(entry):
-                    return True, db_preview, meta_preview
+                    return True, db_preview, meta_preview, ws_uris
                 s = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
                 meta_preview = str(s.get("Preview") or "")
-        return False, db_preview, meta_preview
+                if ws_uris is None:
+                    ws_uris = s.get("WorkspaceURIs") or entry.get("workspace_uris")
+        return False, db_preview, meta_preview, ws_uris
 
     def is_session_excluded(
         self,
@@ -2918,11 +3721,13 @@ class StudioDataSources:
         *,
         db_preview: str | None = None,
         meta_preview: str | None = None,
+        workspace_uris: Any = None,
         worker_cids: set[str] | None = None,
+        origin_info: dict[str, Any] | None = None,
         transcript_info: dict[str, Any] | None = None,
         transcript_inspected: bool = False,
     ) -> bool:
-        """Single source of truth for excluding background/worker/scheduled/canary sessions."""
+        """Single source of truth for excluding background/worker/scheduled/canary/noise sessions."""
         if not studio_ipc.is_valid_cid(cid):
             return True
 
@@ -2930,25 +3735,51 @@ class StudioDataSources:
         if cid in w_cids:
             return True
 
+        noise_v2 = session_titles.is_noise_filter_v2_enabled()
+        if noise_v2:
+            eff_origin = origin_info
+            if eff_origin is None:
+                eff_origin = self._load_session_origins_ro().get(cid)
+            if isinstance(eff_origin, dict):
+                skind = str(eff_origin.get("session_kind") or "").strip().lower()
+                if skind in _EXCLUDED_SESSION_KINDS:
+                    return True
+
+        ws_val = workspace_uris
         if db_preview is None and meta_preview is None:
-            meta_excl, db_p, meta_p = self._lookup_session_raw_meta(cid)
+            meta_excl, db_p, meta_p, looked_ws = self._lookup_session_raw_meta(cid)
             if meta_excl:
                 return True
+            if ws_val is None:
+                ws_val = looked_ws
         else:
             db_p = str(db_preview or "")
             meta_p = str(meta_preview or "")
 
+        if noise_v2 and _is_registered_test_workspace_uris(ws_val):
+            return True
+
         info = transcript_info if transcript_inspected else self._inspect_session_transcript(cid)
-        if info is not None and info.get("user_turns_seen", 0) > 0:
-            if info.get("excluded"):
+        if info is not None:
+            if info.get("user_turns_seen", 0) > 0:
+                return bool(info.get("excluded"))
+            if noise_v2 and info.get("has_system_shell_only"):
                 return True
-            return False
 
         # Fallback when no transcript exists (or 0 USER_INPUT turns): check DB/meta previews
         for raw_prev in (db_p, meta_p):
             if not raw_prev:
                 continue
-            if any(m in raw_prev for m in _EXCLUDED_PREVIEW_MARKERS):
+            stripped_prev = raw_prev.lstrip()
+            if noise_v2 and _is_fast_group_reply_wrapper(stripped_prev):
+                return True
+            if any(stripped_prev.startswith(m) for m in _EXCLUDED_HARD_PREFIXES):
+                return True
+            if stripped_prev.startswith(_CANARY_HOOK_MARKER):
+                return True
+            if stripped_prev.startswith("[REMOTE_AGENT_UNTRUSTED"):
+                return True
+            if not noise_v2 and any(m in raw_prev for m in _EXCLUDED_PREVIEW_MARKERS):
                 return True
         return False
 
@@ -2959,80 +3790,30 @@ class StudioDataSources:
         bot: str | None = None,
         source: str | None = None,
         q: str | None = None,
+        project_id: str | None = None,
+        per_project_limit: int | None = None,
     ) -> dict[str, Any]:
-        safe_limit = max(1, min(100, 30 if limit is None else int(limit)))
+        safe_limit = max(1, min(200, 30 if limit is None else int(limit)))
+        safe_per_proj = (
+            max(1, min(100, int(per_project_limit)))
+            if per_project_limit is not None and int(per_project_limit) > 0
+            else None
+        )
+        proj_filter = _sanitize_slug(project_id or "", max_len=64) if project_id else ""
         q_low = (q or "").strip().lower()
         src_filter = (source or "all").strip().lower()
         bot_filter = bot_bus.normalize_handle(bot or "") if bot else ""
 
         worker_cids = self._collect_local_bus_worker_cids()
-        raw_rows: dict[str, dict[str, Any]] = {}
-
-        if self.summaries_db.is_file():
-            try:
-                conn = sqlite3.connect(f"file:{self.summaries_db}?mode=ro", uri=True, timeout=2.0)
-                try:
-                    rows = conn.execute(
-                        "SELECT last_modified_time, conversation_id, preview, workspace_uris, project_id, agent_name "
-                        "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 300"
-                    ).fetchall()
-                finally:
-                    conn.close()
-                for upd, cid, preview, ws_raw, pid, agent_name in rows:
-                    cid_s = str(cid or "").strip()
-                    if not studio_ipc.is_valid_cid(cid_s):
-                        continue
-                    if studio_ipc.is_excluded_session_meta(
-                        {"workspace_uris": ws_raw, "agent_name": agent_name}
-                    ):
-                        continue
-                    prev_s = str(preview or "")
-                    raw_rows[cid_s] = {
-                        "cid": cid_s,
-                        "updated_at": str(upd or ""),
-                        "db_preview": prev_s,
-                        "meta_preview": "",
-                        "project_id": _sanitize_slug(pid or "", max_len=64),
-                        "source": "tg" if _has_tg_source_marker(prev_s) else "session",
-                        "bot": "",
-                    }
-            except Exception:
-                pass
-
-        if self.meta_file.is_file():
-            meta_doc = _read_json_ro(self.meta_file, {})
-            convs = meta_doc.get("conversations") if isinstance(meta_doc, dict) else {}
-            if isinstance(convs, dict):
-                for cid_k, entry in convs.items():
-                    cid_s = str(cid_k or "").strip()
-                    if not studio_ipc.is_valid_cid(cid_s) or not isinstance(entry, dict):
-                        continue
-                    if studio_ipc.is_excluded_session_meta(entry):
-                        raw_rows.pop(cid_s, None)
-                        continue
-                    s = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
-                    prev_s = str(s.get("Preview") or "")
-                    if cid_s not in raw_rows:
-                        raw_src = str(entry.get("source") or "").strip().lower()
-                        inferred_src = raw_src or ("tg" if _has_tg_source_marker(prev_s) else "session")
-                        raw_rows[cid_s] = {
-                            "cid": cid_s,
-                            "updated_at": str(s.get("UpdatedAt") or ""),
-                            "db_preview": "",
-                            "meta_preview": prev_s,
-                            "project_id": _sanitize_slug(s.get("ProjectID") or "", max_len=64),
-                            "source": inferred_src,
-                            "bot": _sanitize_slug(entry.get("bot") or "", max_len=64),
-                        }
-                    else:
-                        raw_rows[cid_s]["meta_preview"] = prev_s
-                        if not raw_rows[cid_s]["bot"] and entry.get("bot"):
-                            raw_rows[cid_s]["bot"] = _sanitize_slug(entry.get("bot") or "", max_len=64)
-                        if raw_rows[cid_s]["source"] != "tg" and (
-                            str(entry.get("source") or "").strip().lower() == "tg"
-                            or _has_tg_source_marker(prev_s)
-                        ):
-                            raw_rows[cid_s]["source"] = "tg"
+        tainted_cids = self._load_tainted_cids_ro()
+        manual_renamed_cids = self._load_manual_session_renames_ro()
+        origins_map = self._load_session_origins_ro()
+        bridge_scopes = self._load_bridge_scopes_ro()
+        bbw_group_ids = self._bbw_group_chat_ids()
+        dev_group_ids = self._dev_group_chat_ids()
+        allowed_projects = self.get_allowed_projects(include_merged=True)
+        allowed_project_ids = {p["id"] for p in allowed_projects}
+        meta_by_cid, meta_sorted = self._load_meta_conversations_ro()
 
         wt_by_cid: dict[str, dict[str, Any]] = {}
         try:
@@ -3044,9 +3825,8 @@ class StudioDataSources:
                 if not wt_cid:
                     continue
                 pid_wt = str(wt_meta.get("project_id") or "").strip()
-                # Verify worktree directory still exists (non-symlink) if project is whitelisted
                 if pid_wt:
-                    proj_wt = self.resolve_allowed_project(pid_wt)
+                    proj_wt = self.resolve_allowed_project(pid_wt, include_merged=True)
                     if proj_wt and proj_wt.get("workdir"):
                         ok_d, _p, _sc, _e = bot_bus.resolve_studio_worktree_dir(proj_wt["workdir"], wt_id)
                         if not ok_d:
@@ -3055,76 +3835,319 @@ class StudioDataSources:
         except Exception:
             pass
 
-        items: list[dict[str, Any]] = []
-        for row in raw_rows.values():
-            cid_s = row["cid"]
-            db_prev = str(row.get("db_preview") or "")
-            meta_prev = str(row.get("meta_preview") or "")
+        kept_items: list[dict[str, Any]] = []
+        seen_cids: set[str] = set()
+        proj_counts: dict[str, int] = {}
+
+        def _process_candidate(
+            *,
+            cid_s: str,
+            upd_str: str,
+            db_prev: str,
+            meta_prev: str,
+            ws_raw: Any,
+            raw_pid: str,
+            agent_name: str,
+            db_source: str,
+            db_group_id: str,
+            meta_entry: dict[str, Any] | None,
+            bot_hint: str,
+        ) -> None:
+            if cid_s in seen_cids or not studio_ipc.is_valid_cid(cid_s):
+                return
+            seen_cids.add(cid_s)
+
+            if studio_ipc.is_excluded_session_meta(
+                {"workspace_uris": ws_raw, "agent_name": agent_name}
+            ):
+                return
+            if isinstance(meta_entry, dict) and studio_ipc.is_excluded_session_meta(meta_entry):
+                return
+
+            origin_info = self._effective_trusted_origin(
+                cid_s,
+                origins_map=origins_map,
+                bridge_scopes=bridge_scopes,
+                meta_entry=meta_entry,
+                db_group_id=db_group_id,
+                db_source=db_source,
+            )
+
+            # Fast pre-check before opening transcript file on disk
+            if cid_s in worker_cids:
+                return
+            if session_titles.is_noise_filter_v2_enabled():
+                if origin_info.get("session_kind") in _EXCLUDED_SESSION_KINDS:
+                    return
+                if _is_registered_test_workspace_uris(ws_raw):
+                    return
+                if db_prev.lstrip().startswith(_CANARY_HOOK_MARKER) or _is_fast_group_reply_wrapper(db_prev):
+                    return
+
             t_info = self._inspect_session_transcript(cid_s)
             if self.is_session_excluded(
                 cid_s,
                 db_preview=db_prev,
                 meta_preview=meta_prev,
+                workspace_uris=ws_raw,
                 worker_cids=worker_cids,
+                origin_info=origin_info,
                 transcript_info=t_info,
                 transcript_inspected=True,
             ):
-                continue
+                return
 
-            # Determine source BEFORE stripping system/TG wrappers
-            item_src = str(row.get("source") or "session").lower()
-            if (t_info and t_info.get("is_tg")) or _has_tg_source_marker(db_prev) or _has_tg_source_marker(meta_prev):
-                item_src = "tg"
+            # Project projection (Scheme A) BEFORE project filter & pagination (S1, S7)
+            eff_pid = str(
+                self.project_session_membership(
+                    cid_s,
+                    raw_pid,
+                    origin_info,
+                    allowed_project_ids=allowed_project_ids,
+                    bbw_group_ids=bbw_group_ids,
+                )
+            )
+            bound_wt = wt_by_cid.get(cid_s)
+            if not eff_pid and bound_wt is not None and bound_wt.get("project_id"):
+                eff_pid = str(
+                    self.project_session_membership(
+                        cid_s,
+                        str(bound_wt["project_id"]),
+                        origin_info,
+                        allowed_project_ids=allowed_project_ids,
+                        bbw_group_ids=bbw_group_ids,
+                    )
+                )
+            if proj_filter and eff_pid != proj_filter:
+                return
 
-            # Extract clean real human prompt (transcript preferred -> fallback to DB/meta preview)
+            # Trusted source & badge (S6)
+            is_tg_wrap = bool(
+                (t_info and t_info.get("is_tg"))
+                or _has_tg_source_marker(db_prev)
+                or _has_tg_source_marker(meta_prev)
+            )
+            item_src, source_kind, source_label = self.resolve_session_source_badge(
+                origin_info=origin_info,
+                is_tg_wrapper=is_tg_wrap,
+                bbw_group_ids=bbw_group_ids,
+                dev_group_ids=dev_group_ids,
+            )
+
+            item_bot = bot_hint or (
+                _sanitize_slug(meta_entry.get("bot") or "", max_len=64) if isinstance(meta_entry, dict) else ""
+            )
+            if src_filter not in ("", "all") and item_src != src_filter:
+                return
+            if bot_filter and item_bot and bot_bus.normalize_handle(item_bot) != bot_filter:
+                return
+
+            # Extract clean real human prompt (latest intent preferred -> fallback to DB/meta preview)
             raw_human = ""
+            recent_turns: list[str] = []
+            content_version = ""
             if t_info and t_info.get("human_prompt"):
                 raw_human = str(t_info["human_prompt"])
+                recent_turns = list(t_info.get("recent_human_turns") or [raw_human])
+                content_version = str(t_info.get("content_version") or "")
             else:
                 fallback_raw = db_prev or meta_prev
                 if fallback_raw:
                     kind_fb, extracted_fb = _extract_real_human_prompt_from_turn(fallback_raw)
                     if kind_fb == "human" and extracted_fb:
                         raw_human = extracted_fb
+                        recent_turns = [extracted_fb]
+                        content_version = session_titles.compute_content_version(recent_turns)
 
             clean_preview = _sanitize_session_display_text(raw_human, max_len=160)
-            title = _sanitize_session_display_text(raw_human, max_len=80) if clean_preview else cid_s[:12]
+            intent_title = _sanitize_session_display_text(raw_human, max_len=80) if clean_preview else ""
 
-            item_bot = str(row.get("bot") or "")
-            if src_filter not in ("", "all") and item_src != src_filter:
-                continue
-            if bot_filter and item_bot and bot_bus.normalize_handle(item_bot) != bot_filter:
-                continue
+            auto_title = ""
+            is_tainted = (
+                (cid_s in tainted_cids)
+                or bool(t_info and t_info.get("is_tainted"))
+                or ("[AGY_MEMORY_READONLY=1]" in db_prev)
+                or ("[AGY_MEMORY_READONLY=1]" in meta_prev)
+            )
+            has_manual_rename = cid_s in manual_renamed_cids
+            if content_version and recent_turns:
+                auto_title = self.title_manager.lookup(
+                    cid_s,
+                    content_version=content_version,
+                )
+                if not auto_title and not has_manual_rename:
+                    self.title_manager.enqueue_if_needed(
+                        cid=cid_s,
+                        human_turns=recent_turns,
+                        content_version=content_version,
+                        source_kind=source_kind,
+                        is_tainted=is_tainted,
+                        has_manual_rename=has_manual_rename,
+                    )
+
+            if auto_title:
+                title = auto_title
+                title_source = "auto"
+            elif intent_title:
+                title = intent_title
+                title_source = "human_intent"
+            else:
+                title = cid_s[:12]
+                title_source = "fallback"
+
             # Search strictly on sanitized & redacted display fields (zero raw/system-prompt side channel)
             if q_low and (
                 q_low not in title.lower()
                 and q_low not in clean_preview.lower()
                 and q_low not in cid_s.lower()
-                and q_low not in row["project_id"].lower()
+                and q_low not in eff_pid.lower()
+                and q_low not in source_label.lower()
             ):
-                continue
+                return
+
+            sort_ts = self._parse_iso_epoch(upd_str)
             sess_item: dict[str, Any] = {
                 "cid": cid_s,
                 "title": title,
+                "auto_title": auto_title,
+                "title_source": title_source,
                 "preview": clean_preview,
-                "updated_at": str(row.get("updated_at") or ""),
-                "project_id": row["project_id"],
+                "updated_at": upd_str,
+                "project_id": eff_pid,
                 "source": item_src,
+                "source_kind": source_kind,
+                "source_label": source_label,
                 "bot": item_bot,
                 "busy": studio_ipc.is_conversation_locked(self.bus_dir, cid_s),
+                "_sort_ts": sort_ts,
             }
-            bound_wt = wt_by_cid.get(cid_s)
             if bound_wt is not None:
                 sess_item["worktree"] = bound_wt
-                if not sess_item["project_id"] and bound_wt.get("project_id"):
-                    sess_item["project_id"] = str(bound_wt["project_id"])
-            items.append(sess_item)
+            kept_items.append(sess_item)
+            proj_counts[eff_pid] = proj_counts.get(eff_pid, 0) + 1
 
-        items.sort(key=lambda x: x["updated_at"], reverse=True)
+        # Bounded incremental SQLite scan (S7: filter & project BEFORE limit; never hard LIMIT 300)
+        if self.summaries_db.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{self.summaries_db}?mode=ro", uri=True, timeout=2.0)
+                try:
+                    cols = {
+                        str(r[1]).lower()
+                        for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+                        if len(r) > 1
+                    }
+                    has_src = "source" in cols
+                    has_gid = "group_id" in cols
+                    sel_src = "source" if has_src else "'' AS source"
+                    sel_gid = "group_id" if has_gid else "'' AS group_id"
+                    offset = 0
+                    scanned = 0
+                    while scanned < _SESSION_SCAN_MAX_ROWS:
+                        batch = conn.execute(
+                            f"SELECT last_modified_time, conversation_id, preview, workspace_uris, project_id, agent_name, {sel_src}, {sel_gid} "
+                            "FROM conversation_summaries "
+                            "ORDER BY last_modified_time DESC, conversation_id DESC "
+                            "LIMIT ? OFFSET ?",
+                            (_SESSION_SCAN_BATCH_SIZE, offset),
+                        ).fetchall()
+                        if not batch:
+                            break
+                        offset += len(batch)
+                        scanned += len(batch)
+                        for upd, cid, preview, ws_raw, pid, agent_name, db_src, db_gid in batch:
+                            cid_s = str(cid or "").strip()
+                            m_ent = meta_by_cid.get(cid_s)
+                            m_prev = ""
+                            if isinstance(m_ent, dict):
+                                ms = m_ent.get("summary") if isinstance(m_ent.get("summary"), dict) else {}
+                                m_prev = str(ms.get("Preview") or "")
+                            _process_candidate(
+                                cid_s=cid_s,
+                                upd_str=str(upd or ""),
+                                db_prev=str(preview or ""),
+                                meta_prev=m_prev,
+                                ws_raw=ws_raw,
+                                raw_pid=str(pid or ""),
+                                agent_name=str(agent_name or ""),
+                                db_source=str(db_src or ""),
+                                db_group_id=str(db_gid or ""),
+                                meta_entry=m_ent,
+                                bot_hint="",
+                            )
+                        if len(batch) < _SESSION_SCAN_BATCH_SIZE:
+                            break
+                        # Stop early ONLY after sufficient scan headroom when non-per-project query already filled
+                        if (
+                            safe_per_proj is None
+                            and not proj_filter
+                            and not q_low
+                            and len(kept_items) >= max(safe_limit * 2, 400)
+                            and scanned >= 600
+                        ):
+                            break
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+        # Merge remaining entries from cached pre-sorted meta_file (bounded)
+        meta_scanned = 0
+        for _ts, cid_s, entry in meta_sorted:
+            if meta_scanned >= _SESSION_SCAN_MAX_ROWS:
+                break
+            if cid_s in seen_cids:
+                continue
+            meta_scanned += 1
+            s = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
+            ws_val = s.get("WorkspaceURIs") or entry.get("workspace_uris")
+            _process_candidate(
+                cid_s=cid_s,
+                upd_str=str(s.get("UpdatedAt") or entry.get("last_modified_time") or ""),
+                db_prev="",
+                meta_prev=str(s.get("Preview") or ""),
+                ws_raw=ws_val,
+                raw_pid=str(s.get("ProjectID") or ""),
+                agent_name=str(s.get("AgentName") or entry.get("agent_name") or ""),
+                db_source="",
+                db_group_id="",
+                meta_entry=entry,
+                bot_hint=_sanitize_slug(entry.get("bot") or "", max_len=64),
+            )
+            if (
+                safe_per_proj is None
+                and not proj_filter
+                and not q_low
+                and len(kept_items) >= max(safe_limit * 2, 400)
+                and meta_scanned >= 600
+            ):
+                break
+
+        # Stable deterministic ordering: (sort_ts DESC, updated_at DESC, cid DESC)
+        kept_items.sort(key=lambda x: (x.get("_sort_ts", 0.0), x["updated_at"], x["cid"]), reverse=True)
+
+        if safe_per_proj is not None:
+            balanced: list[dict[str, Any]] = []
+            per_p_seen: dict[str, int] = {}
+            for item in kept_items:
+                p_key = item["project_id"] or "__unassigned__"
+                cnt = per_p_seen.get(p_key, 0)
+                if cnt >= safe_per_proj:
+                    continue
+                per_p_seen[p_key] = cnt + 1
+                balanced.append(item)
+                if len(balanced) >= safe_limit:
+                    break
+            final_slice = balanced
+        else:
+            final_slice = kept_items[:safe_limit]
+
+        for it in kept_items:
+            it.pop("_sort_ts", None)
+
         return {
             "ok": True,
-            "total": len(items),
-            "sessions": items[:safe_limit],
+            "total": len(kept_items),
+            "sessions": final_slice,
         }
 
     def get_session_messages(

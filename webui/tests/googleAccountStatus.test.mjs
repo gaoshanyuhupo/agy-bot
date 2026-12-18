@@ -183,14 +183,71 @@ test("catalog listing, selectable, disabled, entitlement and quota linkage are s
 test("panel uses dynamic facts and fresh coverage without summed quota or identity freshness", async () => {
   const panel = await readFile(new URL("../src/components/GoogleAccountsPanel.tsx", import.meta.url), "utf8");
   assert.match(panel, /accountRefreshWarning\(res\.quota_tier\)/);
+  assert.match(panel, /<AccountQuotaCompact account=\{acct\}/);
   assert.match(panel, /<AccountQuotaDetails account=\{acct\}/);
   assert.match(panel, /<AccountSourceDetails account=\{acct\}/);
   assert.match(panel, /<AccountCatalogDetails account=\{acct\}/);
   assert.match(panel, /accountQuotaIsCurrent\(acct\)/);
   assert.match(panel, /不同账号百分比不相加为官方总额度/);
   assert.match(panel, /用户估计周重置锚点/);
+  assert.match(panel, /data-testid="accounts-summary-bar"/);
+  assert.match(panel, /data-testid="accounts-compact-grid"/);
+  assert.match(panel, /<details[\s\S]*技术详情与来源状态[\s\S]*<AccountTierDetails account=\{acct\} \/>[\s\S]*<AccountSourceDetails account=\{acct\} embedded \/>[\s\S]*<AccountQuotaDetails account=\{acct\} embedded \/>[\s\S]*<AccountCatalogDetails account=\{acct\} embedded \/>[\s\S]*<\/details>/);
+  assert.doesNotMatch(panel, /<details[^>]*\bopen\b/);
   assert.doesNotMatch(panel, /total_remaining_fraction|更新于 \{acct\.last_checked_at|该套餐无此项/);
   assert.doesNotMatch(source, /!pct\b|truncate|line-clamp|whitespace-nowrap/);
+});
+
+test("compact quota view renders buckets directly without hiding behind details and preserves truth states", () => {
+  const freshHtml = renderComponent("AccountQuotaCompact", { account: accountFixture() });
+  assert.doesNotMatch(freshHtml, /<details/);
+  assert.match(freshHtml, /data-quota-compact="current"/);
+  assert.match(freshHtml, /未来共享池 · 新模型日窗口/);
+  assert.match(freshHtml, /72% · 剩余/);
+  assert.match(freshHtml, /2099-12-07 07:00:00 UTC/);
+
+  const exhaustedHtml = renderComponent("AccountQuotaCompact", {
+    account: accountFixture({
+      quota_summary: {
+        has_quota: true,
+        groups: [{
+          group_id: "g1", display_name: "Claude",
+          buckets: [{ id: "b1", display_name: "5h", fraction: { state: "explicit", value: 0 }, reset_at: "2099-12-07T07:00:00Z" }],
+        }],
+      },
+    }),
+  });
+  assert.match(exhaustedHtml, /0% · 已耗尽/);
+  assert.match(exhaustedHtml, /data-quota-state="exhausted"/);
+
+  const missingHtml = renderComponent("AccountQuotaCompact", {
+    account: accountFixture({
+      quota_summary: {
+        has_quota: true,
+        groups: [{
+          group_id: "g1", display_name: "Gemini",
+          buckets: [{ id: "b1", display_name: "5h", fraction: { state: "missing" }, reset_at: null }],
+        }],
+      },
+    }),
+  });
+  assert.match(missingHtml, /data-quota-state="missing"/);
+  assert.doesNotMatch(missingHtml, /progressbar|0%/);
+
+  const historicalHtml = renderComponent("AccountQuotaCompact", {
+    account: accountFixture({
+      sources: { identity: sourceState(), quota: sourceState({ outcome: "transient_error", freshness: "stale" }) },
+    }),
+  });
+  assert.match(historicalHtml, /data-quota-compact="historical"/);
+  assert.match(historicalHtml, /data-quota-state="historical"/);
+  assert.match(historicalHtml, /var\(--account-quota-muted\)/);
+  assert.doesNotMatch(historicalHtml, /account-quota-fill-available|72% · 剩余/);
+
+  for (const name of ["AccountSourceDetails", "AccountQuotaDetails", "AccountCatalogDetails"]) {
+    const embeddedHtml = renderComponent(name, { account: accountFixture({ sources: { quota: sourceState({ freshness: "stale" }) } }), embedded: true });
+    assert.doesNotMatch(embeddedHtml, /<details/, `${name} embedded should not wrap nested details`);
+  }
 });
 
 function variables(block) {

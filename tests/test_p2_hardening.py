@@ -2817,8 +2817,11 @@ class TestBusOneShotPiDriverBP1ToBP6(unittest.TestCase):
                 "job-bp5-err",
                 [{"event": "result", "result": {"status": "ERROR", "conversation_id": "pi-c4", "error": "pi boom"}}],
             )
+            expected_model = bridge.ENV_BOT_MODEL or "default"
             self.assertEqual("error", fin_err["status"])
-            self.assertEqual("pi boom", fin_err["error"])
+            self.assertIn(f"[model={expected_model}]", fin_err["error"])
+            self.assertIn("[driver=pi]", fin_err["error"])
+            self.assertIn("pi boom", fin_err["error"])
 
             fin_wait = _run_pi_bus_case(
                 "job-bp5-wait",

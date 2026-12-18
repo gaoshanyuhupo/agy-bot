@@ -408,6 +408,23 @@ def _source_view(rec: dict[str, Any], source: str, *, now: float | None = None) 
     return out
 
 
+def _heal_token_source_locked(rec: dict[str, Any], *, now: float,
+                              require_existing_state: bool = False) -> bool:
+    """Self-heal non-blocked token source state once a valid non-expiring token is confirmed."""
+    sources = rec.get("sources")
+    token_state = sources.get("token") if isinstance(sources, dict) else None
+    if require_existing_state and not isinstance(token_state, dict):
+        return False
+    prev_outcome = token_state.get("outcome", "unknown") if isinstance(token_state, dict) else "unknown"
+    if prev_outcome in BLOCKED_OUTCOMES:
+        return False
+    if prev_outcome == "success" and _source_view(rec, "token", now=now)["freshness"] == "fresh":
+        return False
+    _set_source_outcome(rec, "token", "success", now=now)
+    rec["updated_at"] = _iso_at(now)
+    return True
+
+
 def _set_source_outcome(rec: dict[str, Any], source: str, outcome: str, *, now: float,
                         error_code: str = "", observed_at: str = "", retry_after_sec: Any = None) -> None:
     if not isinstance(rec.get("sources"), dict):
@@ -1322,7 +1339,7 @@ class GoogleAccountManager:
                         account_blocked = account_blocked or any(_source_view(rec, name, now=self._now())["outcome"]
                             in BLOCKED_OUTCOMES for name in SOURCE_NAMES)
                     status = ("blocked" if account_blocked or view["outcome"] in BLOCKED_OUTCOMES else
-                              "cached" if view["freshness"] == "fresh" else
+                              "cached" if source != "token" and view["freshness"] == "fresh" else
                               "cooldown" if next_at and next_at.timestamp() > self._now() else "started")
             if status != "started":
                 yield status
@@ -1986,13 +2003,18 @@ class GoogleAccountManager:
                             _normalized_identity_email(refreshed.get("id_token_email"))):
                         raise AccountError("Probe changed the target OAuth identity")
                     with self._exclusive_lock():
-                        current = (self._load_registry_locked().get("accounts") or {}).get(aid)
+                        reg = self._load_registry_locked()
+                        current = (reg.get("accounts") or {}).get(aid)
                         if _account_lifecycle_snapshot(current) != snapshot:
                             return
                         try:
-                            _commit_probe_token(source, self.root_dir, updated, version)
+                            committed = _commit_probe_token(source, self.root_dir, updated, version)
                         except FileNotFoundError:
                             return
+                        if committed and _heal_token_source_locked(
+                            current, now=self._now(), require_existing_state=True
+                        ):
+                            self._save_registry_locked(reg)
             except (AccountError, GoogleProbeError, GeneratorExit, KeyboardInterrupt, SystemExit):
                 raise
             except Exception as exc:
@@ -2045,9 +2067,21 @@ class GoogleAccountManager:
                 terminate_process_group(proc, grace_sec=0.5)
         return result
 
+    @staticmethod
+    def _acp_request(
+        proc: Any, rid: int, method: str, params: dict[str, Any], deadline: float,
+    ) -> dict[str, Any]:
+        if proc.stdin is None:
+            raise AccountError("ACP stdin unavailable")
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                     "method": method, "params": params}) + "\n")
+        proc.stdin.flush()
+        return _acp_read_response(proc, rid, deadline)
+
     def _run_isolated_acp(self, account_id: str, *, tier: bool, timeout_sec: float) -> dict[str, Any]:
         with self._isolated_probe_profile(account_id) as (home, gemini, token, env):
             proc = None
+            session_new_error: AccountError | None = None
             try:
                 _read_probe_token(token, home)
                 proc = self._popen_fn(
@@ -2057,28 +2091,38 @@ class GoogleAccountManager:
                     start_new_session=True, env=env, cwd=str(home), text=True, bufsize=1, umask=0o077,
                 )
                 deadline = time.monotonic() + max(0.05, min(60.0, float(timeout_sec)))
-                requests = [(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})]
+                self._acp_request(proc, 1, "initialize",
+                                  {"protocolVersion": 1, "clientCapabilities": {}}, deadline)
                 if tier:
-                    requests.append((2, "session/new", {"cwd": str(home), "mcpServers": []}))
-                for rid, method, params in requests:
-                    if proc.stdin is None:
-                        raise AccountError("ACP stdin unavailable")
-                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid,
-                                                 "method": method, "params": params}) + "\n")
-                    proc.stdin.flush()
-                    response = _acp_read_response(proc, rid, deadline)
-                if tier:
+                    response = self._acp_request(
+                        proc, 2, "session/new", {"cwd": str(home), "mcpServers": []}, deadline
+                    )
                     meta = response["result"].get("_meta") or {}
                     value = (meta.get("antigravity") or {}).get("tier") or {}
                     tier_id, tier_name = str(value.get("id") or ""), str(value.get("name") or "")
                     if not tier_id and not tier_name:
                         raise AccountError("tier probe: no tier metadata in session response")
                     result = {"tier_id": tier_id, "tier_name": tier_name}
+                else:
+                    # Newer `agy acp` releases refresh OAuth tokens lazily on session/new
+                    # rather than initialize; fall back to session/new (0 LLM tokens) when still expired.
+                    current = parse_oauth_token_bytes(_read_probe_token(token, home)[0])
+                    if is_token_expiring(current, skew_sec=0):
+                        try:
+                            self._acp_request(
+                                proc, 2, "session/new", {"cwd": str(home), "mcpServers": []}, deadline
+                            )
+                        except GoogleProbeError:
+                            raise
+                        except AccountError as exc:
+                            session_new_error = exc
             finally:
                 terminate_process_group(proc, grace_sec=0.5)
             if not tier:
                 result = parse_oauth_token_bytes(_read_probe_token(token, home)[0])
                 if is_token_expiring(result, skew_sec=0):
+                    if session_new_error is not None:
+                        raise session_new_error
                     raise AccountError("Isolated token refresh did not renew expired credential")
         return result
 
@@ -2268,18 +2312,24 @@ class GoogleAccountManager:
             if not _matches_registered_identity(host_doc, rec):
                 return {"ok": True, "status": "skipped_identity_mismatch", "account_id": aid}
             _write_bytes_atomic_0600(tpath, host_raw, boundary=self.root_dir, enforce_parent_0700=True)
+            if not is_token_expiring(host_doc, skew_sec=0):
+                if _heal_token_source_locked(rec, now=self._now()):
+                    self._save_registry_locked(reg)
             return {"ok": True, "status": "synced", "account_id": aid}
 
     def _renew_token_scheduled(self, aid: str, snapshot: tuple, *,
                                timeout_sec: float = DEFAULT_REFRESH_SUBPROC_TIMEOUT_SEC) -> dict[str, Any]:
         """Valid credentials are not renewed as keepalive; failure never changes account."""
         with self._exclusive_lock():
-            rec = (self._load_registry_locked().get("accounts") or {}).get(aid)
+            reg = self._load_registry_locked()
+            rec = (reg.get("accounts") or {}).get(aid)
             if _account_lifecycle_snapshot(rec) != snapshot:
                 return {"ok": False, "status": "blocked", "error": "Account state changed during collection"}
             raw = _read_bytes_nofollow(self.token_path_for(aid), boundary=self.root_dir)
             doc = parse_oauth_token_bytes(raw)
             if not is_token_expiring(doc):
+                if _heal_token_source_locked(rec, now=self._now()):
+                    self._save_registry_locked(reg)
                 return {"ok": True, "status": "valid", "token_doc": doc}
         with self._source_lease(aid, snapshot, "token") as status:
             if status != "started":

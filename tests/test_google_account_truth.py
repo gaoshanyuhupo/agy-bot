@@ -1069,6 +1069,46 @@ class TestC8LifecycleFence(AccountTruthTestCase):
         self.assertEqual("unknown", after["plan_tier"])
         self.assertEqual([], self.read_cache()["groups"])
 
+    def test_c2_probe_commit_heals_transient_token_error_and_preserves_blocked_invariants(self):
+        self.seed()
+        self.facts()
+        self.mutate("a", lambda rec: (
+            ga._set_source_outcome(rec, "token", "transient_error", now=self.now - 10),
+            ga._set_source_outcome(rec, "quota", "eligibility_blocked", now=self.now - 10,
+                                   error_code="eligibility_location_restricted"),
+            rec.__setitem__("last_error", ga.ELIGIBILITY_LOCATION_ERROR),
+        ))
+        before = self.raw()
+        with self.manager._isolated_probe_profile("a") as (_, _, token, _):
+            token.write_text(json.dumps(_token(tag="probe-healed")))
+        after = self.raw()
+        self.assertEqual("success", after["sources"]["token"]["outcome"])
+        self.assertEqual("fresh", ga._source_view(after, "token", now=self.now)["freshness"])
+        self.assertNotIn("failure_count", after["sources"]["token"])
+        self.assertEqual("", after["sources"]["token"]["next_attempt_at"])
+        self.assertEqual(before["sources"]["quota"], after["sources"]["quota"])
+        self.assertEqual(ga.ELIGIBILITY_LOCATION_ERROR, after["last_error"])
+        self.assertEqual(before["lifecycle_generation"], after["lifecycle_generation"])
+
+        # CAS mismatch (commit returns False) must NOT mark token source success
+        self.mutate("a", lambda rec: ga._set_source_outcome(rec, "token", "transient_error", now=self.now))
+        with self.manager._isolated_probe_profile("a") as (_, _, token, _):
+            token.write_text(json.dumps(_token(tag="older-probe")))
+            self.write_token(tag="newer-concurrent")
+        self.assertEqual("transient_error", self.raw()["sources"]["token"]["outcome"])
+
+        # BLOCKED_OUTCOMES on token source must NEVER be washed to success by valid expiry alone
+        for blocked in sorted(ga.BLOCKED_OUTCOMES):
+            with self.subTest(blocked=blocked):
+                self.mutate("a", lambda rec: ga._set_source_outcome(rec, "token", blocked, now=self.now))
+                snapshot = self.snapshot()
+                res = self.manager._renew_token_scheduled("a", snapshot)
+                self.assertEqual("valid", res["status"])
+                self.assertEqual(blocked, self.raw()["sources"]["token"]["outcome"])
+                with self.manager._isolated_probe_profile("a") as (_, _, token, _):
+                    token.write_text(json.dumps(_token(tag="blocked-keep-" + blocked)))
+                self.assertEqual(blocked, self.raw()["sources"]["token"]["outcome"])
+
 
 if __name__ == "__main__":
     unittest.main()

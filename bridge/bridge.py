@@ -101,6 +101,11 @@ except ImportError:
     from bridge import cost_usage
 
 try:
+    import stream_redaction
+except ImportError:
+    from bridge import stream_redaction
+
+try:
     import memory_guard
 except ImportError:
     from bridge import memory_guard
@@ -1134,6 +1139,101 @@ def list_agy_projects():
             "repo_url": "",
         })
     return items
+
+
+def _resolve_bbw_group_chat_ids():
+    raw = os.environ.get("AGY_STUDIO_BBW_GROUP_CHAT_IDS", "").strip()
+    ids = set()
+    for part in raw.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        try:
+            val = int(s)
+            if val < 0:
+                ids.add(val)
+        except ValueError:
+            continue
+    try:
+        cfg_path = os.path.join(_effective_bus_dir(), "team_config.json")
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                raw_bbw = cfg.get("bbw_chat_ids")
+                if isinstance(raw_bbw, list):
+                    for item in raw_bbw:
+                        if not isinstance(item, bool):
+                            try:
+                                v = int(item)
+                                if v < 0:
+                                    ids.add(v)
+                            except (TypeError, ValueError):
+                                pass
+                gmap = cfg.get("group_projects")
+                if isinstance(gmap, dict):
+                    for gk, gv in gmap.items():
+                        if str(gv or "").strip() == "bbw":
+                            try:
+                                v = int(str(gk).strip())
+                                if v < 0:
+                                    ids.add(v)
+                            except ValueError:
+                                pass
+    except Exception:
+        pass
+    return ids
+
+
+def _is_unify_bbw_project_enabled():
+    raw = os.environ.get("AGY_STUDIO_UNIFY_BBW_PROJECT", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _resolve_default_group_project_for_scope(scope_key, explicit_project=None):
+    """Default brand-new BBW group sessions to `bbw` when unify switch is enabled and no explicit project is set."""
+    if explicit_project:
+        return explicit_project
+    if not _is_unify_bbw_project_enabled():
+        return None
+    skey_str = str(scope_key or "").strip()
+    if not skey_str or skey_str.startswith(("web:", "room:", "team_mirror:", "bus:")):
+        return None
+    cid, _tid = parse_scope_key(skey_str)
+    if cid is None or int(cid) >= 0 or int(cid) not in _resolve_bbw_group_chat_ids():
+        return None
+    for item in list_agy_projects():
+        if item.get("id") == "bbw":
+            return "bbw"
+    return None
+
+
+def _record_session_origin_safe(
+    cid,
+    *,
+    scope_key="",
+    chat_id=None,
+    thread_id=None,
+    source="",
+    session_kind="interactive",
+    explicit_project_id="",
+):
+    if not cid:
+        return
+    try:
+        bot_profiles.register_session_origin(
+            str(cid),
+            bot_handle=_current_bot_handle(),
+            scope_key=str(scope_key or ""),
+            chat_id=chat_id,
+            thread_id=thread_id,
+            source=str(source or ""),
+            session_kind=str(session_kind or "interactive"),
+            explicit_project_id=str(explicit_project_id or ""),
+            bus_dir=_effective_bus_dir(),
+        )
+    except Exception:
+        pass
 try:
     with open(STATE_FILE, encoding="utf-8") as f:
         loaded = json.load(f)
@@ -6829,6 +6929,14 @@ def _run_fast_group_reply(
                 fast_cid = parsed.get("conversation_id")
                 if fast_cid:
                     bot_profiles.register_cid_owner(str(fast_cid), my_handle, bus_dir=_effective_bus_dir())
+                    _record_session_origin_safe(
+                        str(fast_cid),
+                        scope_key=skey,
+                        chat_id=chat_id,
+                        thread_id=norm_tid,
+                        source="tg",
+                        session_kind="fast_group_reply",
+                    )
                 if fast_untrusted and fast_cid:
                     memory_guard.mark_tainted(
                         str(fast_cid),
@@ -7111,6 +7219,8 @@ def run_agy(
             undo_notice = None
         else:
             conv = override_cid if override_cid is not None else sc.get("conversation_id")
+            if conv is None and project is None and not is_web_turn:
+                project = _resolve_default_group_project_for_scope(skey, explicit_project=project)
             by_cid_notices = state.get("pending_undo_notices_by_cid")
             if is_web_turn:
                 undo_notice = None
@@ -7868,6 +7978,15 @@ def run_agy(
                             conv_lease = studio_ipc.ConversationLease.try_acquire(_effective_bus_dir(), cid)
                         bot_profiles.register_cid_owner(
                             cid, _current_bot_handle(), bus_dir=_effective_bus_dir()
+                        )
+                        _record_session_origin_safe(
+                            cid,
+                            scope_key=exec_skey,
+                            chat_id=(0 if is_web_turn else chat_id),
+                            thread_id=(None if is_web_turn else norm_tid),
+                            source=("web" if is_web_turn else "tg"),
+                            session_kind=("web" if is_web_turn else "interactive"),
+                            explicit_project_id=(project or ""),
                         )
                         if turn_untrusted and persist_sticky_taint:
                             memory_guard.mark_tainted(
@@ -9858,6 +9977,14 @@ def execute_scheduled_task(task):
             if new_cid:
                 _record_scheduled_cid(new_cid)
                 bot_profiles.register_cid_owner(str(new_cid), _current_bot_handle(), bus_dir=_effective_bus_dir())
+                _record_session_origin_safe(
+                    str(new_cid),
+                    scope_key=task_scope,
+                    chat_id=target_chat,
+                    thread_id=target_thread,
+                    source="tg",
+                    session_kind="scheduled",
+                )
                 if sched_untrusted:
                     memory_guard.mark_tainted(
                         str(new_cid),
@@ -10133,6 +10260,45 @@ def _format_headless_bus_failure_diag(kind, exec_mode, denied_actions, finished_
     return "; ".join(parts)
 
 
+_SENSITIVE_HEADER_VALUE_RE = re.compile(
+    r"(?i)\b(authorization|x-api-key|api-key|x-auth-token|proxy-authorization)\s*[:=]\s*(?:bearer\s+)?[^\s,;\"']+"
+)
+
+
+def _format_exec_error_with_model(
+    err_msg,
+    *,
+    exec_model=None,
+    exec_plan=None,
+    active_driver=None,
+):
+    """Sanitize worker execution errors and attach executed model/driver attribution (zero secret leaks)."""
+    raw = str(err_msg or "").strip() or "execution failed"
+    safe = stream_redaction.redact_secrets_only(raw)
+    safe = _SENSITIVE_HEADER_VALUE_RE.sub(r"\1=[REDACTED]", safe)
+    safe = google_accounts.redact_secrets(safe)
+
+    plan = exec_plan if isinstance(exec_plan, dict) else {}
+    eff_model = str(
+        exec_model
+        or plan.get("upstream_model")
+        or plan.get("cli_model")
+        or "default"
+    ).strip() or "default"
+    eff_driver = str(active_driver or plan.get("kind") or "agy").strip() or "agy"
+    gw_id = str(plan.get("gateway_id") or "").strip()
+
+    if safe.startswith(f"[model={eff_model}"):
+        return safe
+    tags = [f"model={eff_model}"]
+    if eff_driver:
+        tags.append(f"driver={eff_driver}")
+    if gw_id and gw_id not in eff_model:
+        tags.append(f"provider={gw_id}")
+    prefix = " ".join(f"[{t}]" for t in tags)
+    return f"{prefix} {safe}"
+
+
 BROWSER_SLOT_BACKOFF_BASE_SEC = 2.0
 BROWSER_SLOT_BACKOFF_MAX_SEC = 16.0
 BROWSER_SLOT_MAX_DEFER_ATTEMPTS = 5
@@ -10398,6 +10564,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     wt_info = None
     proc = None
     result_ev = None
+    exec_plan = None
     active_driver = ""
     is_agy_driver = False
     final_status = "error"
@@ -10623,6 +10790,15 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                 if cid:
                     new_cid = cid
                     bot_profiles.register_cid_owner(str(cid), my_handle, bus_dir=_effective_bus_dir())
+                    _record_session_origin_safe(
+                        str(cid),
+                        scope_key=worker_skey,
+                        chat_id=(eff_chat_id if eff_chat_id else None),
+                        thread_id=eff_thread_id,
+                        source=("tg" if (eff_chat_id and int(eff_chat_id) < 0) else "bus"),
+                        session_kind="bus_job",
+                        explicit_project_id=(exec_project or ""),
+                    )
                     if job_tainted:
                         memory_guard.mark_tainted(
                             str(cid),
@@ -10887,6 +11063,14 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                 turn_running_qid = None
                 cancel_requested = False
             _active_bus_job_id = None
+
+        if final_status == "error":
+            err_msg = _format_exec_error_with_model(
+                err_msg,
+                exec_model=exec_model,
+                exec_plan=exec_plan,
+                active_driver=active_driver,
+            )
 
         delivered_to_group = False
         if mirror_chat:

@@ -1226,10 +1226,14 @@ export interface SessionWorktreeInfo {
 export interface SessionSummaryItem {
   cid: string;
   title: string;
+  auto_title?: string;
+  title_source?: "auto" | "human_intent" | "fallback" | string;
   preview: string;
   updated_at: string;
   project_id: string;
   source: string;
+  source_kind?: string;
+  source_label?: string;
   bot: string;
   busy: boolean;
   worktree?: SessionWorktreeInfo | null;

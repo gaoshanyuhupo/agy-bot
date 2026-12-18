@@ -47,8 +47,8 @@ export function VoiceInputButton({ draft, onDraftChange, disabled = false, sessi
   }, [disabled, sessionKey]);
   if (disabled) return null;
   const busy = state.recording || state.busy;
-  return <span className="inline-flex items-center gap-1">
-    <select aria-label="语音识别语言" disabled={busy} value={language} onChange={(e) => setLanguage(e.target.value)} className="rounded border border-slate-600 bg-slate-900 px-1 py-1 text-xs text-slate-200">
+  return <span className="relative inline-flex items-center gap-1 shrink-0">
+    <select aria-label="语音识别语言" disabled={busy} value={language} onChange={(e) => setLanguage(e.target.value)} className="h-8 rounded-xl border border-slate-700 bg-slate-900 px-2 text-xs text-slate-200 focus:outline-none focus:border-sky-500 disabled:opacity-50 cursor-pointer">
       <option value="zh-CN">中文</option><option value="en-US">English</option>
     </select>
     <button type="button" disabled={state.busy} title={state.recording || demoRecording ? "停止录音" : "语音输入"} aria-label={state.recording || demoRecording ? "停止录音" : "语音输入"} onClick={() => {
@@ -79,9 +79,9 @@ export function VoiceInputButton({ draft, onDraftChange, disabled = false, sessi
         return;
       }
       state.recording ? controller.current?.stop() : void controller.current?.start({ draft: latestDraft.current, language, readonly: disabled });
-    }} className="rounded border border-slate-600 p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-50">
-      {(state.recording || demoRecording) ? <Square size={16} /> : <Mic size={16} />}
+    }} className={`h-8 w-8 rounded-xl border inline-flex items-center justify-center cursor-pointer disabled:opacity-50 ${(state.recording || demoRecording) ? "border-rose-500/60 bg-rose-500/20 text-rose-300 hover:bg-rose-500/30" : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 hover:text-slate-100"}`}>
+      {(state.recording || demoRecording) ? <Square size={15} /> : <Mic size={15} />}
     </button>
-    {state.error && <span role="alert" className="text-xs text-rose-400">{state.error}</span>}
+    {state.error && <span role="alert" className="absolute bottom-full right-0 mb-1.5 z-20 max-w-64 rounded-lg border border-rose-500/40 bg-slate-950/95 px-2.5 py-1 text-[11px] text-rose-300 shadow-lg break-words pointer-events-none">{state.error}</span>}
   </span>;
 }
