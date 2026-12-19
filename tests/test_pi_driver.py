@@ -3147,8 +3147,9 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                                 "data": target_tms_cb,
                             }
                         )
-                        cfg_pi = bridge.bot_bus.resolve_bot_config("bot_two")
-                        cfg_agy = bridge.bot_bus.resolve_bot_config("worker_agy_bot")
+                        _c7_grp = -100000 - 888
+                        cfg_pi = bridge.bot_bus.resolve_bot_config("bot_two", chat_id=_c7_grp)
+                        cfg_agy = bridge.bot_bus.resolve_bot_config("worker_agy_bot", chat_id=_c7_grp)
                         self.assertEqual(bridge.bot_bus.MODEL_MODE_CUSTOM, cfg_pi["model_mode"])
                         self.assertEqual("pi_alpha/pi-m-11", cfg_pi["configured_model"])
                         # Cross-bot isolation: worker_agy_bot untouched!
@@ -3189,7 +3190,7 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                         )
                         self.assertEqual(
                             bridge.bot_bus.MODEL_MODE_FOLLOW,
-                            bridge.bot_bus.resolve_bot_config("bot_two")["model_mode"],
+                            bridge.bot_bus.resolve_bot_config("bot_two", chat_id=_c7_grp)["model_mode"],
                         )
 
                         bridge.handle_callback(
@@ -3202,25 +3203,26 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                         )
                         self.assertEqual(
                             bridge.bot_bus.MODEL_MODE_DEFAULT,
-                            bridge.bot_bus.resolve_bot_config("bot_two")["model_mode"],
+                            bridge.bot_bus.resolve_bot_config("bot_two", chat_id=_c7_grp)["model_mode"],
                         )
 
                     # 3. `/team model @bot_two <slug>` validates Pi slug & sets model cleanly
                     sent = []
+                    _admin = {"id": 111, "is_bot": False}
                     with mock.patch.object(bridge, "send", side_effect=lambda cid, txt, **kw: (sent.append(txt), 1)[1]):
-                        bridge.cmd_team(-100888, "model @bot_two --approve")
+                        bridge.cmd_team(-100888, "model @bot_two --approve", from_user=_admin)
                         self.assertIn("无效的 Pi 模型名", sent[-1])
                         self.assertEqual(
                             bridge.bot_bus.MODEL_MODE_DEFAULT,
-                            bridge.bot_bus.resolve_bot_config("bot_two")["model_mode"],
+                            bridge.bot_bus.resolve_bot_config("bot_two", chat_id=_c7_grp)["model_mode"],
                         )
 
-                        bridge.cmd_team(-100888, "model @bot_two pi_beta/org/sub/pi-long-model")
-                        cfg_pi2 = bridge.bot_bus.resolve_bot_config("bot_two")
+                        bridge.cmd_team(-100888, "model @bot_two pi_beta/org/sub/pi-long-model", from_user=_admin)
+                        cfg_pi2 = bridge.bot_bus.resolve_bot_config("bot_two", chat_id=_c7_grp)
                         self.assertEqual("pi_beta/org/sub/pi-long-model", cfg_pi2["configured_model"])
                         self.assertEqual(
                             bridge.bot_bus.MODEL_MODE_DEFAULT,
-                            bridge.bot_bus.resolve_bot_config("worker_agy_bot")["model_mode"],
+                            bridge.bot_bus.resolve_bot_config("worker_agy_bot", chat_id=_c7_grp)["model_mode"],
                         )
 
     def test_w18_r2_c7_team_hot_cache_cross_driver_token_isolation(self):
@@ -3361,7 +3363,8 @@ class TestWave18UnifiedModelAndTeamContract(unittest.TestCase):
                                 "data": f"team:tms:{btok_pi}:{pi_dig}",
                             }
                         )
-                        cfg_pi_ok = bridge.bot_bus.resolve_bot_config("pi_worker")
+                        _c7_r2_grp = -100000 - 888
+                        cfg_pi_ok = bridge.bot_bus.resolve_bot_config("pi_worker", chat_id=_c7_r2_grp)
                         self.assertEqual(bridge.bot_bus.MODEL_MODE_CUSTOM, cfg_pi_ok["model_mode"])
                         self.assertEqual("pi_alpha/pi-m-01", cfg_pi_ok["configured_model"])
 

@@ -433,12 +433,15 @@ class TestBotBusTeamWorkflow(unittest.TestCase):
             pkts = bot_bus.pop_inbox_packets("bot_two")
             self.assertEqual(20, len(pkts))
             revs = [p["model_rev"] for p in pkts]
-            self.assertEqual(list(range(5, 25)), revs)
+            # Per-group model_rev is scoped independently from global rev=4.
+            self.assertEqual(list(range(1, 21)), revs)
 
-            final_cfg = bot_bus.resolve_bot_config("bot_two")
-            self.assertEqual(pkts[-1]["model_rev"], final_cfg["model_rev"])
-            self.assertEqual(pkts[-1]["model_mode"], final_cfg["model_mode"])
-            self.assertEqual(pkts[-1]["model"], final_cfg["configured_model"])
+            final_grp_cfg = bot_bus.resolve_bot_config("bot_two", chat_id=-1001234567890)
+            self.assertEqual(pkts[-1]["model_rev"], final_grp_cfg["model_rev"])
+            self.assertEqual(pkts[-1]["model_mode"], final_grp_cfg["model_mode"])
+            self.assertEqual(pkts[-1]["model"], final_grp_cfg["configured_model"])
+            # Global config stays untouched at rev=4.
+            self.assertEqual(4, bot_bus.resolve_bot_config("bot_two")["model_rev"])
 
     def test_watermark_cold_start_backlog_bootstrap_and_fail_closed_persistence(self):
         """Missing/corrupted watermark bootstraps from existing inbox backlog under clock rollback; unwritable watermark fails closed."""

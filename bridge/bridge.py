@@ -15,6 +15,7 @@ Key Real-Time Architecture:
 - Persistent warm `--input-format stream-json --output-format stream-json` process pool
 """
 from collections import deque
+from collections.abc import Mapping
 import codecs
 import contextvars
 import datetime
@@ -797,17 +798,19 @@ def _is_group_main_scope_key(scope_key):
     return bool(cid is not None and int(cid) < 0 and tid is None)
 
 
-def _scope_model_from_bot_config(cfg=None):
+def _scope_model_from_bot_config(cfg=None, *, chat_id=None):
     """Map bot_bus team config (`default`/`follow`/`custom`) to a group scope `model` value without touching `state_lock`."""
     try:
         if isinstance(cfg, dict):
             c = cfg
         else:
             handle = BOT_META.get("handle") or f"bot_{BOT_INSTANCE_ID}"
+            group_cid = chat_id if (type(chat_id) is int and chat_id < 0) else None
             c = bot_bus.resolve_bot_config(
                 handle,
                 env_role=ENV_BOT_ROLE,
                 env_model=ENV_BOT_MODEL,
+                chat_id=group_cid,
             )
     except Exception:
         c = {}
@@ -837,7 +840,7 @@ def _ensure_scope_locked(scope_key=None):
             if isinstance(parent_sc, dict):
                 sc["model"] = parent_sc.get("model")
             else:
-                sc["model"] = _scope_model_from_bot_config()
+                sc["model"] = _scope_model_from_bot_config(chat_id=int(cid))
         else:
             sc = _default_scope_state(prefs_source=None if skey.startswith("team_mirror:") else prim)
         scopes[skey] = sc
@@ -935,12 +938,14 @@ def _apply_scope_model_change(skey, new_model, *, reason="model_change", sync_bu
     with _model_sync_lock:
         if is_group and sync_bus and _is_group_main_scope_key(skey):
             try:
+                _grp_cid, _ = parse_scope_key(skey)
+                _grp_cid_kw = {"chat_id": int(_grp_cid)} if (type(_grp_cid) is int and _grp_cid < 0) else {}
                 if new_model == MODEL_FOLLOW_DM:
-                    bot_bus.set_bot_model_config(_current_bot_handle(), bot_bus.MODEL_MODE_FOLLOW)
+                    bot_bus.set_bot_model_config(_current_bot_handle(), bot_bus.MODEL_MODE_FOLLOW, **_grp_cid_kw)
                 elif not new_model:
-                    bot_bus.set_bot_model_config(_current_bot_handle(), bot_bus.MODEL_MODE_DEFAULT)
+                    bot_bus.set_bot_model_config(_current_bot_handle(), bot_bus.MODEL_MODE_DEFAULT, **_grp_cid_kw)
                 else:
-                    bot_bus.set_bot_model_config(_current_bot_handle(), bot_bus.MODEL_MODE_CUSTOM, str(new_model))
+                    bot_bus.set_bot_model_config(_current_bot_handle(), bot_bus.MODEL_MODE_CUSTOM, str(new_model), **_grp_cid_kw)
             except Exception as e:
                 log("sync group model to bot_bus failed: %r" % e)
         update_scope_state(skey, model=new_model)
@@ -968,30 +973,74 @@ def _model_target_val_for(model_mode, model=""):
     return None
 
 
-def _group_sync_target_scopes(chat_id=0, thread_id=None):
+def _group_sync_target_scopes(chat_id=0, thread_id=None, *, include_topics=True):
+    group_cid = chat_id if (type(chat_id) is int and chat_id < 0) else None
     target_skeys = []
-    for cid in sorted(ALLOWED):
-        try:
-            cid_int = int(cid)
-        except Exception:
-            continue
-        if cid_int < 0:
-            target_skeys.append(str(cid_int))
-    with state_lock:
-        for sk in list((state.get("scopes") or {}).keys()):
-            if _is_group_main_scope_key(sk):
-                target_skeys.append(sk)
-    if chat_id and int(chat_id) < 0:
+    if group_cid is not None:
+        target_skeys.append(str(group_cid))
         norm_tid = _normalize_thread_id(thread_id)
-        target_skeys.append(scope_key_for(int(chat_id), norm_tid))
+        if norm_tid is not None:
+            target_skeys.append(scope_key_for(group_cid, norm_tid))
+        if include_topics:
+            with state_lock:
+                for sk in list((state.get("scopes") or {}).keys()):
+                    if not sk or ":ro:" in str(sk):
+                        continue
+                    sc_cid, sc_tid = parse_scope_key(sk)
+                    if type(sc_cid) is int and sc_cid == group_cid and sc_tid is not None:
+                        target_skeys.append(sk)
+        return list(dict.fromkeys(target_skeys))
+
+    candidate_cids = []
+    for cid in sorted(ALLOWED):
+        if type(cid) is int and cid < 0:
+            candidate_cids.append(cid)
+    with state_lock:
+        existing_scopes = list((state.get("scopes") or {}).keys())
+    for sk in existing_scopes:
+        if _is_group_main_scope_key(sk):
+            sc_cid, _ = parse_scope_key(sk)
+            if type(sc_cid) is int and sc_cid < 0:
+                candidate_cids.append(sc_cid)
+
+    me = _current_bot_handle()
+    allowed_gids = set()
+    for gid in dict.fromkeys(candidate_cids):
+        try:
+            has_override = bool(bot_bus.has_group_model_override(me, gid))
+        except Exception:
+            has_override = False
+        if has_override:
+            continue
+        allowed_gids.add(gid)
+        target_skeys.append(str(gid))
+    if include_topics and allowed_gids:
+        for sk in existing_scopes:
+            if not sk or ":ro:" in str(sk):
+                continue
+            sc_cid, sc_tid = parse_scope_key(sk)
+            if type(sc_cid) is int and sc_cid in allowed_gids and sc_tid is not None:
+                target_skeys.append(sk)
     return list(dict.fromkeys(target_skeys))
 
 
-def _apply_local_group_model_sync(model_mode, model="", *, chat_id=0, thread_id=None, only_changed=False):
-    """Apply a team-level group model update to this bot's group scope(s), evict warm sessions, and refresh heartbeat."""
+def _apply_local_group_model_sync(
+    model_mode,
+    model="",
+    *,
+    chat_id=0,
+    thread_id=None,
+    only_changed=False,
+    include_topics=True,
+):
+    """Apply a team-level group model update to this bot's matching group scope(s), evict warm sessions, and refresh heartbeat."""
     target_val = _model_target_val_for(model_mode, model)
     with _model_sync_lock:
-        target_skeys = _group_sync_target_scopes(chat_id=chat_id, thread_id=thread_id)
+        target_skeys = _group_sync_target_scopes(
+            chat_id=chat_id,
+            thread_id=thread_id,
+            include_topics=include_topics,
+        )
         if only_changed:
             with state_lock:
                 scopes = state.get("scopes") or {}
@@ -1019,6 +1068,10 @@ def _apply_local_group_model_sync(model_mode, model="", *, chat_id=0, thread_id=
 
 def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=None, require_existing=False):
     """Persist a team bot's model config in Bot Bus and push immediate group sync atomically."""
+    if chat_id is not None and type(chat_id) is not int:
+        raise ValueError(f"Invalid chat_id type: {type(chat_id).__name__}")
+    group_cid = chat_id if (type(chat_id) is int and chat_id < 0) else 0
+    norm_tid = _normalize_thread_id(thread_id) if group_cid < 0 else None
     norm_h = bot_bus.normalize_handle(target_h)
     norm_mode = str(model_mode or bot_bus.MODEL_MODE_DEFAULT).strip().lower()
     clean_model = str(model or "").strip() if norm_mode == bot_bus.MODEL_MODE_CUSTOM else ""
@@ -1032,11 +1085,17 @@ def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=
                 clean_model,
                 require_existing=require_existing,
                 from_bot=me,
-                chat_id=int(chat_id or 0),
-                thread_id=_normalize_thread_id(thread_id),
+                chat_id=group_cid,
+                thread_id=norm_tid,
                 notify_target=False,
             )
-            _apply_local_group_model_sync(norm_mode, clean_model, chat_id=chat_id, thread_id=thread_id)
+            _apply_local_group_model_sync(
+                norm_mode,
+                clean_model,
+                chat_id=group_cid,
+                thread_id=norm_tid,
+                include_topics=False,
+            )
     else:
         bot_bus.set_bot_model_and_notify(
             norm_h,
@@ -1044,8 +1103,8 @@ def _set_team_bot_model(target_h, model_mode, model="", *, chat_id=0, thread_id=
             clean_model,
             require_existing=require_existing,
             from_bot=me,
-            chat_id=int(chat_id or 0),
-            thread_id=_normalize_thread_id(thread_id),
+            chat_id=group_cid,
+            thread_id=norm_tid,
             notify_target=True,
         )
 
@@ -1359,8 +1418,19 @@ def _current_bot_handle():
     return BOT_META.get("handle") or f"bot_{BOT_INSTANCE_ID}"
 
 
-def _current_bot_cfg():
-    sc = get_scope_state(PRIMARY_SCOPE_KEY)
+def _group_chat_id_from_scope(scope_key=None):
+    """Return strict negative integer group chat_id parsed from `scope_key`, or None."""
+    if not scope_key or str(scope_key).startswith(("room:", "bus:", "team_mirror:")):
+        return None
+    cid, _ = parse_scope_key(scope_key)
+    return cid if (type(cid) is int and cid < 0) else None
+
+
+def _current_bot_cfg(chat_id=None):
+    if chat_id is not None and type(chat_id) is not int:
+        raise ValueError(f"Invalid chat_id type: {type(chat_id).__name__}")
+    group_cid = chat_id if (type(chat_id) is int and chat_id < 0) else None
+    sc = get_scope_state(str(group_cid)) if group_cid is not None else get_scope_state(PRIMARY_SCOPE_KEY)
     return bot_bus.resolve_bot_config(
         _current_bot_handle(),
         env_role=ENV_BOT_ROLE,
@@ -1369,17 +1439,19 @@ def _current_bot_cfg():
         env_project=ENV_BOT_PROJECT or sc.get("project") or "",
         env_specialty=ENV_BOT_SPECIALTY,
         fallback_workdir=sc.get("workdir") or WORKDIR,
+        chat_id=group_cid,
     )
 
 
-def _current_bot_role():
-    return _current_bot_cfg().get("role") or "peer"
+def _current_bot_role(chat_id=None):
+    return _current_bot_cfg(chat_id=chat_id).get("role") or "peer"
 
 
 def _desired_bus_enable(scope_key=None):
     if str(scope_key or "").startswith("room:"):
         return False
-    role = _current_bot_role()
+    group_cid = _group_chat_id_from_scope(scope_key)
+    role = _current_bot_role(chat_id=group_cid)
     if role in ("coordinator", "peer"):
         return True
     if role == "worker" and scope_key:
@@ -1401,12 +1473,12 @@ def _sanitize_coordinator_field(text, max_len=160):
     return cleaned
 
 
-def _build_coordinator_first_turn_prefix(handle=None, specialty=None):
+def _build_coordinator_first_turn_prefix(handle=None, specialty=None, *, chat_id=None):
     """Build a compact, deterministic first-turn role & `acb-team` dispatch header for coordinator bots."""
     raw_handle = _current_bot_handle() if handle is None else handle
     clean_handle = _sanitize_coordinator_field(str(raw_handle or "").lstrip("@"), max_len=64) or "coordinator"
     if specialty is None:
-        cfg = _current_bot_cfg()
+        cfg = _current_bot_cfg(chat_id=chat_id)
         raw_spec = cfg.get("specialty") if isinstance(cfg, dict) else ""
     else:
         raw_spec = specialty
@@ -1562,9 +1634,14 @@ def _should_ignore_group_message(msg):
         return True
 
     # 4. Unaddressed message in a shared group: let online coordinator handle bare lines; worker waits to be @mentioned
-    if _current_bot_role() == "worker":
+    group_cid = int(chat_id) if (type(chat_id) is int and chat_id < 0) else None
+    try:
+        my_role = _current_bot_role(chat_id=group_cid)
+    except TypeError:
+        my_role = _current_bot_role()
+    if my_role == "worker":
         try:
-            roster = bot_bus.list_roster(include_offline=False)
+            roster = bot_bus.list_roster(include_offline=False, chat_id=group_cid)
             for b in roster:
                 if b["handle"] != my_handle and b.get("role") == "coordinator":
                     achats = [int(x) for x in (b.get("allowed_chats") or [])]
@@ -6675,11 +6752,12 @@ def _record_and_relay_bot_group_msg(
     body = _strip_send_file_markers(text or "").strip()
     if not body:
         return
+    group_cid = int(chat_id)
     my_handle = _current_bot_handle()
-    my_role = _current_bot_role()
+    my_role = _current_bot_role(chat_id=group_cid)
     norm_tid = _normalize_thread_id(thread_id)
     bot_bus.record_group_message(
-        int(chat_id),
+        group_cid,
         msg_id=mid,
         thread_id=norm_tid,
         sender_handle=my_handle,
@@ -6694,7 +6772,7 @@ def _record_and_relay_bot_group_msg(
             if mention_scan_text is not None
             else body
         )
-        max_hops = int(_current_bot_cfg().get("max_hops") or bot_bus.DEFAULT_MAX_HOPS)
+        max_hops = int(_current_bot_cfg(chat_id=group_cid).get("max_hops") or bot_bus.DEFAULT_MAX_HOPS)
         res = bot_bus.relay_group_mentions(
             my_handle,
             int(chat_id),
@@ -6892,7 +6970,12 @@ def _run_fast_group_reply(
         _apply_agy_auto_update_env(env)
         env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
         env.setdefault("HOME", HOME)
-        _inject_bot_isolation_env(env, handle=my_handle, role=_current_bot_role())
+        fast_group_cid = (
+            chat_id
+            if (type(chat_id) is int and chat_id < 0)
+            else _group_chat_id_from_scope(skey)
+        )
+        _inject_bot_isolation_env(env, handle=my_handle, role=_current_bot_role(chat_id=fast_group_cid))
         env["AGY_BOT_BUS_ENABLE"] = "0"
         env["AGY_INTERNAL_OBSERVER"] = "1"
         env["AGY_RBAC_ROLE"] = "readonly" if fast_readonly else "admin"
@@ -7350,10 +7433,11 @@ def run_agy(
     prompt_parts = []
     profile_injected_rev = None
     md_hint_injected_rev = None
+    _turn_group_cid = _group_chat_id_from_scope(exec_skey)
     try:
         _cur_prof_rev, _prof_block = bot_profiles.render_bot_profile_prompt(
             _current_bot_handle(),
-            role=_current_bot_role(),
+            role=_current_bot_role(chat_id=_turn_group_cid),
             catalog_dirs=[os.path.join(WORKDIR, ".agents", "skills")],
             include_md_delivery_hint=_can_inject_md_hint,
         )
@@ -7401,11 +7485,11 @@ def run_agy(
         prompt_parts.append(access_control.build_readonly_prompt_prefix(user_id))
     elif (
         conv is None
-        and _current_bot_role() == "coordinator"
+        and _current_bot_role(chat_id=_turn_group_cid) == "coordinator"
         and _desired_bus_enable(exec_skey)
         and COORDINATOR_FIRST_TURN_MARKER not in (prompt or "")
     ):
-        prompt_parts.append(_build_coordinator_first_turn_prefix())
+        prompt_parts.append(_build_coordinator_first_turn_prefix(chat_id=_turn_group_cid))
     if undo_notice:
         prompt_parts.append(undo_notice)
     history_block = ""
@@ -9676,13 +9760,14 @@ def _deliver_scheduled_group_handoff(
     """Record non-silent scheduled group reply in shared ledger and enqueue coordinator handoff."""
     if not target_chat or int(target_chat) >= 0 or not sent_mid:
         return
+    sched_group_cid = int(target_chat)
     try:
         bot_bus.record_group_message(
-            int(target_chat),
+            sched_group_cid,
             msg_id=int(sent_mid),
             thread_id=target_thread,
             sender_handle=_current_bot_handle(),
-            sender_role=_current_bot_role(),
+            sender_role=_current_bot_role(chat_id=sched_group_cid),
             is_bot=True,
             text=clean_text,
         )
@@ -9829,7 +9914,10 @@ def execute_scheduled_task(task):
             env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
             env.setdefault("HOME", HOME)
             env["AGY_OUTBOX_DIR"] = BOT_OUTBOX_DIR
-            _inject_bot_isolation_env(env, handle=_current_bot_handle(), role=_current_bot_role())
+            _sched_group_cid = _group_chat_id_from_scope(task_scope)
+            if _sched_group_cid is None and type(target_chat) is int and target_chat < 0:
+                _sched_group_cid = target_chat
+            _inject_bot_isolation_env(env, handle=_current_bot_handle(), role=_current_bot_role(chat_id=_sched_group_cid))
             env["AGY_BOT_BUS_ENABLE"] = "0"
             if not payload.get("use_memory"):
                 env["AGY_INTERNAL_OBSERVER"] = "1"
@@ -10456,7 +10544,15 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
         else:
             browser_lease_id = str(slot_res.get("lease_id") or "")
 
-    cfg = _current_bot_cfg()
+    _raw_origin_cid = job.get("origin_chat_id")
+    if type(_raw_origin_cid) is int:
+        _raw_bus_cid = _raw_origin_cid
+    elif isinstance(_raw_origin_cid, str) and re.fullmatch(r"-\d+", _raw_origin_cid.strip()):
+        _raw_bus_cid = int(_raw_origin_cid.strip())
+    else:
+        _raw_bus_cid = 0
+    _bus_group_cid = _raw_bus_cid if _raw_bus_cid < 0 else None
+    cfg = _current_bot_cfg(chat_id=_bus_group_cid)
     sc = get_scope_state(PRIMARY_SCOPE_KEY)
     exec_workdir = job.get("workdir") or cfg.get("default_workdir") or sc.get("workdir") or WORKDIR
     exec_workdir = os.path.realpath(os.path.expanduser(exec_workdir))
@@ -10674,7 +10770,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             try:
                 _b_rev, _b_prof = bot_profiles.render_bot_profile_prompt(
                     my_handle,
-                    role=_current_bot_role(),
+                    role=_current_bot_role(chat_id=_bus_group_cid),
                     catalog_dirs=[os.path.join(exec_workdir, ".agents", "skills")],
                 )
                 if _b_prof:
@@ -10708,7 +10804,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             exec_effort,
             **agent_driver._filter_supported_kwargs(_resolve_exec_target, {"driver": active_driver}),
         )
-        _bus_eff_role = _current_bot_role()
+        _bus_eff_role = _current_bot_role(chat_id=_bus_group_cid)
         if job_readonly or job_untrusted:
             worker_skey = f"bus:{job_id}"
             eff_bus_enable = False
@@ -11121,12 +11217,13 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                         else:
                             delivered_to_group = True
                             if int(mirror_chat) < 0:
+                                _mirror_group_cid = int(mirror_chat)
                                 bot_bus.record_group_message(
-                                    int(mirror_chat),
+                                    _mirror_group_cid,
                                     msg_id=0,
                                     thread_id=mirror_thread,
                                     sender_handle=my_handle,
-                                    sender_role=_current_bot_role(),
+                                    sender_role=_current_bot_role(chat_id=_mirror_group_cid),
                                     is_bot=True,
                                     text=f"{icon} [{final_status.upper()}] 【{label}】（单号 {job_id}）\n{body_raw}",
                                     source="tg",
@@ -11933,11 +12030,13 @@ def _handle_bot_bus_packet(pkt):
         m_slug = str(pkt.get("model") or "").strip() if m_mode == bot_bus.MODEL_MODE_CUSTOM else ""
         if m_slug == MODEL_FOLLOW_DM:
             m_slug = ""
-        c_id = int(pkt.get("chat_id") or 0)
-        t_id = _normalize_thread_id(pkt.get("thread_id"))
+        raw_cid = pkt.get("chat_id")
+        c_id = raw_cid if (type(raw_cid) is int and raw_cid < 0) else 0
+        group_cid = c_id if c_id < 0 else None
+        t_id = _normalize_thread_id(pkt.get("thread_id")) if group_cid is not None else None
         # Read initial snapshot OUTSIDE `_model_sync_lock` so any slow read/hook inside
         # `_current_bot_cfg()` cannot block concurrent local setters.
-        pre_cfg = _current_bot_cfg()
+        pre_cfg = _current_bot_cfg(chat_id=group_cid)
 
         raw_rev = pkt.get("model_rev")
         pkt_rev = None
@@ -11952,7 +12051,7 @@ def _handle_bot_bus_packet(pkt):
             pkt_created = 0.0
 
         with _model_sync_lock:
-            sc_prim = get_scope_state(PRIMARY_SCOPE_KEY)
+            sc_prim = get_scope_state(str(group_cid)) if group_cid is not None else get_scope_state(PRIMARY_SCOPE_KEY)
             fresh_cfg = bot_bus.resolve_bot_config(
                 _current_bot_handle(),
                 env_role=ENV_BOT_ROLE,
@@ -11960,6 +12059,7 @@ def _handle_bot_bus_packet(pkt):
                 env_project=ENV_BOT_PROJECT or sc_prim.get("project") or "",
                 env_specialty=ENV_BOT_SPECIALTY,
                 fallback_workdir=sc_prim.get("workdir") or WORKDIR,
+                chat_id=group_cid,
             )
             pre_ver = (int((pre_cfg or {}).get("model_rev") or 0), int((pre_cfg or {}).get("model_updated_at") or 0))
             fresh_ver = (int((fresh_cfg or {}).get("model_rev") or 0), int((fresh_cfg or {}).get("model_updated_at") or 0))
@@ -12003,11 +12103,18 @@ def _handle_bot_bus_packet(pkt):
                     chat_id=c_id,
                     thread_id=None,
                     only_changed=True,
+                    include_topics=False,
                 )
             else:
                 log("Received sync_group_model from @%s: mode=%s model=%s rev=%s"
                     % (pkt.get("from_bot") or "?", m_mode, m_slug or "(none)", pkt_rev))
-                _apply_local_group_model_sync(m_mode, m_slug, chat_id=c_id, thread_id=t_id)
+                _apply_local_group_model_sync(
+                    m_mode,
+                    m_slug,
+                    chat_id=c_id,
+                    thread_id=t_id,
+                    include_topics=False,
+                )
     elif ptype == "job":
         jid = pkt.get("job_id")
         if jid and not bot_bus.is_job_cancelled(jid):
@@ -15442,14 +15549,19 @@ def _resolve_target_bot_driver(target_handle, bview=None):
     return "agy"
 
 
-def _build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None):
+def _build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None, chat_id=None):
     """Build driver-aware two-level team model selector sub-panel (with flat compat when `models` passed)."""
     norm_h = bot_bus.normalize_handle(target_handle)
+    group_cid = chat_id if (type(chat_id) is int and chat_id < 0) else None
     btok = _team_bot_token(norm_h)
-    roster_map = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True)}
+    roster_map = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True, chat_id=group_cid)}
     bview = roster_map.get(norm_h)
     if not bview:
-        cfg = bot_bus.resolve_bot_config(norm_h, env_model=ENV_BOT_MODEL if norm_h == _current_bot_handle() else "")
+        cfg = bot_bus.resolve_bot_config(
+            norm_h,
+            env_model=ENV_BOT_MODEL if norm_h == _current_bot_handle() else "",
+            chat_id=group_cid,
+        )
         bview = {
             "handle": norm_h,
             "driver": _active_driver_name() if norm_h == _current_bot_handle() else "agy",
@@ -15662,10 +15774,10 @@ def _build_team_model_panel(target_handle, page=0, page_size=10, models=None, pr
     return "\n".join(lines), {"inline_keyboard": buttons}
 
 
-def build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None):
+def build_team_model_panel(target_handle, page=0, page_size=10, models=None, provider_id=None, providers=None, chat_id=None):
     text, keyboard = _build_team_model_panel(
         target_handle, page=page, page_size=min(10, max(1, int(page_size or 10))),
-        models=models, provider_id=provider_id, providers=providers)
+        models=models, provider_id=provider_id, providers=providers, chat_id=chat_id)
     if len(text) > 3900:
         plain = html_mod.unescape(re.sub(r"<[^>]*>", "", text))
         text = html_mod.escape(plain[:600]) + "\n… (详情已缩略，按钮仍可分页)"
@@ -15718,12 +15830,12 @@ def build_team_panel(scope_key=None, *, selection=None, page=0):
         return "".join(parts)
     lines = ["<b>🤝 Bot Team Bus</b>",
              f"<b>{esc(selection.label)}</b> · {page + 1}/{pages} · {len(roster)} Bots"]
-    buttons = []
-    if selection.global_view:
-        buttons.append([
+    buttons = [
+        [
             {"text": "👑 唯一主控", "callback_data": "team:sole_coord"},
             {"text": "🤝 全员 Peer", "callback_data": "team:all_peer"},
-        ])
+        ]
+    ]
     for row in roster[page * page_size:(page + 1) * page_size]:
         handle = str(row.get("handle") or "").strip().lstrip("@").lower()
         is_local = handle in local and handle in selection.members
@@ -15766,8 +15878,15 @@ def _emit_team_panel(chat_id, thread_id, from_user, selection, *, page=0,
         text, keyboard = build_team_panel(selection=fresh, page=page)
     else:
         _team_panel_local_target(fresh, target_handle)
-        text, keyboard = build_team_model_panel(target_handle, page=model_page,
-                                               provider_id=provider_id, providers=providers)
+        mp_kw = {"page": model_page, "provider_id": provider_id, "providers": providers}
+        if not fresh.global_view and type(fresh.chat_id) is int and fresh.chat_id < 0:
+            try:
+                import inspect as _inspect_mod
+                if "chat_id" in _inspect_mod.signature(build_team_model_panel).parameters:
+                    mp_kw["chat_id"] = fresh.chat_id
+            except (TypeError, ValueError):
+                pass
+        text, keyboard = build_team_model_panel(target_handle, **mp_kw)
     if len(text) > 4000 or sum(len(row) for row in keyboard["inline_keyboard"]) > 32:
         raise team_panel.PanelDenied("Panel budget exceeded")
     token = _TEAM_PANEL_REGISTRY.create_scope(fresh, page=page)
@@ -16431,110 +16550,184 @@ def cmd_team(chat_id, raw_rest="", thread_id=None, scope_key=None, edit_msg_id=N
                 from_user=from_user,
             )
             return
-        if sub == "sole":
-            bot_bus.promote_sole_coordinator(_current_bot_handle())
-            invalidate_session("cmd_team_sole")
-            register_bot_commands_async(force=True)
-            send(chat_id, f"👑 已将 <code>@{html_mod.escape(_current_bot_handle())}</code> 设为唯一主控，其余 Bot 设为 Worker (<code>gemini-4-hydrogen-low</code>)。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        elif sub == "peer":
-            bot_bus.set_all_peers()
-            invalidate_session("cmd_team_peer")
-            register_bot_commands_async(force=True)
-            send(chat_id, "🤝 已将全部已知 Bot 设为平级 (Peer) 模式。", thread_id=norm_tid)
-            return
-        elif sub == "role" and len(parts) >= 3:
-            target = bot_bus.resolve_target_bot(parts[1])
-            role = parts[2].lower()
-            bot_bus.update_bot_config(target["handle"], role=role)
-            if target["handle"] == _current_bot_handle():
-                invalidate_session("cmd_team_role")
-                register_bot_commands_async(force=True)
-            send(chat_id, f"✅ <code>@{html_mod.escape(target['handle'])}</code> 角色已设为 <code>{html_mod.escape(role)}</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-        elif sub == "model" and len(parts) >= 2:
+        if sub in ("sole", "peer", "role", "model", "workdir", "project", "specialty", "mirror"):
             try:
-                target = bot_bus.resolve_target_bot(parts[1])
+                selection = _team_panel_selection(chat_id, norm_tid, from_user, "default")
+                if _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) != "admin":
+                    raise team_panel.PanelDenied("Panel access denied")
+                with team_mirror_runtime.policy.policy_lock(_effective_bus_dir()):
+                    fresh = _team_panel_selection(chat_id, norm_tid, from_user, "default")
+                    if fresh.policy_fingerprint != selection.policy_fingerprint:
+                        raise team_panel.PanelDenied("Panel policy changed")
+                    if _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False) != "admin":
+                        raise team_panel.PanelDenied("Panel access denied")
+                    group_cid = None if fresh.global_view else fresh.chat_id
+                    cfg_kw = {"chat_id": group_cid} if group_cid is not None else {}
+
+                    if sub == "sole":
+                        if not _team_panel_authorize(fresh, fresh.user_id, None, "team:sole_coord", from_user):
+                            raise team_panel.PanelDenied("Panel access denied")
+                        local_set = set(bot_bus.list_local_bot_handles())
+                        target_locals = sorted(set(fresh.members) & local_set)
+                        me = _current_bot_handle()
+                        if me not in target_locals:
+                            raise team_panel.PanelDenied("Panel target unavailable")
+                        bot_bus.promote_sole_coordinator(me, local_handles=target_locals, **cfg_kw)
+                        if group_cid is not None:
+                            invalidate_session("cmd_team_sole", scope_key=skey)
+                            if str(group_cid) != skey:
+                                invalidate_session("cmd_team_sole", scope_key=str(group_cid))
+                        else:
+                            invalidate_session("cmd_team_sole")
+                        register_bot_commands_async(force=True)
+                        scope_note = "（当前群）" if group_cid is not None else ""
+                        send(chat_id, f"👑 已将 <code>@{html_mod.escape(me)}</code> 设为唯一主控{scope_note}，其余本群本地 Bot 设为 Worker (<code>gemini-4-hydrogen-low</code>)。", parse_mode="HTML", thread_id=norm_tid)
+                        return
+
+                    if sub == "peer":
+                        if not _team_panel_authorize(fresh, fresh.user_id, None, "team:all_peer", from_user):
+                            raise team_panel.PanelDenied("Panel access denied")
+                        local_set = set(bot_bus.list_local_bot_handles())
+                        target_locals = sorted(set(fresh.members) & local_set)
+                        bot_bus.set_all_peers(local_handles=target_locals, **cfg_kw)
+                        if group_cid is not None:
+                            invalidate_session("cmd_team_peer", scope_key=skey)
+                            if str(group_cid) != skey:
+                                invalidate_session("cmd_team_peer", scope_key=str(group_cid))
+                        else:
+                            invalidate_session("cmd_team_peer")
+                        register_bot_commands_async(force=True)
+                        scope_note = "（当前群本地成员）" if group_cid is not None else ""
+                        send(chat_id, f"🤝 已将全部本群本地 Bot 设为平级 (Peer) 模式{scope_note}。", thread_id=norm_tid)
+                        return
+
+                    if sub == "mirror":
+                        arg2 = (parts[1].lower() if len(parts) >= 2 else "here")
+                        auth_data = "team:mirror_off" if arg2 == "off" else "team:mirror_here"
+                        if not fresh.global_view or not _team_panel_authorize(fresh, fresh.user_id, None, auth_data, from_user):
+                            raise team_panel.PanelDenied("Panel access denied")
+                        if arg2 == "off":
+                            bot_bus.set_team_mirror(0, None)
+                            send(chat_id, "🔇 已关闭团队进度播报。", thread_id=norm_tid)
+                        else:
+                            bot_bus.set_team_mirror(chat_id, norm_tid)
+                            send(chat_id, f"📌 已将团队 Worker 进度播报台绑定至当前位置 <code>{html_mod.escape(_format_scope_badge(chat_id, norm_tid))}</code>。", parse_mode="HTML", thread_id=norm_tid)
+                        return
+
+                    def _resolve_scoped_target(raw_target):
+                        norm_t = bot_bus.normalize_handle(raw_target)
+                        if not norm_t:
+                            raise team_panel.PanelDenied("Panel target unavailable")
+                        local_set = set(bot_bus.list_local_bot_handles())
+                        if fresh.global_view:
+                            if norm_t not in local_set:
+                                resolved = bot_bus.resolve_target_bot(raw_target, roster=[dict(r) for r in fresh.roster])
+                                norm_t = bot_bus.normalize_handle(resolved["handle"])
+                        _team_panel_local_target(fresh, norm_t)
+                        if not _team_panel_authorize(fresh, fresh.user_id, norm_t, f"team:{sub}", from_user):
+                            raise team_panel.PanelDenied("Panel access denied")
+                        row_map = {
+                            bot_bus.normalize_handle(str(r.get("handle") or "")): dict(r)
+                            for r in fresh.roster
+                            if isinstance(r, Mapping)
+                        }
+                        return norm_t, (row_map.get(norm_t) or {"handle": norm_t})
+
+                    if sub == "role" and len(parts) >= 3:
+                        target_h, _trow = _resolve_scoped_target(parts[1])
+                        role = parts[2].lower()
+                        bot_bus.update_bot_config(target_h, role=role, require_existing=True, **cfg_kw)
+                        if target_h == _current_bot_handle():
+                            if group_cid is not None:
+                                invalidate_session("cmd_team_role", scope_key=skey)
+                                if str(group_cid) != skey:
+                                    invalidate_session("cmd_team_role", scope_key=str(group_cid))
+                            else:
+                                invalidate_session("cmd_team_role")
+                            register_bot_commands_async(force=True)
+                        send(chat_id, f"✅ <code>@{html_mod.escape(target_h)}</code> 角色已设为 <code>{html_mod.escape(role)}</code>", parse_mode="HTML", thread_id=norm_tid)
+                        return
+
+                    if sub == "model" and len(parts) >= 2:
+                        target_h, trow = _resolve_scoped_target(parts[1])
+                        if len(parts) == 2:
+                            _emit_team_panel(chat_id, norm_tid, from_user, fresh, target_handle=target_h)
+                            return
+                        m_raw = parts[2].strip()
+                        m_low = m_raw.lower()
+                        sync_cid = 0 if fresh.global_view else fresh.chat_id
+                        sync_tid = None if fresh.global_view else norm_tid
+                        if m_low in ("default", "默认", "reset", "clear", "none", "env"):
+                            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_DEFAULT, chat_id=sync_cid, thread_id=sync_tid, require_existing=True)
+                            send(
+                                chat_id,
+                                f"✅ <code>@{html_mod.escape(target_h)}</code> 群聊模型已设为 <b>⚙️ 默认</b>（已同步生效）",
+                                parse_mode="HTML",
+                                thread_id=norm_tid,
+                            )
+                        elif m_low in ("follow", "跟随", "追随", "跟随私聊", "dm", "auto"):
+                            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_FOLLOW, chat_id=sync_cid, thread_id=sync_tid, require_existing=True)
+                            send(
+                                chat_id,
+                                f"✅ <code>@{html_mod.escape(target_h)}</code> 群聊模型已设为 <b>🔗 跟随私聊</b>（将随其私聊模型自动同步）",
+                                parse_mode="HTML",
+                                thread_id=norm_tid,
+                            )
+                        else:
+                            target_driver = _resolve_target_bot_driver(target_h, bview=trow)
+                            if _is_pi_driver_active(target_driver):
+                                try:
+                                    if pi_driver is None:
+                                        raise ValueError("pi_driver unavailable")
+                                    resolved_slug = pi_driver.validate_pi_model_slug(m_raw)
+                                except ValueError:
+                                    send(
+                                        chat_id,
+                                        f"❌ 无效的 Pi 模型名：<code>{html_mod.escape(m_raw)}</code>（需要 <code>&lt;provider&gt;/&lt;model_id&gt;</code>）",
+                                        parse_mode="HTML",
+                                        thread_id=norm_tid,
+                                    )
+                                    return
+                            else:
+                                resolved_slug = _resolve_model_slug_input(m_raw, driver=target_driver)
+                            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_CUSTOM, resolved_slug, chat_id=sync_cid, thread_id=sync_tid, require_existing=True)
+                            send(
+                                chat_id,
+                                f"✅ <code>@{html_mod.escape(target_h)}</code> 群聊模型已设为 <code>{html_mod.escape(resolved_slug)}</code>（已同步生效）",
+                                parse_mode="HTML",
+                                thread_id=norm_tid,
+                            )
+                        return
+
+                    if sub == "workdir" and len(parts) >= 3:
+                        target_h, _trow = _resolve_scoped_target(parts[1])
+                        wd = os.path.realpath(os.path.expanduser(parts[2]))
+                        if not os.path.isdir(wd):
+                            send(chat_id, f"⚠️ 目录不存在：<code>{html_mod.escape(wd)}</code>", parse_mode="HTML", thread_id=norm_tid)
+                            return
+                        bot_bus.update_bot_config(target_h, default_workdir=wd, require_existing=True, **cfg_kw)
+                        send(chat_id, f"✅ <code>@{html_mod.escape(target_h)}</code> 默认目录已设为 <code>{html_mod.escape(wd)}</code>", parse_mode="HTML", thread_id=norm_tid)
+                        return
+
+                    if sub == "project" and len(parts) >= 3:
+                        target_h, _trow = _resolve_scoped_target(parts[1])
+                        pid = "" if parts[2].lower() in ("default", "none") else (_resolve_project_id_by_name_or_id(parts[2]) or parts[2])
+                        bot_bus.update_bot_config(target_h, default_project=pid, require_existing=True, **cfg_kw)
+                        send(chat_id, f"✅ <code>@{html_mod.escape(target_h)}</code> 默认项目已设为 <code>{html_mod.escape(pid or 'default')}</code>", parse_mode="HTML", thread_id=norm_tid)
+                        return
+
+                    if sub == "specialty" and len(parts) >= 3:
+                        target_h, _trow = _resolve_scoped_target(parts[1])
+                        spec = raw.split(None, 2)[2].strip()
+                        bot_bus.update_bot_config(target_h, specialty=spec, require_existing=True, **cfg_kw)
+                        send(chat_id, f"✅ <code>@{html_mod.escape(target_h)}</code> 专长描述已更新。", parse_mode="HTML", thread_id=norm_tid)
+                        return
+            except (team_panel.PanelDenied, PermissionError):
+                send(chat_id, "🔒 团队操作无权执行或目标不在当前群。", thread_id=norm_tid)
+                return
             except ValueError as ve:
                 send(chat_id, f"⚠️ {html_mod.escape(str(ve))}", parse_mode="HTML", thread_id=norm_tid)
                 return
-            if len(parts) == 2:
-                text, kb = build_team_model_panel(target["handle"], page=0)
-                send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=norm_tid)
-                return
-            m_raw = parts[2].strip()
-            m_low = m_raw.lower()
-            if m_low in ("default", "默认", "reset", "clear", "none", "env"):
-                _set_team_bot_model(target["handle"], bot_bus.MODEL_MODE_DEFAULT, chat_id=chat_id, thread_id=norm_tid)
-                send(
-                    chat_id,
-                    f"✅ <code>@{html_mod.escape(target['handle'])}</code> 群聊模型已设为 <b>⚙️ 默认</b>（已同步生效）",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-            elif m_low in ("follow", "跟随", "追随", "跟随私聊", "dm", "auto"):
-                _set_team_bot_model(target["handle"], bot_bus.MODEL_MODE_FOLLOW, chat_id=chat_id, thread_id=norm_tid)
-                send(
-                    chat_id,
-                    f"✅ <code>@{html_mod.escape(target['handle'])}</code> 群聊模型已设为 <b>🔗 跟随私聊</b>（将随其私聊模型自动同步）",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-            else:
-                target_driver = _resolve_target_bot_driver(target["handle"], bview=target)
-                if _is_pi_driver_active(target_driver):
-                    try:
-                        if pi_driver is None:
-                            raise ValueError("pi_driver unavailable")
-                        resolved_slug = pi_driver.validate_pi_model_slug(m_raw)
-                    except ValueError:
-                        send(
-                            chat_id,
-                            f"❌ 无效的 Pi 模型名：<code>{html_mod.escape(m_raw)}</code>（需要 <code>&lt;provider&gt;/&lt;model_id&gt;</code>）",
-                            parse_mode="HTML",
-                            thread_id=norm_tid,
-                        )
-                        return
-                else:
-                    resolved_slug = _resolve_model_slug_input(m_raw, driver=target_driver)
-                _set_team_bot_model(target["handle"], bot_bus.MODEL_MODE_CUSTOM, resolved_slug, chat_id=chat_id, thread_id=norm_tid)
-                send(
-                    chat_id,
-                    f"✅ <code>@{html_mod.escape(target['handle'])}</code> 群聊模型已设为 <code>{html_mod.escape(resolved_slug)}</code>（已同步生效）",
-                    parse_mode="HTML",
-                    thread_id=norm_tid,
-                )
-            return
-        elif sub == "workdir" and len(parts) >= 3:
-            target = bot_bus.resolve_target_bot(parts[1])
-            wd = os.path.realpath(os.path.expanduser(parts[2]))
-            if not os.path.isdir(wd):
-                send(chat_id, f"⚠️ 目录不存在：<code>{html_mod.escape(wd)}</code>", parse_mode="HTML", thread_id=norm_tid)
-                return
-            bot_bus.update_bot_config(target["handle"], default_workdir=wd)
-            send(chat_id, f"✅ <code>@{html_mod.escape(target['handle'])}</code> 默认目录已设为 <code>{html_mod.escape(wd)}</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-        elif sub == "project" and len(parts) >= 3:
-            target = bot_bus.resolve_target_bot(parts[1])
-            pid = "" if parts[2].lower() in ("default", "none") else (_resolve_project_id_by_name_or_id(parts[2]) or parts[2])
-            bot_bus.update_bot_config(target["handle"], default_project=pid)
-            send(chat_id, f"✅ <code>@{html_mod.escape(target['handle'])}</code> 默认项目已设为 <code>{html_mod.escape(pid or 'default')}</code>", parse_mode="HTML", thread_id=norm_tid)
-            return
-        elif sub == "specialty" and len(parts) >= 3:
-            target = bot_bus.resolve_target_bot(parts[1])
-            spec = raw.split(None, 2)[2].strip()
-            bot_bus.update_bot_config(target["handle"], specialty=spec)
-            send(chat_id, f"✅ <code>@{html_mod.escape(target['handle'])}</code> 专长描述已更新。", parse_mode="HTML", thread_id=norm_tid)
-            return
-        elif sub == "mirror":
-            arg2 = (parts[1].lower() if len(parts) >= 2 else "here")
-            if arg2 == "off":
-                bot_bus.set_team_mirror(0, None)
-                send(chat_id, "🔇 已关闭团队进度播报。", thread_id=norm_tid)
-            else:
-                bot_bus.set_team_mirror(chat_id, norm_tid)
-                send(chat_id, f"📌 已将团队 Worker 进度播报台绑定至当前位置 <code>{html_mod.escape(_format_scope_badge(chat_id, norm_tid))}</code>。", parse_mode="HTML", thread_id=norm_tid)
-            return
 
     try:
         selection = _team_panel_selection(chat_id, norm_tid, from_user,
@@ -18333,7 +18526,7 @@ def _team_panel_authorize(selection, user_id, target, data, from_user):
         return False
     if target is not None:
         _team_panel_local_target(selection, target)
-    if data in ("team:sole_coord", "team:all_peer", "team:mirror_here", "team:mirror_off"):
+    if data in ("team:mirror_here", "team:mirror_off"):
         if not selection.global_view:
             return False
     snap = team_mirror_runtime.snapshot(_BRIDGE_HOST)
@@ -18405,19 +18598,40 @@ def _handle_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data, from_us
 def _execute_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data,
                            *, selection, page=0, from_user=None):
     sub = data[5:]
+    group_cid = None if selection.global_view else selection.chat_id
+    cfg_kw = {"chat_id": group_cid} if group_cid is not None else {}
     if sub == "refresh":
         tg("answerCallbackQuery", callback_query_id=cb_id, text="团队状态已刷新")
     elif sub == "sole_coord":
         me = _current_bot_handle()
-        bot_bus.promote_sole_coordinator(me, local_handles=selection.members)
-        invalidate_session("cb_team_sole_coord")
+        local_set = set(bot_bus.list_local_bot_handles())
+        target_locals = sorted(set(selection.members) & local_set)
+        if me not in target_locals:
+            tg("answerCallbackQuery", callback_query_id=cb_id, text="🔒 当前 Bot 不在可操作范围内。", show_alert=True)
+            return
+        bot_bus.promote_sole_coordinator(me, local_handles=target_locals, **cfg_kw)
+        if group_cid is not None:
+            invalidate_session("cb_team_sole_coord", scope_key=skey)
+            if str(group_cid) != skey:
+                invalidate_session("cb_team_sole_coord", scope_key=str(group_cid))
+        else:
+            invalidate_session("cb_team_sole_coord")
         register_bot_commands_async(force=True)
-        tg("answerCallbackQuery", callback_query_id=cb_id, text=f"@{me} 已设为唯一主控")
+        scope_note = "（当前群）" if group_cid is not None else ""
+        tg("answerCallbackQuery", callback_query_id=cb_id, text=f"@{me} 已设为唯一主控{scope_note}")
     elif sub == "all_peer":
-        bot_bus.set_all_peers(local_handles=selection.members)
-        invalidate_session("cb_team_all_peer")
+        local_set = set(bot_bus.list_local_bot_handles())
+        target_locals = sorted(set(selection.members) & local_set)
+        bot_bus.set_all_peers(local_handles=target_locals, **cfg_kw)
+        if group_cid is not None:
+            invalidate_session("cb_team_all_peer", scope_key=skey)
+            if str(group_cid) != skey:
+                invalidate_session("cb_team_all_peer", scope_key=str(group_cid))
+        else:
+            invalidate_session("cb_team_all_peer")
         register_bot_commands_async(force=True)
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="已全部切换为 Peer 平级模式")
+        scope_note = "（当前群）" if group_cid is not None else ""
+        tg("answerCallbackQuery", callback_query_id=cb_id, text=f"已全部切换为 Peer 平级模式{scope_note}")
     elif sub == "mirror_here":
         bot_bus.set_team_mirror(chat_id, _normalize_thread_id(thread_id))
         tg("answerCallbackQuery", callback_query_id=cb_id, text="播报台已绑定至当前会话/Topic")
@@ -18438,12 +18652,17 @@ def _execute_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data,
             return
     elif sub.startswith("cycle:"):
         target_h = _resolve_team_bot_token(sub[6:])
-        roster_map = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True)}
+        roster_map = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True, **cfg_kw)}
         cur_role = (roster_map.get(target_h) or {}).get("role") or "peer"
         next_role = {"coordinator": "worker", "worker": "peer", "peer": "coordinator"}.get(cur_role, "worker")
-        bot_bus.update_bot_config(target_h, role=next_role, require_existing=True)
+        bot_bus.update_bot_config(target_h, role=next_role, require_existing=True, **cfg_kw)
         if target_h == _current_bot_handle():
-            invalidate_session("cb_team_cycle")
+            if group_cid is not None:
+                invalidate_session("cb_team_cycle", scope_key=skey)
+                if str(group_cid) != skey:
+                    invalidate_session("cb_team_cycle", scope_key=str(group_cid))
+            else:
+                invalidate_session("cb_team_cycle")
             register_bot_commands_async(force=True)
         tg("answerCallbackQuery", callback_query_id=cb_id, text=f"@{target_h} → {next_role}")
     elif sub.startswith("model:"):
@@ -18497,11 +18716,13 @@ def _execute_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data,
         sel_pid = None
         sel_page = 0
         provs_cache = None
+        sync_cid = 0 if selection.global_view else selection.chat_id
+        sync_tid = None if selection.global_view else selection.thread_id
         if action == "tmd":
-            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_DEFAULT, chat_id=chat_id, thread_id=thread_id, require_existing=True)
+            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_DEFAULT, chat_id=sync_cid, thread_id=sync_tid, require_existing=True)
             toast_txt = f"@{target_h} 模型 → ⚙️ 默认"
         elif action == "tmf":
-            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_FOLLOW, chat_id=chat_id, thread_id=thread_id, require_existing=True)
+            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_FOLLOW, chat_id=sync_cid, thread_id=sync_tid, require_existing=True)
             toast_txt = f"@{target_h} 模型 → 🔗 跟随私聊"
         else:
             mtok = parts[2] if len(parts) > 2 else ""
@@ -18550,7 +18771,7 @@ def _execute_team_callback(cb_id, chat_id, thread_id, skey, msg_id, data,
                 if not matched_catalog:
                     tg("answerCallbackQuery", callback_query_id=cb_id, text="模型不在目标 AGY 目录中", show_alert=True)
                     return
-            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_CUSTOM, resolved_model, chat_id=chat_id, thread_id=thread_id, require_existing=True)
+            _set_team_bot_model(target_h, bot_bus.MODEL_MODE_CUSTOM, resolved_model, chat_id=sync_cid, thread_id=sync_tid, require_existing=True)
             toast_txt = f"@{target_h} 模型 → {resolved_model}"
         tg("answerCallbackQuery", callback_query_id=cb_id, text=toast_txt[:180])
         _emit_team_panel(chat_id, thread_id, from_user, selection, page=page,

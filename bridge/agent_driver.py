@@ -526,7 +526,13 @@ def build_session_security_context(
         eff_bus_role = str(bus_role)
     else:
         role_fn = _host_attr("_current_bot_role", None, host=host)
-        eff_bus_role = str(role_fn()) if callable(role_fn) else "peer"
+        if callable(role_fn):
+            grp_fn = _host_attr("_group_chat_id_from_scope", None, host=host)
+            grp_cid = grp_fn(scope_key) if callable(grp_fn) else None
+            role_kw = _filter_supported_kwargs(role_fn, {"chat_id": grp_cid}) if grp_cid is not None else {}
+            eff_bus_role = str(role_fn(**role_kw))
+        else:
+            eff_bus_role = "peer"
 
     if ro:
         eff_bus_enable = False
@@ -2026,7 +2032,10 @@ class AgentSession(ABC):
 
         role_fn = getattr(h, "_current_bot_role", None) if h is not None else None
         if callable(role_fn):
-            if getattr(self, "bus_role", None) != role_fn():
+            grp_fn = getattr(h, "_group_chat_id_from_scope", None) if h is not None else None
+            grp_cid = grp_fn(self.scope_key) if callable(grp_fn) else None
+            role_kw = _filter_supported_kwargs(role_fn, {"chat_id": grp_cid}) if grp_cid is not None else {}
+            if getattr(self, "bus_role", None) != role_fn(**role_kw):
                 return False
 
         if self.mode != eff_mode or self.model != model or self.effort != effort:

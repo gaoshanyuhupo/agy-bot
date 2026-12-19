@@ -371,6 +371,79 @@ def _pid_alive(pid: int) -> bool:
 
 
 # ---------------------------------------------------------------- team configuration
+def _is_strict_group_chat_id(chat_id: Any) -> bool:
+    """Return True strictly for negative integer Telegram group/supergroup chat IDs (never bool/str/0/>0)."""
+    return type(chat_id) is int and chat_id < 0
+
+
+def _normalize_optional_group_chat_id(chat_id: Any) -> Optional[int]:
+    """Validate optional `chat_id` for per-group team config isolation.
+
+    - `None` -> `None` (global scope)
+    - `bool` / `str` / non-`int` -> raises `ValueError` (never coerce `-True == -1` or string IDs)
+    - `int >= 0` (`0` or positive DM chat ID) -> `None` (global scope; never creates `groups.<id>`)
+    - `int < 0` -> returns exact negative group `chat_id`
+    """
+    if chat_id is None:
+        return None
+    if type(chat_id) is not int:
+        raise ValueError(f"Invalid chat_id type for group config: {type(chat_id).__name__}")
+    return chat_id if chat_id < 0 else None
+
+
+def _entry_has_model_override(entry: Any) -> bool:
+    """Return True when a config entry explicitly specifies model mode/value."""
+    return isinstance(entry, dict) and any(
+        k in entry for k in ("model_mode", "default_model", "configured_model")
+    )
+
+
+def _get_group_bot_entry(cfg: Dict[str, Any], norm: str, group_cid: Optional[int]) -> Dict[str, Any]:
+    if group_cid is None or not isinstance(cfg, dict):
+        return {}
+    groups = cfg.get("groups")
+    if not isinstance(groups, dict):
+        return {}
+    gobj = groups.get(str(group_cid))
+    if not isinstance(gobj, dict):
+        return {}
+    gbots = gobj.get("bots")
+    if not isinstance(gbots, dict):
+        return {}
+    gentry = gbots.get(norm)
+    return dict(gentry) if isinstance(gentry, dict) else {}
+
+
+def _merged_bot_config_entry(cfg: Dict[str, Any], norm: str, group_cid: Optional[int]) -> Dict[str, Any]:
+    """Overlay `groups[str(group_cid)]['bots'][norm]` onto global `bots[norm]` without mutating either."""
+    base = dict((cfg.get("bots") or {}).get(norm) or {})
+    if group_cid is None:
+        return base
+    gentry = _get_group_bot_entry(cfg, norm, group_cid)
+    if not gentry:
+        return base
+    merged = dict(base)
+    if _entry_has_model_override(gentry):
+        # Model state and revision counter are strictly scoped per group when overridden.
+        for mk in ("model_mode", "default_model", "configured_model", "model_rev", "model_updated_at"):
+            merged.pop(mk, None)
+    merged.update(gentry)
+    return merged
+
+
+def has_group_model_override(handle: str, chat_id: Any) -> bool:
+    """Return True if `handle` has an explicit model override under `groups[str(chat_id)]['bots']`."""
+    group_cid = _normalize_optional_group_chat_id(chat_id)
+    if group_cid is None:
+        return False
+    norm = normalize_handle(handle)
+    if not norm or not os.path.isdir(_effective_bus_dir()):
+        return False
+    with _bus_read_lock():
+        cfg = _load_team_config_unlocked()
+    return _entry_has_model_override(_get_group_bot_entry(cfg, norm, group_cid))
+
+
 def _load_team_config_unlocked() -> Dict[str, Any]:
     data = _read_json(_config_file(), None)
     if not isinstance(data, dict):
@@ -458,12 +531,14 @@ def resolve_bot_config(
     env_project: str = "",
     env_specialty: str = "",
     fallback_workdir: str = "",
+    chat_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Return effective team config for `handle` by merging saved config with `.env` defaults."""
+    """Return effective team config for `handle` by merging saved config (plus optional group override) with `.env` defaults."""
     norm = normalize_handle(handle)
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     with _bus_lock():
         cfg = _load_team_config_unlocked()
-        entry = dict((cfg.get("bots") or {}).get(norm) or {})
+        entry = _merged_bot_config_entry(cfg, norm, group_cid)
 
     role = entry.get("role") or (env_role if env_role in VALID_ROLES else "") or "peer"
     if role not in VALID_ROLES:
@@ -527,9 +602,25 @@ def get_team_mirror() -> Dict[str, Any]:
     return {"chat_id": cid, "thread_id": _norm_tid(tm.get("thread_id"))}
 
 
-def _update_bot_config_unlocked(norm: str, **updates: Any) -> Dict[str, Any]:
+def _update_bot_config_unlocked(norm: str, *, chat_id: Optional[int] = None, **updates: Any) -> Dict[str, Any]:
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     cfg = _load_team_config_unlocked()
-    bots = cfg.setdefault("bots", {})
+    if group_cid is not None:
+        groups = cfg.get("groups")
+        if not isinstance(groups, dict):
+            groups = {}
+            cfg["groups"] = groups
+        gkey = str(group_cid)
+        gobj = groups.get(gkey)
+        if not isinstance(gobj, dict):
+            gobj = {}
+            groups[gkey] = gobj
+        bots = gobj.get("bots")
+        if not isinstance(bots, dict):
+            bots = {}
+            gobj["bots"] = bots
+    else:
+        bots = cfg.setdefault("bots", {})
     cur = dict(bots.get(norm) or {})
     prev_rev = int(cur.get("model_rev") or 0)
     now = int(time.time())
@@ -586,15 +677,22 @@ def _update_bot_config_unlocked(norm: str, **updates: Any) -> Dict[str, Any]:
     return dict(cur)
 
 
-def update_bot_config(handle: str, *, require_existing: bool = False, **updates: Any) -> Dict[str, Any]:
-    """Persist team configuration fields for `handle` under `bus.lock`."""
+def update_bot_config(
+    handle: str,
+    *,
+    require_existing: bool = False,
+    chat_id: Optional[int] = None,
+    **updates: Any,
+) -> Dict[str, Any]:
+    """Persist team configuration fields for `handle` (globally or under `groups.<chat_id>.bots`) under `bus.lock`."""
     norm = normalize_handle(handle)
     if not norm:
         raise ValueError("Bot handle is required")
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     with _bus_lock():
         if require_existing and norm not in _list_local_bot_handles_unlocked():
             raise PermissionError("Local bot unavailable")
-        return _update_bot_config_unlocked(norm, **updates)
+        return _update_bot_config_unlocked(norm, chat_id=group_cid, **updates)
 
 
 def _normalize_model_config_args(mode: str, model: str = "") -> Tuple[str, Optional[str]]:
@@ -611,10 +709,22 @@ def _normalize_model_config_args(mode: str, model: str = "") -> Tuple[str, Optio
     return MODEL_MODE_DEFAULT, None
 
 
-def set_bot_model_config(handle: str, mode: str, model: str = "") -> Dict[str, Any]:
+def set_bot_model_config(
+    handle: str,
+    mode: str,
+    model: str = "",
+    *,
+    chat_id: Optional[int] = None,
+) -> Dict[str, Any]:
     """Explicitly configure a bot's group/team model mode (`default`, `follow`, or `custom`)."""
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     norm_mode, default_model_val = _normalize_model_config_args(mode, model)
-    return update_bot_config(handle, model_mode=norm_mode, default_model=default_model_val)
+    return update_bot_config(
+        handle,
+        chat_id=group_cid,
+        model_mode=norm_mode,
+        default_model=default_model_val,
+    )
 
 
 def set_bot_model_and_notify(
@@ -623,7 +733,7 @@ def set_bot_model_and_notify(
     model: str = "",
     *,
     from_bot: str = "",
-    chat_id: int = 0,
+    chat_id: Optional[int] = 0,
     thread_id: Optional[int] = None,
     notify_target: bool = True,
     require_existing: bool = False,
@@ -632,12 +742,18 @@ def set_bot_model_and_notify(
     norm = normalize_handle(handle)
     if not norm:
         raise ValueError("Bot handle is required")
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     norm_mode, default_model_val = _normalize_model_config_args(mode, model)
     clean_model = default_model_val if norm_mode == MODEL_MODE_CUSTOM and default_model_val else ""
     with _bus_lock():
         if require_existing and norm not in _list_local_bot_handles_unlocked():
             raise PermissionError("Local bot unavailable")
-        rec = _update_bot_config_unlocked(norm, model_mode=norm_mode, default_model=default_model_val)
+        rec = _update_bot_config_unlocked(
+            norm,
+            chat_id=group_cid,
+            model_mode=norm_mode,
+            default_model=default_model_val,
+        )
         if notify_target:
             _drop_inbox_packet_unlocked(
                 norm,
@@ -649,18 +765,24 @@ def set_bot_model_and_notify(
                     "model": clean_model,
                     "model_rev": int(rec.get("model_rev") or 0),
                     "model_updated_at": int(rec.get("model_updated_at") or 0),
-                    "chat_id": int(chat_id or 0),
-                    "thread_id": _norm_tid(thread_id),
+                    "chat_id": group_cid if group_cid is not None else 0,
+                    "thread_id": _norm_tid(thread_id) if group_cid is not None else None,
                     "created_at": time.time(),
                 },
             )
         return rec
 
 
-def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: str = "gemini-4-hydrogen-low",
-                             local_handles: Optional[Iterable[str]] = None) -> List[str]:
+def promote_sole_coordinator(
+    coordinator_handle: str,
+    *,
+    worker_default_model: str = "gemini-4-hydrogen-low",
+    local_handles: Optional[Iterable[str]] = None,
+    chat_id: Optional[int] = None,
+) -> List[str]:
     """Set `coordinator_handle` as sole coordinator and demote all other known bots to worker."""
     coord = normalize_handle(coordinator_handle)
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     changed = []
     with _bus_lock():
         cfg = _load_team_config_unlocked()
@@ -674,7 +796,21 @@ def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: s
             all_handles &= requested
             if coord not in all_handles:
                 raise PermissionError("Local coordinator unavailable")
-        bots_cfg = cfg.setdefault("bots", {})
+        if group_cid is not None:
+            groups = cfg.get("groups")
+            if not isinstance(groups, dict):
+                groups = {}
+                cfg["groups"] = groups
+            gobj = groups.get(str(group_cid))
+            if not isinstance(gobj, dict):
+                gobj = {}
+                groups[str(group_cid)] = gobj
+            bots_cfg = gobj.get("bots")
+            if not isinstance(bots_cfg, dict):
+                bots_cfg = {}
+                gobj["bots"] = bots_cfg
+        else:
+            bots_cfg = cfg.setdefault("bots", {})
         now = int(time.time())
         for h in sorted(all_handles):
             if not h:
@@ -685,7 +821,12 @@ def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: s
                 cur["updated_at"] = now
             else:
                 cur["role"] = "worker"
-                if worker_default_model and not cur.get("default_model"):
+                if group_cid is not None:
+                    merged_cur = _merged_bot_config_entry(cfg, h, group_cid)
+                    has_model = _entry_has_model_override(cur) or bool(merged_cur.get("default_model"))
+                else:
+                    has_model = bool(cur.get("default_model"))
+                if worker_default_model and not has_model:
                     cur["default_model"] = worker_default_model
                     cur["model_mode"] = MODEL_MODE_CUSTOM
                     cur["model_updated_at"] = now
@@ -697,8 +838,13 @@ def promote_sole_coordinator(coordinator_handle: str, *, worker_default_model: s
     return changed
 
 
-def set_all_peers(*, local_handles: Optional[Iterable[str]] = None) -> List[str]:
-    """Set every known bot to `peer` role."""
+def set_all_peers(
+    *,
+    local_handles: Optional[Iterable[str]] = None,
+    chat_id: Optional[int] = None,
+) -> List[str]:
+    """Set every known bot to `peer` role (globally or within `groups.<chat_id>.bots`)."""
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     changed = []
     with _bus_lock():
         cfg = _load_team_config_unlocked()
@@ -708,7 +854,21 @@ def set_all_peers(*, local_handles: Optional[Iterable[str]] = None) -> List[str]
             if not requested <= all_handles:
                 raise PermissionError("Local bot unavailable")
             all_handles &= requested
-        bots_cfg = cfg.setdefault("bots", {})
+        if group_cid is not None:
+            groups = cfg.get("groups")
+            if not isinstance(groups, dict):
+                groups = {}
+                cfg["groups"] = groups
+            gobj = groups.get(str(group_cid))
+            if not isinstance(gobj, dict):
+                gobj = {}
+                groups[str(group_cid)] = gobj
+            bots_cfg = gobj.get("bots")
+            if not isinstance(bots_cfg, dict):
+                bots_cfg = {}
+                gobj["bots"] = bots_cfg
+        else:
+            bots_cfg = cfg.setdefault("bots", {})
         now = int(time.time())
         for h in sorted(all_handles):
             if not h:
@@ -934,7 +1094,8 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
     return merged
 
 
-def list_roster(include_offline: bool = True) -> List[Dict[str, Any]]:
+def list_roster(include_offline: bool = True, *, chat_id: Optional[int] = None) -> List[Dict[str, Any]]:
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     now = time.time()
     if not os.path.isdir(_effective_bus_dir()):
         return []
@@ -947,7 +1108,8 @@ def list_roster(include_offline: bool = True) -> List[Dict[str, Any]]:
     handles = sorted(set(r_bots.keys()) | set(c_bots.keys()))
     out = []
     for h in handles:
-        view = _merge_bot_view(h, r_bots.get(h), c_bots.get(h), now, team_mirror=team_mirror)
+        eff_cfg = _merged_bot_config_entry(cfg, h, group_cid)
+        view = _merge_bot_view(h, r_bots.get(h), eff_cfg, now, team_mirror=team_mirror)
         if include_offline or view["online"]:
             out.append(view)
     role_order = {"coordinator": 0, "peer": 1, "worker": 2}
@@ -3412,11 +3574,12 @@ def notify_bot_model_sync(
     clean_model = str(model or "").strip() if norm_mode == MODEL_MODE_CUSTOM else ""
     if clean_model == "__follow_dm__":
         clean_model = ""
+    group_cid = _normalize_optional_group_chat_id(chat_id)
     with _bus_lock():
         entry: Dict[str, Any] = {}
         if model_rev is None or model_updated_at is None:
             cfg = _load_team_config_unlocked()
-            entry = dict((cfg.get("bots") or {}).get(norm_target) or {})
+            entry = _merged_bot_config_entry(cfg, norm_target, group_cid)
         eff_rev = int(model_rev) if model_rev is not None else int(entry.get("model_rev") or 0)
         eff_upd = int(model_updated_at) if model_updated_at is not None else int(entry.get("model_updated_at") or 0)
         return _drop_inbox_packet_unlocked(
@@ -3429,8 +3592,8 @@ def notify_bot_model_sync(
                 "model": clean_model,
                 "model_rev": eff_rev,
                 "model_updated_at": eff_upd,
-                "chat_id": int(chat_id or 0),
-                "thread_id": _norm_tid(thread_id),
+                "chat_id": group_cid if group_cid is not None else 0,
+                "thread_id": _norm_tid(thread_id) if group_cid is not None else None,
                 "created_at": time.time(),
             },
         )

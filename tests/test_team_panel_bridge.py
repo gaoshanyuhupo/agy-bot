@@ -365,7 +365,9 @@ class TeamPanelBridge(unittest.TestCase):
     def test_tp7_real_cycle_executor_writes_only_exact_local_member(self):
         token = self.issue("team:cycle:local_bot", target="local_bot", page=2)
         self.callback(token)
-        self.bus.update_bot_config.assert_called_once_with("local_bot", role="peer", require_existing=True)
+        self.bus.update_bot_config.assert_called_once_with(
+            "local_bot", role="peer", require_existing=True, chat_id=-101
+        )
         self.assertTrue(any(method == "editMessageText" for method, _ in self.transport))
         self.assertTrue(self.resolve.called)
         self.assertTrue(all(not call[2] for call in self.role_calls))

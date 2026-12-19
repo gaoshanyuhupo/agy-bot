@@ -9,13 +9,56 @@ from __future__ import annotations
 import copy
 import dataclasses
 import hashlib
+import inspect
 import json
+import os
+import re
 import secrets
+import stat
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
+
+MAX_FED_BOTS_CONFIG_BYTES = 2 * 1024 * 1024
+_FED_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_FED_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_FED_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_FED_ALLOWED_SECRET_REF_KEYS = frozenset({"token_secret_ref", "secret_ref"})
+_FED_FORBIDDEN_SECRET_KEYS = frozenset({
+    "api_key",
+    "apikey",
+    "api_token",
+    "token",
+    "access_token",
+    "auth_token",
+    "bearer_token",
+    "refresh_token",
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "secret_key",
+    "client_secret",
+    "private_key",
+    "authorization",
+    "raw_token",
+    "plaintext_token",
+    "credential",
+    "credentials",
+    "bot_token",
+    "x-api-key",
+    "x_api_key",
+    "hatch_sess",
+    "hatch_token",
+    "cookie",
+    "cookies",
+    "cookies_txt",
+    "otp",
+})
+_FED_HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
 
 class PanelDenied(PermissionError):
@@ -103,14 +146,255 @@ def _freeze_rows(rows: Any) -> tuple[Mapping[str, Any], ...]:
     return tuple(_freeze(dict(row)) for row in rows if isinstance(row, Mapping))
 
 
-def _load_roster(bot_bus: Any) -> list[Any] | tuple[Any, ...]:
+def _load_roster(bot_bus: Any, *, chat_id: int | None = None) -> list[Any] | tuple[Any, ...]:
     try:
-        rows = bot_bus.list_roster(include_offline=True)
+        fn = bot_bus.list_roster
+        if chat_id is not None and type(chat_id) is int and chat_id < 0:
+            try:
+                params = inspect.signature(fn).parameters
+                accepts_chat = "chat_id" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_chat = False
+            rows = fn(include_offline=True, chat_id=chat_id) if accepts_chat else fn(include_offline=True)
+        else:
+            rows = fn(include_offline=True)
     except Exception as exc:
         raise PanelDenied("Panel roster unavailable") from exc
     if not isinstance(rows, (list, tuple)):
         raise PanelDenied("Panel roster unavailable")
     return rows
+
+
+def _fed_config_path(env: Mapping[str, str] | None = None) -> str:
+    src = os.environ if env is None else env
+    raw = str(src.get("AGY_FED_TG_BOTS_CONFIG") or "").strip()
+    if raw:
+        return os.path.abspath(os.path.expanduser(raw))
+    return os.path.abspath(str(Path(__file__).resolve().parent / "fed_bots.json"))
+
+
+def _fed_reject_forbidden_secret_keys(obj: Any) -> bool:
+    """Return False if any JSON key is a forbidden plaintext secret field (never inspects values)."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key_low = str(k).strip().lower()
+            key_norm = key_low.replace("-", "_")
+            if key_norm not in _FED_ALLOWED_SECRET_REF_KEYS:
+                if (
+                    key_norm in _FED_FORBIDDEN_SECRET_KEYS
+                    or key_low in _FED_FORBIDDEN_SECRET_KEYS
+                    or key_norm.endswith(("_token", "_secret", "_password", "_api_key", "_apikey"))
+                ):
+                    return False
+            if not _fed_reject_forbidden_secret_keys(v):
+                return False
+    elif isinstance(obj, list):
+        for item in obj:
+            if not _fed_reject_forbidden_secret_keys(item):
+                return False
+    return True
+
+
+def _fed_parse_strict_int_set(raw: Any) -> frozenset[int] | None:
+    if not isinstance(raw, list):
+        return None
+    out: set[int] = set()
+    for item in raw:
+        if type(item) is not int:
+            return None
+        out.add(item)
+    return frozenset(out)
+
+
+def _fed_parse_env_denied_chats(env: Mapping[str, str]) -> frozenset[int] | None:
+    raw = str(env.get("AGY_FED_TG_DENIED_CHATS") or "").strip()
+    if not raw:
+        return frozenset()
+    out: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if not re.fullmatch(r"-?\d+", tok):
+            return None
+        out.add(int(tok))
+    return frozenset(out)
+
+
+def _fed_json_loads_no_duplicates(raw_text: str) -> Any:
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate key")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw_text, object_pairs_hook=_pairs_hook)
+
+
+def _fed_sanitize_display_name(raw: Any, fallback: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:64]
+
+
+def load_fed_tg_bots_for_chat(
+    chat_id: Any,
+    *,
+    exclude_handles: frozenset[str] | set[str] | tuple[str, ...] = (),
+    config_path: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Read-only, fail-closed loader for enabled federation TG bridge bots allowed in `chat_id`.
+
+    Strictly mirrors `federation_tg_bridge._read_secure_config_text` security checks:
+    `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `S_ISREG`, mode `0600` or stricter,
+    bounded size, no duplicate JSON keys, no forbidden plaintext secret keys, and
+    never reads/resolves/emits `token_secret_ref` or any secret value.
+    Any error, symlink, loose permission, or malformed JSON returns `()` silently.
+    """
+    if type(chat_id) is not int or chat_id >= 0:
+        return ()
+    src = os.environ if env is None else env
+    abs_path = (
+        os.path.abspath(os.path.expanduser(str(config_path).strip()))
+        if config_path is not None and str(config_path).strip()
+        else _fed_config_path(src)
+    )
+    if not abs_path:
+        return ()
+    try:
+        if os.path.islink(abs_path):
+            return ()
+        fd = os.open(abs_path, os.O_RDONLY | _FED_O_NOFOLLOW | _FED_O_CLOEXEC | _FED_O_NONBLOCK)
+    except OSError:
+        return ()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ()
+        if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            return ()
+        if st.st_size > MAX_FED_BOTS_CONFIG_BYTES:
+            return ()
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(MAX_FED_BOTS_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_FED_BOTS_CONFIG_BYTES:
+            return ()
+        raw_text = raw_bytes.decode("utf-8")
+    except OSError:
+        return ()
+    except UnicodeDecodeError:
+        return ()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    try:
+        data = _fed_json_loads_no_duplicates(raw_text)
+    except (ValueError, TypeError):
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    if not _fed_reject_forbidden_secret_keys(data):
+        return ()
+
+    env_denied = _fed_parse_env_denied_chats(src)
+    if env_denied is None:
+        return ()
+
+    raw_defaults = data.get("defaults", {})
+    if raw_defaults is None:
+        raw_defaults = {}
+    if not isinstance(raw_defaults, dict):
+        return ()
+    defaults_allowed = (
+        _fed_parse_strict_int_set(raw_defaults["allowed_chats"])
+        if "allowed_chats" in raw_defaults
+        else frozenset()
+    )
+    defaults_denied = (
+        _fed_parse_strict_int_set(raw_defaults["denied_chats"])
+        if "denied_chats" in raw_defaults
+        else frozenset()
+    )
+    if defaults_allowed is None or defaults_denied is None:
+        return ()
+
+    raw_bots = data.get("bots")
+    if not isinstance(raw_bots, list):
+        return ()
+
+    excluded = {str(h).strip().lstrip("@").lower() for h in exclude_handles if h}
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    for entry in raw_bots:
+        if not isinstance(entry, dict):
+            return ()
+        enabled = entry.get("enabled", True)
+        if type(enabled) is not bool:
+            return ()
+        if not enabled:
+            continue
+        bot_allowed = (
+            _fed_parse_strict_int_set(entry["allowed_chats"])
+            if "allowed_chats" in entry
+            else frozenset()
+        )
+        bot_denied = (
+            _fed_parse_strict_int_set(entry["denied_chats"])
+            if "denied_chats" in entry
+            else frozenset()
+        )
+        if bot_allowed is None or bot_denied is None:
+            return ()
+        eff_allowed = defaults_allowed | bot_allowed
+        eff_denied = defaults_denied | bot_denied | env_denied
+        if chat_id not in eff_allowed or chat_id in eff_denied:
+            continue
+        raw_handle = (
+            entry.get("handle")
+            or entry.get("username")
+            or entry.get("name")
+            or entry.get("agent_id")
+            or ""
+        )
+        if not isinstance(raw_handle, str):
+            continue
+        handle = raw_handle.strip().lstrip("@").lower()
+        if not handle or not _FED_HANDLE_RE.fullmatch(handle):
+            continue
+        if handle in excluded or handle in seen:
+            continue
+        seen.add(handle)
+        display_name = _fed_sanitize_display_name(
+            entry.get("display_name") or entry.get("name") or handle,
+            handle,
+        )
+        rows.append({
+            "handle": handle,
+            "display_name": display_name,
+            "role": "worker",
+            "online": False,
+            "busy": False,
+            "queue_depth": 0,
+            "default_workdir": "",
+            "model_mode": "default",
+            "federated": True,
+            "federated_tg": True,
+            "read_only": True,
+            "allowed_chats": (chat_id,),
+        })
+    rows.sort(key=lambda r: r["handle"])
+    return tuple(rows)
 
 
 def _job_matches(job: Mapping[str, Any], *, team_id: str | None,
@@ -238,7 +522,7 @@ def resolve(host: Any, chat_id: Any, thread_id: Any, user_id: Any,
         team_id = binding.team_id
         members = frozenset(str(item).lower() for item in binding.members)
         label = f"Team {team_id}"
-        raw_roster = _load_roster(bot_bus)
+        raw_roster = _load_roster(bot_bus, chat_id=cid)
         roster = [row for row in raw_roster if isinstance(row, Mapping)
                   and str(row.get("handle") or "").strip().lstrip("@").lower() in members]
     else:
@@ -251,7 +535,7 @@ def resolve(host: Any, chat_id: Any, thread_id: Any, user_id: Any,
             # plus a current/retained local heartbeat that explicitly names it.
             if not _chat_allowed(host, cid):
                 raise PanelDenied("Panel access denied")
-            raw_roster = _load_roster(bot_bus)
+            raw_roster = _load_roster(bot_bus, chat_id=cid)
             current_row = next((row for row in raw_roster if isinstance(row, Mapping)
                                 and str(row.get("handle") or "").strip().lstrip("@").lower() == local_handle), None)
             allowed = current_row.get("allowed_chats") if isinstance(current_row, Mapping) else None
@@ -309,6 +593,24 @@ def resolve(host: Any, chat_id: Any, thread_id: Any, user_id: Any,
         if not global_view:
             members = frozenset(set(members) | {local_handle})
 
+    # Append read-only federation TG bridge bots explicitly enabled for this exact group chat.
+    # They are NEVER added to `members` or `local_bots`, so all mutating paths fail closed.
+    fed_tg_handles: list[str] = []
+    if cid < 0 and not global_view:
+        existing_handles = {
+            str(row.get("handle") or "").strip().lstrip("@").lower()
+            for row in roster
+            if isinstance(row, Mapping)
+        } | {
+            str(h).strip().lstrip("@").lower()
+            for h in local_bots
+            if isinstance(h, str) and h.strip()
+        }
+        fed_rows = load_fed_tg_bots_for_chat(cid, exclude_handles=existing_handles)
+        if fed_rows:
+            roster = list(roster) + list(fed_rows)
+            fed_tg_handles = [r["handle"] for r in fed_rows]
+
     try:
         raw_jobs = bot_bus.list_jobs(limit=1000)
     except Exception as exc:
@@ -352,6 +654,7 @@ def resolve(host: Any, chat_id: Any, thread_id: Any, user_id: Any,
         "chat_id": cid,
         "thread_id": tid,
         "members": sorted(members),
+        "fed_tg": sorted(fed_tg_handles),
         "view": view,
         "global": global_view,
     }
@@ -603,5 +906,5 @@ class PanelRegistry:
 
 __all__ = [
     "InvalidPanelToken", "PanelAction", "PanelCallbackContext", "PanelDenied", "PanelRegistry",
-    "PanelSelection", "resolve",
+    "PanelSelection", "load_fed_tg_bots_for_chat", "resolve",
 ]

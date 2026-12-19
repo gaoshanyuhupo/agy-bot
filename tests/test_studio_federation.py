@@ -873,10 +873,15 @@ class TestM3C6AndC7TelegramCommands(unittest.TestCase):
         default_real_cfg = Path.home() / ".gemini" / "antigravity-cli" / "cache" / "bot_bus" / "team_config.json"
         real_cfg_before = default_real_cfg.read_bytes() if default_real_cfg.is_file() else None
 
-        tg_bridge.cmd_team(ADMIN_UID, "")
+        tg_bridge.bot_bus.heartbeat_bot({
+            "handle": tg_bridge._current_bot_handle(),
+            "pid": os.getpid(),
+            "allowed_chats": [ADMIN_UID, GROUP_CHAT_ID],
+        })
+        tg_bridge.cmd_team(ADMIN_UID, "", from_user={"id": ADMIN_UID, "is_bot": False})
         self.assertTrue(self.sent_messages)
         self.sent_messages.clear()
-        tg_bridge.cmd_team(ADMIN_UID, "peer")
+        tg_bridge.cmd_team(ADMIN_UID, "peer", from_user={"id": ADMIN_UID, "is_bot": False})
         self.assertTrue(any("Peer" in str(m["text"]) for m in self.sent_messages))
         self.sent_messages.clear()
 

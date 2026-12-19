@@ -1546,14 +1546,14 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 self.assertIsNone(bridge.get_scope_value("-1001234567890", "model"))
                 self.assertEqual(
                     bridge.bot_bus.MODEL_MODE_DEFAULT,
-                    bridge.bot_bus.resolve_bot_config("bot_one", env_model="team/gpt-6.1-sol")["model_mode"],
+                    bridge.bot_bus.resolve_bot_config("bot_one", env_model="team/gpt-6.1-sol", chat_id=-1001234567890)["model_mode"],
                 )
 
                 bridge.cmd_model(-1001234567890, "追随")
                 self.assertEqual(bridge.MODEL_FOLLOW_DM, bridge.get_scope_value("-1001234567890", "model"))
                 self.assertEqual(
                     bridge.bot_bus.MODEL_MODE_FOLLOW,
-                    bridge.bot_bus.resolve_bot_config("bot_one", env_model="team/gpt-6.1-sol")["model_mode"],
+                    bridge.bot_bus.resolve_bot_config("bot_one", env_model="team/gpt-6.1-sol", chat_id=-1001234567890)["model_mode"],
                 )
 
                 # Topic scope /model change stays isolated to that Topic and does NOT overwrite bot_bus
@@ -1561,7 +1561,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 self.assertEqual("gemini-4-neon-high", bridge.get_scope_value("-1001234567890:42", "model"))
                 self.assertEqual(
                     bridge.bot_bus.MODEL_MODE_FOLLOW,
-                    bridge.bot_bus.resolve_bot_config("bot_one", env_model="team/gpt-6.1-sol")["model_mode"],
+                    bridge.bot_bus.resolve_bot_config("bot_one", env_model="team/gpt-6.1-sol", chat_id=-1001234567890)["model_mode"],
                 )
 
     def test_team_model_subpanel_pagination_64b_callbacks_and_cold_restart_recovery(self):
@@ -1651,7 +1651,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                             "data": target_model_cb,
                         }
                     )
-                    cfg_after = bridge.bot_bus.resolve_bot_config(long_handle, env_model="team/gpt-6.1-sol")
+                    cfg_after = bridge.bot_bus.resolve_bot_config(long_handle, env_model="team/gpt-6.1-sol", chat_id=-1001234567890)
                     self.assertEqual(bridge.bot_bus.MODEL_MODE_CUSTOM, cfg_after["model_mode"])
                     self.assertEqual(long_models[0][0], cfg_after["configured_model"])
 
@@ -1664,7 +1664,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                             "data": f"team:tmf:{btok}",
                         }
                     )
-                    cfg_follow = bridge.bot_bus.resolve_bot_config(long_handle, env_model="team/gpt-6.1-sol")
+                    cfg_follow = bridge.bot_bus.resolve_bot_config(long_handle, env_model="team/gpt-6.1-sol", chat_id=-1001234567890)
                     self.assertEqual(bridge.bot_bus.MODEL_MODE_FOLLOW, cfg_follow["model_mode"])
                     pkts = bridge.bot_bus.pop_inbox_packets(long_handle)
                     self.assertEqual(2, len(pkts))
@@ -1680,25 +1680,26 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                             "data": f"team:tmd:{btok}",
                         }
                     )
-                    cfg_def = bridge.bot_bus.resolve_bot_config(long_handle, env_model="team/gpt-6.1-sol")
+                    cfg_def = bridge.bot_bus.resolve_bot_config(long_handle, env_model="team/gpt-6.1-sol", chat_id=-1001234567890)
                     self.assertEqual(bridge.bot_bus.MODEL_MODE_DEFAULT, cfg_def["model_mode"])
 
                 # cmd_team model supports default/默认, follow/追随, and fuzzy suffix slug
                 with mock.patch.object(bridge, "send", return_value=1):
-                    bridge.cmd_team(-1001234567890, f"model @{long_handle} 追随")
+                    _admin = {"id": 111, "is_bot": False}
+                    bridge.cmd_team(-1001234567890, f"model @{long_handle} 追随", from_user=_admin)
                     self.assertEqual(
                         bridge.bot_bus.MODEL_MODE_FOLLOW,
-                        bridge.bot_bus.resolve_bot_config(long_handle)["model_mode"],
+                        bridge.bot_bus.resolve_bot_config(long_handle, chat_id=-1001234567890)["model_mode"],
                     )
-                    bridge.cmd_team(-1001234567890, f"model @{long_handle} model-identifier-variant-03-thinking")
+                    bridge.cmd_team(-1001234567890, f"model @{long_handle} model-identifier-variant-03-thinking", from_user=_admin)
                     self.assertEqual(
                         long_models[3][0],
-                        bridge.bot_bus.resolve_bot_config(long_handle)["configured_model"],
+                        bridge.bot_bus.resolve_bot_config(long_handle, chat_id=-1001234567890)["configured_model"],
                     )
-                    bridge.cmd_team(-1001234567890, f"model @{long_handle} 默认")
+                    bridge.cmd_team(-1001234567890, f"model @{long_handle} 默认", from_user=_admin)
                     self.assertEqual(
                         bridge.bot_bus.MODEL_MODE_DEFAULT,
-                        bridge.bot_bus.resolve_bot_config(long_handle)["model_mode"],
+                        bridge.bot_bus.resolve_bot_config(long_handle, chat_id=-1001234567890)["model_mode"],
                     )
 
     def test_follow_dm_live_sync_across_all_exec_paths_warm_sessions_and_bus_jobs(self):
@@ -1955,7 +1956,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 # Isolate topic 42 with its own override
                 bridge.cmd_model(-1001234567890, "model-topic-42", thread_id=42)
 
-            self.assertEqual(2, bridge.bot_bus.resolve_bot_config("bot_two")["model_rev"])
+            self.assertEqual(2, bridge.bot_bus.resolve_bot_config("bot_two", chat_id=-1001234567890)["model_rev"])
             self.assertEqual("model-new", bridge.get_scope_value("-1001234567890", "model"))
             self.assertEqual("model-topic-42", bridge.get_scope_value("-1001234567890:42", "model"))
 
@@ -1966,7 +1967,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 bridge._session_pool["-1001234567890"] = warm_new
 
             def _assert_all_stay_new():
-                cfg = bridge.bot_bus.resolve_bot_config("bot_two", env_model="team/gpt-6.1-sol")
+                cfg = bridge.bot_bus.resolve_bot_config("bot_two", env_model="team/gpt-6.1-sol", chat_id=-1001234567890)
                 self.assertEqual(bridge.bot_bus.MODEL_MODE_CUSTOM, cfg["model_mode"])
                 self.assertEqual("model-new", cfg["configured_model"])
                 self.assertEqual(2, cfg["model_rev"])
@@ -1974,7 +1975,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 self.assertEqual("model-new", bridge._resolve_effective_model("-1001234567890"))
                 self.assertEqual("model-topic-42", bridge.get_scope_value("-1001234567890:42", "model"))
                 self.assertIs(warm_new, bridge._session_pool.get("-1001234567890"))
-                roster = {b["handle"]: b for b in bridge.bot_bus.list_roster(include_offline=True)}
+                roster = {b["handle"]: b for b in bridge.bot_bus.list_roster(include_offline=True, chat_id=-1001234567890)}
                 self.assertEqual("model-new", roster["bot_two"]["configured_model"])
                 self.assertEqual("model-new", roster["bot_two"]["effective_model"])
                 self.assertEqual(2, roster["bot_two"]["model_rev"])
@@ -2167,8 +2168,8 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                 resume = threading.Event()
                 errors = []
 
-                def paused_cfg():
-                    val = original_cfg()
+                def paused_cfg(*args, **kwargs):
+                    val = original_cfg(*args, **kwargs)
                     if threading.current_thread().name == "bus-receiver" and not captured.is_set():
                         captured.set()
                         if not resume.wait(5):
@@ -2192,7 +2193,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                     else:
                         bridge._set_team_bot_model("bot_two", bus.MODEL_MODE_CUSTOM, "NEW", chat_id=chat_id)
 
-                    mid_cfg = original_cfg()
+                    mid_cfg = original_cfg(chat_id=chat_id)
                     self.assertEqual("NEW", mid_cfg["configured_model"])
                     self.assertEqual(2, mid_cfg["model_rev"])
                     self.assertEqual("NEW", bridge.get_scope_value(sk, "model"))
@@ -2202,8 +2203,8 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
                     self.assertFalse(rx_thread.is_alive(), "receiver thread deadlocked")
                     self.assertEqual([], errors)
 
-                final_cfg = original_cfg()
-                roster = {b["handle"]: b for b in bus.list_roster(include_offline=True)}
+                final_cfg = original_cfg(chat_id=chat_id)
+                roster = {b["handle"]: b for b in bus.list_roster(include_offline=True, chat_id=chat_id)}
                 pending = bus.pop_inbox_packets("bot_two")
                 self.assertEqual("NEW", final_cfg["configured_model"])
                 self.assertEqual(2, final_cfg["model_rev"])
