@@ -22,10 +22,34 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+BRIDGE_DIR = REPO_ROOT / "bridge"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from bridge import bot_bus_mcp, federation_hub, federation_registry, mcp_tool_discovery  # noqa: E402
+
+def _load_bridge_submodule(name: str):
+    """Load `bridge/<name>.py` safely even when `sys.modules['bridge']` is `bridge/bridge.py`."""
+    pkg_key = f"bridge.{name}"
+    existing = sys.modules.get(pkg_key) or sys.modules.get(name)
+    if existing is not None:
+        sys.modules.setdefault(name, existing)
+        sys.modules.setdefault(pkg_key, existing)
+        return existing
+    orig_path = list(sys.path)
+    try:
+        if str(BRIDGE_DIR) not in sys.path:
+            sys.path.insert(0, str(BRIDGE_DIR))
+        mod = importlib.import_module(name)
+        sys.modules.setdefault(pkg_key, mod)
+        return mod
+    finally:
+        sys.path[:] = orig_path
+
+
+mcp_tool_discovery = _load_bridge_submodule("mcp_tool_discovery")
+federation_registry = _load_bridge_submodule("federation_registry")
+bot_bus_mcp = _load_bridge_submodule("bot_bus_mcp")
+federation_hub = _load_bridge_submodule("federation_hub")
 
 
 def _http_post_json(

@@ -447,7 +447,13 @@ class TestBrowserHubToolDiscovery(unittest.TestCase):
                 srv_lazy.close()
 
     def test_td7_zero_drift_with_bridge_mcp_tool_discovery(self) -> None:
-        from bridge import mcp_tool_discovery as bridge_disc
+        import importlib.util
+
+        mod_path = REPO_ROOT / "bridge" / "mcp_tool_discovery.py"
+        spec = importlib.util.spec_from_file_location("_td7_bridge_mcp_tool_discovery", mod_path)
+        assert spec is not None and spec.loader is not None
+        bridge_disc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge_disc)
 
         vectors = [
             "browserSetInputFiles",
