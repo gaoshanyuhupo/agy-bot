@@ -177,11 +177,30 @@ MODEL_MODE_FOLLOW = "follow"
 MODEL_MODE_CUSTOM = "custom"
 VALID_MODEL_MODES = (MODEL_MODE_DEFAULT, MODEL_MODE_FOLLOW, MODEL_MODE_CUSTOM)
 TERMINAL_STATUSES = frozenset({"done", "error", "cancelled"})
+EFFECT_UNKNOWN_STATUS = "unknown_effect"
+SETTLED_STATUSES = TERMINAL_STATUSES | frozenset({EFFECT_UNKNOWN_STATUS})
+VALID_EFFECT_CLASSES = frozenset({"", "read_only", "idempotent", "mutating"})
+VALID_RECONCILE_RESOLUTIONS = frozenset({"done", "error", "cancelled", "allow_retry"})
+VALID_STATUS_TRANSITIONS: Dict[str, frozenset[str]] = {
+    "queued": frozenset({"running", "cancelled", "error"}),
+    "running": frozenset({"done", "error", "cancelled", EFFECT_UNKNOWN_STATUS}),
+    EFFECT_UNKNOWN_STATUS: frozenset({"done", "error", "cancelled"}),
+    "done": frozenset(),
+    "error": frozenset(),
+    "cancelled": frozenset(),
+}
+_TERMINAL_PROTECTED_FIELDS = frozenset(
+    {"result_text", "error", "error_code", "finished_at", "acceptance_evidence", "effect_state"}
+)
 JOB_ERROR_CODES = frozenset(
     {
         "OK",
         "WORKTREE_PREPARE_FAILED",
         "WORKER_ZOMBIE_REAPED",
+        "UNKNOWN_EFFECT",
+        "STATE_CONFLICT",
+        "EVIDENCE_REQUIRED",
+        "RECONCILED_ERROR",
         "BROWSER_SLOT_BUSY",
         "BUDGET_EXCEEDED",
         "RETRY_LIMIT_EXCEEDED",
@@ -195,6 +214,89 @@ JOB_ERROR_CODES = frozenset(
         "UNKNOWN_DRIVER",
     }
 )
+
+
+def _validate_status_transition(cur_status: Any, new_status: Any, *, allow_defer: bool = False) -> None:
+    """Enforce deterministic fail-closed job status transitions."""
+    cur = str(cur_status or "").strip().lower() or "queued"
+    nxt = str(new_status or "").strip().lower()
+    if allow_defer and cur == "running" and nxt == "queued":
+        return
+    if cur == nxt:
+        return
+    allowed = VALID_STATUS_TRANSITIONS.get(cur, frozenset())
+    if nxt not in allowed:
+        raise ValueError(f"STATE_CONFLICT: illegal job status transition {cur!r} -> {nxt!r}")
+
+
+def _validate_nonneg_finite_usd(val: Any, *, field: str = "usd") -> float:
+    """Strictly validate a non-negative finite USD amount (rejects bool, NaN, +/-Inf, negative, non-numeric)."""
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"INVALID_USD: {field} must be a non-negative finite number, got {type(val).__name__}")
+    if not isinstance(val, (int, float)):
+        raise ValueError(f"INVALID_USD: {field} must be a non-negative finite number, got {type(val).__name__}")
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"INVALID_USD: {field} must be a non-negative finite number") from None
+    if not math.isfinite(fv) or fv < 0.0:
+        raise ValueError(f"INVALID_USD: {field}={val!r} must be finite and >= 0")
+    return fv
+
+
+def _sanitize_nonneg_finite_usd(val: Any) -> float:
+    """Return validated non-negative finite USD float, or 0.0 for missing/invalid/poisoned values."""
+    try:
+        return _validate_nonneg_finite_usd(val, field="usd")
+    except ValueError:
+        return 0.0
+
+
+def _validate_acceptance_evidence(
+    raw_evidence: Any,
+    *,
+    field: str = "acceptance_evidence",
+) -> List[Dict[str, str]]:
+    """Strictly validate non-empty structured acceptance evidence objects."""
+    if not isinstance(raw_evidence, list) or not raw_evidence:
+        raise ValueError(f"EVIDENCE_REQUIRED: {field} must be a non-empty list of evidence objects")
+    normalized: List[Dict[str, str]] = []
+    for idx, item in enumerate(raw_evidence):
+        if not isinstance(item, dict):
+            raise ValueError(f"EVIDENCE_REQUIRED: {field}[{idx}] must be an object")
+        norm_item: Dict[str, str] = {}
+        for key in ("kind", "ref", "summary"):
+            val = item.get(key)
+            if isinstance(val, bool) or not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"EVIDENCE_REQUIRED: {field}[{idx}].{key} must be a non-empty non-whitespace string"
+                )
+            norm_item[key] = val.strip()[:2000]
+        normalized.append(norm_item)
+    return normalized
+
+
+def _validate_effect_class(raw: Any) -> str:
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"INVALID_EFFECT_CLASS: effect_class must be a string, got {type(raw).__name__}")
+    clean = raw.strip().lower()
+    if clean not in VALID_EFFECT_CLASSES:
+        raise ValueError(
+            f"INVALID_EFFECT_CLASS: unsupported effect_class={raw!r} (allowed: {sorted(x for x in VALID_EFFECT_CLASSES if x)})"
+        )
+    return clean
+
+
+def _job_has_unknown_effect_risk(job: Dict[str, Any]) -> bool:
+    if job.get("retryable") is False:
+        return True
+    if str(job.get("effect_class") or "").strip().lower() == "mutating":
+        return True
+    if job.get("effect_dispatched") is True:
+        return True
+    return False
 DISPATCH_PRIORITY_MAP: Dict[str, int] = {
     "high": 1,
     "normal": 2,
@@ -1638,6 +1740,8 @@ def dispatch_assignments(
     parent_max_runtime_mode: str = "",
     batch_budget_usd: Optional[float] = None,
     max_batch_usd: Optional[float] = None,
+    cumulative_usd: Optional[float] = None,
+    require_evidence: bool = False,
     max_batch_jobs: Optional[int] = None,
     max_window_jobs_10m: Optional[int] = None,
     retry_count: int = 0,
@@ -1687,19 +1791,35 @@ def dispatch_assignments(
     if len(assignments) > job_cap:
         raise ValueError(f"BUDGET_EXCEEDED: Too many fan-out assignments ({len(assignments)} > {job_cap})")
 
-    cap_usd = DEFAULT_BATCH_MAX_USD if max_batch_usd is None else float(max_batch_usd)
-    eff_budget_usd = cap_usd if batch_budget_usd is None else float(batch_budget_usd)
+    if not isinstance(require_evidence, bool):
+        raise ValueError("require_evidence must be a boolean")
+
+    cap_usd = (
+        DEFAULT_BATCH_MAX_USD
+        if max_batch_usd is None
+        else _validate_nonneg_finite_usd(max_batch_usd, field="max_batch_usd")
+    )
+    eff_budget_usd = (
+        cap_usd
+        if batch_budget_usd is None
+        else _validate_nonneg_finite_usd(batch_budget_usd, field="batch_budget_usd")
+    )
     if eff_budget_usd <= 0 or eff_budget_usd > cap_usd:
         raise ValueError(
             f"BUDGET_EXCEEDED: batch_budget_usd={eff_budget_usd} outside allowed range (0, {cap_usd}]"
         )
+    eff_cumulative_usd = (
+        0.0
+        if cumulative_usd is None
+        else _validate_nonneg_finite_usd(cumulative_usd, field="cumulative_usd")
+    )
     est_total_usd = 0.0
     for spec in assignments:
         if isinstance(spec, dict) and spec.get("estimated_usd") is not None:
-            est_total_usd += max(0.0, float(spec["estimated_usd"]))
-    if est_total_usd > eff_budget_usd:
+            est_total_usd += _validate_nonneg_finite_usd(spec["estimated_usd"], field="estimated_usd")
+    if eff_cumulative_usd > eff_budget_usd or (eff_cumulative_usd + est_total_usd) > eff_budget_usd:
         raise ValueError(
-            f"BUDGET_EXCEEDED: estimated batch cost ${est_total_usd:.4f} exceeds budget ${eff_budget_usd:.4f}"
+            f"BUDGET_EXCEEDED: cumulative ${eff_cumulative_usd:.4f} + estimated batch cost ${est_total_usd:.4f} exceeds budget ${eff_budget_usd:.4f}"
         )
 
     if max_window_jobs_10m is not None:
@@ -1919,6 +2039,36 @@ def dispatch_assignments(
                     eff_parent_untr = True
                     eff_parent_tainted = True
 
+        # Monotonic parent inheritance & spend floor under `_bus_lock()` (prevents spoofed lower cumulative_usd or evidence downgrade)
+        inherited_req_ev = bool(require_evidence)
+        parent_cum_floor = eff_cumulative_usd
+        clean_parent_jid = str(parent_job_id or "").strip()
+        if clean_parent_jid:
+            try:
+                p_doc = _read_json(_job_path(validate_job_id(clean_parent_jid)), None)
+            except ValueError:
+                p_doc = None
+            if isinstance(p_doc, dict):
+                if p_doc.get("require_evidence") is True:
+                    inherited_req_ev = True
+                p_cum = _sanitize_nonneg_finite_usd(p_doc.get("cumulative_usd")) + _sanitize_nonneg_finite_usd(
+                    (p_doc.get("usage") or {}).get("usd")
+                )
+                if p_cum > parent_cum_floor:
+                    parent_cum_floor = p_cum
+                p_budget = p_doc.get("batch_budget_usd")
+                if p_budget is not None:
+                    p_budget_val = _sanitize_nonneg_finite_usd(p_budget)
+                    if p_budget_val > 0.0 and parent_cum_floor >= p_budget_val:
+                        raise ValueError(
+                            f"BUDGET_EXCEEDED: parent cumulative_usd ${parent_cum_floor:.4f} exhausted budget ${p_budget_val:.4f}"
+                        )
+        eff_cumulative_usd = parent_cum_floor
+        if eff_cumulative_usd > eff_budget_usd or (eff_cumulative_usd + est_total_usd) > eff_budget_usd:
+            raise ValueError(
+                f"BUDGET_EXCEEDED: cumulative ${eff_cumulative_usd:.4f} + estimated batch cost ${est_total_usd:.4f} exceeds budget ${eff_budget_usd:.4f}"
+            )
+
         # Check & record 10-minute sliding window AFTER spec validation so invalid specs don't burn quota
         _record_dispatch_window_unlocked(now, len(resolved_specs), eff_window_max)
 
@@ -1987,6 +2137,15 @@ def dispatch_assignments(
                 wt_strict = wt_enabled
 
             child_retryable = bool(spec.get("retryable", True))
+            spec_effect_class = _validate_effect_class(spec.get("effect_class"))
+            raw_eff_disp = spec.get("effect_dispatched")
+            if raw_eff_disp is not None and not isinstance(raw_eff_disp, bool):
+                raise ValueError("effect_dispatched must be a boolean")
+            child_effect_dispatched = bool(raw_eff_disp) if raw_eff_disp is not None else False
+            raw_spec_req_ev = spec.get("require_evidence")
+            if raw_spec_req_ev is not None and not isinstance(raw_spec_req_ev, bool):
+                raise ValueError("require_evidence must be a boolean")
+            child_require_evidence = bool(inherited_req_ev) or bool(raw_spec_req_ev)
             job_max_rt = float(spec.get("max_runtime_sec") or DEFAULT_JOB_MAX_RUNTIME_SEC)
             if "priority" in spec:
                 prio_name, prio_level = validate_dispatch_priority(spec["priority"])
@@ -2042,9 +2201,15 @@ def dispatch_assignments(
                 "readonly": bool(child_ro),
                 "max_runtime_mode": eff_max_mode,
                 "retryable": child_retryable,
+                "effect_class": spec_effect_class,
+                "effect_dispatched": child_effect_dispatched,
+                "effect_state": "none",
+                "effect_reconciled": False,
+                "require_evidence": child_require_evidence,
                 "retry_count": eff_retry_count,
                 "parent_job_id": str(parent_job_id or ""),
                 "batch_budget_usd": eff_budget_usd,
+                "cumulative_usd": round(eff_cumulative_usd, 6),
                 "max_runtime_sec": job_max_rt,
                 "status": "queued",
                 "cancel_requested": False,
@@ -2481,6 +2646,7 @@ def claim_job(
         if job.get("status") != "queued":
             return None
         if job.get("cancel_requested"):
+            _validate_status_transition(job.get("status"), "cancelled")
             job["status"] = "cancelled"
             job["finished_at"] = time.time()
             job["error"] = job.get("cancel_reason") or "cancelled before start"
@@ -2512,6 +2678,7 @@ def claim_job(
             job["worker_remote"] = False
         eff_started = _finite_nonneg_ts(started_at)
         now_ts = time.time()
+        _validate_status_transition(job.get("status"), "running")
         job["status"] = "running"
         job["started_at"] = eff_started if eff_started is not None else now_ts
         job["updated_at"] = now_ts
@@ -2586,9 +2753,18 @@ def reap_zombie_jobs(
             if not reason:
                 continue
 
-            job["status"] = "error"
-            job["error_code"] = "WORKER_ZOMBIE_REAPED"
-            job["error"] = f"WORKER_ZOMBIE_REAPED: {reason}"
+            if _job_has_unknown_effect_risk(job):
+                _validate_status_transition(job.get("status"), EFFECT_UNKNOWN_STATUS)
+                job["status"] = EFFECT_UNKNOWN_STATUS
+                job["error_code"] = "UNKNOWN_EFFECT"
+                job["effect_state"] = "unknown"
+                job["effect_reconciled"] = False
+                job["error"] = f"UNKNOWN_EFFECT: {reason}"
+            else:
+                _validate_status_transition(job.get("status"), "error")
+                job["status"] = "error"
+                job["error_code"] = "WORKER_ZOMBIE_REAPED"
+                job["error"] = f"WORKER_ZOMBIE_REAPED: {reason}"
             job["finished_at"] = eff_now
             _atomic_write_json(fp, job)
             _maybe_notify_batch_done_unlocked(job)
@@ -2615,6 +2791,7 @@ def defer_claimed_job(
             return False
         if job.get("cancel_requested"):
             return False
+        _validate_status_transition(job.get("status"), "queued", allow_defer=True)
         job["status"] = "queued"
         job["started_at"] = 0.0
         job["worker_pid"] = 0
@@ -2907,6 +3084,21 @@ def update_job(job_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         job = _read_json(fp, None)
         if not isinstance(job, dict):
             return None
+        cur_status = str(job.get("status") or "").strip().lower() or "queued"
+        if "status" in fields:
+            new_status = str(fields["status"] or "").strip().lower()
+            if new_status != cur_status:
+                if cur_status == EFFECT_UNKNOWN_STATUS:
+                    raise ValueError(
+                        f"STATE_CONFLICT: unknown_effect job {job_id} must be resolved via reconcile_job"
+                    )
+                _validate_status_transition(cur_status, new_status)
+        if cur_status in TERMINAL_STATUSES:
+            for pkey in _TERMINAL_PROTECTED_FIELDS:
+                if pkey in fields and fields[pkey] != job.get(pkey):
+                    raise ValueError(
+                        f"STATE_CONFLICT: cannot mutate {pkey!r} on terminal job {job_id} ({cur_status!r})"
+                    )
         job.update(fields)
         _atomic_write_json(fp, job)
         return dict(job)
@@ -2933,7 +3125,7 @@ def update_job_progress(
             return False, None
         if norm_target and job.get("target_bot") != norm_target:
             return False, dict(job)
-        if job.get("status") != "running" or job.get("cancel_requested") or job.get("status") in TERMINAL_STATUSES:
+        if job.get("status") != "running" or job.get("cancel_requested") or job.get("status") in SETTLED_STATUSES:
             return False, dict(job)
         upd_ts = _finite_nonneg_ts(progress_updated_at)
         existing_upd = _finite_nonneg_ts(job.get("progress_updated_at"))
@@ -2962,7 +3154,7 @@ def _maybe_notify_batch_done_unlocked(settled_job: Dict[str, Any]) -> None:
     batch_jobs = []
     for jid in job_ids:
         j = settled_job if jid == settled_job["job_id"] else _read_json(_job_path(jid), None)
-        if not isinstance(j, dict) or j.get("status") not in TERMINAL_STATUSES:
+        if not isinstance(j, dict) or j.get("status") not in SETTLED_STATUSES:
             return
         if j.get("batch_notified"):
             return
@@ -3094,7 +3286,7 @@ def requeue_unacked_batch_done(
                 continue
             if job.get("batch_acked"):
                 continue
-            if job.get("status") not in TERMINAL_STATUSES:
+            if job.get("status") not in SETTLED_STATUSES:
                 continue
             gid = str(job.get("group_id") or job.get("job_id") or "").strip()
             if not gid or gid in excluded_groups:
@@ -3126,7 +3318,7 @@ def requeue_unacked_batch_done(
                 if not isinstance(bj, dict):
                     eligible = False
                     break
-                if bj.get("status") not in TERMINAL_STATUSES:
+                if bj.get("status") not in SETTLED_STATUSES:
                     eligible = False
                     break
                 if not bj.get("wake_on_async") or not bj.get("batch_notified") or bj.get("batch_acked"):
@@ -3197,6 +3389,7 @@ def finish_job(
     artifacts: Optional[List[str]] = None,
     usage: Optional[Dict[str, Any]] = None,
     worktree_info: Optional[Dict[str, Any]] = None,
+    acceptance_evidence: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     if status not in TERMINAL_STATUSES:
         raise ValueError(f"Invalid terminal status: {status}")
@@ -3205,6 +3398,31 @@ def finish_job(
         job = _read_json(fp, None)
         if not isinstance(job, dict):
             return None
+        cur_status = str(job.get("status") or "").strip().lower() or "queued"
+        if cur_status in SETTLED_STATUSES:
+            raise ValueError(
+                f"STATE_CONFLICT: job {job_id} is already settled in state {cur_status!r}"
+            )
+        _validate_status_transition(cur_status, status)
+
+        validated_ev: Optional[List[Dict[str, str]]] = None
+        if status == "done" and bool(job.get("require_evidence")):
+            validated_ev = _validate_acceptance_evidence(acceptance_evidence)
+        elif acceptance_evidence is not None and isinstance(acceptance_evidence, list):
+            validated_ev = (
+                _validate_acceptance_evidence(acceptance_evidence)
+                if acceptance_evidence
+                else []
+            )
+
+        clean_usage: Optional[Dict[str, Any]] = None
+        if usage is not None:
+            if not isinstance(usage, dict):
+                raise ValueError("INVALID_USD: usage must be a dict")
+            clean_usage = dict(usage)
+            if "usd" in clean_usage:
+                clean_usage["usd"] = _sanitize_nonneg_finite_usd(clean_usage["usd"])
+
         now = time.time()
         job["status"] = status
         job["finished_at"] = now
@@ -3228,30 +3446,35 @@ def finish_job(
             job["worker_cid"] = worker_cid
         if artifacts is not None:
             job["artifacts"] = list(artifacts)
-        if usage is not None:
-            job["usage"] = dict(usage)
+        if clean_usage is not None:
+            job["usage"] = clean_usage
         if worktree_info is not None:
             job["worktree_info"] = dict(worktree_info)
+        if validated_ev is not None:
+            job["acceptance_evidence"] = validated_ev
         _atomic_write_json(fp, job)
 
         # C7: Cumulative batch cost circuit breaker — auto-cancel remaining queued siblings
         batch_ids = list(job.get("batch_job_ids") or [job["job_id"]])
-        budget_limit = float(job.get("batch_budget_usd") or DEFAULT_BATCH_MAX_USD)
+        budget_limit = _sanitize_nonneg_finite_usd(job.get("batch_budget_usd")) or DEFAULT_BATCH_MAX_USD
         if budget_limit > 0 and len(batch_ids) > 1:
             total_usd = 0.0
+            max_prior_cum = 0.0
             siblings: List[Tuple[str, Dict[str, Any]]] = []
             for bid in batch_ids:
                 bj = job if bid == job["job_id"] else _read_json(_job_path(bid), None)
                 if isinstance(bj, dict):
-                    try:
-                        total_usd += float((bj.get("usage") or {}).get("usd") or 0.0)
-                    except (TypeError, ValueError):
-                        pass
+                    total_usd += _sanitize_nonneg_finite_usd((bj.get("usage") or {}).get("usd"))
+                    prior_c = _sanitize_nonneg_finite_usd(bj.get("cumulative_usd"))
+                    if prior_c > max_prior_cum:
+                        max_prior_cum = prior_c
                     if bid != job["job_id"]:
                         siblings.append((bid, bj))
+            total_usd += max_prior_cum
             if total_usd > budget_limit:
                 for bid, sib in siblings:
                     if sib.get("status") == "queued":
+                        _validate_status_transition(sib.get("status"), "cancelled")
                         sib["status"] = "cancelled"
                         sib["cancel_requested"] = True
                         sib["cancel_reason"] = "BUDGET_EXCEEDED"
@@ -3295,11 +3518,12 @@ def cancel_job(
             )
         elif req and req not in (job.get("from_bot"), job.get("target_bot")):
             raise PermissionError(f"Only @{job.get('from_bot')} may cancel {job_id}")
-        if job.get("status") in TERMINAL_STATUSES:
+        if job.get("status") in SETTLED_STATUSES:
             return dict(job)
         job["cancel_requested"] = True
         job["cancel_reason"] = reason
         if job.get("status") == "queued":
+            _validate_status_transition(job.get("status"), "cancelled")
             job["status"] = "cancelled"
             job["finished_at"] = time.time()
             job["error"] = reason
@@ -3484,7 +3708,7 @@ def _maybe_notify_batch_done_in_dir_unlocked(
             if clean_jid == settled_job.get("job_id")
             else _read_json(os.path.join(jobs_dir, f"{clean_jid}.json"), None)
         )
-        if not isinstance(j, dict) or j.get("status") not in TERMINAL_STATUSES:
+        if not isinstance(j, dict) or j.get("status") not in SETTLED_STATUSES:
             return
         if j.get("batch_notified"):
             return
@@ -3545,11 +3769,12 @@ def cancel_job_in_dir(
             if not isinstance(job, dict):
                 return None, False
             st = str(job.get("status") or "").lower()
-            if st in TERMINAL_STATUSES or st == "failed":
+            if st in SETTLED_STATUSES or st == "failed":
                 return dict(job), True
             job["cancel_requested"] = True
             job["cancel_reason"] = reason
             if st == "queued":
+                _validate_status_transition(st, "cancelled")
                 now = time.time()
                 job["status"] = "cancelled"
                 job["finished_at"] = now
@@ -3566,6 +3791,148 @@ def cancel_job_in_dir(
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+def reconcile_job(
+    job_id: str,
+    requester_bot: str,
+    *,
+    resolution: str,
+    note: str = "",
+    result_text: str = "",
+    error: str = "",
+    acceptance_evidence: Optional[List[Dict[str, Any]]] = None,
+    auth_token: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Reconcile an `unknown_effect` job with strict coordinator RBAC and audit trail."""
+    _reject_unsafe_actor_id(requester_bot, field="requester_bot")
+    req = normalize_handle(requester_bot or "")
+    if not req:
+        raise PermissionError("PRIVILEGE_ESCALATION_DENIED: requester_bot is required for reconcile_job")
+
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    env_rbac_ro = str(eff_env.get("AGY_RBAC_ROLE") or "").strip().lower() == "readonly"
+    env_untr = (
+        str(eff_env.get("AGY_UNTRUSTED_SESSION") or "").strip() == "1"
+        or str(eff_env.get("AGY_MEMORY_READONLY") or "").strip() == "1"
+    )
+    env_trust_raw = str(eff_env.get("AGY_TRUST_LEVEL") or "").strip()
+    env_trust = _normalize_trust_level(env_trust_raw) if env_trust_raw else ""
+    env_role = str(eff_env.get("AGY_BOT_BUS_ROLE") or "").strip().lower()
+    env_team_id = validate_team_id(str(eff_env.get("AGY_BOT_TEAM_ID") or "").strip())
+
+    if env_rbac_ro or env_untr or env_trust in ("readonly_guest", "remote_untrusted"):
+        raise PermissionError(
+            "PRIVILEGE_ESCALATION_DENIED: readonly/untrusted session cannot reconcile jobs"
+        )
+
+    res_norm = str(resolution or "").strip().lower()
+    if res_norm not in VALID_RECONCILE_RESOLUTIONS:
+        raise ValueError(
+            f"INVALID_RESOLUTION: resolution={resolution!r} must be one of {sorted(VALID_RECONCILE_RESOLUTIONS)}"
+        )
+
+    fp = _job_path(job_id)
+    with _bus_lock():
+        job = _read_json(fp, None)
+        if not isinstance(job, dict):
+            raise ValueError(f"Job not found: {job_id}")
+
+        job_team_id = validate_team_id(job.get("team_id") or "")
+        if env_team_id and job_team_id != env_team_id:
+            raise PermissionError(
+                f"PRIVILEGE_ESCALATION_DENIED: cross-team reconcile rejected (session team_id={env_team_id!r}, job team_id={job_team_id!r})"
+            )
+
+        fed = _federation_mod()
+        eff_bus = _effective_bus_dir()
+        fed_active = bool(fed is not None and fed.has_federation_state(eff_bus))
+        if fed_active and fed is not None:
+            auth = fed.authorize_team_action(
+                req,
+                "reconcile",
+                team_id=job_team_id,
+                job=job,
+                bus_dir=eff_bus,
+                auth_token=auth_token,
+                env=eff_env,
+            )
+            reg_agent = auth.get("agent") if isinstance(auth, dict) else None
+            if isinstance(reg_agent, dict) and reg_agent.get("trust_level"):
+                rt = _normalize_trust_level(reg_agent.get("trust_level"), default="remote_untrusted")
+                if rt in ("readonly_guest", "remote_untrusted"):
+                    raise PermissionError(
+                        f"PRIVILEGE_ESCALATION_DENIED: registered agent {req!r} trust_level={rt!r} cannot reconcile jobs"
+                    )
+        else:
+            if env_role == "worker":
+                raise PermissionError(
+                    f"PRIVILEGE_ESCALATION_DENIED: worker role cannot reconcile job {job_id}"
+                )
+            cfg = _read_json(_config_file(), {})
+            bots_cfg = cfg.get("bots") if isinstance(cfg, dict) and isinstance(cfg.get("bots"), dict) else {}
+            req_cfg = bots_cfg.get(req) if isinstance(bots_cfg.get(req), dict) else {}
+            is_cfg_orch = str(req_cfg.get("role") or "").strip().lower() in ("coordinator", "peer")
+            is_origin = bool(req and req == normalize_handle(str(job.get("from_bot") or "")))
+            if not (is_origin or is_cfg_orch):
+                raise PermissionError(
+                    f"PRIVILEGE_ESCALATION_DENIED: actor {req!r} is not authorized to reconcile job {job_id}"
+                )
+
+        cur_status = str(job.get("status") or "").strip().lower() or "queued"
+        if cur_status != EFFECT_UNKNOWN_STATUS:
+            raise ValueError(
+                f"STATE_CONFLICT: job {job_id} status {cur_status!r} is not {EFFECT_UNKNOWN_STATUS!r} and cannot be reconciled"
+            )
+
+        validated_ev: Optional[List[Dict[str, str]]] = None
+        if res_norm == "done" and bool(job.get("require_evidence")):
+            validated_ev = _validate_acceptance_evidence(acceptance_evidence)
+        elif acceptance_evidence is not None and isinstance(acceptance_evidence, list):
+            validated_ev = (
+                _validate_acceptance_evidence(acceptance_evidence)
+                if acceptance_evidence
+                else []
+            )
+
+        now = time.time()
+        clean_note = str(note or "").strip()[:1000]
+        audit_entry: Dict[str, Any] = {
+            "actor": req,
+            "reconciled_at": now,
+            "resolution": res_norm,
+            "note": clean_note,
+        }
+        history = list(job.get("reconciliation_history") or [])
+        history.append(audit_entry)
+        job["reconciliation"] = audit_entry
+        job["reconciliation_history"] = history
+        job["effect_reconciled"] = True
+        job["updated_at"] = now
+
+        if res_norm == "allow_retry":
+            job["effect_state"] = "retry_allowed"
+        else:
+            _validate_status_transition(cur_status, res_norm)
+            job["status"] = res_norm
+            job["effect_state"] = "resolved"
+            job["finished_at"] = now
+            if result_text:
+                job["result_text"] = result_text
+            if error:
+                job["error"] = error
+            if res_norm == "done":
+                job["error_code"] = "OK"
+            elif res_norm == "cancelled":
+                job["error_code"] = "CANCELLED_BY_COORDINATOR"
+            else:
+                job["error_code"] = "RECONCILED_ERROR"
+            if validated_ev is not None:
+                job["acceptance_evidence"] = validated_ev
+
+        _atomic_write_json(fp, job)
+        return dict(job)
+
+
 def retry_job(
     job_id: str,
     requester_bot: str,
@@ -3573,6 +3940,9 @@ def retry_job(
     *,
     force_non_idempotent: bool = False,
     max_retries: Optional[int] = None,
+    cumulative_usd: Optional[float] = None,
+    estimated_usd: Optional[float] = None,
+    require_evidence: Optional[bool] = None,
     caller_team_id: Optional[str] = None,
     caller_agent_origin: Optional[str] = None,
     caller_trust_level: Optional[str] = None,
@@ -3610,8 +3980,22 @@ def retry_job(
     if eff_caller_ro:
         raise PermissionError("PRIVILEGE_ESCALATION_DENIED: readonly session cannot retry jobs")
 
-    prev = get_job(job_id)
-    if not prev:
+    if require_evidence is not None and not isinstance(require_evidence, bool):
+        raise ValueError("require_evidence must be a boolean")
+    caller_cum_usd = (
+        None
+        if cumulative_usd is None
+        else _validate_nonneg_finite_usd(cumulative_usd, field="cumulative_usd")
+    )
+    eff_est_usd = (
+        0.0
+        if estimated_usd is None
+        else _validate_nonneg_finite_usd(estimated_usd, field="estimated_usd")
+    )
+
+    with _bus_lock():
+        prev = _read_json(_job_path(job_id), None)
+    if not isinstance(prev, dict):
         raise ValueError(f"Job not found: {job_id}")
 
     prev_team_id = validate_team_id(prev.get("team_id") or "")
@@ -3651,6 +4035,15 @@ def retry_job(
                 reg_caller_trust = raw_reg_caller_trust
     eff_team_id = eff_caller_team or prev_team_id
 
+    # ER2: Unreconciled unknown_effect jobs MUST NEVER be blindly replayed (even with force_non_idempotent=True).
+    prev_status = str(prev.get("status") or "").strip().lower()
+    if prev_status == EFFECT_UNKNOWN_STATUS:
+        rec = prev.get("reconciliation") if isinstance(prev.get("reconciliation"), dict) else {}
+        if not (prev.get("effect_reconciled") is True and rec.get("resolution") == "allow_retry"):
+            raise ValueError(
+                f"UNKNOWN_EFFECT: job {job_id} has unreconciled side effects and cannot be retried blindly; call reconcile_job first"
+            )
+
     if prev.get("retryable") is False and not force_non_idempotent:
         raise ValueError(
             f"Job {job_id} is marked non-idempotent (retryable=False); refusing retry without force_non_idempotent=True"
@@ -3661,6 +4054,24 @@ def retry_job(
         raise ValueError(
             f"RETRY_LIMIT_EXCEEDED: job {job_id} retry {next_retry_count} exceeds max_retries={eff_max_retries}"
         )
+
+    # ER3: Monotonic parent-chain cumulative spend enforcement under lock.
+    parent_cum_usd = _sanitize_nonneg_finite_usd(prev.get("cumulative_usd")) + _sanitize_nonneg_finite_usd(
+        (prev.get("usage") or {}).get("usd")
+    )
+    eff_cum_usd = parent_cum_usd if caller_cum_usd is None else max(parent_cum_usd, caller_cum_usd)
+    raw_prev_budget = prev.get("batch_budget_usd")
+    eff_budget_limit = (
+        DEFAULT_BATCH_MAX_USD
+        if raw_prev_budget is None
+        else _validate_nonneg_finite_usd(raw_prev_budget, field="batch_budget_usd")
+    )
+    remaining_usd = eff_budget_limit - eff_cum_usd
+    if remaining_usd <= 0.0 or eff_est_usd > remaining_usd:
+        raise ValueError(
+            f"BUDGET_EXCEEDED: cumulative_usd=${eff_cum_usd:.4f} (estimated=${eff_est_usd:.4f}) exceeds batch_budget_usd=${eff_budget_limit:.4f}"
+        )
+    eff_req_evidence = bool(prev.get("require_evidence", False)) or bool(require_evidence)
 
     prev_origin = str(prev.get("agent_origin") or "local_bus").strip().lower() or "local_bus"
     arg_caller_origin = str(caller_agent_origin or "").strip().lower()
@@ -3754,8 +4165,13 @@ def retry_job(
         "readonly": eff_ro,
         "max_runtime_mode": eff_max_mode,
         "retryable": bool(prev.get("retryable", True)),
+        "effect_class": str(prev.get("effect_class") or ""),
+        "effect_dispatched": False,
+        "require_evidence": eff_req_evidence,
         "max_runtime_sec": float(prev.get("max_runtime_sec") or DEFAULT_JOB_MAX_RUNTIME_SEC),
     }
+    if estimated_usd is not None:
+        spec["estimated_usd"] = eff_est_usd
     res = dispatch_assignments(
         requester_bot or prev.get("from_bot") or "",
         [spec],
@@ -3773,6 +4189,8 @@ def retry_job(
         parent_tainted=eff_tainted,
         parent_max_runtime_mode=eff_max_mode,
         batch_budget_usd=prev.get("batch_budget_usd"),
+        cumulative_usd=eff_cum_usd,
+        require_evidence=eff_req_evidence,
         retry_count=next_retry_count,
         max_retries=eff_max_retries,
         parent_job_id=job_id,
@@ -3802,11 +4220,11 @@ def wait_for_jobs(
             except Exception:
                 pass
         jobs = [get_job(jid) or {"job_id": jid, "status": "error", "error": "missing"} for jid in job_ids]
-        if all(j.get("status") in TERMINAL_STATUSES for j in jobs):
+        if all(j.get("status") in SETTLED_STATUSES for j in jobs):
             return jobs, True
         if cancel_check is not None and cancel_check():
             for j in jobs:
-                if j.get("status") not in TERMINAL_STATUSES:
+                if j.get("status") not in SETTLED_STATUSES:
                     try:
                         cancel_job(j["job_id"], reason="coordinator_cancelled")
                     except Exception:
@@ -5798,6 +6216,9 @@ def build_step_ledger(job: Dict[str, Any], *, mode: str = "ledger") -> Dict[str,
     elif status == "cancelled":
         outcome = "cancelled"
         target_state = "cancelled"
+    elif status == EFFECT_UNKNOWN_STATUS:
+        outcome = EFFECT_UNKNOWN_STATUS
+        target_state = "effect_unknown_needs_reconciliation"
     elif status == "running":
         outcome = "running"
         target_state = "in_progress"
@@ -5975,8 +6396,24 @@ def summarize_job_brief(
         out["max_runtime_mode"] = str(job["max_runtime_mode"])
     if "retryable" in job:
         out["retryable"] = bool(job.get("retryable", True))
+    if job.get("effect_class"):
+        out["effect_class"] = str(job["effect_class"])
+    if job.get("effect_dispatched") is True:
+        out["effect_dispatched"] = True
+    if job.get("effect_state") and job.get("effect_state") != "none":
+        out["effect_state"] = str(job["effect_state"])
+    if job.get("effect_reconciled") is True:
+        out["effect_reconciled"] = True
+    if isinstance(job.get("reconciliation"), dict):
+        out["reconciliation"] = dict(job["reconciliation"])
+    if job.get("require_evidence") is True:
+        out["require_evidence"] = True
+    if isinstance(job.get("acceptance_evidence"), list) and job["acceptance_evidence"]:
+        out["acceptance_evidence"] = list(job["acceptance_evidence"])
     if job.get("batch_budget_usd") is not None:
         out["batch_budget_usd"] = float(job["batch_budget_usd"])
+    if job.get("cumulative_usd") is not None:
+        out["cumulative_usd"] = _sanitize_nonneg_finite_usd(job.get("cumulative_usd"))
     if job.get("artifacts"):
         out["artifacts"] = list(job["artifacts"])
     if job.get("usage"):

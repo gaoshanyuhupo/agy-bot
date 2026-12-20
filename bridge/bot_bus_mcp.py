@@ -262,6 +262,14 @@ def _tool_schemas() -> List[Dict[str, Any]]:
                                 },
                                 "thread_key": {"type": "string"},
                                 "worktree": {"type": "boolean"},
+                                "retryable": {"type": "boolean"},
+                                "effect_class": {
+                                    "type": "string",
+                                    "enum": ["read_only", "idempotent", "mutating"],
+                                },
+                                "effect_dispatched": {"type": "boolean"},
+                                "require_evidence": {"type": "boolean"},
+                                "estimated_usd": {"type": "number"},
                             },
                             "required": ["bot", "prompt"],
                         },
@@ -299,6 +307,14 @@ def _tool_schemas() -> List[Dict[str, Any]]:
                         "type": "boolean",
                         "description": "Create an isolated Git worktree (<repo>/.worktrees/<job_id>, branch agy-team/<job_id>) per worker so concurrent workers can edit the same repository safely without conflicts (default false).",
                     },
+                    "require_evidence": {
+                        "type": "boolean",
+                        "description": "Require structured non-empty acceptance_evidence ([{kind, ref, summary}, ...]) when finishing jobs as done (default false).",
+                    },
+                    "batch_budget_usd": {
+                        "type": "number",
+                        "description": "Optional non-negative finite USD budget cap for this batch.",
+                    },
                     "wait": {
                         "type": "boolean",
                         "description": "Wait synchronously for completion (default false — async dispatch keeps the coordinator free for new user instructions and triggers `batch_done` automatically on settle). Set true only for quick <15s read-only checks.",
@@ -316,16 +332,16 @@ def _tool_schemas() -> List[Dict[str, Any]]:
         },
         {
             "name": "team_job",
-            "description": "Inspect, list, cancel, retry, or clean up worktrees for delegated Bot Bus jobs.",
+            "description": "Inspect, list, cancel, retry, reconcile, or clean up worktrees for delegated Bot Bus jobs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "status", "detail", "cancel", "retry", "cleanup_worktree"],
+                        "enum": ["list", "status", "detail", "cancel", "retry", "reconcile", "cleanup_worktree"],
                         "description": "Operation to perform.",
                     },
-                    "job_id": {"type": "string", "description": "Job ID for status/detail/cancel/retry/cleanup_worktree."},
+                    "job_id": {"type": "string", "description": "Job ID for status/detail/cancel/retry/reconcile/cleanup_worktree."},
                     "field": {
                         "type": "string",
                         "enum": ["result", "error", "both"],
@@ -341,6 +357,40 @@ def _tool_schemas() -> List[Dict[str, Any]]:
                     },
                     "reason": {"type": "string", "description": "Cancellation reason."},
                     "prompt_override": {"type": "string", "description": "Optional corrected brief for action=retry."},
+                    "force_non_idempotent": {
+                        "type": "boolean",
+                        "description": "For action=retry: explicitly permit retrying a non-idempotent job (never bypasses unreconciled unknown_effect).",
+                    },
+                    "resolution": {
+                        "type": "string",
+                        "enum": ["done", "error", "cancelled", "allow_retry"],
+                        "description": "For action=reconcile: deterministic reconciliation outcome.",
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "For action=reconcile: operator audit note.",
+                    },
+                    "result_text": {
+                        "type": "string",
+                        "description": "For action=reconcile (resolution=done): resolved result summary.",
+                    },
+                    "error": {
+                        "type": "string",
+                        "description": "For action=reconcile (resolution=error/cancelled): resolved error summary.",
+                    },
+                    "acceptance_evidence": {
+                        "type": "array",
+                        "description": "Structured evidence items [{kind, ref, summary}] when reconciling require_evidence=true job as done.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string"},
+                                "ref": {"type": "string"},
+                                "summary": {"type": "string"},
+                            },
+                            "required": ["kind", "ref", "summary"],
+                        },
+                    },
                     "force": {
                         "type": "boolean",
                         "description": "For action=cleanup_worktree: force removal even if uncommitted changes or unmerged commits remain (default false).",
@@ -776,6 +826,7 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
             "worktree",
             "worktree_strict",
             "retryable",
+            "effect_class",
             "team_id",
             "trust_level",
             "agent_origin",
@@ -792,6 +843,14 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not isinstance(args["requires_browser"], bool):
             raise ValueError("requires_browser must be a boolean")
         shared_defaults["requires_browser"] = args["requires_browser"]
+    if "require_evidence" in args and args["require_evidence"] is not None:
+        if not isinstance(args["require_evidence"], bool):
+            raise ValueError("require_evidence must be a boolean")
+        shared_defaults["require_evidence"] = args["require_evidence"]
+    if "effect_dispatched" in args and args["effect_dispatched"] is not None:
+        if not isinstance(args["effect_dispatched"], bool):
+            raise ValueError("effect_dispatched must be a boolean")
+        shared_defaults["effect_dispatched"] = args["effect_dispatched"]
     _enforce_bound_dispatch_fields(
         shared_defaults,
         env_team_id=env_team_id,
@@ -803,7 +862,14 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
             if not isinstance(item, dict):
                 raise ValueError("Each entry in `assignments` must be an object")
             merged = dict(shared_defaults)
-            merged.update({k: v for k, v in item.items() if k not in ("priority", "requires_browser") and v not in (None, "")})
+            merged.update(
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("priority", "requires_browser", "require_evidence", "effect_dispatched")
+                    and v not in (None, "")
+                }
+            )
             if "priority" in item:
                 bot_bus.validate_dispatch_priority(item["priority"])
                 merged["priority"] = item["priority"]
@@ -811,6 +877,14 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
                 if not isinstance(item["requires_browser"], bool):
                     raise ValueError("requires_browser must be a boolean")
                 merged["requires_browser"] = item["requires_browser"]
+            if "require_evidence" in item and item["require_evidence"] is not None:
+                if not isinstance(item["require_evidence"], bool):
+                    raise ValueError("require_evidence must be a boolean")
+                merged["require_evidence"] = item["require_evidence"]
+            if "effect_dispatched" in item and item["effect_dispatched"] is not None:
+                if not isinstance(item["effect_dispatched"], bool):
+                    raise ValueError("effect_dispatched must be a boolean")
+                merged["effect_dispatched"] = item["effect_dispatched"]
             _enforce_bound_dispatch_fields(
                 merged,
                 env_team_id=env_team_id,
@@ -903,6 +977,7 @@ def _handle_team_dispatch(args: Dict[str, Any]) -> Dict[str, Any]:
         parent_readonly=eff_readonly,
         parent_max_runtime_mode=sec["max_runtime_mode"],
         batch_budget_usd=args.get("batch_budget_usd"),
+        require_evidence=(bool(args["require_evidence"]) if "require_evidence" in args and args["require_evidence"] is not None else False),
         auth_token=_federation_auth_token(),
     )
     job_ids = [j["job_id"] for j in created["jobs"]]
@@ -1151,10 +1226,14 @@ def _handle_team_job(args: Dict[str, Any]) -> Dict[str, Any]:
         eff_trust = auth.get("effective_trust_level") or sec["trust_level"]
         eff_readonly = bool(auth.get("effective_readonly", sec["readonly"]))
         eff_untrusted = bool(auth.get("effective_untrusted", sec["untrusted"]))
+        raw_force_ni = args.get("force_non_idempotent")
+        if raw_force_ni is not None and not isinstance(raw_force_ni, bool):
+            raise ValueError("force_non_idempotent must be a boolean")
         job = bot_bus.retry_job(
             jid,
             requester_bot=me,
             prompt_override=str(args.get("prompt_override") or ""),
+            force_non_idempotent=bool(raw_force_ni) if raw_force_ni is not None else False,
             caller_team_id=sec["team_id"],
             caller_agent_origin=sec["agent_origin"],
             caller_trust_level=eff_trust,
@@ -1165,6 +1244,22 @@ def _handle_team_job(args: Dict[str, Any]) -> Dict[str, Any]:
             auth_token=_federation_auth_token(),
         )
         return _tool_text({"retried": bot_bus.summarize_job_brief(job)})
+
+    if action == "reconcile":
+        sec = _session_security_env()
+        _assert_dispatch_allowed(sec, action="team_job(reconcile)")
+        job = bot_bus.reconcile_job(
+            jid,
+            requester_bot=me,
+            resolution=str(args.get("resolution") or ""),
+            note=str(args.get("note") or ""),
+            result_text=str(args.get("result_text") or ""),
+            error=str(args.get("error") or ""),
+            acceptance_evidence=args.get("acceptance_evidence"),
+            auth_token=_federation_auth_token(),
+            env=dict(os.environ),
+        )
+        return _tool_text({"reconciled": bot_bus.summarize_job_brief(job)})
 
     if action == "cleanup_worktree":
         sec = _session_security_env()

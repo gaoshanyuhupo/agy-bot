@@ -290,6 +290,7 @@ class TestBotBusWorktreeIsolation(unittest.TestCase):
             self.assertTrue(bot_bus.get_job(retried_id)["worktree"])
 
             # Simulate worker running & leaving uncommitted changes in job_wt's worktree
+            bot_bus.claim_job(job_wt["job_id"], "bot_two", os.getpid())
             wt_info = bot_bus.prepare_job_worktree(str(repo), job_wt["job_id"])
             (Path(wt_info["path"]) / "dirty.txt").write_text("unsaved\n", encoding="utf-8")
             fin_info = bot_bus.finalize_job_worktree(wt_info)
@@ -327,6 +328,7 @@ class TestBotBusWorktreeIsolation(unittest.TestCase):
             wt_m_job = bot_bus.dispatch_assignments(
                 "bot_one", [{"bot": "bot_two", "prompt": "commit work", "workdir": str(repo), "worktree": True}]
             )["jobs"][0]
+            bot_bus.claim_job(wt_m_job["job_id"], "bot_two", os.getpid())
             wt_m = bot_bus.prepare_job_worktree(str(repo), wt_m_job["job_id"])
             (Path(wt_m["path"]) / "feature.py").write_text("X = 1\n", encoding="utf-8")
             _git(Path(wt_m["path"]), "add", "feature.py")

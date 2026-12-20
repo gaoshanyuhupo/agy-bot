@@ -101,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("target")
     _add_engine_profile_args(sp)
     sp.add_argument("--timeout-ms", dest="timeout_ms", type=int, default=15000)
+    sp.add_argument("--expected-screen-state", dest="expected_screen_state", default=None)
     _add_json_arg(sp)
 
     sp = sub.add_parser("type", help="Type or fill text")
@@ -109,11 +110,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--selector", default=None)
     sp.add_argument("--submit", action="store_true", default=False)
     sp.add_argument("--delay-ms", dest="delay_ms", type=int, default=20)
+    sp.add_argument("--expected-screen-state", dest="expected_screen_state", default=None)
     _add_json_arg(sp)
 
     sp = sub.add_parser("press", help="Press a keyboard key")
     sp.add_argument("key")
     _add_engine_profile_args(sp)
+    sp.add_argument("--expected-screen-state", dest="expected_screen_state", default=None)
     _add_json_arg(sp)
 
     sp = sub.add_parser("scroll", help="Scroll viewport")
@@ -122,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dy", type=float, default=400.0)
     sp.add_argument("--x", type=float, default=None)
     sp.add_argument("--y", type=float, default=None)
+    sp.add_argument("--expected-screen-state", dest="expected_screen_state", default=None)
     _add_json_arg(sp)
 
     sp = sub.add_parser("tabs", help="Inspect or manage tabs")
@@ -383,6 +387,11 @@ def main(
         }
         if hasattr(exc, "available"):
             err_payload["available"] = bool(getattr(exc, "available"))
+        cur_ss = getattr(exc, "current_screen_state", None)
+        if cur_ss is None and isinstance(getattr(exc, "data", None), dict):
+            cur_ss = exc.data.get("current_screen_state")
+        if isinstance(cur_ss, str) and cur_ss:
+            err_payload["current_screen_state"] = cur_ss
         _emit(err_payload, as_json=as_json, stream=sys.stdout if as_json else sys.stderr)
         return 1
     finally:
@@ -447,6 +456,7 @@ def _map_cli_to_tool(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             "engine": args.engine,
             "profile": args.profile,
             "timeout_ms": args.timeout_ms,
+            "expected_screen_state": args.expected_screen_state,
         }
     if cmd == "type":
         return "browser_type", {
@@ -456,9 +466,15 @@ def _map_cli_to_tool(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             "delay_ms": args.delay_ms,
             "engine": args.engine,
             "profile": args.profile,
+            "expected_screen_state": args.expected_screen_state,
         }
     if cmd == "press":
-        return "browser_press", {"key": args.key, "engine": args.engine, "profile": args.profile}
+        return "browser_press", {
+            "key": args.key,
+            "engine": args.engine,
+            "profile": args.profile,
+            "expected_screen_state": args.expected_screen_state,
+        }
     if cmd == "scroll":
         return "browser_scroll", {
             "engine": args.engine,
@@ -467,6 +483,7 @@ def _map_cli_to_tool(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             "dy": args.dy,
             "x": args.x,
             "y": args.y,
+            "expected_screen_state": args.expected_screen_state,
         }
     if cmd == "tabs":
         return "browser_tabs", {

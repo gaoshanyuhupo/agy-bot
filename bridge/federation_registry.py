@@ -2263,7 +2263,7 @@ def authorize_team_action(
     can_dispatch = bool(auth.get("can_dispatch", False))
 
     # M2-C4: Enforce capabilities.can_dispatch on registered agents across all mutating orchestration actions.
-    if isinstance(agent, dict) and act in ("dispatch", "cancel", "retry", "cleanup_worktree", "broadcast"):
+    if isinstance(agent, dict) and act in ("dispatch", "cancel", "retry", "reconcile", "cleanup_worktree", "broadcast"):
         if not can_dispatch:
             raise PermissionError(
                 f"PRIVILEGE_ESCALATION_DENIED: agent {auth['actor_id']!r} has capabilities.can_dispatch=False and cannot perform {act}"
@@ -2317,7 +2317,7 @@ def authorize_team_action(
                     raise PermissionError(
                         f"PRIVILEGE_ESCALATION_DENIED: explicit team_id required because target {clean_target!r} belongs to multiple allowed_teams={matching_allowed}"
                     )
-        elif act in ("cancel", "retry", "status", "cleanup_worktree"):
+        elif act in ("cancel", "retry", "reconcile", "status", "cleanup_worktree"):
             if isinstance(job, dict):
                 job_team = validate_team_id(job.get("team_id") or "", allow_empty=True)
                 if clean_team and clean_team != job_team:
@@ -2383,7 +2383,7 @@ def authorize_team_action(
             f"PRIVILEGE_ESCALATION_DENIED: team_id required for team-scoped leader {auth['actor_id']!r}"
         )
 
-    if act in ("cancel", "retry", "status", "cleanup_worktree"):
+    if act in ("cancel", "retry", "reconcile", "status", "cleanup_worktree"):
         if isinstance(job, dict):
             job_team = validate_team_id(job.get("team_id") or "", allow_empty=True)
             if clean_team and clean_team != job_team:

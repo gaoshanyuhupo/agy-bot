@@ -1196,7 +1196,10 @@ class TestPQ6CrossProcessBrowserSingleSlotNonPreemptive(unittest.TestCase):
                 self.assertIsNotNone(bot_bus.inspect_browser_slot_lease(now=1700.0))
 
                 # Once job transitions out of 'running', lease is immediately inactive even within TTL.
-                bot_bus.update_job(jid, status=terminal_status)
+                if terminal_status == "queued":
+                    self.assertTrue(bot_bus.defer_claimed_job(jid, "bot_a", reason="test_defer"))
+                else:
+                    bot_bus.update_job(jid, status=terminal_status)
                 self.assertIsNone(bot_bus.inspect_browser_slot_lease(now=1005.0))
                 r_res = bot_bus.renew_browser_slot_lease(
                     lease["lease_id"], "bot_a", job_id=jid, ttl_sec=600.0, now=1005.0

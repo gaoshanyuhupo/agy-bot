@@ -157,6 +157,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
                 "profile": {"type": "string"},
                 "timeout_ms": {"type": "integer"},
+                "expected_screen_state": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -174,6 +175,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "delay_ms": {"type": "integer"},
                 "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
                 "profile": {"type": "string"},
+                "expected_screen_state": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -188,6 +190,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "key": {"type": "string"},
                 "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
                 "profile": {"type": "string"},
+                "expected_screen_state": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -204,6 +207,7 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "y": {"type": "number"},
                 "engine": {"type": "string", "enum": ["camoufox", "chromium", "external_chromium"]},
                 "profile": {"type": "string"},
+                "expected_screen_state": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -577,10 +581,15 @@ class BrowserHubMCPServer:
         if name == "browser_click":
             eng = _normalize_engine(args.get("engine"), default_eng)
             if eng == "chromium":
-                return self.chromium.click(args.get("target", ""), profile=args.get("profile"))
+                return self.chromium.click(
+                    args.get("target", ""),
+                    profile=args.get("profile"),
+                    expected_screen_state=args.get("expected_screen_state"),
+                )
             return self.camoufox.click(
                 args.get("target", ""),
                 timeout_ms=args.get("timeout_ms", 15000),
+                expected_screen_state=args.get("expected_screen_state"),
             )
 
         if name == "browser_type":
@@ -591,19 +600,28 @@ class BrowserHubMCPServer:
                     profile=args.get("profile"),
                     selector=args.get("selector"),
                     submit=args.get("submit", False),
+                    expected_screen_state=args.get("expected_screen_state"),
                 )
             return self.camoufox.type_text(
                 args.get("text", ""),
                 selector=args.get("selector"),
                 submit=args.get("submit", False),
                 delay_ms=args.get("delay_ms", 20),
+                expected_screen_state=args.get("expected_screen_state"),
             )
 
         if name == "browser_press":
             eng = _normalize_engine(args.get("engine"), default_eng)
             if eng == "chromium":
-                return self.chromium.press(args.get("key", ""), profile=args.get("profile"))
-            return self.camoufox.press(args.get("key", ""))
+                return self.chromium.press(
+                    args.get("key", ""),
+                    profile=args.get("profile"),
+                    expected_screen_state=args.get("expected_screen_state"),
+                )
+            return self.camoufox.press(
+                args.get("key", ""),
+                expected_screen_state=args.get("expected_screen_state"),
+            )
 
         if name == "browser_scroll":
             eng = _normalize_engine(args.get("engine"), default_eng)
@@ -612,12 +630,14 @@ class BrowserHubMCPServer:
                     profile=args.get("profile"),
                     dx=args.get("dx", 0),
                     dy=args.get("dy", 400),
+                    expected_screen_state=args.get("expected_screen_state"),
                 )
             return self.camoufox.scroll(
                 dx=args.get("dx", 0),
                 dy=args.get("dy", 400),
                 x=args.get("x"),
                 y=args.get("y"),
+                expected_screen_state=args.get("expected_screen_state"),
             )
 
         if name == "browser_tabs":
@@ -829,6 +849,11 @@ class BrowserHubMCPServer:
                 }
                 if hasattr(exc, "available"):
                     err_payload["available"] = bool(getattr(exc, "available"))
+                cur_ss = getattr(exc, "current_screen_state", None)
+                if cur_ss is None and isinstance(getattr(exc, "data", None), dict):
+                    cur_ss = exc.data.get("current_screen_state")
+                if isinstance(cur_ss, str) and cur_ss:
+                    err_payload["current_screen_state"] = cur_ss
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

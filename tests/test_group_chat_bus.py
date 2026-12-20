@@ -969,6 +969,7 @@ class TestGroupChatBus(unittest.TestCase):
                 bridge._active_bus_job_id = None
 
             # 3. summarize_job_brief exposes group_delivered
+            bridge.bot_bus.claim_job(jid, "bot_two", os.getpid())
             bridge.bot_bus.update_job(jid, group_delivered=True)
             finished = bridge.bot_bus.finish_job(jid, status="done", result_text="done")
             brief = bridge.bot_bus.summarize_job_brief(finished)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +44,52 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str,
                          headers: Any, newurl: str) -> None:
         return None
+
+
+_ERR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+
+def _validate_expected_screen_state(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise CamoufoxError(
+            "expected_screen_state must be a non-empty string",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if not raw or not raw.strip() or raw != raw.strip():
+        raise CamoufoxError(
+            "expected_screen_state must be a non-empty trimmed string",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if len(raw.encode("utf-8", errors="replace")) >= 512:
+        raise CamoufoxError(
+            "expected_screen_state exceeds maximum length (512 bytes)",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise CamoufoxError(
+            "expected_screen_state must not contain control characters",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if "../" in raw or "..\\" in raw:
+        raise CamoufoxError(
+            "expected_screen_state must not contain path traversal sequences",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    return raw
+
+
+def _extract_hub_error_code(parsed_err: dict[str, Any], fallback: str) -> str:
+    raw_code = parsed_err.get("code")
+    if isinstance(raw_code, str):
+        cand = raw_code.strip()
+        if _ERR_CODE_RE.fullmatch(cand):
+            return cand
+    return fallback
 
 
 class CamoufoxError(RuntimeError):
@@ -213,11 +260,12 @@ class CamoufoxAdapter:
             msg = str(parsed_err.get("error") or err_body or f"Hub HTTP {exc.code}")
             if exc.code == 408 and parsed_err.get("timeout"):
                 return parsed_err
+            err_code = _extract_hub_error_code(parsed_err, f"HUB_HTTP_{exc.code}")
             raise CamoufoxError(
                 redact_secrets_and_paths(msg),
-                code=f"HUB_HTTP_{exc.code}",
+                code=err_code,
                 status_code=int(exc.code),
-                data=parsed_err,
+                data=_scrub_outbound(parsed_err),
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise CamoufoxError(
@@ -237,11 +285,12 @@ class CamoufoxAdapter:
         if not isinstance(parsed, dict):
             raise CamoufoxError("Hub response must be a JSON object", code="HUB_BAD_RESPONSE", status_code=502)
         if parsed.get("ok") is False and not parsed.get("timeout"):
+            err_code = _extract_hub_error_code(parsed, "HUB_REQUEST_FAILED")
             raise CamoufoxError(
                 redact_secrets_and_paths(str(parsed.get("error") or "Hub returned ok=false")),
-                code="HUB_REQUEST_FAILED",
+                code=err_code,
                 status_code=status_code if status_code >= 400 else 400,
-                data=parsed,
+                data=_scrub_outbound(parsed),
             )
         return parsed
 
@@ -458,6 +507,7 @@ class CamoufoxAdapter:
             "engine": "camoufox",
             "url": _sanitize_meta_text(res.get("url", ""), wrap=True),
             "title": _sanitize_meta_text(res.get("title", ""), wrap=True),
+            "screen_state_token": str(res.get("screen_state_token") or ""),
         }
 
     def snapshot(
@@ -485,6 +535,7 @@ class CamoufoxAdapter:
             "url": _sanitize_meta_text(res.get("url", ""), wrap=True),
             "title": _sanitize_meta_text(res.get("title", ""), wrap=True),
             "content": sanitize_untrusted_text(res.get("text", ""), max_bytes=budget, wrap=True),
+            "screen_state_token": str(res.get("screen_state_token") or ""),
         }
 
     def screenshot(self, *, filename: str | None = None, full_page: bool = False) -> dict[str, Any]:
@@ -510,6 +561,7 @@ class CamoufoxAdapter:
                 "size_bytes": size_bytes,
                 "url": _sanitize_meta_text(res.get("url", ""), wrap=True),
                 "title": _sanitize_meta_text(res.get("title", ""), wrap=True),
+                "screen_state_token": str(res.get("screen_state_token") or ""),
             },
             preserve_top_keys=frozenset({"path"}),
         )
@@ -530,15 +582,24 @@ class CamoufoxAdapter:
             raise CamoufoxError("Upload request failed", code=exc.code, status_code=exc.status_code) from None
         return scrub_upload_result(result)
 
-    def click(self, target: str, *, timeout_ms: int = 15000) -> dict[str, Any]:
+    def click(
+        self,
+        target: str,
+        *,
+        timeout_ms: int = 15000,
+        expected_screen_state: str | None = None,
+    ) -> dict[str, Any]:
         clean_target = str(target or "").strip()
         if not clean_target:
             raise CamoufoxError("click target must not be empty", code="INVALID_ARGUMENT", status_code=400)
         t_ms = _strict_positive_int(timeout_ms, "timeout_ms")
+        payload: dict[str, Any] = {"action": "click", "target": clean_target, "timeout": t_ms}
+        if expected_screen_state is not None:
+            payload["expected_screen_state"] = _validate_expected_screen_state(expected_screen_state)
         res = self._request(
             "POST",
             "/internal/action",
-            {"action": "click", "target": clean_target, "timeout": t_ms},
+            payload,
             timeout=max(25.0, t_ms / 1000.0 + 10.0),
         )
         return {
@@ -546,6 +607,7 @@ class CamoufoxAdapter:
             "engine": "camoufox",
             "url": _sanitize_meta_text(res.get("url", ""), wrap=True),
             "title": _sanitize_meta_text(res.get("title", ""), wrap=True),
+            "screen_state_token": str(res.get("screen_state_token") or ""),
         }
 
     def type_text(
@@ -556,10 +618,16 @@ class CamoufoxAdapter:
         submit: bool = False,
         delay_ms: int = 20,
         timeout_ms: int = 15000,
+        expected_screen_state: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(text, str):
             raise CamoufoxError("text must be a string", code="INVALID_ARGUMENT", status_code=400)
         t_ms = _strict_positive_int(timeout_ms, "timeout_ms")
+        clean_ess = (
+            _validate_expected_screen_state(expected_screen_state)
+            if expected_screen_state is not None
+            else None
+        )
         if selector is not None and str(selector).strip():
             payload: dict[str, Any] = {
                 "action": "fill",
@@ -576,25 +644,37 @@ class CamoufoxAdapter:
                 "delay": d_ms,
                 "submit": bool(submit),
             }
+        if clean_ess is not None:
+            payload["expected_screen_state"] = clean_ess
         res = self._request("POST", "/internal/action", payload, timeout=max(25.0, t_ms / 1000.0 + 10.0))
         return {
             "ok": True,
             "engine": "camoufox",
             "url": _sanitize_meta_text(res.get("url", ""), wrap=True),
             "title": _sanitize_meta_text(res.get("title", ""), wrap=True),
+            "screen_state_token": str(res.get("screen_state_token") or ""),
         }
 
-    def press(self, key: str) -> dict[str, Any]:
+    def press(
+        self,
+        key: str,
+        *,
+        expected_screen_state: str | None = None,
+    ) -> dict[str, Any]:
         clean_key = str(key or "").strip()
         if not clean_key or clean_key.startswith("-"):
             raise CamoufoxError("Invalid key", code="INVALID_ARGUMENT", status_code=400)
-        res = self._request("POST", "/internal/action", {"action": "press", "key": clean_key}, timeout=20.0)
+        payload: dict[str, Any] = {"action": "press", "key": clean_key}
+        if expected_screen_state is not None:
+            payload["expected_screen_state"] = _validate_expected_screen_state(expected_screen_state)
+        res = self._request("POST", "/internal/action", payload, timeout=20.0)
         return {
             "ok": True,
             "engine": "camoufox",
             "key": clean_key,
             "url": _sanitize_meta_text(res.get("url", ""), wrap=True),
             "title": _sanitize_meta_text(res.get("title", ""), wrap=True),
+            "screen_state_token": str(res.get("screen_state_token") or ""),
         }
 
     def scroll(
@@ -604,6 +684,7 @@ class CamoufoxAdapter:
         dy: float = 400,
         x: float | None = None,
         y: float | None = None,
+        expected_screen_state: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "action": "scroll",
@@ -614,12 +695,15 @@ class CamoufoxAdapter:
             payload["x"] = _strict_finite_number(x, "x")
         if y is not None:
             payload["y"] = _strict_finite_number(y, "y")
+        if expected_screen_state is not None:
+            payload["expected_screen_state"] = _validate_expected_screen_state(expected_screen_state)
         res = self._request("POST", "/internal/action", payload, timeout=20.0)
         return {
             "ok": True,
             "engine": "camoufox",
             "url": _sanitize_meta_text(res.get("url", ""), wrap=True),
             "title": _sanitize_meta_text(res.get("title", ""), wrap=True),
+            "screen_state_token": str(res.get("screen_state_token") or ""),
         }
 
     def tabs(self, *, action: str = "list", tab_index: int | None = None, url: str | None = None) -> dict[str, Any]:
@@ -637,6 +721,7 @@ class CamoufoxAdapter:
             "tabs": st.get("tabs") or [],
             "url": st.get("url", ""),
             "title": st.get("title", ""),
+            "screen_state_token": str(st.get("screen_state_token") or ""),
         }
 
     def wait_human(

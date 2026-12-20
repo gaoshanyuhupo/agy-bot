@@ -14,6 +14,8 @@ from __future__ import annotations
 import atexit
 import base64
 import collections
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -50,11 +52,51 @@ class ExternalChromiumError(RuntimeError):
         code: str = "EXTERNAL_CHROMIUM_ERROR",
         status_code: int = 500,
         available: bool = True,
+        current_screen_state: str | None = None,
+        data: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(redact_secrets_and_paths(message))
         self.code = code
         self.status_code = status_code
         self.available = available
+        self.current_screen_state = current_screen_state
+        self.data = dict(data or {})
+        if current_screen_state is not None:
+            self.data.setdefault("current_screen_state", current_screen_state)
+
+
+def _validate_expected_screen_state(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ExternalChromiumError(
+            "expected_screen_state must be a non-empty string",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if not raw or not raw.strip() or raw != raw.strip():
+        raise ExternalChromiumError(
+            "expected_screen_state must be a non-empty trimmed string",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if len(raw.encode("utf-8", errors="replace")) >= 512:
+        raise ExternalChromiumError(
+            "expected_screen_state exceeds maximum length (512 bytes)",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ExternalChromiumError(
+            "expected_screen_state must not contain control characters",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    if "../" in raw or "..\\" in raw:
+        raise ExternalChromiumError(
+            "expected_screen_state must not contain path traversal sequences",
+            code="INVALID_ARGUMENT",
+            status_code=400,
+        )
+    return raw
 
 
 _SENSITIVE_PATH_KEYS: frozenset[str] = frozenset(
@@ -219,7 +261,68 @@ class ExternalChromiumAdapter:
         self.shutdown_grace_sec = max(0.05, float(shutdown_grace_sec))
         self._live_lock = threading.Lock()
         self._managed_live: dict[str, tuple[subprocess.Popen[str], int, collections.deque[str]]] = {}
+        self._screen_lock = threading.Lock()
+        self._screen_state: dict[str, dict[str, Any]] = {}
         atexit.register(_atexit_close_adapter, weakref.ref(self))
+
+    def _get_screen_entry_locked(self, prof: str) -> dict[str, Any]:
+        entry = self._screen_state.get(prof)
+        if entry is None:
+            entry = {
+                "session_gen": 0,
+                "active_tab_index": 0,
+                "tab_rev": 0,
+                "nav_rev": 0,
+                "dom_rev": 0,
+                "action_rev": 0,
+                "url_digest": "",
+                "dom_digest": "",
+                "tabs_digest": "",
+                "running": False,
+                "cdp_port": None,
+            }
+            self._screen_state[prof] = entry
+        return entry
+
+    def _format_screen_token_locked(self, prof: str) -> str:
+        entry = self._get_screen_entry_locked(prof)
+        body = {
+            "eng": "chromium",
+            "sg": int(entry["session_gen"]),
+            "ti": int(entry["active_tab_index"]),
+            "tr": int(entry["tab_rev"]),
+            "nr": int(entry["nav_rev"]),
+            "dr": int(entry["dom_rev"]),
+            "ar": int(entry["action_rev"]),
+            "ud": str(entry["url_digest"]),
+            "dd": str(entry["dom_digest"]),
+            "td": str(entry["tabs_digest"]),
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return "ss1_" + hashlib.sha256(canonical).hexdigest()[:32]
+
+    def _screen_token(self, prof: str) -> str:
+        with self._screen_lock:
+            return self._format_screen_token_locked(prof)
+
+    def _assert_screen_state_fresh(self, prof: str, expected_screen_state: str | None) -> None:
+        if expected_screen_state is None:
+            return
+        clean_expected = _validate_expected_screen_state(expected_screen_state)
+        cur_tok = self._screen_token(prof)
+        if not hmac.compare_digest(clean_expected, cur_tok):
+            raise ExternalChromiumError(
+                "Screen state token is stale; refresh status/snapshot/screenshot before retrying action",
+                code="SCREEN_STATE_STALE",
+                status_code=409,
+                current_screen_state=cur_tok,
+            )
+
+    def _bump_action_screen_state(self, prof: str) -> str:
+        with self._screen_lock:
+            entry = self._get_screen_entry_locked(prof)
+            entry["action_rev"] = int(entry["action_rev"]) + 1
+            return self._format_screen_token_locked(prof)
 
     def _resolve_cli(self) -> str | None:
         raw = self.config.external_chromium_cli
@@ -314,6 +417,15 @@ class ExternalChromiumAdapter:
             raise ExternalChromiumError(f"Invalid JSON from external CLI status: {exc}", code="BAD_JSON") from None
         if not isinstance(parsed, dict):
             raise ExternalChromiumError("External CLI status must return a JSON object", code="BAD_JSON")
+        running = bool(parsed.get("running", False))
+        cdp_port = parsed.get("cdp_port")
+        with self._screen_lock:
+            entry = self._get_screen_entry_locked(prof)
+            if running != entry["running"] or cdp_port != entry["cdp_port"]:
+                entry["session_gen"] = int(entry["session_gen"]) + 1
+                entry["running"] = running
+                entry["cdp_port"] = cdp_port
+            tok = self._format_screen_token_locked(prof)
         safe_payload = _scrub_outbound(
             {
                 "ok": True,
@@ -321,12 +433,13 @@ class ExternalChromiumAdapter:
                 "engine": "chromium",
                 "profile": parsed.get("profile", prof),
                 "pinned": bool(parsed.get("pinned", prof == "default")),
-                "running": bool(parsed.get("running", False)),
-                "cdp_port": parsed.get("cdp_port"),
+                "running": running,
+                "cdp_port": cdp_port,
                 "cdp_bound": bool(parsed.get("cdp_bound", False)),
                 "live_active": bool(parsed.get("live_active", False)),
                 "proxy_summary": redact_secrets_and_paths(str(parsed.get("proxy_summary") or "direct")),
                 "account": parsed.get("account"),
+                "screen_state_token": tok,
             }
         )
         return safe_payload
@@ -433,7 +546,19 @@ class ExternalChromiumAdapter:
         prof = self._resolve_profile(profile)
         self.close_live(prof)
         self._run_cli_checked(["--profile", prof, "stop"], timeout=30.0)
-        return {"ok": True, "available": True, "engine": "chromium", "profile": prof, "running": False}
+        with self._screen_lock:
+            entry = self._get_screen_entry_locked(prof)
+            entry["session_gen"] = int(entry["session_gen"]) + 1
+            entry["running"] = False
+            tok = self._format_screen_token_locked(prof)
+        return {
+            "ok": True,
+            "available": True,
+            "engine": "chromium",
+            "profile": prof,
+            "running": False,
+            "screen_state_token": tok,
+        }
 
     def open(self, url: str, *, profile: str | None = None) -> dict[str, Any]:
         prof = self._resolve_profile(profile)
@@ -441,12 +566,19 @@ class ExternalChromiumAdapter:
         self._run_cli_checked(["--profile", prof, "cmd", "open", clean_url])
         title_rc, title_out, _ = self._run_cli(["--profile", prof, "cmd", "get", "title"], timeout=15.0)
         url_rc, url_out, _ = self._run_cli(["--profile", prof, "cmd", "get", "url"], timeout=15.0)
+        observed_url = url_out.strip() if url_rc == 0 and url_out.strip() else clean_url
+        with self._screen_lock:
+            entry = self._get_screen_entry_locked(prof)
+            entry["nav_rev"] = int(entry["nav_rev"]) + 1
+            entry["url_digest"] = hashlib.sha256(observed_url.encode("utf-8", errors="replace")).hexdigest()
+            entry["dom_digest"] = ""
+            tok = self._format_screen_token_locked(prof)
         return {
             "ok": True,
             "engine": "chromium",
             "profile": prof,
             "url": sanitize_untrusted_text(
-                url_out.strip() if url_rc == 0 and url_out.strip() else clean_url,
+                observed_url,
                 max_bytes=DEFAULT_META_MAX_BYTES,
                 wrap=True,
             ),
@@ -455,6 +587,7 @@ class ExternalChromiumAdapter:
                 max_bytes=DEFAULT_META_MAX_BYTES,
                 wrap=True,
             ),
+            "screen_state_token": tok,
         }
 
     def snapshot(
@@ -470,13 +603,27 @@ class ExternalChromiumAdapter:
         out = self._run_cli_checked(["--profile", prof, "cmd", "snapshot"])
         title_rc, title_out, _ = self._run_cli(["--profile", prof, "cmd", "get", "title"], timeout=15.0)
         url_rc, url_out, _ = self._run_cli(["--profile", prof, "cmd", "get", "url"], timeout=15.0)
+        observed_url = url_out.strip() if url_rc == 0 else ""
+        dom_digest = hashlib.sha256(str(out).encode("utf-8", errors="replace")).hexdigest()[:16]
+        with self._screen_lock:
+            entry = self._get_screen_entry_locked(prof)
+            if observed_url:
+                u_digest = hashlib.sha256(observed_url.encode("utf-8", errors="replace")).hexdigest()
+                if u_digest != entry["url_digest"]:
+                    entry["url_digest"] = u_digest
+                    entry["nav_rev"] = int(entry["nav_rev"]) + 1
+            if dom_digest != entry["dom_digest"]:
+                entry["dom_digest"] = dom_digest
+                entry["dom_rev"] = int(entry["dom_rev"]) + 1
+            tok = self._format_screen_token_locked(prof)
         return {
             "ok": True,
             "engine": "chromium",
             "profile": prof,
-            "url": sanitize_untrusted_text(url_out.strip() if url_rc == 0 else "", max_bytes=DEFAULT_META_MAX_BYTES, wrap=True),
+            "url": sanitize_untrusted_text(observed_url, max_bytes=DEFAULT_META_MAX_BYTES, wrap=True),
             "title": sanitize_untrusted_text(title_out.strip() if title_rc == 0 else "", max_bytes=DEFAULT_META_MAX_BYTES, wrap=True),
             "content": sanitize_untrusted_text(out, max_bytes=budget, wrap=True),
+            "screen_state_token": tok,
         }
 
     def screenshot(
@@ -571,15 +718,24 @@ class ExternalChromiumAdapter:
                 "filename": target.name,
                 "path": str(target),
                 "size_bytes": size_bytes,
+                "screen_state_token": self._screen_token(prof),
             },
             preserve_top_keys=frozenset({"path"}),
         )
 
-    def click(self, target: str, *, profile: str | None = None) -> dict[str, Any]:
+    def click(
+        self,
+        target: str,
+        *,
+        profile: str | None = None,
+        expected_screen_state: str | None = None,
+    ) -> dict[str, Any]:
         prof = self._resolve_profile(profile)
+        self._assert_screen_state_fresh(prof, expected_screen_state)
         clean_target = _reject_leading_dash(target, "target")
         self._run_cli_checked(["--profile", prof, "cmd", "click", clean_target])
-        return {"ok": True, "engine": "chromium", "profile": prof}
+        tok = self._bump_action_screen_state(prof)
+        return {"ok": True, "engine": "chromium", "profile": prof, "screen_state_token": tok}
 
     def type_text(
         self,
@@ -588,8 +744,10 @@ class ExternalChromiumAdapter:
         profile: str | None = None,
         selector: str | None = None,
         submit: bool = False,
+        expected_screen_state: str | None = None,
     ) -> dict[str, Any]:
         prof = self._resolve_profile(profile)
+        self._assert_screen_state_fresh(prof, expected_screen_state)
         if not isinstance(text, str):
             raise ExternalChromiumError("text must be a string", code="INVALID_ARGUMENT", status_code=400)
         if selector is not None and str(selector).strip():
@@ -599,13 +757,22 @@ class ExternalChromiumAdapter:
             self._run_cli_checked(["--profile", prof, "cmd", "keyboard", "type", text])
         if submit:
             self._run_cli_checked(["--profile", prof, "cmd", "press", "Enter"])
-        return _scrub_outbound({"ok": True, "engine": "chromium", "profile": prof})
+        tok = self._bump_action_screen_state(prof)
+        return _scrub_outbound({"ok": True, "engine": "chromium", "profile": prof, "screen_state_token": tok})
 
-    def press(self, key: str, *, profile: str | None = None) -> dict[str, Any]:
+    def press(
+        self,
+        key: str,
+        *,
+        profile: str | None = None,
+        expected_screen_state: str | None = None,
+    ) -> dict[str, Any]:
         prof = self._resolve_profile(profile)
+        self._assert_screen_state_fresh(prof, expected_screen_state)
         clean_key = _reject_leading_dash(key, "key")
         self._run_cli_checked(["--profile", prof, "cmd", "press", clean_key])
-        return {"ok": True, "engine": "chromium", "profile": prof, "key": clean_key}
+        tok = self._bump_action_screen_state(prof)
+        return {"ok": True, "engine": "chromium", "profile": prof, "key": clean_key, "screen_state_token": tok}
 
     def scroll(
         self,
@@ -613,8 +780,10 @@ class ExternalChromiumAdapter:
         profile: str | None = None,
         dx: float = 0,
         dy: float = 400,
+        expected_screen_state: str | None = None,
     ) -> dict[str, Any]:
         prof = self._resolve_profile(profile)
+        self._assert_screen_state_fresh(prof, expected_screen_state)
         if (
             isinstance(dx, bool)
             or isinstance(dy, bool)
@@ -626,7 +795,15 @@ class ExternalChromiumAdapter:
         direction = "down" if dy >= 0 else "up"
         amount = str(int(abs(dy)))
         self._run_cli_checked(["--profile", prof, "cmd", "scroll", direction, amount])
-        return {"ok": True, "engine": "chromium", "profile": prof, "dx": float(dx), "dy": float(dy)}
+        tok = self._bump_action_screen_state(prof)
+        return {
+            "ok": True,
+            "engine": "chromium",
+            "profile": prof,
+            "dx": float(dx),
+            "dy": float(dy),
+            "screen_state_token": tok,
+        }
 
     def tabs(
         self,
@@ -640,23 +817,47 @@ class ExternalChromiumAdapter:
         act = str(action or "list").strip().lower()
         if act == "list":
             out = self._run_cli_checked(["--profile", prof, "cmd", "tab"])
+            tabs_digest = hashlib.sha256(str(out).encode("utf-8", errors="replace")).hexdigest()[:16]
+            with self._screen_lock:
+                entry = self._get_screen_entry_locked(prof)
+                if tabs_digest != entry["tabs_digest"]:
+                    entry["tabs_digest"] = tabs_digest
+                    entry["tab_rev"] = int(entry["tab_rev"]) + 1
+                tok = self._format_screen_token_locked(prof)
             return {
                 "ok": True,
                 "engine": "chromium",
                 "profile": prof,
                 "tabs_text": sanitize_untrusted_text(out, max_bytes=DEFAULT_META_MAX_BYTES * 4, wrap=True),
+                "screen_state_token": tok,
             }
         if act == "new":
             args = ["--profile", prof, "cmd", "tab", "new"]
             if url is not None and str(url).strip():
                 args.append(validate_navigation_url(url))
             self._run_cli_checked(args)
-            return {"ok": True, "engine": "chromium", "profile": prof, "action": "new"}
+            with self._screen_lock:
+                entry = self._get_screen_entry_locked(prof)
+                entry["tab_rev"] = int(entry["tab_rev"]) + 1
+                tok = self._format_screen_token_locked(prof)
+            return {"ok": True, "engine": "chromium", "profile": prof, "action": "new", "screen_state_token": tok}
         if act == "switch":
             if isinstance(tab_index, bool) or not isinstance(tab_index, int) or tab_index < 0:
                 raise ExternalChromiumError("tab_index must be a non-negative integer", code="INVALID_ARGUMENT", status_code=400)
             self._run_cli_checked(["--profile", prof, "cmd", "tab", str(tab_index)])
-            return {"ok": True, "engine": "chromium", "profile": prof, "action": "switch", "tab_index": tab_index}
+            with self._screen_lock:
+                entry = self._get_screen_entry_locked(prof)
+                entry["active_tab_index"] = tab_index
+                entry["tab_rev"] = int(entry["tab_rev"]) + 1
+                tok = self._format_screen_token_locked(prof)
+            return {
+                "ok": True,
+                "engine": "chromium",
+                "profile": prof,
+                "action": "switch",
+                "tab_index": tab_index,
+                "screen_state_token": tok,
+            }
         if act == "close":
             args = ["--profile", prof, "cmd", "tab", "close"]
             if tab_index is not None:
@@ -664,7 +865,11 @@ class ExternalChromiumAdapter:
                     raise ExternalChromiumError("tab_index must be a non-negative integer", code="INVALID_ARGUMENT", status_code=400)
                 args.append(str(tab_index))
             self._run_cli_checked(args)
-            return {"ok": True, "engine": "chromium", "profile": prof, "action": "close"}
+            with self._screen_lock:
+                entry = self._get_screen_entry_locked(prof)
+                entry["tab_rev"] = int(entry["tab_rev"]) + 1
+                tok = self._format_screen_token_locked(prof)
+            return {"ok": True, "engine": "chromium", "profile": prof, "action": "close", "screen_state_token": tok}
         raise ExternalChromiumError(f"Unsupported tabs action: {act!r}", code="INVALID_ARGUMENT", status_code=400)
 
     def profile_list(self) -> dict[str, Any]:

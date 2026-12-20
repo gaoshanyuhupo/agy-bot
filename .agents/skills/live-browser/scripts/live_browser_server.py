@@ -5752,6 +5752,11 @@ class LiveBrowserHub:
         self._tabs_dirty: bool = True
         self._tab_select_rev: int = 0
         self._frame_broadcast_seq: int = 0
+        self._screen_nav_rev: int = 0
+        self._screen_dom_rev: int = 0
+        self._screen_action_rev: int = 0
+        self._last_screen_url_digest: str = ""
+        self._last_screen_dom_digest: str = ""
         self._pending_tab_cmd_ids: list[str] = []
         self._rendered_tab_cmd_ids: OrderedDict[str, int] = OrderedDict()
         self._last_tabs_refresh: float = 0.0
@@ -6309,6 +6314,7 @@ class LiveBrowserHub:
             "title": self.title,
             "vw": self.vw,
             "vh": self.vh,
+            "screen_state_token": self._compute_screen_state_token(),
             "tabs": self.tabs,
             "rendered_tab_cmds": list(self._rendered_tab_cmd_ids.keys()),
             "cursor": self.cursor,
@@ -6342,6 +6348,7 @@ class LiveBrowserHub:
             "engine": "",
             "session_gen": self.session_gen,
             "takeover_gen": 0,
+            "screen_state_token": self._redacted_screen_state_token(),
             "profile": None,
             "pinned": False,
             "allow_google": False,
@@ -6395,6 +6402,34 @@ class LiveBrowserHub:
             "x11_screen_size": scr,
             "last_human_input_backend": backend,
         }
+
+    def _compute_screen_state_token(self, *, page_url: str | None = None) -> str:
+        """Compute an opaque redacted digest bound to session, tab, takeover, nav, DOM, action, and frame state."""
+        raw_url = str(self.url if page_url is None else page_url)
+        url_digest = hashlib.sha256(raw_url.encode("utf-8", errors="replace")).hexdigest()
+        latest_jpeg = getattr(self, "latest_jpeg", None)
+        frame_digest = hashlib.sha256(latest_jpeg).hexdigest()[:16] if latest_jpeg else ""
+        body = {
+            "sg": int(getattr(self, "session_gen", 0)),
+            "ti": int(getattr(self, "active_tab_index", 0)),
+            "tr": int(getattr(self, "_tab_select_rev", 0)),
+            "tg": int(getattr(self, "takeover_gen", 0)),
+            "nr": int(getattr(self, "_screen_nav_rev", 0)),
+            "dr": int(getattr(self, "_screen_dom_rev", 0)),
+            "ar": int(getattr(self, "_screen_action_rev", 0)),
+            "fs": int(getattr(self, "_frame_broadcast_seq", 0)),
+            "ud": url_digest,
+            "dd": str(getattr(self, "_last_screen_dom_digest", "")),
+            "fd": frame_digest,
+        }
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return "ss1_" + hashlib.sha256(canonical).hexdigest()[:32]
+
+    def _redacted_screen_state_token(self) -> str:
+        """Opaque token for redacted views that exposes zero tab/URL/DOM/frame details."""
+        body = {"redacted": True, "sg": int(getattr(self, "session_gen", 0))}
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return "ss1_" + hashlib.sha256(canonical).hexdigest()[:32]
 
     def _sanitize_state_for_readonly(self, st: dict[str, Any]) -> dict[str, Any]:
         """Strip profile catalog, active profile name, account metadata & egress for readonly viewers."""
@@ -11654,6 +11689,13 @@ class LiveBrowserHub:
                 raise PermissionError(err_ctrl)
 
         action = str(payload.get("action", "")).strip()
+        expected_screen_state: str | None = None
+        if "expected_screen_state" in payload:
+            raw_ess = payload.get("expected_screen_state")
+            ok_ess, clean_ess, err_ess = _validate_expected_screen_state(raw_ess)
+            if not ok_ess:
+                return {"ok": False, "code": "INVALID_ARGUMENT", "error": err_ess}
+            expected_screen_state = clean_ess
         is_tg = bool(auth_ctx.get("is_tg"))
         allow_bound = bool(auth_ctx.get("allow_bound_owner_bot")) and not bool(auth_ctx.get("from_card"))
         actor_arg = (auth_ctx["bot_key"], auth_ctx["chat_id"]) if is_tg else None
@@ -12032,6 +12074,20 @@ class LiveBrowserHub:
                         if not page:
                             raise RuntimeError("没有可用的浏览器标签页。")
 
+                        # ER6: Atomic pre-interaction screen_state_token check BEFORE any Playwright action.
+                        if expected_screen_state is not None and action in ("click", "fill", "type", "press", "scroll", "wheel"):
+                            live_url = str(getattr(page, "url", "") or self.url or "")
+                            cur_ss = self._compute_screen_state_token(page_url=live_url)
+                            if not hmac.compare_digest(expected_screen_state, cur_ss):
+                                resp_ss = self._redacted_screen_state_token() if _should_redact_tg_state(active_sgen) else cur_ss
+                                return {
+                                    "ok": False,
+                                    "code": "SCREEN_STATE_STALE",
+                                    "error": "Screen state token is stale; refresh status/snapshot/screenshot before retrying action",
+                                    "current_screen_state": resp_ss,
+                                    "screen_state_token": resp_ss,
+                                }
+
                         if action == "goto":
                             url = str(payload["url"])
                             enforce_google_profile_policy(
@@ -12053,6 +12109,11 @@ class LiveBrowserHub:
                                 wait_until=str(payload.get("wait_until", "domcontentloaded")),
                                 timeout=int(payload.get("timeout", 45000)),
                             )
+                            self._screen_nav_rev = int(getattr(self, "_screen_nav_rev", 0)) + 1
+                            self._last_screen_dom_digest = ""
+                            nav_url = str(getattr(page, "url", "") or url)
+                            self.url = nav_url
+                            self._last_screen_url_digest = hashlib.sha256(nav_url.encode("utf-8", errors="replace")).hexdigest()
                             self.ai_status = f"已打开: {page.url[:60]}"
 
                         elif action == "click":
@@ -12124,6 +12185,10 @@ class LiveBrowserHub:
                             txt = await page.locator(selector).first.inner_text(
                                 timeout=int(payload.get("timeout", 10000))
                             )
+                            dom_d = hashlib.sha256(str(txt).encode("utf-8", errors="replace")).hexdigest()[:16]
+                            if dom_d != getattr(self, "_last_screen_dom_digest", ""):
+                                self._last_screen_dom_digest = dom_d
+                                self._screen_dom_rev = int(getattr(self, "_screen_dom_rev", 0)) + 1
                             result_data["text"] = txt
 
                         elif action == "eval":
@@ -12202,6 +12267,8 @@ class LiveBrowserHub:
                         break
 
             is_mutating_ai = action in _MUTATING_AI_ACTIONS
+            if is_mutating_ai:
+                self._screen_action_rev = int(getattr(self, "_screen_action_rev", 0)) + 1
             cap_sgen = self.session_gen
             cap_tab_rev = self._tab_select_rev
             await self._capture_once(force_broadcast=is_mutating_ai)
@@ -12214,7 +12281,13 @@ class LiveBrowserHub:
         self._track_bg_task(asyncio.create_task(self.tg.tick_updates(force=(action in _MUTATING_AI_ACTIONS))))
         if _should_redact_tg_state(active_sgen):
             return {"ok": True, **result_data, **self._redacted_state_dict()}
-        return {"ok": True, **result_data, "url": self.url, "title": self.title}
+        return {
+            "ok": True,
+            **result_data,
+            "url": self.url,
+            "title": self.title,
+            "screen_state_token": self._compute_screen_state_token(),
+        }
 
 
 # ---------------- HTTP & WebSocket Route Handlers ----------------
@@ -14439,6 +14512,21 @@ async def internal_stop(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, **hub.state_dict()})
 
 
+def _validate_expected_screen_state(raw: Any) -> tuple[bool, str, str]:
+    """Validate `expected_screen_state` strictly before any browser action."""
+    if not isinstance(raw, str):
+        return False, "", "expected_screen_state must be a non-empty string"
+    if not raw or not raw.strip() or raw != raw.strip():
+        return False, "", "expected_screen_state must be a non-empty trimmed string"
+    if len(raw.encode("utf-8", errors="replace")) >= 512:
+        return False, "", "expected_screen_state exceeds maximum length (512 bytes)"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return False, "", "expected_screen_state must not contain control characters"
+    if "../" in raw or "..\\" in raw:
+        return False, "", "expected_screen_state must not contain path traversal sequences"
+    return True, raw, ""
+
+
 async def internal_action(request: web.Request) -> web.Response:
     hub: LiveBrowserHub = request.app["hub"]
     check_local_auth(request, hub)
@@ -14458,7 +14546,12 @@ async def internal_action(request: web.Request) -> web.Response:
     try:
         res = await hub.execute_ai_action(body, auth_ctx=auth_ctx)
         if isinstance(res, dict) and res.get("ok") is False:
-            if res.get("timeout"):
+            err_code = str(res.get("code") or "")
+            if err_code == "INVALID_ARGUMENT":
+                status_code = 400
+            elif err_code == "SCREEN_STATE_STALE":
+                status_code = 409
+            elif res.get("timeout"):
                 status_code = 408
             elif res.get("owner_bound") is False:
                 status_code = 409

@@ -2264,7 +2264,7 @@ class ExternalWorkerDispatcher:
         # Exactly-once terminal finish_job convergence
         with _with_bot_bus_dir(self.bus_dir):
             cur = bot_bus.get_job(jid)
-            if isinstance(cur, dict) and cur.get("status") not in bot_bus.TERMINAL_STATUSES:
+            if isinstance(cur, dict) and cur.get("status") not in bot_bus.SETTLED_STATUSES:
                 if cancelled or cur.get("cancel_requested"):
                     bot_bus.finish_job(
                         jid,
@@ -4044,7 +4044,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         with bot_bus.bind_bus_dir(self.bus_dir):
             bus_job = bot_bus.get_job(clean_jid)
         if isinstance(bus_job, dict) and (
-            bus_job.get("cancel_requested") or bus_job.get("status") in bot_bus.TERMINAL_STATUSES
+            bus_job.get("cancel_requested") or bus_job.get("status") in bot_bus.SETTLED_STATUSES
         ):
             self.audit.record(
                 "pull_progress",
@@ -4301,7 +4301,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         group_delivered = False
         with _with_bot_bus_dir(self.bus_dir):
             bus_job = bot_bus.get_job(clean_jid)
-            if isinstance(bus_job, dict) and bus_job.get("status") not in bot_bus.TERMINAL_STATUSES:
+            if isinstance(bus_job, dict) and bus_job.get("status") not in bot_bus.SETTLED_STATUSES:
                 agent_rec = auth.get("agent") if isinstance(auth.get("agent"), dict) else {"agent_id": actor}
                 reply_chat, reply_thread = _pull_reply_ids(self.bus_dir, bus_job, agent_rec)
                 if reply_chat is not None and not bus_job.get("group_delivered"):
