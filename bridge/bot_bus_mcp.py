@@ -19,7 +19,7 @@ import queue
 import signal
 import sys
 import threading
-from typing import Any, Dict, FrozenSet, List
+from typing import Any, Dict, FrozenSet, List, Optional
 
 try:
     import bot_bus
@@ -47,7 +47,8 @@ COORDINATOR_INSTRUCTIONS = (
     "- `team_dispatch` defaults to `wait=false` (non-blocking async with automatic `batch_done` wake-up). Keep `wait=false` for normal dev, release, test, and collection tasks so you stay immediately idle for new user instructions; on `batch_done`, verify results and asynchronously chain the next stage (e.g., Dev -> Test/Feedback) or report to the user. Pass `wait=true` only for tiny <15s read-only checks.\n"
     "- Permission `mode` guidance: for trusted workers performing dev or read-only QA tasks that need `run_command` (e.g. `unittest`, `ruff`, `verify_gate.py`), omit `mode` or use `mode=\"auto\"`; reserve `mode=\"safe\"` strictly for restricted/untrusted tasks that do not require shell command execution (headless `mode=\"safe\"` omits `--dangerously-skip-permissions` and aborts if `run_command` requires interactive approval).\n"
     "- Keep workdirs/files partitioned, or pass `worktree: true` on `team_dispatch` when multiple workers need to edit the same Git repository concurrently in isolated worktrees/branches; after verification/merge, call `team_job(action=\"cleanup_worktree\", job_id=...)` to clean up.\n"
-    "- Inspect, cancel, retry, or clean up worktrees for background worker jobs via `team_job`; send plain status notices via `team_broadcast`."
+    "- Inspect, cancel, retry, or clean up worktrees for background worker jobs via `team_job`; send plain status notices via `team_broadcast`.\n"
+    "- Roster, job lists, sync dispatch, and `batch_done` wake-ups return bounded Step Ledgers (`step_ledger` with `outcome`, `target_state`, `summary`, `exact_facts`, `truncated`, `detail_ref`). When `truncated=true` or full text is needed, paginate on demand via `team_job(action=\"detail\", job_id=..., field=\"result\"|\"error\"|\"both\", offset=0, limit=4000)`."
 )
 
 
@@ -321,11 +322,23 @@ def _tool_schemas() -> List[Dict[str, Any]]:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "status", "cancel", "retry", "cleanup_worktree"],
+                        "enum": ["list", "status", "detail", "cancel", "retry", "cleanup_worktree"],
                         "description": "Operation to perform.",
                     },
-                    "job_id": {"type": "string", "description": "Job ID for status/cancel/retry/cleanup_worktree."},
-                    "limit": {"type": "integer", "description": "Max jobs for action=list (default 10)."},
+                    "job_id": {"type": "string", "description": "Job ID for status/detail/cancel/retry/cleanup_worktree."},
+                    "field": {
+                        "type": "string",
+                        "enum": ["result", "error", "both"],
+                        "description": "For action=detail: which output field to paginate (default 'result').",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "For action=detail: zero-based character offset (default 0).",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max jobs for action=list (default 10), or max chars per page for action=detail (default 4000, max 8000).",
+                    },
                     "reason": {"type": "string", "description": "Cancellation reason."},
                     "prompt_override": {"type": "string", "description": "Optional corrected brief for action=retry."},
                     "force": {
@@ -416,7 +429,7 @@ def _filter_teams_for_actor(teams: List[Dict[str, Any]], auth: Dict[str, Any]) -
 
 def _pull_job_to_visibility_proxy(pj: Dict[str, Any]) -> Dict[str, Any]:
     meta = pj.get("metadata") if isinstance(pj.get("metadata"), dict) else {}
-    return {
+    proxy: Dict[str, Any] = {
         "job_id": str(pj.get("job_id") or ""),
         "team_id": str(pj.get("team_id") or ""),
         "from_bot": str(pj.get("from_agent_id") or ""),
@@ -435,6 +448,18 @@ def _pull_job_to_visibility_proxy(pj: Dict[str, Any]) -> Dict[str, Any]:
         "progress_updated_at": pj.get("progress_updated_at"),
         "label": bot_bus.sanitize_job_label(meta.get("label")),
     }
+    tainted_flag = bool(pj.get("tainted") or meta.get("tainted"))
+    untrusted_flag = bool(pj.get("untrusted") or meta.get("untrusted") or tainted_flag)
+    trust_level = str(pj.get("trust_level") or meta.get("trust_level") or "").strip()
+    agent_origin = str(pj.get("agent_origin") or meta.get("agent_origin") or "").strip()
+    if tainted_flag or untrusted_flag:
+        proxy["tainted"] = True
+        proxy["untrusted"] = True
+    if trust_level:
+        proxy["trust_level"] = trust_level
+    if agent_origin:
+        proxy["agent_origin"] = agent_origin
+    return proxy
 
 
 def _summarize_mcp_job_with_federation(
@@ -444,8 +469,9 @@ def _summarize_mcp_job_with_federation(
     pull_jobs_map: Any = None,
     presence_map: Any = None,
     agents_map: Any = None,
+    detail_mode: str = "full",
 ) -> Dict[str, Any]:
-    brief = bot_bus.summarize_job_brief(job)
+    brief = bot_bus.summarize_job_brief(job, detail_mode=detail_mode)
     jid = str(job.get("job_id") or "")
     pjob = pull_jobs_map.get(jid) if isinstance(pull_jobs_map, dict) else None
     fed_summary = federation_registry.build_job_federation_summary(
@@ -533,6 +559,7 @@ def _handle_team_roster(args: Dict[str, Any]) -> Dict[str, Any]:
                 pull_jobs_map=pull_jobs_map,
                 presence_map=presence_map,
                 agents_map=agents_map,
+                detail_mode="compact",
             )
             for j in scoped_jobs
         ]
@@ -544,7 +571,7 @@ def _handle_team_roster(args: Dict[str, Any]) -> Dict[str, Any]:
         }
         return _tool_text(payload)
 
-    recent = [bot_bus.summarize_job_brief(j) for j in scoped_jobs]
+    recent = [bot_bus.summarize_job_brief(j, detail_mode="compact") for j in scoped_jobs]
     payload = {
         "self_bot": f"@{me}" if me else "",
         "roster": roster,
@@ -893,7 +920,7 @@ def _handle_team_dispatch(args: Dict[str, Any]) -> Dict[str, Any]:
         timeout_sec=timeout_sec,
         cancel_check=lambda: _STDIN_EOF.is_set(),
     )
-    summaries = [bot_bus.summarize_job_brief(j) for j in settled]
+    summaries = [bot_bus.summarize_job_brief(j, detail_mode="ledger") for j in settled]
     has_err = any(j.get("status") in ("error", "cancelled") for j in settled)
     return _tool_text(
         {
@@ -947,10 +974,121 @@ def _handle_team_job(args: Dict[str, Any]) -> Dict[str, Any]:
                 pull_jobs_map=pull_jobs_map,
                 presence_map=presence_map,
                 agents_map=agents_map,
+                detail_mode="compact",
             )
             for j in scoped
         ]
         return _tool_text({"jobs": jobs})
+
+    if action == "detail":
+        tok = _federation_auth_token()
+        if os.environ.get("AGY_RBAC_ROLE", "").strip().lower() == "readonly":
+            raise PermissionError("PRIVILEGE_ESCALATION_DENIED: readonly RBAC session cannot call team_job(detail)")
+        raw_env_trust = os.environ.get("AGY_TRUST_LEVEL", "").strip()
+        if raw_env_trust and bot_bus._normalize_trust_level(raw_env_trust) == "readonly_guest":
+            raise PermissionError("PRIVILEGE_ESCALATION_DENIED: readonly_guest cannot call team_job(detail)")
+        role_now = _bus_role()
+        if role_now not in ("coordinator", "peer"):
+            raise PermissionError(f"PRIVILEGE_ESCALATION_DENIED: role {role_now!r} cannot call team_job(detail)")
+
+        raw_jid = args.get("job_id")
+        raw_field = args["field"] if "field" in args else "result"
+        raw_offset = args["offset"] if "offset" in args else 0
+        raw_limit = args["limit"] if "limit" in args else bot_bus.JOB_DETAIL_DEFAULT_LIMIT
+        try:
+            clean_jid, clean_field, clean_offset, clean_limit = bot_bus.validate_job_detail_params(
+                raw_jid,
+                field=raw_field,
+                offset=raw_offset,
+                limit=raw_limit,
+            )
+        except ValueError as exc:
+            safe_exc = federation_registry.redact_secrets(str(exc), extra_secrets=([tok] if tok else ()))
+            return _tool_text(f"Invalid detail params: {safe_exc}", is_error=True)
+
+        eff_bus = _effective_bus_dir()
+        fed_active = federation_registry.has_federation_state(eff_bus)
+        fed_auth: Optional[Dict[str, Any]] = None
+        if fed_active:
+            fed_auth = federation_registry.resolve_actor_authority(
+                me,
+                bus_dir=eff_bus,
+                auth_token=tok,
+                env=dict(os.environ),
+            )
+            if not fed_auth.get("authorized"):
+                safe_reason = federation_registry.redact_secrets(
+                    str(fed_auth.get("reason") or "unauthorized"),
+                    extra_secrets=([tok] if tok else ()),
+                )
+                raise PermissionError(f"PRIVILEGE_ESCALATION_DENIED: {safe_reason}")
+            ag = fed_auth.get("agent")
+            if isinstance(ag, dict):
+                if ag.get("revoked") or not ag.get("enabled", True):
+                    raise PermissionError(f"PRIVILEGE_ESCALATION_DENIED: agent {me!r} disabled or revoked")
+                if ag.get("kind") != "agy_local" and not fed_auth.get("token_verified"):
+                    raise PermissionError(f"PRIVILEGE_ESCALATION_DENIED: external agent {me!r} requires valid auth_token")
+                if str(ag.get("trust_level") or "").strip().lower() == "readonly_guest":
+                    raise PermissionError(f"PRIVILEGE_ESCALATION_DENIED: readonly_guest {me!r} cannot call team_job(detail)")
+
+        try:
+            detail = bot_bus.get_job_detail(
+                clean_jid,
+                field=clean_field,
+                offset=clean_offset,
+                limit=clean_limit,
+                requester_bot=me,
+                auth_token=tok,
+                env=dict(os.environ),
+            )
+        except PermissionError as exc:
+            safe_exc = federation_registry.redact_secrets(str(exc), extra_secrets=([tok] if tok else ()))
+            raise PermissionError(safe_exc) from None
+        except ValueError as exc:
+            safe_exc = federation_registry.redact_secrets(str(exc), extra_secrets=([tok] if tok else ()))
+            return _tool_text(f"Invalid job detail request: {safe_exc}", is_error=True)
+        if detail is not None:
+            return _tool_text(detail)
+
+        if fed_active:
+            try:
+                federation_registry.validate_pull_job_id(clean_jid)
+            except ValueError:
+                return _tool_text(f"Job not found: {clean_jid}", is_error=True)
+            ok_p, pjob, err_p = federation_registry.read_pull_job_no_symlink(eff_bus, clean_jid)
+            if not ok_p:
+                safe_err = federation_registry.redact_secrets(err_p, extra_secrets=([tok] if tok else ()))
+                raise PermissionError(safe_err)
+            if isinstance(pjob, dict):
+                assert fed_auth is not None
+                proxy = _pull_job_to_visibility_proxy(pjob)
+                j_team = str(proxy.get("team_id") or "").strip()
+                allowed_cap = set(fed_auth.get("allowed_teams") or [])
+                is_participant = proxy.get("from_bot") == me or proxy.get("target_bot") == me
+                if not (is_participant and (not allowed_cap or j_team in allowed_cap)):
+                    try:
+                        federation_registry.authorize_team_action(
+                            me,
+                            "status",
+                            team_id=j_team,
+                            job=proxy,
+                            bus_dir=eff_bus,
+                            auth_token=tok,
+                            env=dict(os.environ),
+                        )
+                    except PermissionError as exc:
+                        safe_exc = federation_registry.redact_secrets(str(exc), extra_secrets=([tok] if tok else ()))
+                        raise PermissionError(safe_exc) from None
+                return _tool_text(
+                    bot_bus.paginate_job_detail(
+                        proxy,
+                        job_id=clean_jid,
+                        field=clean_field,
+                        offset=clean_offset,
+                        limit=clean_limit,
+                    )
+                )
+        return _tool_text(f"Job not found: {clean_jid}", is_error=True)
 
     jid = str(args.get("job_id") or "").strip()
     if not jid:

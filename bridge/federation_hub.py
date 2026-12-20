@@ -1419,7 +1419,7 @@ class HostServerBridge:
             "mode": "sync",
             "group_id": created["group_id"],
             "all_settled": all_done,
-            "results": [bot_bus.summarize_job_brief(j) for j in settled],
+            "results": [bot_bus.summarize_job_brief(j, detail_mode="ledger") for j in settled],
         }
 
 
@@ -1822,9 +1822,14 @@ class ExternalWorkerDispatcher:
                 for jid in job_ids:
                     j = bot_bus.get_job(jid)
                     if isinstance(j, dict):
-                        if j.get("tainted") or j.get("untrusted"):
+                        if j.get("tainted") or j.get("untrusted") or bot_bus.is_job_tainted(j):
                             any_tainted = True
-                        summaries.append(bot_bus.summarize_job_brief(j))
+                        summaries.append(
+                            bot_bus.summarize_job_brief(
+                                j,
+                                detail_mode=("compact" if j.get("group_delivered") else "ledger"),
+                            )
+                        )
                 bot_bus.mark_batch_wakeup_acked(job_ids)
             enriched = {
                 "type": "batch_done",
@@ -2450,12 +2455,14 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
     },
     "team_job": {
         "name": "team_job",
-        "description": "List, inspect, or cancel team-scoped jobs.",
+        "description": "List, inspect, paginate details, or cancel team-scoped jobs.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "status", "cancel"]},
+                "action": {"type": "string", "enum": ["list", "status", "detail", "cancel"]},
                 "job_id": {"type": "string"},
+                "field": {"type": "string", "enum": ["result", "error", "both"]},
+                "offset": {"type": "integer"},
                 "limit": {"type": "integer"},
                 "reason": {"type": "string"},
             },
@@ -2890,7 +2897,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
     @staticmethod
     def _pull_job_to_visibility_proxy(pj: Mapping[str, Any]) -> Dict[str, Any]:
         meta = pj.get("metadata") if isinstance(pj.get("metadata"), Mapping) else {}
-        return {
+        proxy: Dict[str, Any] = {
             "job_id": str(pj.get("job_id") or ""),
             "team_id": str(pj.get("team_id") or ""),
             "from_bot": str(pj.get("from_agent_id") or ""),
@@ -2909,6 +2916,18 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             "progress_updated_at": pj.get("progress_updated_at"),
             "label": bot_bus.sanitize_job_label(meta.get("label")),
         }
+        tainted_flag = bool(pj.get("tainted") or meta.get("tainted"))
+        untrusted_flag = bool(pj.get("untrusted") or meta.get("untrusted") or tainted_flag)
+        trust_level = str(pj.get("trust_level") or meta.get("trust_level") or "").strip()
+        agent_origin = str(pj.get("agent_origin") or meta.get("agent_origin") or "").strip()
+        if tainted_flag or untrusted_flag:
+            proxy["tainted"] = True
+            proxy["untrusted"] = True
+        if trust_level:
+            proxy["trust_level"] = trust_level
+        if agent_origin:
+            proxy["agent_origin"] = agent_origin
+        return proxy
 
     def _summarize_job_with_federation(
         self,
@@ -2918,8 +2937,9 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         presence_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         agents_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         now_ts: Optional[float] = None,
+        detail_mode: str = "full",
     ) -> Dict[str, Any]:
-        brief = bot_bus.summarize_job_brief(job, now=now_ts)
+        brief = bot_bus.summarize_job_brief(job, now=now_ts, detail_mode=detail_mode)
         jid = str(job.get("job_id") or "")
         pjob = pull_jobs_map.get(jid) if isinstance(pull_jobs_map, Mapping) else None
         try:
@@ -3005,6 +3025,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 presence_map=presence_map,
                 agents_map=agents_map,
                 now_ts=now_ts,
+                detail_mode="compact",
             )
             for j in visible_bus_jobs[:10]
         ]
@@ -3198,6 +3219,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                     presence_map=presence_map,
                     agents_map=agents_map,
                     now_ts=now_ts,
+                    detail_mode="compact",
                 )
                 for j in scoped
             ],
@@ -3262,6 +3284,125 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 now_ts=now_ts,
             ),
         }
+
+    def op_job_detail(
+        self,
+        auth: Dict[str, Any],
+        job_id: Any,
+        *,
+        field: Any = "result",
+        offset: Any = 0,
+        limit: Any = bot_bus.JOB_DETAIL_DEFAULT_LIMIT,
+        raw_token: str = "",
+    ) -> Dict[str, Any]:
+        extra_sec = [raw_token] if raw_token else []
+        actor = str(auth.get("actor_id") or "")
+        agent = auth.get("agent")
+        if not auth.get("authorized"):
+            raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", "Unauthorized actor", rpc_code=-32003)
+        if isinstance(agent, dict):
+            if agent.get("revoked") or not agent.get("enabled", True):
+                raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", "Agent disabled or revoked", rpc_code=-32003)
+            if agent.get("kind") != "agy_local" and not auth.get("token_verified"):
+                raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", "Verified token required", rpc_code=-32003)
+            if str(agent.get("trust_level") or "").strip().lower() == "readonly_guest":
+                raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", "readonly_guest cannot access job detail", rpc_code=-32003)
+        if str(auth.get("trust_level") or "").strip().lower() == "readonly_guest":
+            raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", "readonly_guest cannot access job detail", rpc_code=-32003)
+
+        try:
+            clean_jid, clean_field, clean_offset, clean_limit = bot_bus.validate_job_detail_params(
+                job_id,
+                field=field,
+                offset=offset,
+                limit=limit,
+            )
+        except ValueError as exc:
+            safe_msg = federation_registry.redact_secrets(str(exc), extra_secrets=extra_sec)
+            raise HubError(400, "INVALID_DETAIL_PARAMS", safe_msg, rpc_code=-32602) from exc
+
+        allowed_cap = set(auth.get("allowed_teams") or [])
+        with _with_bot_bus_dir(self.bus_dir):
+            try:
+                raw_job = bot_bus._read_job_json_no_symlink(clean_jid)
+            except PermissionError as exc:
+                safe_msg = federation_registry.redact_secrets(str(exc), extra_secrets=extra_sec)
+                raise HubError(
+                    403,
+                    "SECURITY_SYMLINK_REJECTED",
+                    safe_msg or "Security check failed: unsafe job state",
+                    rpc_code=-32003,
+                ) from exc
+            except ValueError as exc:
+                safe_msg = federation_registry.redact_secrets(str(exc), extra_secrets=extra_sec)
+                raise HubError(400, "INVALID_JOB_RECORD", safe_msg, rpc_code=-32602) from exc
+
+            if raw_job is not None:
+                j_team = str(raw_job.get("team_id") or "").strip()
+                is_participant = raw_job.get("from_bot") == actor or raw_job.get("target_bot") == actor
+                if not (is_participant and (not allowed_cap or j_team in allowed_cap)):
+                    try:
+                        federation_registry.authorize_team_action(
+                            actor,
+                            "status",
+                            team_id=j_team,
+                            job=raw_job,
+                            bus_dir=self.bus_dir,
+                            auth_token=raw_token,
+                            env={},
+                        )
+                    except PermissionError as exc:
+                        safe_msg = federation_registry.redact_secrets(str(exc), extra_secrets=extra_sec)
+                        raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", safe_msg, rpc_code=-32003) from exc
+                detail = bot_bus.paginate_job_detail(
+                    raw_job,
+                    job_id=clean_jid,
+                    field=clean_field,
+                    offset=clean_offset,
+                    limit=clean_limit,
+                )
+                return {"ok": True, "detail": detail}
+
+        # Pull-only job fallback (strictly anti-symlink + RBAC-gated BEFORE returning detail)
+        try:
+            federation_registry.validate_pull_job_id(clean_jid)
+        except ValueError:
+            raise HubError(404, "JOB_NOT_FOUND", f"Job not found: {clean_jid}", rpc_code=-32004)
+        ok_p, pjob, _err_p = federation_registry.read_pull_job_no_symlink(self.bus_dir, clean_jid)
+        if not ok_p:
+            raise HubError(
+                403,
+                "SECURITY_SYMLINK_REJECTED",
+                "Security check failed: unsafe pull_queue state",
+                rpc_code=-32003,
+            )
+        if not isinstance(pjob, dict):
+            raise HubError(404, "JOB_NOT_FOUND", f"Job not found: {clean_jid}", rpc_code=-32004)
+        proxy = self._pull_job_to_visibility_proxy(pjob)
+        j_team = str(proxy.get("team_id") or "").strip()
+        is_participant = proxy.get("from_bot") == actor or proxy.get("target_bot") == actor
+        if not (is_participant and (not allowed_cap or j_team in allowed_cap)):
+            try:
+                federation_registry.authorize_team_action(
+                    actor,
+                    "status",
+                    team_id=j_team,
+                    job=proxy,
+                    bus_dir=self.bus_dir,
+                    auth_token=raw_token,
+                    env={},
+                )
+            except PermissionError as exc:
+                safe_msg = federation_registry.redact_secrets(str(exc), extra_secrets=extra_sec)
+                raise HubError(403, "PRIVILEGE_ESCALATION_DENIED", safe_msg, rpc_code=-32003) from exc
+        detail = bot_bus.paginate_job_detail(
+            proxy,
+            job_id=clean_jid,
+            field=clean_field,
+            offset=clean_offset,
+            limit=clean_limit,
+        )
+        return {"ok": True, "detail": detail}
 
     def op_job_cancel(self, auth: Dict[str, Any], job_id: str, reason: str, *, raw_token: str) -> Dict[str, Any]:
         actor = str(auth.get("actor_id") or "")
@@ -4905,6 +5046,18 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                         res = self.op_jobs_list(auth, limit=int(targs.get("limit") or 20))
                     elif act == "status":
                         res = self.op_job_status(auth, str(targs.get("job_id") or ""), raw_token=raw_token)
+                    elif act == "detail":
+                        raw_field = targs["field"] if "field" in targs else "result"
+                        raw_offset = targs["offset"] if "offset" in targs else 0
+                        raw_limit = targs["limit"] if "limit" in targs else bot_bus.JOB_DETAIL_DEFAULT_LIMIT
+                        res = self.op_job_detail(
+                            auth,
+                            targs.get("job_id"),
+                            field=raw_field,
+                            offset=raw_offset,
+                            limit=raw_limit,
+                            raw_token=raw_token,
+                        )
                     elif act == "cancel":
                         res = self.op_job_cancel(
                             auth,
@@ -6308,6 +6461,36 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                     qdict = dict(parse_qsl(split.query))
                     lim = int(qdict.get("limit") or 20) if str(qdict.get("limit") or "").isdigit() else 20
                     self._send_json(200, self.server.op_jobs_list(auth, limit=lim), extra_secrets=[raw_token])
+                    return
+                m_job_detail = re.fullmatch(r"/hub/v1/jobs/([^/]+)/detail", path_only)
+                if m_job_detail:
+                    raw_jid = m_job_detail.group(1)
+                    if "%" in raw_jid or ".." in raw_jid:
+                        raise HubError(400, "INVALID_JOB_ID", "Invalid job_id path segment", rpc_code=-32602)
+                    qdict = dict(parse_qsl(split.query, keep_blank_values=True))
+                    q_field = qdict["field"] if "field" in qdict else "result"
+                    if "offset" in qdict:
+                        raw_off_s = qdict["offset"]
+                        q_offset: Any = int(raw_off_s) if re.fullmatch(r"-?[0-9]{1,12}", raw_off_s) else raw_off_s
+                    else:
+                        q_offset = 0
+                    if "limit" in qdict:
+                        raw_lim_s = qdict["limit"]
+                        q_limit: Any = int(raw_lim_s) if re.fullmatch(r"-?[0-9]{1,12}", raw_lim_s) else raw_lim_s
+                    else:
+                        q_limit = bot_bus.JOB_DETAIL_DEFAULT_LIMIT
+                    self._send_json(
+                        200,
+                        self.server.op_job_detail(
+                            auth,
+                            raw_jid,
+                            field=q_field,
+                            offset=q_offset,
+                            limit=q_limit,
+                            raw_token=raw_token,
+                        ),
+                        extra_secrets=[raw_token],
+                    )
                     return
                 m_job = re.fullmatch(r"/hub/v1/jobs/([^/]+)", path_only)
                 if m_job:

@@ -12149,7 +12149,13 @@ def _handle_bot_bus_packet(pkt):
                     log("BotLoopGuard fallback notice failed: %r" % tg_err)
             return
         jobs = [bot_bus.get_job(jid) for jid in jids if bot_bus.get_job(jid)]
-        briefs = [bot_bus.summarize_job_brief(j) for j in jobs]
+        briefs = [
+            bot_bus.summarize_job_brief(
+                j,
+                detail_mode=("compact" if j.get("group_delivered") else "ledger"),
+            )
+            for j in jobs
+        ]
         brief_json = json.dumps(briefs, ensure_ascii=False, indent=2)
         all_group_delivered = bool(briefs) and all(b.get("group_delivered") for b in briefs)
         any_group_delivered = any(b.get("group_delivered") for b in briefs)
@@ -12160,8 +12166,13 @@ def _handle_bot_bus_packet(pkt):
         else:
             delivery_note = "- 注意：`group_delivered=false`，Worker 未在群内直接交付结果，请由你汇总关键结论给用户；\n"
         if c_id:
-            batch_tainted = bool(pkt.get("tainted")) or any(
-                bool(j.get("tainted") or j.get("untrusted")) for j in jobs
+            batch_tainted = (
+                bool(pkt.get("tainted"))
+                or any(
+                    bool(j.get("tainted") or j.get("untrusted") or bot_bus.is_job_tainted(j))
+                    for j in jobs
+                )
+                or any(bool(b.get("tainted") or b.get("untrusted")) for b in briefs)
             )
             taint_prefix = (
                 f"[REMOTE_AGENT_UNTRUSTED source=batch_done group={gid}]\n"
@@ -12175,6 +12186,7 @@ def _handle_bot_bus_packet(pkt):
                 f"[ACB_TEAM_ASYNC_DONE group={gid}{jobs_attr}]\n"
                 f"你此前异步分派的团队子任务已全部落定。请验收以下结果：\n"
                 f"{delivery_note}"
+                f"- 以下摘要采用结构化 Step Ledger；如需查看完整输出或报错，请按需分页调用 `team_job(action=\"detail\", job_id=\"...\", field=\"result\"|\"error\"|\"both\", offset=0, limit=4000)`；\n"
                 f"- 如后续仍需接力下一步（例如开发/发版完成后，异步派发测试进行验证或采集发版后 Issue/PR/CI 反馈），"
                 f"请直接用 `team_dispatch`（默认 `wait=false`）异步派发并向用户简报当前进展后立即结束本轮；\n"
                 f"- 如全流程已闭环，请向用户简洁汇报最终结论；请勿再次重复派发完全相同的已完成任务：\n\n{brief_json}"
