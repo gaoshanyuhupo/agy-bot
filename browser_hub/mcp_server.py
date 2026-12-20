@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import signal
 import sys
+from pathlib import Path
 from typing import Any, BinaryIO, Sequence
 
 from . import __version__
@@ -23,6 +25,15 @@ from .sanitizer import (
     DEFAULT_TEXT_MAX_BYTES,
     redact_secrets_and_paths,
     reject_cli_token_args,
+)
+from .tool_discovery import (
+    BM25ToolIndex,
+    RevealedToolStore,
+    SEARCH_TOOL_NAME,
+    SEARCH_TOOLS_DEFINITION,
+    build_scope_key,
+    is_lazy_mode_value,
+    validate_search_args,
 )
 
 from .upload_policy import scrub_upload_result, validate_upload_payload
@@ -408,6 +419,42 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(t["name"] for t in TOOL_DEFINITIONS)
 _TOOL_SCHEMA_MAP: dict[str, dict[str, Any]] = {t["name"]: t["inputSchema"] for t in TOOL_DEFINITIONS}
 
+CORE_LAZY_TOOL_NAMES: tuple[str, ...] = (
+    "browser_status",
+    "browser_start",
+    "browser_stop",
+    "browser_open",
+    "browser_snapshot",
+)
+_CORE_LAZY_TOOL_SET: frozenset[str] = frozenset(CORE_LAZY_TOOL_NAMES)
+
+BROWSER_TOOL_SEARCH_ALIASES: dict[str, str] = {
+    "browser_set_input_files": "上传文件 文件上传 选择文件 附件 表单上传 upload file chooser input",
+    "browser_status": "浏览器状态 会话状态 检查状态",
+    "browser_start": "启动浏览器 打开浏览器 新建会话",
+    "browser_stop": "停止浏览器 关闭浏览器 退出会话",
+    "browser_open": "打开网页 跳转链接 导航网址 navigate goto",
+    "browser_snapshot": "页面快照 获取文本 读取网页 dom",
+    "browser_screenshot": "截图 截屏 保存图片 capture",
+    "browser_click": "点击 元素点击 坐标点击",
+    "browser_type": "输入文本 打字 填写表单 填入",
+    "browser_press": "按键 键盘 回车 press key",
+    "browser_scroll": "滚动 页面滚动 下滑 上滑",
+    "browser_tabs": "标签页 切换标签 新建标签 关闭标签",
+    "browser_wait_human": "等待人工 人工接管 请求接管 验证码",
+    "browser_takeover_status": "接管状态 人工接管状态 交回状态",
+    "browser_release_takeover": "释放接管 结束接管 交回控制 解除接管 release handback",
+    "browser_profile_list": "配置列表 档案列表 浏览器配置",
+    "browser_profile_create": "创建配置 新建档案 更新配置",
+    "browser_profile_delete": "删除配置 移除档案",
+    "egress_list": "出口列表 代理列表 节点列表 容量",
+    "egress_draw": "抽取出口 获取代理 提取住宅节点",
+    "egress_verify": "验证出口 检测代理 校验节点",
+    "egress_attach": "绑定出口 挂载代理 关联节点",
+    "egress_rm": "删除出口 移除代理 清理节点",
+    "egress_prune": "清理出口 修剪代理 回收孤立网桥",
+}
+
 
 def _validate_schema_value(prop_schema: dict[str, Any], val: Any, path: str) -> None:
     expected_type = prop_schema.get("type")
@@ -485,15 +532,104 @@ class BrowserHubMCPServer:
         camoufox: CamoufoxAdapter | None = None,
         chromium: ExternalChromiumAdapter | None = None,
         egress: EgressPoolAdapter | None = None,
+        lazy_tools: bool | None = None,
+        discovery_state_dir: str | Path | None = None,
+        actor_id: str = "browser-hub-local",
+        session_id: str | None = None,
     ) -> None:
         self.config = config if config is not None else load_config()
         self.camoufox = camoufox if camoufox is not None else CamoufoxAdapter(self.config)
         self.chromium = chromium if chromium is not None else ExternalChromiumAdapter(self.config)
         self.egress = egress if egress is not None else EgressPoolAdapter(self.config)
+        if lazy_tools is None:
+            raw_lazy = os.environ.get("BROWSER_HUB_LAZY_TOOLS")
+            if raw_lazy is None:
+                raw_lazy = os.environ.get("BROWSER_HUB_TOOL_DISCOVERY")
+            self.lazy_tools = is_lazy_mode_value(raw_lazy)
+        else:
+            self.lazy_tools = bool(lazy_tools)
+        raw_state_dir = (
+            discovery_state_dir
+            if discovery_state_dir is not None
+            else (os.environ.get("BROWSER_HUB_DISCOVERY_STATE_DIR") or "").strip()
+        )
+        eff_state_dir = (
+            Path(os.path.expanduser(str(raw_state_dir)))
+            if raw_state_dir
+            else (self.config.home_dir / ".cache" / "browser-hub" / "tool_discovery")
+        )
+        self.discovery_store = RevealedToolStore(eff_state_dir)
+        raw_session = (
+            session_id
+            if session_id is not None
+            else (os.environ.get("BROWSER_HUB_MCP_SESSION_ID") or "")
+        )
+        self._discovery_scope_key = build_scope_key(actor_id, raw_session)
+        self._pending_notifications: list[dict[str, Any]] = []
         self._stop_requested = False
 
     def close(self) -> None:
         self.chromium.close_all()
+
+    def pop_pending_notifications(self) -> list[dict[str, Any]]:
+        """Return and clear queued JSON-RPC notifications (used in lazy discovery mode)."""
+        pending = list(self._pending_notifications)
+        self._pending_notifications.clear()
+        return pending
+
+    def _list_tools_payload(self) -> list[dict[str, Any]]:
+        if not self.lazy_tools:
+            return list(TOOL_DEFINITIONS)
+        revealed_set = set(
+            self.discovery_store.load_revealed(self._discovery_scope_key, ALLOWED_TOOL_NAMES)
+        )
+        out: list[dict[str, Any]] = []
+        for tool in TOOL_DEFINITIONS:
+            if tool["name"] in _CORE_LAZY_TOOL_SET:
+                out.append(tool)
+        out.append(SEARCH_TOOLS_DEFINITION)
+        for tool in TOOL_DEFINITIONS:
+            name = tool["name"]
+            if name in revealed_set and name not in _CORE_LAZY_TOOL_SET:
+                out.append(tool)
+        return out
+
+    def _call_search_tools(self, arguments: Any) -> dict[str, Any]:
+        query, top_k = validate_search_args(arguments)
+        index = BM25ToolIndex(TOOL_DEFINITIONS, aliases=BROWSER_TOOL_SEARCH_ALIASES)
+        search_res = index.search(query, top_k=top_k)
+        matched_names = [m["name"] for m in search_res["matches"]]
+        all_revealed, newly_revealed = self.discovery_store.reveal_tools(
+            self._discovery_scope_key,
+            matched_names,
+            ALLOWED_TOOL_NAMES,
+        )
+        newly_non_core = [n for n in newly_revealed if n not in _CORE_LAZY_TOOL_SET]
+        revealed_set = set(all_revealed)
+        matches_out = [
+            {
+                **m,
+                "revealed": m["name"] in revealed_set or m["name"] in _CORE_LAZY_TOOL_SET,
+                "newly_revealed": m["name"] in newly_non_core,
+            }
+            for m in search_res["matches"]
+        ]
+        list_changed = bool(newly_non_core)
+        if list_changed:
+            self._pending_notifications.append(
+                {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+            )
+        return {
+            "ok": True,
+            "query": query,
+            "top_k": top_k,
+            "matches": matches_out,
+            "newly_revealed": newly_non_core,
+            "revealed_count": len(revealed_set - _CORE_LAZY_TOOL_SET),
+            "total_matches": search_res["total_matches"],
+            "corpus_size": search_res["corpus_size"],
+            "list_changed": list_changed,
+        }
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         if name not in ALLOWED_TOOL_NAMES:
@@ -803,7 +939,7 @@ class BrowserHubMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {"tools": {"listChanged": bool(self.lazy_tools)}},
                     "serverInfo": {"name": "browser-hub", "version": __version__},
                 },
             }
@@ -815,12 +951,39 @@ class BrowserHubMCPServer:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"tools": list(TOOL_DEFINITIONS)},
+                "result": {"tools": self._list_tools_payload()},
             }
 
         if method == "tools/call":
             tool_name = params.get("name")
             tool_args = params.get("arguments")
+            if tool_name == SEARCH_TOOL_NAME and self.lazy_tools:
+                try:
+                    result = self._call_search_tools(tool_args)
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+                            "structuredContent": result,
+                            "isError": False,
+                        },
+                    }
+                except (PermissionError, ValueError, OSError) as exc:
+                    err_payload = {
+                        "ok": False,
+                        "code": getattr(exc, "code", type(exc).__name__.upper()),
+                        "error": redact_secrets_and_paths(str(exc)),
+                    }
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
+                            "structuredContent": err_payload,
+                            "isError": True,
+                        },
+                    }
             if not isinstance(tool_name, str) or tool_name not in ALLOWED_TOOL_NAMES:
                 return {
                     "jsonrpc": "2.0",
@@ -926,6 +1089,9 @@ class BrowserHubMCPServer:
                     resp = self.handle_message(msg)
                 if resp is not None:
                     _write_mcp_message(out_stream, resp, framing=framing)
+                if self.lazy_tools:
+                    for notif in self.pop_pending_notifications():
+                        _write_mcp_message(out_stream, notif, framing=framing)
         except SystemExit:
             pass
         finally:

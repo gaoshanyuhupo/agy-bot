@@ -24,6 +24,7 @@ from typing import Any, Dict, FrozenSet, List, Optional
 try:
     import bot_bus
     import federation_registry
+    import mcp_tool_discovery
     import memory_guard
 except ImportError:
     _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +32,7 @@ except ImportError:
         sys.path.insert(0, _THIS_DIR)
     import bot_bus
     import federation_registry
+    import mcp_tool_discovery
     import memory_guard
 
 _STDOUT_LOCK = threading.Lock()
@@ -64,6 +66,37 @@ _COORDINATOR_TOOLS: FrozenSet[str] = frozenset(
     {"team_roster", "team_dispatch", "team_job", "team_broadcast", "group_say"}
 )
 _WORKER_TOOLS: FrozenSet[str] = frozenset({"team_roster", "group_say"})
+_CORE_BUS_TOOLS: FrozenSet[str] = frozenset({"team_roster"})
+
+_BUS_TOOL_SEARCH_ALIASES: Dict[str, str] = {
+    "team_roster": "名册 团队成员 在线状态 机器人列表",
+    "team_dispatch": "派发任务 委派 分配任务 并发扇出 worktree",
+    "team_job": "任务状态 任务列表 取消任务 重试 对账 清理工作树",
+    "team_broadcast": "广播通知 状态公告",
+    "group_say": "群聊发言 群消息 发送消息",
+}
+
+
+def _lazy_tools_enabled() -> bool:
+    raw = os.environ.get("AGY_BOT_BUS_TOOL_DISCOVERY")
+    if raw is None:
+        raw = os.environ.get("AGY_BOT_BUS_LAZY_TOOLS")
+    return mcp_tool_discovery.is_lazy_mode_value(raw)
+
+
+def _discovery_store() -> mcp_tool_discovery.RevealedToolStore:
+    raw_dir = (os.environ.get("AGY_BOT_BUS_DISCOVERY_STATE_DIR") or "").strip()
+    state_dir = os.path.abspath(raw_dir) if raw_dir else os.path.join(_effective_bus_dir(), "tool_discovery")
+    return mcp_tool_discovery.RevealedToolStore(state_dir)
+
+
+def _discovery_scope_key() -> str:
+    actor = _my_handle() or "anon"
+    sess = (
+        os.environ.get("AGY_BOT_SESSION_ID", "").strip()
+        or os.environ.get("AGY_BOT_SCOPE_KEY", "").strip()
+    )
+    return mcp_tool_discovery.build_scope_key(actor, sess)
 
 
 _VALID_BUS_ROLES: FrozenSet[str] = frozenset({"coordinator", "peer", "worker"})
@@ -200,6 +233,27 @@ def _tool_text(payload: Any, *, is_error: bool = False) -> Dict[str, Any]:
 
 def _tool_schemas() -> List[Dict[str, Any]]:
     allowed = _allowed_tool_names()
+    if not allowed:
+        return []
+    return _filter_lazy_tools(_build_permitted_tool_schemas(allowed), allowed)
+
+
+def _filter_lazy_tools(all_permitted: List[Dict[str, Any]], allowed: FrozenSet[str]) -> List[Dict[str, Any]]:
+    if not all_permitted:
+        return []
+    if not _lazy_tools_enabled():
+        return all_permitted
+    scope_key = _discovery_scope_key()
+    revealed_set = set(_discovery_store().load_revealed(scope_key, allowed))
+    out: List[Dict[str, Any]] = [t for t in all_permitted if t["name"] in _CORE_BUS_TOOLS]
+    out.append(mcp_tool_discovery.SEARCH_TOOLS_DEFINITION)
+    for t in all_permitted:
+        if t["name"] in revealed_set and t["name"] not in _CORE_BUS_TOOLS:
+            out.append(t)
+    return out
+
+
+def _build_permitted_tool_schemas(allowed: FrozenSet[str]) -> List[Dict[str, Any]]:
     if not allowed:
         return []
     all_tools = [
@@ -430,6 +484,44 @@ def _tool_schemas() -> List[Dict[str, Any]]:
         },
     ]
     return [tool for tool in all_tools if tool["name"] in allowed]
+
+
+def _handle_search_tools(raw_args: Any) -> tuple[Dict[str, Any], bool]:
+    allowed = _allowed_tool_names()
+    if not allowed:
+        raise PermissionError("PRIVILEGE_ESCALATION_DENIED: `acb-team` is disabled on this session.")
+    query, top_k = mcp_tool_discovery.validate_search_args(raw_args)
+    permitted_defs = _build_permitted_tool_schemas(allowed)
+    bm25 = mcp_tool_discovery.BM25ToolIndex(permitted_defs, aliases=_BUS_TOOL_SEARCH_ALIASES)
+    search_res = bm25.search(query, top_k=top_k)
+    matched_names = [m["name"] for m in search_res["matches"]]
+    scope_key = _discovery_scope_key()
+    all_revealed, newly_revealed = _discovery_store().reveal_tools(scope_key, matched_names, allowed)
+    newly_non_core = [n for n in newly_revealed if n not in _CORE_BUS_TOOLS]
+    revealed_set = set(all_revealed)
+    payload = {
+        "ok": True,
+        "query": query,
+        "top_k": top_k,
+        "matches": [
+            {
+                **m,
+                "revealed": m["name"] in revealed_set or m["name"] in _CORE_BUS_TOOLS,
+                "newly_revealed": m["name"] in newly_non_core,
+            }
+            for m in search_res["matches"]
+        ],
+        "newly_revealed": newly_non_core,
+        "revealed_count": len(revealed_set - _CORE_BUS_TOOLS),
+        "total_matches": search_res["total_matches"],
+        "corpus_size": search_res["corpus_size"],
+        "list_changed": bool(newly_non_core),
+    }
+    return {
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+        "structuredContent": payload,
+        "isError": False,
+    }, bool(newly_non_core)
 
 
 def _is_global_coordinator_auth(auth: Dict[str, Any]) -> bool:
@@ -1368,12 +1460,12 @@ def _handle_request(req: Dict[str, Any]) -> None:
 
     if method == "initialize":
         proto = params.get("protocolVersion") or "2024-11-05"
+        role = _bus_role()
         res: Dict[str, Any] = {
             "protocolVersion": proto,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {"tools": {"listChanged": bool(_lazy_tools_enabled() and role != "disabled")}},
             "serverInfo": {"name": "acb-team", "version": "1.0.0"},
         }
-        role = _bus_role()
         if role == "worker":
             res["instructions"] = WORKER_INSTRUCTIONS
         elif role in ("coordinator", "peer"):
@@ -1415,6 +1507,24 @@ def _handle_request(req: Dict[str, Any]) -> None:
                 )
             return
         tname = params.get("name") or ""
+        if tname == mcp_tool_discovery.SEARCH_TOOL_NAME and _lazy_tools_enabled():
+            raw_args = params["arguments"] if "arguments" in params else {}
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except Exception:
+                    raw_args = None
+            try:
+                res, list_changed = _handle_search_tools(raw_args)
+            except Exception as exc:
+                tok = _federation_auth_token()
+                safe_exc = federation_registry.redact_secrets(str(exc), extra_secrets=([tok] if tok else ()))
+                res = _tool_text(f"{tname} error: {safe_exc}", is_error=True)
+                list_changed = False
+            _reply_ok(req_id, res)
+            if list_changed:
+                _send_json({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+            return
         if tname not in _allowed_tool_names():
             _reply_ok(
                 req_id,

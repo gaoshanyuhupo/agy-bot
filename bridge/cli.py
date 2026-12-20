@@ -65,6 +65,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "scheduler.py",
     "bot_bus.py",
     "bot_bus_mcp.py",
+    "mcp_tool_discovery.py",
     "bot_profiles.py",
     "google_accounts.py",
     "claude_mem_mcp_proxy.py",

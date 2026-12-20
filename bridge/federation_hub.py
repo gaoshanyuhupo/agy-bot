@@ -55,6 +55,7 @@ if __package__:
     from . import federation_mcp_events  # type: ignore
     from . import federation_oauth  # type: ignore
     from . import federation_registry, team_mirrors  # type: ignore
+    from . import mcp_tool_discovery  # type: ignore
     from . import muse_cli_common  # type: ignore
     from . import stream_redaction  # type: ignore
 else:
@@ -68,6 +69,7 @@ else:
     import federation_mcp_events  # type: ignore
     import federation_oauth  # type: ignore
     import federation_registry  # type: ignore
+    import mcp_tool_discovery  # type: ignore
     import muse_cli_common  # type: ignore
     import stream_redaction  # type: ignore
     import team_mirrors  # type: ignore
@@ -2680,6 +2682,32 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
 
 
 # ---------------------------------------------------------------- HTTP Server & Request Handler
+_CORE_FEDERATION_TOOLS: Tuple[str, ...] = ("team_roster", "team_list")
+_CORE_FEDERATION_TOOL_SET = frozenset(_CORE_FEDERATION_TOOLS)
+
+_FEDERATION_TOOL_SEARCH_ALIASES: Dict[str, str] = {
+    "team_roster": "名册 团队成员 在线状态 机器人列表",
+    "team_list": "团队列表 可见团队",
+    "group_say": "群聊发言 群消息 发送消息",
+    "team_dispatch": "派发任务 委派 分配任务 并发扇出 worktree",
+    "team_job": "任务状态 任务列表 取消任务 查看详情 分页",
+    "team_broadcast": "广播通知 状态公告",
+    "host_exec": "主机命令 执行命令 shell systemd",
+    "host_files": "主机文件 读写文件 查看文件 目录列表",
+    "host_services": "主机服务 systemd 重启 热重载 日志",
+    "host_invoke_agent": "调用代理 跨代理调用",
+    "pipeline_list": "流水线列表 主题列表 内容管线",
+    "pipeline_get": "流水线详情 获取主题",
+    "pipeline_claim": "认领主题 租约",
+    "pipeline_submit_plan": "提交计划 分镜 方案",
+    "pipeline_artifact": "流水线产物 读写产物",
+    "worker_inbox": "工作节点收件箱 待处理任务 拉取",
+    "worker_claim": "认领任务 抢占任务",
+    "worker_progress": "上报进度 任务进度",
+    "worker_result": "提交结果 完成任务 回传结果",
+}
+
+
 class FederationHubServer(http.server.ThreadingHTTPServer):
     """Hardened local/federated Inbound Hub HTTP server."""
 
@@ -2719,6 +2747,8 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         mcp_events_manager: Optional[federation_mcp_events.McpEventsManager] = None,
         mcp_events_dns_resolver: Optional[Callable[..., Any]] = None,
         mcp_events_http_post_fn: Optional[Callable[..., Tuple[int, bytes]]] = None,
+        discovery_mode: Optional[str] = None,
+        discovery_state_dir: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
     ):
         e = os.environ if env is None else env
@@ -2793,6 +2823,24 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         self._sync_futures: set[concurrent.futures.Future[Any]] = set()
         self.group_sender = group_sender
         self.oauth = oauth_manager or federation_oauth.OAuthManager(bus_dir=self.bus_dir, env=env)
+        if discovery_mode is None:
+            raw_disc = e.get("AGY_FEDERATION_HUB_TOOL_DISCOVERY")
+            if raw_disc is None:
+                raw_disc = e.get("AGY_FEDERATION_HUB_LAZY_TOOLS")
+            self.discovery_mode = "lazy" if mcp_tool_discovery.is_lazy_mode_value(raw_disc) else "eager"
+        else:
+            self.discovery_mode = "lazy" if mcp_tool_discovery.is_lazy_mode_value(discovery_mode) else "eager"
+        eff_disc_dir = (
+            os.path.abspath(str(discovery_state_dir))
+            if discovery_state_dir
+            else os.path.abspath(
+                str(
+                    e.get("AGY_FEDERATION_HUB_DISCOVERY_STATE_DIR")
+                    or os.path.join(self.bus_dir, "federation", "tool_discovery")
+                )
+            )
+        )
+        self.discovery_store = mcp_tool_discovery.RevealedToolStore(eff_disc_dir)
         self.mcp_events = mcp_events_manager or federation_mcp_events.McpEventsManager(
             bus_dir=self.bus_dir,
             env=env,
@@ -4888,13 +4936,27 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             )
             self._raise_hub_from_pipeline(exc)
 
-    def op_mcp(self, auth: Dict[str, Any], payload: Dict[str, Any], *, raw_token: str) -> Tuple[int, Dict[str, Any]]:
-        code, resp = self._execute_mcp(auth, payload, raw_token=raw_token)
+    def op_mcp(
+        self,
+        auth: Dict[str, Any],
+        payload: Dict[str, Any],
+        *,
+        raw_token: str,
+        session_id: str = "",
+    ) -> Tuple[int, Dict[str, Any]]:
+        code, resp = self._execute_mcp(auth, payload, raw_token=raw_token, session_id=session_id)
         if code in (200, 202):
             self.record_presence(auth, "mcp")
         return code, resp
 
-    def _execute_mcp(self, auth: Dict[str, Any], payload: Dict[str, Any], *, raw_token: str) -> Tuple[int, Dict[str, Any]]:
+    def _execute_mcp(
+        self,
+        auth: Dict[str, Any],
+        payload: Dict[str, Any],
+        *,
+        raw_token: str,
+        session_id: str = "",
+    ) -> Tuple[int, Dict[str, Any]]:
         if not isinstance(payload, dict):
             return 400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid JSON-RPC request"}}
         req_id = payload.get("id")
@@ -4994,8 +5056,37 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                     }
 
         if method == "tools/list":
-            allowed = _permitted_mcp_tools(auth)
-            schemas = [_ALL_MCP_TOOL_SCHEMAS[name] for name in allowed if name in _ALL_MCP_TOOL_SCHEMAS]
+            permitted = [name for name in _permitted_mcp_tools(auth) if name in _ALL_MCP_TOOL_SCHEMAS]
+            if self.discovery_mode == "lazy":
+                if not permitted:
+                    schemas: List[Dict[str, Any]] = []
+                else:
+                    try:
+                        norm_session = mcp_tool_discovery.validate_session_id(session_id)
+                        actor_id = str(auth.get("actor_id") or "").strip()
+                        scope_key = mcp_tool_discovery.build_scope_key(actor_id, norm_session)
+                        revealed_set = set(self.discovery_store.load_revealed(scope_key, permitted))
+                    except ValueError as exc:
+                        return 400, {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32602,
+                                "message": f"INVALID_SESSION_ID: {exc}",
+                                "data": {"code": "INVALID_SESSION_ID"},
+                            },
+                        }
+                    schemas = [
+                        _ALL_MCP_TOOL_SCHEMAS[name]
+                        for name in permitted
+                        if name in _CORE_FEDERATION_TOOL_SET
+                    ]
+                    schemas.append(mcp_tool_discovery.SEARCH_TOOLS_DEFINITION)
+                    for name in permitted:
+                        if name in revealed_set and name not in _CORE_FEDERATION_TOOL_SET:
+                            schemas.append(_ALL_MCP_TOOL_SCHEMAS[name])
+            else:
+                schemas = [_ALL_MCP_TOOL_SCHEMAS[name] for name in permitted]
             list_res: Dict[str, Any] = {"tools": schemas}
             if _is_mcp_2026_07_28_request(params):
                 list_res["resultType"] = "complete"
@@ -5003,8 +5094,102 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
 
         if method == "tools/call":
             tname = str(params.get("name") or "").strip()
+            permitted_list = [name for name in _permitted_mcp_tools(auth) if name in _ALL_MCP_TOOL_SCHEMAS]
+            allowed = set(permitted_list)
+            if tname == mcp_tool_discovery.SEARCH_TOOL_NAME and self.discovery_mode == "lazy":
+                if not permitted_list:
+                    return 403, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32003,
+                            "message": "FORBIDDEN: no tools permitted for this agent",
+                            "data": {"code": "TOOL_FORBIDDEN"},
+                        },
+                    }
+                try:
+                    norm_session = mcp_tool_discovery.validate_session_id(session_id)
+                    actor_id = str(auth.get("actor_id") or "").strip()
+                    scope_key = mcp_tool_discovery.build_scope_key(actor_id, norm_session)
+                except ValueError as exc:
+                    return 400, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32602,
+                            "message": f"INVALID_SESSION_ID: {exc}",
+                            "data": {"code": "INVALID_SESSION_ID"},
+                        },
+                    }
+                raw_targs = params["arguments"] if "arguments" in params else {}
+                try:
+                    query, top_k = mcp_tool_discovery.validate_search_args(raw_targs)
+                except ValueError as exc:
+                    return 400, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32602,
+                            "message": f"INVALID_PARAMS: {exc}",
+                            "data": {"code": "INVALID_PARAMS"},
+                        },
+                    }
+                permitted_schemas = [_ALL_MCP_TOOL_SCHEMAS[n] for n in permitted_list]
+                bm25 = mcp_tool_discovery.BM25ToolIndex(
+                    permitted_schemas,
+                    aliases=_FEDERATION_TOOL_SEARCH_ALIASES,
+                )
+                search_res = bm25.search(query, top_k=top_k)
+                matched_names = [m["name"] for m in search_res["matches"]]
+                try:
+                    all_revealed, newly_revealed = self.discovery_store.reveal_tools(
+                        scope_key,
+                        matched_names,
+                        permitted_list,
+                    )
+                except (PermissionError, OSError, ValueError) as exc:
+                    safe_msg = federation_registry.redact_secrets(
+                        str(exc),
+                        extra_secrets=([raw_token] if raw_token else ()),
+                    )
+                    return 500, {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": f"DISCOVERY_STATE_UNSAFE: {safe_msg}",
+                            "data": {"code": "DISCOVERY_STATE_UNSAFE"},
+                        },
+                    }
+                newly_non_core = [n for n in newly_revealed if n not in _CORE_FEDERATION_TOOL_SET]
+                revealed_set = set(all_revealed)
+                res_payload: Dict[str, Any] = {
+                    "ok": True,
+                    "query": query,
+                    "top_k": top_k,
+                    "matches": [
+                        {
+                            **m,
+                            "revealed": m["name"] in revealed_set or m["name"] in _CORE_FEDERATION_TOOL_SET,
+                            "newly_revealed": m["name"] in newly_non_core,
+                        }
+                        for m in search_res["matches"]
+                    ],
+                    "newly_revealed": newly_non_core,
+                    "revealed_count": len(revealed_set - _CORE_FEDERATION_TOOL_SET),
+                    "total_matches": search_res["total_matches"],
+                    "corpus_size": search_res["corpus_size"],
+                    "list_changed": bool(newly_non_core),
+                }
+                call_res: Dict[str, Any] = {
+                    "content": [{"type": "text", "text": json.dumps(res_payload, ensure_ascii=False)}],
+                    "isError": False,
+                    "structuredContent": res_payload,
+                }
+                if _is_mcp_2026_07_28_request(params):
+                    call_res["resultType"] = "complete"
+                return 200, {"jsonrpc": "2.0", "id": req_id, "result": call_res}
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            allowed = set(_permitted_mcp_tools(auth))
             if tname not in _ALL_MCP_TOOL_SCHEMAS:
                 return 404, {
                     "jsonrpc": "2.0",
@@ -6435,7 +6620,13 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
             if path_only == "/hub/mcp":
                 if self.command == "POST":
                     body = self._parse_json_body(raw_body)
-                    code, resp = self.server.op_mcp(auth, body, raw_token=raw_token)
+                    mcp_session_id = str(self.headers.get("Mcp-Session-Id") or "")
+                    code, resp = self.server.op_mcp(
+                        auth,
+                        body,
+                        raw_token=raw_token,
+                        session_id=mcp_session_id,
+                    )
                     self._send_json(code, resp, extra_secrets=([raw_token] if raw_token else ()))
                     return
                 raise HubError(
