@@ -76,6 +76,8 @@ FORBIDDEN_PROFILE_KEYS: frozenset[str] = frozenset(
 )
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SAFE_LINEAGE_CID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SENSITIVE_HOST_PATH_RE = re.compile(
     r"(?:/home/[^/\s\"'<>]+|/root|/Users/[^/\s\"'<>]+|/etc/[^\s\"'<>]+)"
 )
@@ -1369,6 +1371,8 @@ def register_session_origin(
     source: str = "",
     session_kind: str = "interactive",
     explicit_project_id: str = "",
+    parent_cid: str = "",
+    job_id: str = "",
     bus_dir: str | Path | None = None,
     max_entries: int = 5000,
 ) -> bool:
@@ -1385,6 +1389,29 @@ def register_session_origin(
     if clean_kind not in _VALID_SESSION_KINDS:
         clean_kind = "interactive"
     clean_proj = _CTRL_CHARS_RE.sub("", str(explicit_project_id or "").strip())[:64]
+
+    def _clean_lineage_cid(raw_val: Any) -> str:
+        if type(raw_val) is not str:
+            return ""
+        s = raw_val.strip()
+        if not s or "/" in s or "\\" in s or ".." in s or _CTRL_CHARS_RE.search(s):
+            return ""
+        if not _SAFE_LINEAGE_CID_RE.fullmatch(s) or s == clean_cid:
+            return ""
+        return s
+
+    def _clean_lineage_job_id(raw_val: Any) -> str:
+        if type(raw_val) is not str:
+            return ""
+        s = raw_val.strip()
+        if not s or "/" in s or "\\" in s or ".." in s or _CTRL_CHARS_RE.search(s):
+            return ""
+        if not _SAFE_JOB_ID_RE.fullmatch(s):
+            return ""
+        return s
+
+    clean_parent_cid = _clean_lineage_cid(parent_cid)
+    clean_job_id = _clean_lineage_job_id(job_id)
 
     norm_cid_int: int | None = None
     if chat_id is not None and not isinstance(chat_id, bool):
@@ -1429,8 +1456,10 @@ def register_session_origin(
                 eff_kind = str(prev_dict.get("session_kind") or "") or clean_kind
                 if clean_kind in ("fast_group_reply", "scheduled", "canary", "subagent", "internal", "test"):
                     eff_kind = clean_kind
-                # Preserve existing explicit_project_id unless not yet set
+                # Preserve existing explicit_project_id / lineage unless not yet set
                 eff_proj = str(prev_dict.get("explicit_project_id") or "") or clean_proj
+                eff_parent_cid = _clean_lineage_cid(prev_dict.get("parent_cid")) or clean_parent_cid
+                eff_job_id = _clean_lineage_job_id(prev_dict.get("job_id")) or clean_job_id
 
                 entry: dict[str, Any] = {
                     "bot_handle": eff_bot,
@@ -1442,6 +1471,10 @@ def register_session_origin(
                     "explicit_project_id": eff_proj,
                     "updated_at": now,
                 }
+                if eff_parent_cid:
+                    entry["parent_cid"] = eff_parent_cid
+                if eff_job_id:
+                    entry["job_id"] = eff_job_id
                 origins[clean_cid] = entry
                 if len(origins) > max_entries:
                     ordered = sorted(

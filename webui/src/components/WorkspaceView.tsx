@@ -10,7 +10,10 @@ import {
   type ProjectsLoadStatus,
 } from "../workspaceMetaRefresh";
 import {
+  formatChildRunLabel,
   formatSessionDisplayTitle,
+  getSessionChildRunsCount,
+  resolveChildRunStatusMeta,
   resolveSessionDisplayTitle,
   resolveSessionSourceBadge,
   sortSidebarProjectGroups,
@@ -864,6 +867,7 @@ export function ChatPane({
 
   const [filterPinnedOnly, setFilterPinnedOnly] = useState(false);
   const [filterUnreadOnly, setFilterUnreadOnly] = useState(false);
+  const [expandedChildRuns, setExpandedChildRuns] = useState<Record<string, boolean>>({});
   const [openMenu, setOpenMenu] = useState<SidebarOpenMenu | null>(null);
   const [sidebarToast, setSidebarToast] = useState<string | null>(null);
   const [, setRelativeTimeTick] = useState(0);
@@ -3650,10 +3654,13 @@ export function ChatPane({
                             const sessMenuOpen =
                               openMenu?.kind === "session" && openMenu.cid === item.cid;
                             const relTime = formatCompactRelativeTime(item.updated_at);
+                            const childRuns = Array.isArray(item.child_runs) ? item.child_runs : [];
+                            const childCount = getSessionChildRunsCount(item);
+                            const childRunsOpen = Boolean(expandedChildRuns[item.cid]);
 
                             return (
+                              <div key={item.cid} className="space-y-0.5">
                               <div
-                                key={item.cid}
                                 className={`group/sess flex items-center gap-1.5 pl-6 pr-2 py-1.5 rounded-lg border transition-colors ${
                                   selected
                                     ? "bg-slate-800/75 border-slate-700/80 text-slate-100"
@@ -3836,6 +3843,68 @@ export function ChatPane({
                                     <MoreVertical className="w-3.5 h-3.5" />
                                   </button>
                                 </div>
+                              </div>
+                              {childCount > 0 && (
+                                <div className="pl-8 pr-2">
+                                  <button
+                                    type="button"
+                                    data-testid="session-child-runs-toggle"
+                                    aria-expanded={childRunsOpen}
+                                    onClick={() =>
+                                      setExpandedChildRuns((prev) => ({
+                                        ...prev,
+                                        [item.cid]: !prev[item.cid],
+                                      }))
+                                    }
+                                    className="w-full flex items-center gap-1.5 px-1.5 py-0.5 rounded text-[10px] text-slate-500 hover:text-slate-300 hover:bg-slate-800/40 transition-colors cursor-pointer"
+                                  >
+                                    <span className="shrink-0" aria-hidden="true">↳</span>
+                                    <span className="tabular-nums">{childCount} 个子运行</span>
+                                    {childRunsOpen ? (
+                                      <ChevronUp className="w-3 h-3 shrink-0 ml-auto" />
+                                    ) : (
+                                      <ChevronDown className="w-3 h-3 shrink-0 ml-auto" />
+                                    )}
+                                  </button>
+                                  {childRunsOpen && childRuns.length > 0 && (
+                                    <div
+                                      data-testid="session-child-runs-list"
+                                      className="mt-0.5 mb-1 pl-2 border-l border-slate-700/70 space-y-0.5"
+                                    >
+                                      {childRuns.map((run) => {
+                                        const stMeta = resolveChildRunStatusMeta(run.status);
+                                        const runLabel = formatChildRunLabel(run);
+                                        return (
+                                          <div
+                                            key={run.job_id}
+                                            data-testid="session-child-run-item"
+                                            title={`${runLabel} (${stMeta.label})`}
+                                            className="flex items-center gap-1.5 px-1.5 py-0.5 rounded text-[10px] text-slate-400"
+                                          >
+                                            <span
+                                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${stMeta.dotClassName}`}
+                                              aria-hidden="true"
+                                            />
+                                            <span className="truncate flex-1 min-w-0 text-slate-300">
+                                              {runLabel}
+                                            </span>
+                                            {run.bot && (
+                                              <span className="shrink-0 text-slate-500">
+                                                @{run.bot}
+                                              </span>
+                                            )}
+                                            <span
+                                              className={`shrink-0 rounded px-1 py-0.2 border text-[9px] leading-tight ${stMeta.badgeClassName}`}
+                                            >
+                                              {stMeta.label}
+                                            </span>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                               </div>
                             );
                           })

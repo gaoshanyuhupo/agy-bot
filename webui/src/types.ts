@@ -1223,6 +1223,17 @@ export interface SessionWorktreeInfo {
   busy?: boolean;
 }
 
+export interface SessionChildRunItem {
+  job_id: string;
+  bot: string;
+  worker_cid: string;
+  label: string;
+  status: string;
+  project_id: string;
+  updated_at: number;
+  tainted: boolean;
+}
+
 export interface SessionSummaryItem {
   cid: string;
   title: string;
@@ -1237,6 +1248,8 @@ export interface SessionSummaryItem {
   bot: string;
   busy: boolean;
   worktree?: SessionWorktreeInfo | null;
+  child_count?: number;
+  child_runs?: SessionChildRunItem[];
 }
 
 export interface SessionsResponse {

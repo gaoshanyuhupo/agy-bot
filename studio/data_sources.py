@@ -2916,16 +2916,24 @@ class StudioDataSources:
         }
 
     # ------------------------------------------------------------------ Sessions & Bounded Transcript Replay (Read-Only)
-    def _collect_local_bus_worker_cids(self) -> set[str]:
-        """Collect `worker_cid` values strictly from `self.bus_dir/jobs/*.json` (never global host bus)."""
+    _MAX_CHILD_RUNS_PER_PARENT = 20
+    _CHILD_RUN_ALLOWED_STATUSES = frozenset(
+        {"queued", "running", "done", "error", "cancelled", "unknown_effect"}
+    )
+
+    def _collect_local_bus_lineage(
+        self,
+    ) -> tuple[set[str], dict[str, list[dict[str, Any]]], dict[str, int]]:
+        """Single-pass read-only scan of `self.bus_dir/jobs/*.json` for worker CIDs and child runs."""
         worker_cids: set[str] = set()
+        raw_children: dict[str, list[dict[str, Any]]] = {}
         jobs_dir = self.bus_dir / "jobs"
         try:
             st_dir = os.lstat(jobs_dir)
             if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
-                return worker_cids
+                return worker_cids, {}, {}
         except OSError:
-            return worker_cids
+            return worker_cids, {}, {}
         try:
             with os.scandir(jobs_dir) as it:
                 for ent in it:
@@ -2949,17 +2957,78 @@ class StudioDataSources:
                             if fd >= 0:
                                 os.close(fd)
                         doc = json.loads(raw.decode("utf-8", errors="replace"))
-                        if isinstance(doc, dict):
-                            wcid = str(doc.get("worker_cid") or "").strip()
-                            if wcid and studio_ipc.is_valid_cid(wcid):
-                                worker_cids.add(wcid)
+                        if not isinstance(doc, dict):
+                            continue
+                        wcid_raw = str(doc.get("worker_cid") or "").strip()
+                        wcid = wcid_raw if studio_ipc.is_valid_cid(wcid_raw) else ""
+                        if wcid:
+                            worker_cids.add(wcid)
+                        pcid_raw = str(doc.get("parent_cid") or "").strip()
+                        if not pcid_raw or not studio_ipc.is_valid_cid(pcid_raw):
+                            continue
+                        # Drop self-loops strictly
+                        if wcid and pcid_raw == wcid:
+                            continue
+                        jid_raw = str(doc.get("job_id") or "").strip()
+                        if (
+                            not jid_raw
+                            or ".." in jid_raw
+                            or "/" in jid_raw
+                            or "\\" in jid_raw
+                            or "\x00" in jid_raw
+                            or not bot_bus.JOB_ID_RE.fullmatch(jid_raw)
+                        ):
+                            continue
+                        raw_status = str(doc.get("status") or "").strip().lower()
+                        safe_status = raw_status if raw_status in self._CHILD_RUN_ALLOWED_STATUSES else "unknown"
+                        raw_label = re.sub(
+                            r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+",
+                            " ",
+                            str(doc.get("label") or ""),
+                        )
+                        safe_label = redact_sensitive_text(raw_label, max_len=80)
+                        ts_val = 0.0
+                        for tk in ("finished_at", "started_at", "created_at", "updated_at"):
+                            rv = doc.get(tk)
+                            if isinstance(rv, (int, float)) and not isinstance(rv, bool) and math.isfinite(rv) and rv > ts_val:
+                                ts_val = float(rv)
+                        safe_proj = _sanitize_slug(doc.get("project") or "", max_len=64) if doc.get("project") else ""
+                        safe_bot = bot_bus.normalize_handle(str(doc.get("target_bot") or ""))
+                        raw_children.setdefault(pcid_raw, []).append(
+                            {
+                                "job_id": jid_raw,
+                                "bot": safe_bot,
+                                "worker_cid": wcid,
+                                "label": safe_label,
+                                "status": safe_status,
+                                "project_id": safe_proj,
+                                "updated_at": round(ts_val, 3),
+                                "tainted": bool(doc.get("tainted", False)),
+                            }
+                        )
                     except (OSError, ValueError, TypeError):
                         continue
         except OSError:
             pass
+        child_runs_by_parent: dict[str, list[dict[str, Any]]] = {}
+        child_counts_by_parent: dict[str, int] = {}
+        for pcid, entries in raw_children.items():
+            entries.sort(key=lambda r: (r["updated_at"], r["job_id"]), reverse=True)
+            child_counts_by_parent[pcid] = len(entries)
+            child_runs_by_parent[pcid] = entries[: self._MAX_CHILD_RUNS_PER_PARENT]
+        return worker_cids, child_runs_by_parent, child_counts_by_parent
+
+    def _collect_local_bus_worker_cids(self) -> set[str]:
+        """Collect `worker_cid` values strictly from `self.bus_dir/jobs/*.json` (never global host bus)."""
+        worker_cids, _runs, _counts = self._collect_local_bus_lineage()
         return worker_cids
 
-    def _resolve_safe_transcript_path(self, cid: str) -> tuple[Path, str, os.stat_result] | None:
+    def _resolve_safe_transcript_path(
+        self,
+        cid: str,
+        *,
+        filenames: tuple[str, ...] = ("transcript_full.jsonl", "transcript.jsonl"),
+    ) -> tuple[Path, str, os.stat_result] | None:
         """Step-by-step `lstat` + containment check for `<brain_root>/<cid>/.system_generated/logs/transcript[_full].jsonl`."""
         if not studio_ipc.is_valid_cid(cid):
             return None
@@ -2981,7 +3050,7 @@ class StudioDataSources:
             except (OSError, ValueError):
                 return None
 
-        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+        for fname in filenames:
             cand = cur / fname
             try:
                 st = os.lstat(cand)
@@ -3214,6 +3283,50 @@ class StudioDataSources:
             return self._bridge_scopes_cache[1]
 
         by_cid: dict[str, dict[str, Any]] = {}
+        active_cids: set[str] = set()
+
+        def _index_scope_cid(
+            cid_val: str,
+            *,
+            sk_str: str,
+            parsed_chat_id: int | None,
+            proj: str,
+            src: str,
+            is_active: bool,
+        ) -> None:
+            if not studio_ipc.is_valid_cid(cid_val):
+                return
+            if not is_active and cid_val in active_cids:
+                return
+            prev = by_cid.get(cid_val)
+            prev_active = cid_val in active_cids
+            # Active CID always wins over inactive `project_conversations`;
+            # within the same priority tier, prefer negative group chat scope.
+            should_replace = (
+                prev is None
+                or (is_active and not prev_active)
+                or (
+                    is_active == prev_active
+                    and (
+                        (prev.get("chat_id") is None and parsed_chat_id is not None)
+                        or (
+                            isinstance(parsed_chat_id, int)
+                            and parsed_chat_id < 0
+                            and not (isinstance(prev.get("chat_id"), int) and prev["chat_id"] < 0)
+                        )
+                    )
+                )
+            )
+            if should_replace:
+                by_cid[cid_val] = {
+                    "scope_key": sk_str,
+                    "chat_id": parsed_chat_id,
+                    "explicit_project": proj,
+                    "source": src,
+                }
+                if is_active:
+                    active_cids.add(cid_val)
+
         for p in valid_paths:
             doc = _read_json_ro(p, None)
             if not isinstance(doc, dict):
@@ -3223,9 +3336,6 @@ class StudioDataSources:
                 continue
             for skey, sv in scopes.items():
                 if not isinstance(sv, dict):
-                    continue
-                cid = str(sv.get("conversation_id") or "").strip()
-                if not studio_ipc.is_valid_cid(cid):
                     continue
                 sk_str = str(skey or "").strip()
                 parsed_chat_id: int | None = None
@@ -3241,20 +3351,36 @@ class StudioDataSources:
                             src = "tg"
                     except ValueError:
                         pass
-                proj = _sanitize_slug(sv.get("project") or "", max_len=64) if sv.get("project") else ""
-                prev = by_cid.get(cid)
-                # Prefer negative group chat scope or explicit web scope over ambiguous fallback
-                if prev is None or (
-                    prev.get("chat_id") is None and parsed_chat_id is not None
-                ) or (
-                    isinstance(parsed_chat_id, int) and parsed_chat_id < 0 and not (isinstance(prev.get("chat_id"), int) and prev["chat_id"] < 0)
-                ):
-                    by_cid[cid] = {
-                        "scope_key": sk_str,
-                        "chat_id": parsed_chat_id,
-                        "explicit_project": proj,
-                        "source": src,
-                    }
+                active_cid = str(sv.get("conversation_id") or "").strip()
+                active_proj = _sanitize_slug(sv.get("project") or "", max_len=64) if sv.get("project") else ""
+                _index_scope_cid(
+                    active_cid,
+                    sk_str=sk_str,
+                    parsed_chat_id=parsed_chat_id,
+                    proj=active_proj,
+                    src=src,
+                    is_active=True,
+                )
+                proj_convs = sv.get("project_conversations")
+                if isinstance(proj_convs, dict):
+                    for pk, pcid in proj_convs.items():
+                        if type(pk) is not str or type(pcid) is not str:
+                            continue
+                        pk_clean = pk.strip()
+                        if pk_clean in ("", "default", "default-cli-project"):
+                            p_slug = ""
+                        else:
+                            p_slug = _sanitize_slug(pk_clean, max_len=64)
+                            if not p_slug:
+                                continue
+                        _index_scope_cid(
+                            pcid.strip(),
+                            sk_str=sk_str,
+                            parsed_chat_id=parsed_chat_id,
+                            proj=p_slug,
+                            src=src,
+                            is_active=False,
+                        )
         self._bridge_scopes_cache = (sig_key, by_cid)
         return by_cid
 
@@ -3375,11 +3501,17 @@ class StudioDataSources:
         returns a conflict diagnostic when `diagnose=True`.
         """
         raw_pid = _sanitize_slug(raw_project_id or "", max_len=64)
+        info = origin_info or {}
+        if allowed_project_ids is None:
+            allowed_project_ids = {p["id"] for p in self.get_allowed_projects(include_merged=True)}
+        if not raw_pid and info.get("explicit_project"):
+            exp_p = _sanitize_slug(info.get("explicit_project") or "", max_len=64)
+            if exp_p and exp_p in allowed_project_ids:
+                raw_pid = exp_p
+
         if not session_titles.is_unify_bbw_project_enabled():
             return (raw_pid, None) if diagnose else raw_pid
 
-        if allowed_project_ids is None:
-            allowed_project_ids = {p["id"] for p in self.get_allowed_projects(include_merged=True)}
         bbw_exists = "bbw" in allowed_project_ids
         if not bbw_exists:
             return (raw_pid, None) if diagnose else raw_pid
@@ -3388,7 +3520,6 @@ class StudioDataSources:
             diag = {"projected_from": "bbw-pipeline", "projected_to": "bbw", "conflict": False}
             return ("bbw", diag) if diagnose else "bbw"
 
-        info = origin_info or {}
         src = str(info.get("source") or "").strip().lower()
         scope_key = str(info.get("scope_key") or "").strip()
         chat_id = info.get("chat_id")
@@ -3813,7 +3944,7 @@ class StudioDataSources:
         src_filter = (source or "all").strip().lower()
         bot_filter = bot_bus.normalize_handle(bot or "") if bot else ""
 
-        worker_cids = self._collect_local_bus_worker_cids()
+        worker_cids, child_runs_by_parent, child_counts_by_parent = self._collect_local_bus_lineage()
         tainted_cids = self._load_tainted_cids_ro()
         manual_renamed_cids = self._load_manual_session_renames_ro()
         origins_map = self._load_session_origins_ro()
@@ -4032,6 +4163,10 @@ class StudioDataSources:
             }
             if bound_wt is not None:
                 sess_item["worktree"] = bound_wt
+            c_count = child_counts_by_parent.get(cid_s, 0)
+            if c_count > 0:
+                sess_item["child_count"] = c_count
+                sess_item["child_runs"] = child_runs_by_parent.get(cid_s, [])
             kept_items.append(sess_item)
             proj_counts[eff_pid] = proj_counts.get(eff_pid, 0) + 1
 
@@ -4176,16 +4311,12 @@ class StudioDataSources:
             return sc_cid, {"ok": False, "error": err_cid, "source": "studio_api"}
 
         safe_limit = max(1, min(100, 40 if limit is None else int(limit)))
-        tpath = (self.brain_root / cid / ".system_generated" / "logs" / "transcript.jsonl").resolve()
-        try:
-            tpath.relative_to(self.brain_root.resolve())
-        except ValueError:
-            return 400, {"ok": False, "error": "非法会话路径", "source": "studio_api"}
-
-        if not tpath.is_file():
+        resolved_t = self._resolve_safe_transcript_path(cid, filenames=("transcript.jsonl",))
+        if resolved_t is None:
             return 404, {"ok": False, "error": "会话记录不存在", "source": "studio_api"}
+        tpath, _fname, t_stat = resolved_t
 
-        file_size = tpath.stat().st_size
+        file_size = t_stat.st_size
         end_pos = file_size if (before is None or before <= 0 or before > file_size) else int(before)
 
         collected: list[tuple[int, dict[str, Any]]] = []
@@ -4193,7 +4324,27 @@ class StudioDataSources:
         pos = end_pos
         carry = b""
 
-        with open(tpath, "rb") as fh:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(tpath, flags)
+        except OSError:
+            return 404, {"ok": False, "error": "会话记录不存在", "source": "studio_api"}
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                os.close(fd)
+                return 404, {"ok": False, "error": "会话记录不存在", "source": "studio_api"}
+            file_size = fst.st_size
+            end_pos = file_size if (before is None or before <= 0 or before > file_size) else int(before)
+            pos = end_pos
+            fh_cm = os.fdopen(fd, "rb")
+            fd = -1
+        except Exception:
+            if fd >= 0:
+                os.close(fd)
+            raise
+
+        with fh_cm as fh:
             while pos > 0 and len(collected) < safe_limit and scanned_bytes < MAX_TRANSCRIPT_SCAN_BYTES:
                 read_size = min(_TRANSCRIPT_CHUNK_BYTES, pos)
                 pos -= read_size

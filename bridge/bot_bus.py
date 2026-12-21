@@ -327,8 +327,20 @@ _FORBIDDEN_DISPATCH_SPEC_KEYS = frozenset(
         "_config_override_audit",
         "config_fingerprint",
         "config_fingerprint_meta",
+        "parent_cid",
     }
 )
+_PARENT_CID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def sanitize_parent_cid(raw: Any) -> str:
+    """Strictly validate a conversation lineage `parent_cid`; return empty string when invalid."""
+    if type(raw) is not str:
+        return ""
+    s = raw.strip()
+    if not s or not _PARENT_CID_RE.fullmatch(s):
+        return ""
+    return s
 
 
 def validate_dispatch_priority(raw: Any) -> Tuple[str, int]:
@@ -2004,6 +2016,7 @@ def dispatch_assignments(
     retry_count: int = 0,
     max_retries: Optional[int] = None,
     parent_job_id: str = "",
+    parent_cid: str = "",
     auth_token: Optional[str] = None,
     projects_dir: Optional[str] = None,
     _config_override_audit: Optional[Dict[str, Any]] = None,
@@ -2015,6 +2028,15 @@ def dispatch_assignments(
         raise ValueError("Sender bot handle could not be determined")
     if not assignments or not isinstance(assignments, list):
         raise ValueError("At least one assignment is required")
+    clean_parent_cid = ""
+    if parent_cid is not None and parent_cid != "":
+        if type(parent_cid) is not str:
+            raise ValueError(f"Invalid parent_cid type: {type(parent_cid).__name__}")
+        raw_pcid = parent_cid.strip()
+        if raw_pcid:
+            clean_parent_cid = sanitize_parent_cid(raw_pcid)
+            if not clean_parent_cid:
+                raise ValueError(f"Invalid parent_cid format: {raw_pcid!r}")
 
     # C2: Fail-closed if caller/parent session is readonly (monotonic OR with env)
     env_rbac_ro = os.environ.get("AGY_RBAC_ROLE", "").strip().lower() == "readonly"
@@ -2506,6 +2528,7 @@ def dispatch_assignments(
                 "require_evidence": child_require_evidence,
                 "retry_count": eff_retry_count,
                 "parent_job_id": str(parent_job_id or ""),
+                "parent_cid": clean_parent_cid,
                 "batch_budget_usd": eff_budget_usd,
                 "cumulative_usd": round(eff_cumulative_usd, 6),
                 "max_runtime_sec": job_max_rt,
@@ -4659,6 +4682,7 @@ def retry_job(
         retry_count=next_retry_count,
         max_retries=eff_max_retries,
         parent_job_id=job_id,
+        parent_cid=sanitize_parent_cid(prev.get("parent_cid")),
         auth_token=auth_token,
         **_da_extra,
     )
@@ -4889,12 +4913,14 @@ def set_origin_context(
     msg_id: int = 0,
     mention_hop: int = 0,
     chain_id: str = "",
+    parent_cid: str = "",
 ) -> None:
     """Persist latest inbound message context per `(bot_handle, scope_key)` for warm MCP sessions."""
     sk = (scope_key or "").strip()
     if not sk:
         return
     nb = normalize_handle(bot_handle or os.environ.get("AGY_BOT_HANDLE", ""))
+    clean_pcid = sanitize_parent_cid(parent_cid)
     ctx_key = _origin_context_key(sk, nb)
     with _bus_lock():
         of = _origin_ctx_file()
@@ -4909,6 +4935,7 @@ def set_origin_context(
             "msg_id": int(msg_id or 0),
             "mention_hop": max(0, int(mention_hop or 0)),
             "chain_id": str(chain_id or ""),
+            "parent_cid": clean_pcid,
             "updated_at": time.time(),
         }
         if len(data) > 100:

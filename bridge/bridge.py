@@ -710,12 +710,149 @@ def _format_scope_badge(chat_id, thread_id=None):
     return f"私聊 DM ({chat_id})" if chat_id is not None else "默认会话"
 
 
+_PROJECT_CONV_MAX_ENTRIES = 64
+_PROJECT_CONV_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_PROJECT_CONV_RESERVED_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def _project_conv_key(project_id):
+    """Normalize a project identifier to a safe `project_conversations` map key (or '' if invalid)."""
+    if project_id is None:
+        return "default"
+    if type(project_id) is not str:
+        return ""
+    raw = project_id.strip()
+    if not raw or raw in ("default", "default-cli-project"):
+        return "default"
+    if raw.lower() in _PROJECT_CONV_RESERVED_KEYS:
+        return ""
+    if ".." in raw or "/" in raw or "\\" in raw or not _PROJECT_CONV_KEY_RE.fullmatch(raw):
+        return ""
+    return raw
+
+
+def _sanitize_project_conversations(raw):
+    """Whitelist-sanitize persisted `project_conversations` dict with bounded LRU-tail capacity."""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned = {}
+    for k, v in raw.items():
+        if type(k) is not str or type(v) is not str:
+            continue
+        pkey = _project_conv_key(k)
+        if not pkey:
+            continue
+        cid = v.strip()
+        if not studio_ipc.is_valid_cid(cid):
+            continue
+        if pkey in cleaned:
+            del cleaned[pkey]
+        cleaned[pkey] = cid
+    if len(cleaned) > _PROJECT_CONV_MAX_ENTRIES:
+        keep_items = list(cleaned.items())[-_PROJECT_CONV_MAX_ENTRIES:]
+        cleaned = dict(keep_items)
+    return cleaned
+
+
+def _get_project_conv_locked(sc, project_id):
+    pkey = _project_conv_key(project_id)
+    if not pkey:
+        return None
+    pc = sc.get("project_conversations")
+    if not isinstance(pc, dict):
+        return None
+    val = pc.get(pkey)
+    if type(val) is str and studio_ipc.is_valid_cid(val.strip()):
+        return val.strip()
+    return None
+
+
+def _set_project_conv_locked(sc, project_id, cid):
+    pkey = _project_conv_key(project_id)
+    if not pkey:
+        return
+    pc = sc.get("project_conversations")
+    if not isinstance(pc, dict):
+        pc = {}
+        sc["project_conversations"] = pc
+    if type(cid) is str and studio_ipc.is_valid_cid(cid.strip()):
+        val = cid.strip()
+        if pkey in pc:
+            del pc[pkey]
+        pc[pkey] = val
+        while len(pc) > _PROJECT_CONV_MAX_ENTRIES:
+            pc.pop(next(iter(pc)))
+    else:
+        pc.pop(pkey, None)
+
+
+def _pop_project_conv_locked(sc, project_id):
+    pkey = _project_conv_key(project_id)
+    if not pkey:
+        return
+    pc = sc.get("project_conversations")
+    if isinstance(pc, dict):
+        pc.pop(pkey, None)
+
+
+def _collect_claimed_cids_locked(exclude_scope_keys=()):
+    """Collect active `conversation_id` and stored `project_conversations` CIDs from all other scopes."""
+    excluded = set(exclude_scope_keys or ())
+    claimed = set()
+    for k, other_sc in (state.get("scopes") or {}).items():
+        if k in excluded or not isinstance(other_sc, dict):
+            continue
+        ocid = other_sc.get("conversation_id")
+        if type(ocid) is str and studio_ipc.is_valid_cid(ocid.strip()):
+            claimed.add(ocid.strip())
+        opc = other_sc.get("project_conversations")
+        if isinstance(opc, dict):
+            for v in opc.values():
+                if type(v) is str and studio_ipc.is_valid_cid(v.strip()):
+                    claimed.add(v.strip())
+    return claimed
+
+
+def _reset_scope_active_conversation_locked(sc):
+    """Clear active conversation and ONLY its active project's mapping inside `sc`."""
+    _pop_project_conv_locked(sc, sc.get("project"))
+    sc["conversation_id"] = None
+    sc["pending_undo_notice"] = None
+    sc.pop("pending_undo_notice_cid", None)
+
+
+def _rollback_failed_new_conv_locked(sc, failed_cid):
+    """Rollback ONLY the newly allocated CID that failed at 0 steps; never wipe unrelated sessions."""
+    clean_failed = failed_cid.strip() if type(failed_cid) is str else ""
+    if not clean_failed:
+        return False
+    cleared = False
+    if sc.get("conversation_id") == clean_failed:
+        sc["conversation_id"] = None
+        cleared = True
+    if _get_project_conv_locked(sc, sc.get("project")) == clean_failed:
+        _pop_project_conv_locked(sc, sc.get("project"))
+        cleared = True
+    return cleared
+
+
+def _reset_active_scope_conversation(skey, reason):
+    """Shared helper for `/new`, `/reset`, and `action:new`."""
+    with state_lock:
+        sc = _ensure_scope_locked(skey)
+        _reset_scope_active_conversation_locked(sc)
+        _sync_top_level_mirrors_locked()
+    save_state()
+    invalidate_session(reason, scope_key=skey)
+
+
 def _default_scope_state(prefs_source=None):
     src = prefs_source if isinstance(prefs_source, dict) else {}
     return {
         "conversation_id": None,
         "project": None,
         "workdir": None,
+        "project_conversations": {},
         "mode": src.get("mode") or "auto",
         "model": src.get("model"),
         "fallback_models": src.get("fallback_models"),
@@ -897,6 +1034,8 @@ def _ensure_scope_locked(scope_key=None):
         defaults = _default_scope_state()
         for k, v in defaults.items():
             sc.setdefault(k, v)
+        if not isinstance(sc.get("project_conversations"), dict):
+            sc["project_conversations"] = {}
     return sc
 
 
@@ -1417,9 +1556,14 @@ def _sync_group_project_for_scope(scope_key, *, exec_scope_key=None):
         else:
             changed = (cur_proj != desired_pid) or (cur_wdir is not None)
         if changed:
+            _set_project_conv_locked(sc, cur_proj, sc.get("conversation_id"))
+            claimed_main = _collect_claimed_cids_locked(exclude_scope_keys=(skey_str,))
+            restored_main = _get_project_conv_locked(sc, desired_pid)
+            if restored_main and restored_main in claimed_main:
+                restored_main = None
             sc["project"] = desired_pid
             sc["workdir"] = desired_wdir
-            sc["conversation_id"] = None
+            sc["conversation_id"] = restored_main
             sc["pending_undo_notice"] = None
             sc.pop("pending_undo_notice_cid", None)
         main_changed = changed
@@ -1443,9 +1587,14 @@ def _sync_group_project_for_scope(scope_key, *, exec_scope_key=None):
             else:
                 ro_changed = (ro_proj != desired_pid) or (ro_wdir is not None)
             if main_changed or ro_changed:
+                _set_project_conv_locked(ro_sc, ro_proj, ro_sc.get("conversation_id"))
+                claimed_ro = _collect_claimed_cids_locked(exclude_scope_keys=(rk,))
+                restored_ro = _get_project_conv_locked(ro_sc, desired_pid)
+                if restored_ro and restored_ro in claimed_ro:
+                    restored_ro = None
                 ro_sc["project"] = desired_pid
                 ro_sc["workdir"] = desired_wdir
-                ro_sc["conversation_id"] = None
+                ro_sc["conversation_id"] = restored_ro
                 ro_sc["pending_undo_notice"] = None
                 ro_sc.pop("pending_undo_notice_cid", None)
                 ro_keys_to_invalidate.append(rk)
@@ -1484,6 +1633,8 @@ def _record_session_origin_safe(
     source="",
     session_kind="interactive",
     explicit_project_id="",
+    parent_cid="",
+    job_id="",
 ):
     if not cid:
         return
@@ -1497,6 +1648,8 @@ def _record_session_origin_safe(
             source=str(source or ""),
             session_kind=str(session_kind or "interactive"),
             explicit_project_id=str(explicit_project_id or ""),
+            parent_cid=str(parent_cid or ""),
+            job_id=str(job_id or ""),
             bus_dir=_effective_bus_dir(),
         )
     except Exception:
@@ -1521,6 +1674,7 @@ try:
                     for k in sc:
                         if k in sdata:
                             sc[k] = sdata[k]
+                    sc["project_conversations"] = _sanitize_project_conversations(sdata.get("project_conversations"))
                     migrated_scopes[str(sk)] = sc
             if migrated_scopes:
                 state["scopes"] = migrated_scopes
@@ -1532,6 +1686,7 @@ try:
             for k in sc:
                 if k in loaded:
                     sc[k] = loaded[k]
+            sc["project_conversations"] = _sanitize_project_conversations(loaded.get("project_conversations"))
             if not loaded.get("auto_compact_v2_migrated"):
                 if sc.get("auto_compact_tokens") == 180000:
                     sc["auto_compact_tokens"] = DEFAULT_AUTO_COMPACT_TOKENS
@@ -7391,6 +7546,7 @@ def _align_dm_scope_after_web_turn(uid, res_cid):
     with state_lock:
         dm_sc = _ensure_scope_locked(dm_skey)
         dm_sc["conversation_id"] = res_cid
+        _set_project_conv_locked(dm_sc, dm_sc.get("project"), res_cid)
         _sync_top_level_mirrors_locked()
     save_state()
 
@@ -7489,17 +7645,6 @@ def run_agy(
     session_readonly = (user_role == "readonly") or (norm_explicit_trust == "readonly_guest")
     exec_skey = f"{skey}:ro:{user_id if user_id is not None else 'guest'}" if session_readonly else skey
 
-    if not session_readonly and not is_web_turn:
-        bot_bus.set_origin_context(
-            exec_skey,
-            bot_handle=_current_bot_handle(),
-            chat_id=chat_id,
-            thread_id=norm_tid,
-            msg_id=origin_msg_id,
-            mention_hop=mention_hop,
-            chain_id=chain_id,
-        )
-
     if (
         not team_mirror_runtime.current()
         and not is_web_turn
@@ -7549,6 +7694,18 @@ def run_agy(
                         undo_notice = sc_notice
                     sc["pending_undo_notice"] = None
                     sc.pop("pending_undo_notice_cid", None)
+
+    if not session_readonly and not is_web_turn:
+        bot_bus.set_origin_context(
+            exec_skey,
+            bot_handle=_current_bot_handle(),
+            chat_id=chat_id,
+            thread_id=norm_tid,
+            msg_id=origin_msg_id,
+            mention_hop=mention_hop,
+            chain_id=chain_id,
+            parent_cid=(conv or ""),
+        )
 
     model = override_model or _resolve_effective_model(skey)
     active_wt_info = (
@@ -7948,6 +8105,7 @@ def run_agy(
     retry_kb = {"inline_keyboard": [[{"text": "🔁 重试上一轮 (/retry)", "callback_data": "action:retry"}]]}
 
     pre_turn_conv = conv
+    turn_allocated_new_cid = None
     candidate_idx = 0
     active_model = candidates[0]
     primary_model_label = active_model
@@ -8259,8 +8417,21 @@ def run_agy(
                     last_activity_at = ev_ts
                     cid = ev.get("conversation_id")
                     if cid:
+                        if pre_turn_conv is None:
+                            turn_allocated_new_cid = cid
                         sess.cid = cid
                         conv = cid
+                        if not session_readonly and not is_web_turn:
+                            bot_bus.set_origin_context(
+                                exec_skey,
+                                bot_handle=_current_bot_handle(),
+                                chat_id=chat_id,
+                                thread_id=norm_tid,
+                                msg_id=origin_msg_id,
+                                mention_hop=mention_hop,
+                                chain_id=chain_id,
+                                parent_cid=cid,
+                            )
                         if PROVIDER_REPLY_POLICY.enabled:
                             pre_turn_conv = conv
                         if disk_liveness is not None:
@@ -8303,6 +8474,8 @@ def run_agy(
                         with state_lock:
                             sc_w = _ensure_scope_locked(exec_skey)
                             sc_w["conversation_id"] = cid
+                            if override_project is None and override_workdir is None:
+                                _set_project_conv_locked(sc_w, sc_w.get("project"), cid)
                             if isinstance(sc_w.get("in_flight"), dict):
                                 sc_w["in_flight"]["conv"] = cid
                             if isinstance(sc_w.get("last_turn"), dict):
@@ -8750,12 +8923,15 @@ def run_agy(
                     sess.close(force=True)
                 except Exception as close_err:
                     log("preempt force close error: %r" % close_err)
+            rollback_cleared = False
             with state_lock:
                 sc_w = _ensure_scope_locked(exec_skey)
                 if isinstance(sc_w.get("last_turn"), dict):
                     sc_w["last_turn"]["status"] = "PREEMPTED"
-                if delivered_steps == 0 and pre_turn_conv is None:
-                    sc_w["conversation_id"] = None
+                if delivered_steps == 0 and pre_turn_conv is None and turn_allocated_new_cid:
+                    rollback_cleared = _rollback_failed_new_conv_locked(sc_w, turn_allocated_new_cid)
+            if rollback_cleared:
+                save_state()
             _emit_web("aborted", {
                 "conversation_id": conv,
                 "partial_text": partial,
@@ -8777,12 +8953,15 @@ def run_agy(
                         sess.close(force=True)
                     except Exception as close_err:
                         log("watchdog force close error: %r" % close_err)
+                rollback_cleared = False
                 with state_lock:
                     sc_w = _ensure_scope_locked(exec_skey)
                     if isinstance(sc_w.get("last_turn"), dict):
                         sc_w["last_turn"]["status"] = "TIMEOUT"
-                    if delivered_steps == 0 and pre_turn_conv is None:
-                        sc_w["conversation_id"] = None
+                    if delivered_steps == 0 and pre_turn_conv is None and turn_allocated_new_cid:
+                        rollback_cleared = _rollback_failed_new_conv_locked(sc_w, turn_allocated_new_cid)
+                if rollback_cleared:
+                    save_state()
                 is_group_chat = bool(chat_id is not None and int(chat_id) < 0)
                 if watchdog_timeout_reason == "bg_wait_timeout":
                     wd_label = f"后台等待超时（>{int(BG_WAIT_TIMEOUT)}s 无进展）"
@@ -8835,12 +9014,15 @@ def run_agy(
                 return
 
             invalidate_session("eof_or_cancel", force=True, scope_key=exec_skey)
+            rollback_cleared = False
             with state_lock:
                 sc_w = _ensure_scope_locked(exec_skey)
                 if isinstance(sc_w.get("last_turn"), dict):
                     sc_w["last_turn"]["status"] = "CANCELLED" if cancel_requested else "ERROR"
-                if delivered_steps == 0 and pre_turn_conv is None:
-                    sc_w["conversation_id"] = None
+                if delivered_steps == 0 and pre_turn_conv is None and turn_allocated_new_cid:
+                    rollback_cleared = _rollback_failed_new_conv_locked(sc_w, turn_allocated_new_cid)
+            if rollback_cleared:
+                save_state()
             if is_web_turn:
                 if cancel_requested or (sess and agent_driver.session_was_terminated_by_signal(sess)):
                     _emit_web("aborted", {
@@ -8976,6 +9158,8 @@ def run_agy(
             with state_lock:
                 sc_w = _ensure_scope_locked(exec_skey)
                 sc_w["conversation_id"] = res_cid
+                if override_project is None and override_workdir is None:
+                    _set_project_conv_locked(sc_w, sc_w.get("project"), res_cid)
                 if isinstance(sc_w.get("last_turn"), dict):
                     sc_w["last_turn"]["conv"] = res_cid
                 if active_wt_info is not None and active_wt_id:
@@ -11162,6 +11346,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                 cid = ev.get("conversation_id")
                 if cid:
                     new_cid = cid
+                    job_parent_cid = bot_bus.sanitize_parent_cid(job.get("parent_cid"))
                     bot_profiles.register_cid_owner(str(cid), my_handle, bus_dir=_effective_bus_dir())
                     _record_session_origin_safe(
                         str(cid),
@@ -11171,7 +11356,14 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                         source=("tg" if (eff_chat_id and int(eff_chat_id) < 0) else "bus"),
                         session_kind="bus_job",
                         explicit_project_id=(exec_project or ""),
+                        parent_cid=job_parent_cid,
+                        job_id=job_id,
                     )
+                    if studio_ipc.is_valid_cid(str(cid)):
+                        try:
+                            bot_bus.update_job(job_id, worker_cid=str(cid))
+                        except Exception:
+                            pass
                     if job_tainted:
                         memory_guard.mark_tainted(
                             str(cid),
@@ -14308,7 +14500,11 @@ def cmd_resume(chat_id, arg, thread_id=None, scope_key=None):
     if not match:
         send(chat_id, "No matching session found", thread_id=thread_id)
         return
-    update_scope_state(skey, conversation_id=match[0])
+    with state_lock:
+        sc = _ensure_scope_locked(skey)
+        sc["conversation_id"] = match[0]
+        _set_project_conv_locked(sc, sc.get("project"), match[0])
+        _sync_top_level_mirrors_locked()
     save_state()
     invalidate_session("resume", scope_key=skey)
     send(chat_id, f"resumed → <code>{match[0][:8]}</code> (the next message continues this session)",
@@ -14417,15 +14613,27 @@ def _switch_project(target_arg, scope_key=None, *, updated_by=""):
                 sc_t = _ensure_scope_locked(tk)
                 cur_t_proj = sc_t.get("project") or None
                 cur_t_wdir = sc_t.get("workdir") or None
+                cur_t_cid = sc_t.get("conversation_id")
                 same_t = (cur_t_proj == new_pid) and (cur_t_wdir == new_wdir)
                 sc_t["project"] = new_pid
                 sc_t["workdir"] = new_wdir
                 if not same_t:
-                    sc_t["conversation_id"] = None
+                    _set_project_conv_locked(sc_t, cur_t_proj, cur_t_cid)
+                    claimed_t = _collect_claimed_cids_locked(exclude_scope_keys=(tk,))
+                    restored_t = _get_project_conv_locked(sc_t, new_pid)
+                    if restored_t and restored_t in claimed_t:
+                        restored_t = None
+                    sc_t["conversation_id"] = restored_t
                     sc_t["pending_undo_notice"] = None
                     sc_t.pop("pending_undo_notice_cid", None)
-                if tk == skey and same_t:
-                    resume_cid = sc_t.get("conversation_id")
+                    if tk == skey:
+                        resume_cid = restored_t
+                else:
+                    if cur_t_cid:
+                        _set_project_conv_locked(sc_t, new_pid, cur_t_cid)
+                    if tk == skey:
+                        resume_cid = cur_t_cid
+            _sync_top_level_mirrors_locked()
         save_state()
         for tk in target_skeys:
             invalidate_session("project_switch", scope_key=tk)
@@ -14439,24 +14647,32 @@ def _switch_project(target_arg, scope_key=None, *, updated_by=""):
 
     with state_lock:
         prim_scope = state.get("primary_scope") or PRIMARY_SCOPE_KEY
-        cur_sc = (state.get("scopes") or {}).get(skey) or {}
+        cur_sc = _ensure_scope_locked(skey)
         cur_proj = cur_sc.get("project") or None
         cur_wdir = cur_sc.get("workdir")
         cur_cid = cur_sc.get("conversation_id")
-        claimed_cids = {
-            sc.get("conversation_id")
-            for k, sc in (state.get("scopes") or {}).items()
-            if k != skey and isinstance(sc, dict) and sc.get("conversation_id")
-        }
-    same_target = (cur_proj == new_pid) and ((cur_wdir or None) == (new_wdir or None))
-    if same_target and cur_cid and cur_cid not in claimed_cids:
-        resume_cid = cur_cid
+        same_target = (cur_proj == new_pid) and ((cur_wdir or None) == (new_wdir or None))
+        if not same_target:
+            _set_project_conv_locked(cur_sc, cur_proj, cur_cid)
+        claimed_cids = _collect_claimed_cids_locked(exclude_scope_keys=(skey,))
+        mapped_cid = cur_cid if same_target else _get_project_conv_locked(cur_sc, new_pid)
+        if mapped_cid and mapped_cid in claimed_cids:
+            mapped_cid = None
+    if mapped_cid:
+        resume_cid = mapped_cid
     elif skey == prim_scope:
         resume_cid = _latest_session_for_project(matched["id"], matched["workdir"], exclude_cids=claimed_cids)
     else:
         resume_cid = None
 
-    update_scope_state(skey, project=new_pid, workdir=new_wdir, conversation_id=resume_cid)
+    with state_lock:
+        cur_sc = _ensure_scope_locked(skey)
+        cur_sc["project"] = new_pid
+        cur_sc["workdir"] = new_wdir
+        cur_sc["conversation_id"] = resume_cid
+        if resume_cid:
+            _set_project_conv_locked(cur_sc, new_pid, resume_cid)
+        _sync_top_level_mirrors_locked()
     save_state()
     invalidate_session("project_switch", scope_key=skey)
     return True, {
@@ -17458,6 +17674,8 @@ def cmd_delegate(chat_id, raw_rest="", thread_id=None, scope_key=None, origin_ms
     targets = [t.strip() for t in parts[0].split(",") if t.strip()]
     task_prompt = parts[1].strip()
     assignments = [{"bot": t, "prompt": task_prompt, "label": task_prompt[:40]} for t in targets]
+    raw_parent_cid = str(get_scope_value(skey, "conversation_id") or "").strip()
+    parent_cid = raw_parent_cid if studio_ipc.is_valid_cid(raw_parent_cid) else ""
     try:
         res = bot_bus.dispatch_assignments(
             _current_bot_handle(),
@@ -17466,6 +17684,7 @@ def cmd_delegate(chat_id, raw_rest="", thread_id=None, scope_key=None, origin_ms
             origin_chat_id=chat_id,
             origin_thread_id=norm_tid,
             origin_msg_id=origin_msg_id,
+            parent_cid=parent_cid,
             default_notify_group=(int(chat_id or 0) < 0 and BUS_CHAT_MODE == "conversational"),
             projects_dir=PROJECTS_DIR,
         )
@@ -18612,7 +18831,11 @@ def _handle_callback_resolved(cb):
         items = list_sessions(50, scope_key=skey)
         match = [cid for _, cid, _, _ in items if cid.startswith(cid_prefix)]
         if match:
-            update_scope_state(skey, conversation_id=match[0])
+            with state_lock:
+                sc = _ensure_scope_locked(skey)
+                sc["conversation_id"] = match[0]
+                _set_project_conv_locked(sc, sc.get("project"), match[0])
+                _sync_top_level_mirrors_locked()
             save_state()
             invalidate_session("callback_resume", scope_key=skey)
             tg("answerCallbackQuery", callback_query_id=cb_id, text=f"Resumed {match[0][:8]}")
@@ -18627,9 +18850,7 @@ def _handle_callback_resolved(cb):
         cmd_get(chat_id, fn, thread_id=thread_id, scope_key=skey)
 
     elif data == "action:new":
-        update_scope_state(skey, conversation_id=None, pending_undo_notice=None)
-        save_state()
-        invalidate_session("callback_new", scope_key=skey)
+        _reset_active_scope_conversation(skey, "callback_new")
         tg("answerCallbackQuery", callback_query_id=cb_id, text="Started new session")
         send(chat_id, "🔄 New session started (context cleared).", thread_id=thread_id)
 
@@ -19820,9 +20041,7 @@ def handle_message(msg):
             )
             return
         if cmd in ("/new", "/reset"):
-            update_scope_state(skey, conversation_id=None, pending_undo_notice=None)
-            save_state()
-            invalidate_session("cmd_new", scope_key=skey)
+            _reset_active_scope_conversation(skey, "cmd_new")
             send(chat_id, "🔄 New session (context cleared)", thread_id=thread_id)
         elif cmd == "/retry":
             cmd_retry(chat_id, raw_rest, thread_id=thread_id, scope_key=skey)

@@ -182,6 +182,7 @@ def _origin_context() -> Dict[str, Any]:
     chain_id = os.environ.get("AGY_BOT_CHAIN_ID", "").strip()
     raw_chain = os.environ.get("AGY_BOT_CHAIN", "").strip()
     chain = [bot_bus.normalize_handle(x) for x in raw_chain.split(",") if bot_bus.normalize_handle(x)]
+    parent_cid = ""
 
     # Warm AgySession processes inherit spawn-time env vars; read latest origin context live from bus if available.
     me = _my_handle()
@@ -201,6 +202,7 @@ def _origin_context() -> Dict[str, Any]:
                     pass
             if "chain_id" in live_ctx and live_ctx.get("chain_id") is not None:
                 chain_id = str(live_ctx.get("chain_id") or "")
+            parent_cid = bot_bus.sanitize_parent_cid(live_ctx.get("parent_cid"))
 
     return {
         "origin_scope_key": scope_key,
@@ -210,6 +212,7 @@ def _origin_context() -> Dict[str, Any]:
         "mention_hop": mention_hop,
         "chain_id": chain_id,
         "parent_chain": chain,
+        "parent_cid": parent_cid,
     }
 
 
@@ -963,6 +966,10 @@ def _build_assignment_list(args: Dict[str, Any]) -> List[Dict[str, Any]]:
         for item in raw_items:
             if not isinstance(item, dict):
                 raise ValueError("Each entry in `assignments` must be an object")
+            if "parent_cid" in item:
+                raise PermissionError(
+                    "PRIVILEGE_ESCALATION_DENIED: forbidden dispatch field(s): ['parent_cid']"
+                )
             merged = dict(shared_defaults)
             merged.update(
                 {
@@ -1032,6 +1039,10 @@ def _handle_team_dispatch(args: Dict[str, Any]) -> Dict[str, Any]:
     eff_readonly = bool(auth.get("effective_readonly", sec["readonly"]))
 
     req_team_id = str(args.get("team_id") or "").strip()
+    if "parent_cid" in args:
+        raise PermissionError(
+            "PRIVILEGE_ESCALATION_DENIED: forbidden dispatch field(s): ['parent_cid']"
+        )
     if env_team_id and req_team_id and req_team_id != env_team_id:
         raise PermissionError(
             f"PRIVILEGE_ESCALATION_DENIED: team_id override rejected ({req_team_id!r} != {env_team_id!r})"
@@ -1068,6 +1079,7 @@ def _handle_team_dispatch(args: Dict[str, Any]) -> Dict[str, Any]:
         origin_thread_id=origin["origin_thread_id"],
         origin_msg_id=origin["origin_msg_id"] or None,
         parent_chain=origin["parent_chain"],
+        parent_cid=origin.get("parent_cid") or "",
         default_notify_group=notify_group,
         wake_on_async=not wait,
         team_id=eff_team_id,

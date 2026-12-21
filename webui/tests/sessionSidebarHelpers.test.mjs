@@ -16,7 +16,10 @@ async function load(relPath) {
 }
 
 const {
+  formatChildRunLabel,
   formatSessionDisplayTitle,
+  getSessionChildRunsCount,
+  resolveChildRunStatusMeta,
   resolveSessionDisplayTitle,
   resolveSessionSourceBadge,
   sortSidebarSessions,
@@ -120,5 +123,40 @@ test("S7_stable_session_tie_breaker_and_fixed_project_order", () => {
   assert.deepEqual(
     ordered.map((g) => g.id),
     ["bbw", "proj-agy-cli-bot", "custom-z", "default-cli-project"],
+  );
+});
+
+test("SC8_child_runs_helpers_plain_text_xss_and_unknown_status_safe_fallback", () => {
+  assert.equal(getSessionChildRunsCount(makeSession({})), 0);
+  assert.equal(
+    getSessionChildRunsCount(makeSession({ child_count: 25, child_runs: [{ job_id: "job-1" }] })),
+    25,
+  );
+  assert.equal(
+    getSessionChildRunsCount(makeSession({ child_count: -3, child_runs: [{ job_id: "job-1" }, { job_id: "job-2" }] })),
+    2,
+  );
+
+  assert.equal(resolveChildRunStatusMeta("running").label, "运行中");
+  assert.equal(resolveChildRunStatusMeta("done").label, "完成");
+  assert.equal(resolveChildRunStatusMeta("error").label, "异常");
+  assert.equal(resolveChildRunStatusMeta("cancelled").label, "已取消");
+  assert.equal(resolveChildRunStatusMeta("queued").label, "排队");
+  assert.equal(resolveChildRunStatusMeta("unknown_effect").label, "待确认");
+  // Unknown / adversarial status values fall back strictly to allowlisted neutral metadata
+  assert.equal(resolveChildRunStatusMeta("toString").key, "unknown");
+  assert.equal(resolveChildRunStatusMeta("__proto__").label, "未知");
+  assert.equal(resolveChildRunStatusMeta("<script>alert(1)</script>").key, "unknown");
+
+  const xssPayload = "<img src=x onerror=alert(1)>";
+  const formatted = formatChildRunLabel({ job_id: "job-xss-1", bot: "worker_a", label: xssPayload });
+  assert.equal(formatted, xssPayload);
+  assert.equal(
+    formatChildRunLabel({ job_id: "job-empty-1", bot: "worker_a", label: "   " }),
+    "@" + "worker_a",
+  );
+  assert.equal(
+    formatChildRunLabel({ job_id: "job-empty-2", bot: "", label: "" }),
+    "job-empty-2",
   );
 });

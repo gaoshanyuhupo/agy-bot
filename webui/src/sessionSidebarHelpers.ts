@@ -1,4 +1,4 @@
-import type { SessionSummaryItem } from "./types";
+import type { SessionChildRunItem, SessionSummaryItem } from "./types";
 
 const INTERNAL_NOISE_LINE_RE =
   /^\s*\[(?:AGY_MEMORY_READONLY|ACB_COORDINATOR_ROLE|ACB_FAST_GROUP_CHAT|ACB_TEAM_DELEGATION|ACB_SCHEDULED_TASK|群聊近期上下文|TG\b)/i;
@@ -181,4 +181,90 @@ export function sortSidebarProjectGroups<T extends SortableProjectGroup>(groups:
     if (nameCmp !== 0) return nameCmp;
     return a.id.localeCompare(b.id);
   });
+}
+
+export interface ChildRunStatusMeta {
+  key: string;
+  label: string;
+  dotClassName: string;
+  badgeClassName: string;
+}
+
+const CHILD_RUN_STATUS_FALLBACK: ChildRunStatusMeta = {
+  key: "unknown",
+  label: "未知",
+  dotClassName: "bg-slate-500",
+  badgeClassName: "border-slate-700/80 bg-slate-800/60 text-slate-400",
+};
+
+const CHILD_RUN_STATUS_MAP: Record<string, ChildRunStatusMeta> = {
+  queued: {
+    key: "queued",
+    label: "排队",
+    dotClassName: "bg-slate-400",
+    badgeClassName: "border-slate-600/60 bg-slate-700/40 text-slate-300",
+  },
+  running: {
+    key: "running",
+    label: "运行中",
+    dotClassName: "bg-cyan-400 animate-pulse",
+    badgeClassName: "border-cyan-500/30 bg-cyan-500/10 text-cyan-300",
+  },
+  done: {
+    key: "done",
+    label: "完成",
+    dotClassName: "bg-emerald-400",
+    badgeClassName: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+  },
+  error: {
+    key: "error",
+    label: "异常",
+    dotClassName: "bg-rose-400",
+    badgeClassName: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+  },
+  cancelled: {
+    key: "cancelled",
+    label: "已取消",
+    dotClassName: "bg-amber-400",
+    badgeClassName: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+  },
+  unknown_effect: {
+    key: "unknown_effect",
+    label: "待确认",
+    dotClassName: "bg-amber-400",
+    badgeClassName: "border-amber-500/30 bg-amber-500/10 text-amber-300",
+  },
+};
+
+/** Strictly allowlisted status metadata for sidebar child runs; unknown statuses fall back safely. */
+export function resolveChildRunStatusMeta(status?: string | null): ChildRunStatusMeta {
+  const key = typeof status === "string" ? status.trim().toLowerCase() : "";
+  if (key && Object.prototype.hasOwnProperty.call(CHILD_RUN_STATUS_MAP, key)) {
+    return CHILD_RUN_STATUS_MAP[key];
+  }
+  return CHILD_RUN_STATUS_FALLBACK;
+}
+
+/** Safe non-negative count of child runs linked to a parent session. */
+export function getSessionChildRunsCount(
+  item: Pick<SessionSummaryItem, "child_count" | "child_runs">,
+): number {
+  const listLen = Array.isArray(item.child_runs) ? item.child_runs.length : 0;
+  const rawCount =
+    typeof item.child_count === "number" && Number.isFinite(item.child_count)
+      ? Math.max(0, Math.floor(item.child_count))
+      : 0;
+  return Math.max(rawCount, listLen);
+}
+
+/** Plain-text label formatter for child run entries (never interpreted as HTML). */
+export function formatChildRunLabel(
+  run: Pick<SessionChildRunItem, "label" | "bot" | "job_id">,
+  maxLen = 60,
+): string {
+  const cleanLabel = typeof run.label === "string" ? run.label.trim() : "";
+  const cleanBot = typeof run.bot === "string" ? run.bot.trim().replace(/^@+/, "") : "";
+  const cleanJid = typeof run.job_id === "string" ? run.job_id.trim() : "";
+  const base = cleanLabel || (cleanBot ? `@${cleanBot}` : cleanJid || "子任务");
+  return base.length > maxLen ? `${base.slice(0, maxLen - 1)}…` : base;
 }
