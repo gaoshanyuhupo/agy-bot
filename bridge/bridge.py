@@ -112,6 +112,11 @@ except ImportError:
     from bridge import stream_redaction
 
 try:
+    import session_titles_core
+except ImportError:
+    from bridge import session_titles_core
+
+try:
     import memory_guard
 except ImportError:
     from bridge import memory_guard
@@ -235,6 +240,84 @@ except ImportError:
 tg_transport.bind_host(_BRIDGE_HOST)
 browser_panel.bind_host(_BRIDGE_HOST)
 
+# Non-sensitive configuration keys safe to refresh from AGY_TG_ENV_FILE on execv hot reload
+# (and backfill when missing on cold start without overriding explicit test/process env).
+_HOT_RELOAD_ENV_WHITELIST = frozenset({
+    "AGY_STUDIO_AUTO_SESSION_TITLES",
+    "AGY_STUDIO_AUTO_TITLE_ENDPOINT",
+    "AGY_STUDIO_AUTO_TITLE_MODEL",
+    "AGY_STUDIO_AUTO_TITLE_ALLOW_PRIVATE",
+    "AGY_STUDIO_DEV_GROUP_CHAT_IDS",
+    "AGY_STUDIO_BBW_GROUP_CHAT_IDS",
+    "AGY_STUDIO_UNIFY_BBW_PROJECT",
+    "AGY_STUDIO_TITLE_CACHE_FILE",
+    "AGY_STUDIO_WORKBENCH_STATE_FILE",
+})
+_HOT_RELOAD_ENV_MAX_BYTES = 262144
+
+
+def _read_whitelisted_env_updates(env_path=None, *, allowed_keys=None):
+    """Safely parse only whitelisted non-sensitive keys from `AGY_TG_ENV_FILE`.
+
+    Refuses symlinks, non-regular files, and oversized files. Never logs, stores,
+    or returns non-whitelisted keys or values (such as tokens or secrets).
+    """
+    path = (
+        env_path
+        if env_path is not None
+        else (os.environ.get("AGY_TG_ENV_FILE", "").strip() or globals().get("_env_file", ""))
+    )
+    if not path:
+        return {}
+    whitelist = _HOT_RELOAD_ENV_WHITELIST if allowed_keys is None else frozenset(allowed_keys)
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size < 0 or st.st_size > _HOT_RELOAD_ENV_MAX_BYTES:
+            return {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size > _HOT_RELOAD_ENV_MAX_BYTES:
+                return {}
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+                fd = -1
+                updates = {}
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("export "):
+                        line = line[len("export "):].strip()
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    key = k.strip()
+                    if key not in whitelist:
+                        continue
+                    val = v.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1]
+                    elif " #" in val:
+                        val = val.split(" #", 1)[0].strip()
+                    updates[key] = val
+                return updates
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except OSError:
+        return {}
+
+
+def _build_hot_reload_env(base_env=None, env_path=None):
+    """Build process env with whitelisted non-sensitive keys refreshed from `AGY_TG_ENV_FILE`."""
+    new_env = dict(os.environ if base_env is None else base_env)
+    updates = _read_whitelisted_env_updates(env_path=env_path)
+    if updates:
+        new_env.update(updates)
+    return new_env
+
+
 # Load local .env file if present
 _env_file = os.environ.get("AGY_TG_ENV_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 if os.path.isfile(_env_file):
@@ -243,7 +326,18 @@ if os.path.isfile(_env_file):
             _line = _line.strip()
             if _line and not _line.startswith("#") and "=" in _line:
                 _k, _v = _line.split("=", 1)
-                os.environ[_k.strip()] = _v.strip().strip("'\"")
+                _key = _k.strip()
+                if _key.startswith("export "):
+                    _key = _key[len("export "):].strip()
+                _val = _v.strip()
+                if len(_val) >= 2 and _val[0] == _val[-1] and _val[0] in ("'", '"'):
+                    _val = _val[1:-1]
+                elif " #" in _val:
+                    _val = _val.split(" #", 1)[0].strip()
+                if _key in _HOT_RELOAD_ENV_WHITELIST:
+                    os.environ.setdefault(_key, _val)
+                else:
+                    os.environ[_key] = _val
 
 HOME = os.path.expanduser("~")
 BOT_TOKEN = os.environ.get("AGY_TG_BOT_TOKEN", "")
@@ -2053,6 +2147,7 @@ _GROUP_TEAM_COMMANDS = [
     {"command": "delegate", "description": "📨 直派任务给队员 (/delegate @bot 任务)"},
     {"command": "model", "description": "🤖 切换本群/Topic 模型 (默认/跟随私聊/全部模型)"},
     {"command": "project", "description": "📂 切换本群/Topic 协同的项目仓库"},
+    {"command": "sessions", "description": "💬 查看/切换当前项目的历史会话"},
     {"command": "status", "description": "📊 查看团队主控状态与本群会话"},
     {"command": "new", "description": "🔄 开启本群/Topic 新会话 (隔离私聊)"},
     {"command": "urgent", "description": "⚡ 紧急插队：中断当前任务并立刻执行"},
@@ -2063,6 +2158,7 @@ _GROUP_TEAM_COMMANDS = [
 _cmd_reg_lock = threading.Lock()
 _LAST_REGISTERED_CMD_ROLE = None
 _LAST_REGISTERED_CMD_GROUPS = None
+_LAST_REGISTERED_CMD_SIG = None
 _cmd_reg_fail_streak = 0
 _cmd_reg_next_retry_ts = 0.0
 _UNJOINED_GROUP_ERR_MARKERS = (
@@ -9860,6 +9956,9 @@ def _perform_lkg_rollback(crumb, reason):
 
     log("Auto-rolled back to LKG (%s); re-execing..." % rest_msg)
     close_all_sessions_sync()
+    _env_updates = _read_whitelisted_env_updates()
+    if _env_updates:
+        os.environ.update(_env_updates)
     argv_clean = [a for a in sys.argv if a != "--self-check"]
     os.execv(sys.executable, [sys.executable] + argv_clean)
 
@@ -9917,6 +10016,9 @@ def perform_hot_reload(notify_chat_id=None, notify_thread_id=None):
     _stop_studio_ipc()
     _stop_gateway_adapter()
     time.sleep(0.3)
+    _env_updates = _read_whitelisted_env_updates()
+    if _env_updates:
+        os.environ.update(_env_updates)
     argv_clean = [a for a in sys.argv if a != "--self-check"]
     os.execv(sys.executable, [sys.executable] + argv_clean)
     return True
@@ -12713,6 +12815,8 @@ def _bot_bus_loop():
                 and (
                     _current_bot_role() != _LAST_REGISTERED_CMD_ROLE
                     or _is_groups_enabled() != _LAST_REGISTERED_CMD_GROUPS
+                    or tg_transport.commands_signature(_PRIVATE_COMMANDS, _GROUP_TEAM_COMMANDS)
+                    != _LAST_REGISTERED_CMD_SIG
                 )
                 and now >= _cmd_reg_next_retry_ts
             ):
@@ -13592,58 +13696,412 @@ def _resolve_model_slug_input(cand_raw, models=None, driver=None):
     return raw
 
 
-def list_sessions(limit=8, scope_key=None):
+_session_title_manager_lock = threading.Lock()
+_session_title_manager = None
+
+
+def _resolve_dev_group_chat_ids():
+    """Return negative Telegram chat IDs explicitly classified as trusted dev groups."""
+    ids = set()
+    raw = os.environ.get("AGY_STUDIO_DEV_GROUP_CHAT_IDS", "").strip()
+    for part in raw.split(","):
+        s = part.strip()
+        if not s:
+            continue
+        try:
+            v = int(s)
+            if v < 0:
+                ids.add(v)
+        except ValueError:
+            continue
+    # Include authorized negative group chat IDs from ALLOWED (never positive DMs or unauthorized groups).
+    for c in ALLOWED:
+        if type(c) is int and c < 0:
+            ids.add(c)
+    try:
+        cfg_path = os.path.join(_effective_bus_dir(), "team_config.json")
+        if os.path.isfile(cfg_path) and not os.path.islink(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            if isinstance(cfg, dict):
+                mirror_obj = cfg.get("mirror")
+                raw_mid = mirror_obj.get("chat_id") if isinstance(mirror_obj, dict) else cfg.get("mirror_chat_id")
+                if raw_mid is not None and not isinstance(raw_mid, bool):
+                    try:
+                        mv = int(raw_mid)
+                        if mv < 0:
+                            ids.add(mv)
+                    except (TypeError, ValueError):
+                        pass
+    except Exception:
+        pass
+    return ids
+
+
+def _resolve_session_workbench_state_file():
+    env_val = os.environ.get("AGY_STUDIO_WORKBENCH_STATE_FILE", "").strip()
+    if env_val:
+        return os.path.expanduser(env_val)
+    return os.path.join(HOME, ".config", "agy-tg-bridge", "studio_workbench_state.json")
+
+
+def _resolve_session_title_cache_file():
+    env_val = os.environ.get("AGY_STUDIO_TITLE_CACHE_FILE", "").strip()
+    if env_val:
+        return os.path.expanduser(env_val)
+    return os.path.join(HOME, ".config", "agy-tg-bridge", "studio_session_titles.json")
+
+
+def _get_session_title_manager():
+    global _session_title_manager
+    with _session_title_manager_lock:
+        if _session_title_manager is None:
+            _session_title_manager = session_titles_core.SessionTitleManager(
+                cache_file=_resolve_session_title_cache_file(),
+            )
+        return _session_title_manager
+
+
+def _in_memory_bridge_origins():
+    """Map active/recent `cid`s from in-memory `state.scopes` to trusted origin metadata."""
+    out = {}
+    try:
+        with state_lock:
+            scopes = dict(state.get("scopes") or {})
+        for skey, sc in scopes.items():
+            if not isinstance(sc, dict):
+                continue
+            cid_list = []
+            cur_cid = sc.get("conversation_id")
+            if isinstance(cur_cid, str) and cur_cid.strip():
+                cid_list.append(cur_cid.strip())
+            pconvs = sc.get("project_conversations")
+            if isinstance(pconvs, dict):
+                for pv in pconvs.values():
+                    if isinstance(pv, str) and pv.strip():
+                        cid_list.append(pv.strip())
+            if not cid_list:
+                continue
+            parsed_chat_id, _ = parse_scope_key(skey)
+            skey_str = str(skey or "")
+            src = "web" if skey_str.startswith(("web:", "room:")) else "tg"
+            exp_proj = str(sc.get("project") or "").strip()
+            for cid_s in cid_list:
+                out.setdefault(
+                    cid_s,
+                    {
+                        "scope_key": skey_str,
+                        "chat_id": parsed_chat_id if (type(parsed_chat_id) is int and parsed_chat_id != 0) else None,
+                        "source": src,
+                        "explicit_project_id": exp_proj,
+                    },
+                )
+    except Exception:
+        pass
+    return out
+
+
+def _effective_session_project_id(raw_pid, origin_info, allowed_project_ids, bbw_group_ids):
+    """Project `project_id` using `session_origins` + optional BBW Scheme A unification."""
+    pid = str(raw_pid or "").strip()
+    info = origin_info if isinstance(origin_info, dict) else {}
+    exp_proj = str(info.get("explicit_project_id") or info.get("explicit_project") or "").strip()
+    if not pid and exp_proj and (not allowed_project_ids or exp_proj in allowed_project_ids):
+        pid = exp_proj
+    if not session_titles_core.is_unify_bbw_project_enabled():
+        return pid
+    if allowed_project_ids and "bbw" not in allowed_project_ids:
+        return pid
+    if pid == "bbw-pipeline":
+        return "bbw"
+    src = str(info.get("source") or "").strip().lower()
+    skey_str = str(info.get("scope_key") or "").strip()
+    chat_id = info.get("chat_id")
+    is_bbw_group = (
+        src != "web"
+        and not skey_str.startswith(("web:", "room:"))
+        and type(chat_id) is int
+        and chat_id in bbw_group_ids
+    )
+    if is_bbw_group:
+        eff_bound = pid if (pid and pid != "default-cli-project") else exp_proj
+        if not eff_bound or eff_bound in ("default-cli-project", "bbw", "bbw-pipeline"):
+            return "bbw"
+        return eff_bound
+    return pid
+
+
+def _resolve_session_source_kind(origin_info, bbw_group_ids, dev_group_ids):
+    """Return privacy-gate source kind strictly from trusted origin metadata."""
+    info = origin_info if isinstance(origin_info, dict) else {}
+    skey_str = str(info.get("scope_key") or "").strip()
+    src = str(info.get("source") or "").strip().lower()
+    chat_id = info.get("chat_id")
+    if skey_str.startswith(("web:", "room:")) or src == "web":
+        return "web"
+    if type(chat_id) is int and chat_id != 0:
+        if chat_id in bbw_group_ids:
+            return "tg_bbw_group"
+        if chat_id in dev_group_ids:
+            return "tg_dev_group"
+        if chat_id > 0:
+            return "tg_dm"
+    return "unknown"
+
+
+def _extract_ws_path_from_raw(ws_raw):
+    if isinstance(ws_raw, list):
+        first = ws_raw[0] if ws_raw else ""
+        return str(first or "").replace("file://", "")
+    try:
+        uris = json.loads(ws_raw or "[]")
+        if isinstance(uris, list) and uris:
+            return str(uris[0] or "").replace("file://", "")
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_session_entry_title(
+    cid,
+    raw_preview,
+    t_info,
+    *,
+    manual_renames,
+    title_mgr,
+    source_kind,
+    is_tainted,
+    allow_enqueue=True,
+):
+    """Resolve display title using strict 3-tier priority (never blocks on LLM).
+
+    1. Manual rename (`studio_workbench_state.json` -> `sessionRenames[cid]`)
+    2. Auto Chinese summary (`studio_session_titles.json` matching version)
+    3. Cleaned real human intent first sentence (fallback: `cid[:12]`)
+    """
+    manual = manual_renames.get(cid)
+    if manual:
+        return manual, "manual"
+
+    raw_human = ""
+    first_human = ""
+    recent_turns = []
+    content_version = ""
+    if t_info and t_info.get("human_prompt"):
+        raw_human = str(t_info["human_prompt"])
+        first_human = str(t_info.get("first_human_prompt") or "")
+        recent_turns = list(t_info.get("recent_human_turns") or [raw_human])
+        content_version = str(t_info.get("content_version") or "")
+    elif raw_preview:
+        kind_fb, extracted_fb = session_titles_core.extract_real_human_prompt_from_turn(raw_preview)
+        if kind_fb == "human" and extracted_fb:
+            raw_human = extracted_fb
+            first_human = extracted_fb
+            recent_turns = [extracted_fb]
+            content_version = session_titles_core.compute_content_version(recent_turns)
+
+    summary_turns = session_titles_core.build_summary_human_turns(
+        recent_turns, first_human_prompt=first_human
+    )
+    if summary_turns and (not content_version or (first_human and first_human not in recent_turns)):
+        content_version = session_titles_core.compute_content_version(summary_turns)
+
+    auto_title = ""
+    if title_mgr is not None and content_version and summary_turns:
+        auto_title = title_mgr.lookup(cid, content_version=content_version)
+        if not auto_title and allow_enqueue:
+            title_mgr.enqueue_if_needed(
+                cid=cid,
+                human_turns=summary_turns,
+                content_version=content_version,
+                source_kind=source_kind,
+                is_tainted=is_tainted,
+                has_manual_rename=False,
+            )
+
+    if auto_title:
+        return session_titles_core.sanitize_tg_display_text(auto_title, max_len=48), "auto"
+
+    intent_title = session_titles_core.pick_fallback_intent_title(
+        raw_human,
+        recent_human_turns=recent_turns,
+        first_human_prompt=first_human,
+        max_len=36,
+    )
+    if intent_title:
+        return intent_title, "human_intent"
+    return cid[:12], "fallback"
+
+
+def list_session_entries(limit=8, scope_key=None, *, allow_enqueue=True):
+    """Return filtered, project-scoped, sanitized session dicts (strictly non-blocking)."""
+    safe_limit = max(1, min(500, int(limit or 8)))
     cur_proj = current_project(scope_key)
+    cur_wdir = os.path.realpath(current_workdir(scope_key)) if cur_proj else ""
     sched_cids = _load_scheduled_cids()
+    bus_dir = _effective_bus_dir()
+    worker_cids = session_titles_core.collect_bus_worker_cids_ro(bus_dir)
+    try:
+        origins_map = bot_profiles.list_session_origins(bus_dir=bus_dir)
+    except Exception:
+        origins_map = {}
+    mem_origins = _in_memory_bridge_origins()
+    try:
+        tainted_cids = set(memory_guard.get_tainted_cids(taint_file=MEMORY_TAINT_FILE))
+    except Exception:
+        tainted_cids = set()
+    manual_renames = session_titles_core.load_manual_session_renames_ro(_resolve_session_workbench_state_file())
+    bbw_group_ids = _resolve_bbw_group_chat_ids()
+    dev_group_ids = _resolve_dev_group_chat_ids()
+    allowed_project_ids = {p["id"] for p in list_agy_projects(include_git_remote=False)}
+    title_mgr = _get_session_title_manager()
+
+    def _build_entry(upd, cid, raw_preview, ws_raw, pid, agent_name, is_internal=False):
+        cid_s = str(cid or "").strip()
+        if not studio_ipc.is_valid_cid(cid_s):
+            return None
+        if is_internal or agent_name == "pure-llm" or "observer-sandbox" in str(ws_raw or ""):
+            return None
+        if studio_ipc.is_excluded_session_meta({"workspace_uris": ws_raw, "agent_name": agent_name}):
+            return None
+        if session_titles_core.is_registered_test_workspace_uris(ws_raw):
+            return None
+        if cid_s in sched_cids or cid_s in worker_cids:
+            return None
+
+        origin_info = origins_map.get(cid_s) or mem_origins.get(cid_s)
+        if isinstance(origin_info, dict):
+            skind = str(origin_info.get("session_kind") or "").strip().lower()
+            if skind in session_titles_core.EXCLUDED_SESSION_KINDS:
+                return None
+            parent_cid = str(origin_info.get("parent_cid") or "").strip()
+            if parent_cid and parent_cid != cid_s and studio_ipc.is_valid_cid(parent_cid):
+                return None
+
+        eff_pid = _effective_session_project_id(pid, origin_info, allowed_project_ids, bbw_group_ids)
+        ws_path = _extract_ws_path_from_raw(ws_raw)
+        if cur_proj:
+            if eff_pid:
+                if eff_pid != cur_proj:
+                    return None
+            else:
+                if not ws_path or os.path.realpath(ws_path) != cur_wdir:
+                    return None
+
+        prev_str = str(raw_preview or "")
+        prev_stripped = prev_str.lstrip()
+        # Fast pre-check for unambiguous non-conversation wrappers before opening transcript
+        if (
+            session_titles_core.is_fast_group_reply_wrapper(prev_stripped)
+            or prev_stripped.startswith(session_titles_core.CANARY_HOOK_MARKER)
+            or "hooks_agy_canary" in prev_str[:400]
+        ):
+            return None
+
+        t_info = session_titles_core.inspect_session_transcript_ro(BRAIN_ROOT, cid_s)
+        if t_info is not None:
+            if t_info.get("user_turns_seen", 0) > 0:
+                if t_info.get("excluded"):
+                    return None
+            elif t_info.get("has_system_shell_only"):
+                return None
+            elif session_titles_core.is_noise_preview(prev_str):
+                return None
+        elif session_titles_core.is_noise_preview(prev_str):
+            return None
+
+        is_tainted = (
+            (cid_s in tainted_cids)
+            or bool(t_info and t_info.get("is_tainted"))
+            or ("[AGY_MEMORY_READONLY=1]" in prev_str)
+        )
+        source_kind = _resolve_session_source_kind(origin_info, bbw_group_ids, dev_group_ids)
+        title, title_source = _resolve_session_entry_title(
+            cid_s,
+            prev_str,
+            t_info,
+            manual_renames=manual_renames,
+            title_mgr=title_mgr,
+            source_kind=source_kind,
+            is_tainted=is_tainted,
+            allow_enqueue=allow_enqueue,
+        )
+        return {
+            "updated": str(upd or ""),
+            "cid": cid_s,
+            "title": title,
+            "title_source": title_source,
+            "ws": ws_path,
+            "project_id": eff_pid,
+            "source_kind": source_kind,
+            "is_tainted": is_tainted,
+        }
+
     if os.path.isfile(SUMMARIES_DB):
         try:
+            scan_limit = min(1000, max(250, safe_limit * 5))
             conn = sqlite3.connect(f"file:{SUMMARIES_DB}?mode=ro", uri=True, timeout=2.0)
             try:
                 rows = conn.execute(
                     "SELECT last_modified_time, conversation_id, preview, workspace_uris, project_id, agent_name "
-                    "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 120"
+                    "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?",
+                    (scan_limit,),
                 ).fetchall()
             finally:
                 conn.close()
-            items = []
+            entries = []
+            seen_cids = set()
             for upd, cid, preview, ws_raw, pid, agent_name in rows:
-                if agent_name == "pure-llm" or "observer-sandbox" in (ws_raw or ""):
+                cid_s = str(cid or "").strip()
+                if cid_s in seen_cids:
                     continue
-                if cid in sched_cids or "[ACB_SCHEDULED_TASK" in (preview or "") or "[ACB_TEAM_DELEGATION" in (preview or ""):
-                    continue
-                if cur_proj and pid != cur_proj:
-                    continue
-                try:
-                    uris = json.loads(ws_raw or "[]")
-                    ws = (uris[0] if uris else "").replace("file://", "")
-                except Exception:
-                    ws = ""
-                items.append((str(upd or ""), cid, (preview or "")[:60], ws))
-                if len(items) >= limit:
-                    break
-            if items:
-                return items
+                seen_cids.add(cid_s)
+                entry = _build_entry(upd, cid_s, preview, ws_raw, pid, agent_name)
+                if entry is not None:
+                    entries.append(entry)
+                    if len(entries) >= safe_limit:
+                        break
+            return entries
         except Exception as e:
             log("list_sessions sqlite fallback: %r" % e)
+
     try:
-        with open(META_FILE) as f:
+        with open(META_FILE, encoding="utf-8") as f:
             data = json.load(f)
         convs = data.get("conversations", {})
-        items = []
-        for cid, entry in convs.items():
-            s = entry.get("summary", {})
-            if s.get("Internal") or entry.get("is_internal"):
+        ordered = []
+        for cid, entry_raw in convs.items():
+            if not isinstance(entry_raw, dict):
                 continue
-            prev = s.get("Preview", "")
-            if cid in sched_cids or "[ACB_SCHEDULED_TASK" in prev:
-                continue
-            items.append((s.get("UpdatedAt", ""), cid, prev[:60],
-                          s.get("WorkspaceURIs", [""])[0].replace("file://", "")))
-        items.sort(reverse=True)
-        return items[:limit]
+            s = entry_raw.get("summary") or {}
+            if not isinstance(s, dict):
+                s = {}
+            ordered.append((str(s.get("UpdatedAt") or ""), cid, entry_raw, s))
+        ordered.sort(key=lambda t: t[0], reverse=True)
+        entries = []
+        for upd, cid, entry_raw, s in ordered:
+            item = _build_entry(
+                upd,
+                cid,
+                s.get("Preview", ""),
+                s.get("WorkspaceURIs") or [],
+                s.get("ProjectID") or entry_raw.get("project_id") or "",
+                s.get("AgentName") or entry_raw.get("agent_name") or "",
+                is_internal=bool(s.get("Internal") or entry_raw.get("is_internal")),
+            )
+            if item is not None:
+                entries.append(item)
+                if len(entries) >= safe_limit:
+                    break
+        return entries
     except Exception as e:
         log("list_sessions: %r" % e)
         return []
+
+
+def list_sessions(limit=8, scope_key=None, *, allow_enqueue=True):
+    entries = list_session_entries(limit=limit, scope_key=scope_key, allow_enqueue=allow_enqueue)
+    return [(e["updated"], e["cid"], e["title"], e["ws"]) for e in entries]
 
 
 tg_download = tg_transport.tg_download
@@ -13922,14 +14380,33 @@ def make_effort_keyboard(cur_effort):
     return {"inline_keyboard": buttons}
 
 
-def make_sessions_keyboard(scope_key=None):
-    items = list_sessions(6, scope_key=scope_key)
+def make_sessions_keyboard(scope_key=None, entries=None):
+    items = (
+        list(entries)
+        if entries is not None
+        else list_session_entries(6, scope_key=scope_key)
+    )
     buttons = []
     cur = get_scope_value(scope_key, "conversation_id")
-    for updated, cid, preview, ws in items:
+    for entry in items:
+        if isinstance(entry, dict):
+            cid = str(entry.get("cid") or "")
+            raw_title = str(entry.get("title") or "")
+        else:
+            _, cid, raw_title, _ = entry
+            cid = str(cid or "")
+            raw_title = str(raw_title or "")
         tag = "★ " if cid == cur else ""
-        label = f"{tag}{preview[:30] or cid[:8]}"
-        buttons.append([{"text": label, "callback_data": f"resume:{cid[:8]}"}])
+        clean_title = session_titles_core.sanitize_tg_display_text(raw_title, max_len=24)
+        label = f"{tag}{clean_title or cid[:8]}"
+        cb_data = f"resume:{cid[:8]}"
+        if len(cb_data.encode("utf-8")) > 64:
+            cb_data = cb_data.encode("utf-8")[:64].decode("utf-8", errors="ignore")
+        buttons.append([{"text": label, "callback_data": cb_data}])
+    buttons.append([
+        {"text": "➕ 新开会话", "callback_data": "action:new"},
+        {"text": "📂 切换项目", "callback_data": "action:project"},
+    ])
     return {"inline_keyboard": buttons}
 
 
@@ -13944,6 +14421,7 @@ def make_project_keyboard(cur_proj=None, scope_key=None):
             "text": f"{mark}📂 {item['name']} ({short_wd})",
             "callback_data": f"project:{pid}",
         }])
+    buttons.append([{"text": "💬 查看/切换会话", "callback_data": "action:sessions"}])
     return {"inline_keyboard": buttons}
 
 
@@ -14477,26 +14955,42 @@ def cmd_effort(chat_id, arg, thread_id=None, scope_key=None):
 
 def cmd_sessions(chat_id, thread_id=None, scope_key=None):
     skey = scope_key or scope_key_for(chat_id, thread_id)
-    items = list_sessions(scope_key=skey)
-    if not items:
-        send(chat_id, "No session records", thread_id=thread_id)
+    if _group_chat_id_from_scope(skey) is not None:
+        _sync_group_project_for_scope(skey)
+    entries = list_session_entries(8, scope_key=skey, allow_enqueue=True)
+    if not entries:
+        empty_kb = make_sessions_keyboard(scope_key=skey, entries=[])
+        send(
+            chat_id,
+            "💬 当前项目暂无可切换的历史会话。\n<i>可点击下方按钮新开会话或切换项目。</i>",
+            parse_mode="HTML",
+            reply_markup=empty_kb,
+            thread_id=thread_id,
+        )
         return
     cur = get_scope_value(skey, "conversation_id")
-    lines = ["<b>Recent Sessions</b> (tap or <code>/resume &lt;id&gt;</code>):"]
-    for updated, cid, preview, ws in items:
+    lines = ["<b>💬 历史会话</b>（点击按钮切换，或发送 <code>/resume &lt;id&gt;</code>）："]
+    for entry in entries:
+        cid = str(entry.get("cid") or "")
+        upd = str(entry.get("updated") or "")
+        title_clean = session_titles_core.sanitize_tg_display_text(entry.get("title") or "", max_len=48) or cid[:12]
         tag = "★" if cid == cur else "·"
-        lines.append(f"{tag} <code>{cid[:8]}</code> {updated[:16].replace('T', ' ')}\n   {html_mod.escape(preview)}")
-    kb = make_sessions_keyboard(scope_key=skey)
+        ts_label = html_mod.escape(upd[:16].replace("T", " "))
+        safe_title = html_mod.escape(title_clean)
+        safe_cid = html_mod.escape(cid[:8])
+        lines.append(f"{tag} <b>{safe_title}</b>\n   <code>{safe_cid}</code> · <i>{ts_label}</i>")
+    kb = make_sessions_keyboard(scope_key=skey, entries=entries[:6])
     send(chat_id, "\n".join(lines), parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
 
 
 def cmd_resume(chat_id, arg, thread_id=None, scope_key=None):
     skey = scope_key or scope_key_for(chat_id, thread_id)
-    if not arg:
+    prefix = str(arg or "").strip()
+    if not prefix:
         cmd_sessions(chat_id, thread_id=thread_id, scope_key=skey)
         return
-    items = list_sessions(50, scope_key=skey)
-    match = [cid for _, cid, _, _ in items if cid.startswith(arg)]
+    items = list_sessions(200, scope_key=skey, allow_enqueue=False)
+    match = [cid for _, cid, _, _ in items if cid.startswith(prefix)]
     if not match:
         send(chat_id, "No matching session found", thread_id=thread_id)
         return
@@ -14507,7 +15001,7 @@ def cmd_resume(chat_id, arg, thread_id=None, scope_key=None):
         _sync_top_level_mirrors_locked()
     save_state()
     invalidate_session("resume", scope_key=skey)
-    send(chat_id, f"resumed → <code>{match[0][:8]}</code> (the next message continues this session)",
+    send(chat_id, f"resumed → <code>{html_mod.escape(match[0][:8])}</code> (the next message continues this session)",
          parse_mode="HTML", thread_id=thread_id)
 
 
@@ -18669,6 +19163,63 @@ def _handle_callback_resolved(cb):
         else:
             tg("answerCallbackQuery", callback_query_id=cb_id, text="Project not found", show_alert=True)
         return
+    # Session switch / new-session / sessions-view callbacks MUST be intercepted BEFORE any `from_user.id` fallback.
+    if isinstance(panel_data, str) and (
+        panel_data.startswith("resume:")
+        or panel_data in ("action:new", "action:sessions", "action:project")
+    ):
+        exact_chat = (msg.get("chat") or {}).get("id")
+        if type(exact_chat) is not int or exact_chat == 0:
+            tg("answerCallbackQuery", callback_query_id=cb_id,
+               text="🔒 会话回调缺少有效会话 ID，已拒绝", show_alert=True)
+            return
+        cb_role = _get_user_role(exact_chat, from_user=from_user, allow_uid_fallback=False)
+        if cb_role == "denied":
+            tg("answerCallbackQuery", callback_query_id=cb_id, text="Unauthorized", show_alert=True)
+            return
+        allowed_cb, _ = access_control.is_callback_allowed_for_role(cb_role, panel_data)
+        if not allowed_cb:
+            tg("answerCallbackQuery", callback_query_id=cb_id,
+               text=access_control.format_rbac_denied_message(panel_data, is_callback=True), show_alert=True)
+            return
+        cb_skey = scope_key_for(exact_chat, thread_id)
+        if panel_data == "action:sessions":
+            tg("answerCallbackQuery", callback_query_id=cb_id)
+            cmd_sessions(exact_chat, thread_id=thread_id, scope_key=cb_skey)
+            return
+        if panel_data == "action:project":
+            tg("answerCallbackQuery", callback_query_id=cb_id)
+            cmd_project(exact_chat, "", thread_id=thread_id, scope_key=cb_skey, from_user=from_user)
+            return
+        if cb_role != "admin":
+            tg("answerCallbackQuery", callback_query_id=cb_id,
+               text=access_control.format_rbac_denied_message(panel_data, is_callback=True), show_alert=True)
+            return
+        if panel_data == "action:new":
+            _reset_active_scope_conversation(cb_skey, "callback_new")
+            tg("answerCallbackQuery", callback_query_id=cb_id, text="Started new session")
+            send(exact_chat, "🔄 New session started (context cleared).", thread_id=thread_id)
+            return
+        cid_prefix = panel_data[7:].strip()
+        if not cid_prefix:
+            tg("answerCallbackQuery", callback_query_id=cb_id, text="Session not found", show_alert=True)
+            return
+        items = list_sessions(200, scope_key=cb_skey, allow_enqueue=False)
+        match = [cid for _, cid, _, _ in items if cid.startswith(cid_prefix)]
+        if match:
+            with state_lock:
+                sc = _ensure_scope_locked(cb_skey)
+                sc["conversation_id"] = match[0]
+                _set_project_conv_locked(sc, sc.get("project"), match[0])
+                _sync_top_level_mirrors_locked()
+            save_state()
+            invalidate_session("callback_resume", scope_key=cb_skey)
+            tg("answerCallbackQuery", callback_query_id=cb_id, text=f"Resumed {match[0][:8]}")
+            send(exact_chat, f"✅ Resumed session <code>{html_mod.escape(match[0][:8])}</code>. Next message continues here.",
+                 parse_mode="HTML", thread_id=thread_id)
+        else:
+            tg("answerCallbackQuery", callback_query_id=cb_id, text="Session not found", show_alert=True)
+        return
     chat_id = msg.get("chat", {}).get("id") or from_user.get("id")
     if isinstance(panel_data, str) and (panel_data.startswith(("team:", "~tp"))
                                         or panel_data == "action:team"):
@@ -18826,33 +19377,10 @@ def _handle_callback_resolved(cb):
             kb = make_effort_keyboard(new_effort)
             tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg_id, reply_markup=kb)
 
-    elif data.startswith("resume:"):
-        cid_prefix = data[7:]
-        items = list_sessions(50, scope_key=skey)
-        match = [cid for _, cid, _, _ in items if cid.startswith(cid_prefix)]
-        if match:
-            with state_lock:
-                sc = _ensure_scope_locked(skey)
-                sc["conversation_id"] = match[0]
-                _set_project_conv_locked(sc, sc.get("project"), match[0])
-                _sync_top_level_mirrors_locked()
-            save_state()
-            invalidate_session("callback_resume", scope_key=skey)
-            tg("answerCallbackQuery", callback_query_id=cb_id, text=f"Resumed {match[0][:8]}")
-            send(chat_id, f"✅ Resumed session <code>{match[0][:8]}</code>. Next message continues here.",
-                 parse_mode="HTML", thread_id=thread_id)
-        else:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="Session not found", show_alert=True)
-
     elif data.startswith("get:"):
         fn = data[4:]
         tg("answerCallbackQuery", callback_query_id=cb_id, text=f"Sending {fn}...")
         cmd_get(chat_id, fn, thread_id=thread_id, scope_key=skey)
-
-    elif data == "action:new":
-        _reset_active_scope_conversation(skey, "callback_new")
-        tg("answerCallbackQuery", callback_query_id=cb_id, text="Started new session")
-        send(chat_id, "🔄 New session started (context cleared).", thread_id=thread_id)
 
     elif data == "action:retry":
         tg("answerCallbackQuery", callback_query_id=cb_id, text="Retrying last turn...")
@@ -19086,10 +19614,6 @@ def _handle_callback_resolved(cb):
             panel_text, panel_kb = build_context_panel(scope_key=skey)
             tg("editMessageText", chat_id=chat_id, message_id=msg_id,
                text=panel_text, parse_mode="HTML", reply_markup=panel_kb)
-
-    elif data == "action:project":
-        tg("answerCallbackQuery", callback_query_id=cb_id)
-        cmd_project(chat_id, "", thread_id=thread_id, scope_key=skey, from_user=from_user)
 
     elif data == "action:model":
         tg("answerCallbackQuery", callback_query_id=cb_id)

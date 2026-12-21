@@ -12,6 +12,7 @@ truth on `bridge.py` and all internal cross-calls resolve dynamically for
 from __future__ import annotations
 
 import datetime
+import hashlib
 import html as html_mod
 import io
 import json
@@ -523,19 +524,36 @@ def _is_unjoined_group_cleanup_error(resp):
     return False
 
 
+def commands_signature(private_commands, group_commands) -> str:
+    """Deterministic SHA-256 signature of command menu definitions for cache invalidation."""
+    payload = {
+        "private": list(private_commands or ()),
+        "group": list(group_commands or ()),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
 def register_bot_commands(force=False):
     """Register scoped Telegram command menus: full menu in DMs, clean team-only menu in groups."""
     h = _h()
     time_mod = getattr(h, "time", time)
     role = h._current_bot_role()
     groups_enabled = h._is_groups_enabled()
+    cmd_sig = commands_signature(h._PRIVATE_COMMANDS, h._GROUP_TEAM_COMMANDS)
     with h._cmd_reg_lock:
-        if not force and h._LAST_REGISTERED_CMD_ROLE == role and h._LAST_REGISTERED_CMD_GROUPS == groups_enabled:
+        if (
+            not force
+            and h._LAST_REGISTERED_CMD_ROLE == role
+            and h._LAST_REGISTERED_CMD_GROUPS == groups_enabled
+            and getattr(h, "_LAST_REGISTERED_CMD_SIG", None) == cmd_sig
+        ):
             return True
         # Invalidate any prior cached state before calling Telegram APIs so a failed/aborted
         # forced refresh always triggers a real retry on the next non-forced call.
         h._LAST_REGISTERED_CMD_ROLE = None
         h._LAST_REGISTERED_CMD_GROUPS = None
+        h._LAST_REGISTERED_CMD_SIG = None
         max_retry_after = 0
 
         def _track_429(resp):
@@ -615,6 +633,7 @@ def register_bot_commands(force=False):
             if ok_def and ok_cleanup and ok_priv and ok_grp:
                 h._LAST_REGISTERED_CMD_ROLE = role
                 h._LAST_REGISTERED_CMD_GROUPS = groups_enabled
+                h._LAST_REGISTERED_CMD_SIG = cmd_sig
                 h._cmd_reg_fail_streak = 0
                 h._cmd_reg_next_retry_ts = 0.0
                 h.log(

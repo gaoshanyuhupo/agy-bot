@@ -178,6 +178,7 @@ _READONLY_CALLBACK_EXACT = frozenset({
     "action:schedule",
     "action:team",
     "action:project",
+    "action:sessions",
     "action:model",
     "action:effort",
     "action:files",

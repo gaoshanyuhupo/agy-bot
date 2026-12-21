@@ -558,7 +558,7 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
             (fake_repo / "bridge").mkdir(parents=True)
             (fake_repo / "scripts").mkdir(parents=True)
             shutil.copy2(SCRIPTS_DIR / "agy_model_discovery.py", fake_repo / "scripts" / "agy_model_discovery.py")
-            for fname in ("bridge.py", "team_panel.py", "team_mirror_runtime.py", "team_mirrors.py", "job_queue.py", "agent_driver.py", "live_streamer.py", "studio_ipc_handlers.py", "tg_transport.py", "browser_panel.py", "channel_adapter.py", "channel_gateway.py", "channel_runners.py", "channel_manager.py", "memory_guard.py", "formatting.py", "stream_redaction.py", "access_control.py", "action_approval.py", "model_failover.py", "provider_reply_gate.py", "cost_usage.py", "scheduler.py", "bot_bus.py", "bot_bus_mcp.py", "github_webhook.py", "gateway_adapter.py", "studio_ipc.py", "google_accounts.py", "bot_profiles.py", "claude_mem_mcp_proxy.py"):
+            for fname in ("bridge.py", "team_panel.py", "team_mirror_runtime.py", "team_mirrors.py", "job_queue.py", "agent_driver.py", "live_streamer.py", "studio_ipc_handlers.py", "tg_transport.py", "browser_panel.py", "channel_adapter.py", "channel_gateway.py", "channel_runners.py", "channel_manager.py", "memory_guard.py", "formatting.py", "stream_redaction.py", "session_titles_core.py", "access_control.py", "action_approval.py", "model_failover.py", "provider_reply_gate.py", "cost_usage.py", "scheduler.py", "bot_bus.py", "bot_bus_mcp.py", "github_webhook.py", "gateway_adapter.py", "studio_ipc.py", "google_accounts.py", "bot_profiles.py", "claude_mem_mcp_proxy.py"):
                 shutil.copy2(BRIDGE_DIR / fname, fake_repo / "bridge" / fname)
 
             # Seed pre-existing live files (version v1)
@@ -598,6 +598,7 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
                         ("bridge/memory_guard.py", live_bridge / "memory_guard.py", "file", True),
                         ("bridge/formatting.py", live_bridge / "formatting.py", "file", True),
                         ("bridge/stream_redaction.py", live_bridge / "stream_redaction.py", "file", True),
+                        ("bridge/session_titles_core.py", live_bridge / "session_titles_core.py", "file", True),
                         ("bridge/access_control.py", live_bridge / "access_control.py", "file", True),
                         ("bridge/action_approval.py", live_bridge / "action_approval.py", "file", True),
                         ("bridge/model_failover.py", live_bridge / "model_failover.py", "file", True),
