@@ -1081,6 +1081,7 @@ def _handle_team_dispatch(args: Dict[str, Any]) -> Dict[str, Any]:
         batch_budget_usd=args.get("batch_budget_usd"),
         require_evidence=(bool(args["require_evidence"]) if "require_evidence" in args and args["require_evidence"] is not None else False),
         auth_token=_federation_auth_token(),
+        projects_dir=(os.environ.get("AGY_PROJECTS_DIR") or None),
     )
     job_ids = [j["job_id"] for j in created["jobs"]]
 

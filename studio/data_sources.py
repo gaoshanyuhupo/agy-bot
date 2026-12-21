@@ -3048,13 +3048,22 @@ class StudioDataSources:
                     gmap = cfg_raw.get("group_projects")
                     if isinstance(gmap, dict):
                         for gk, gv in gmap.items():
-                            if str(gv or "").strip() == "bbw":
-                                try:
-                                    v = int(str(gk).strip())
-                                    if v < 0:
-                                        out.add(v)
-                                except ValueError:
-                                    pass
+                            if not isinstance(gv, str):
+                                continue
+                            gv_clean = gv.strip()
+                            if not gv_clean:
+                                continue
+                            try:
+                                v = int(str(gk).strip())
+                            except ValueError:
+                                continue
+                            if v >= 0:
+                                continue
+                            if gv_clean == "bbw":
+                                out.add(v)
+                            else:
+                                # Explicit non-bbw override in group_projects beats legacy bbw_chat_ids & env.
+                                out.discard(v)
             finally:
                 os.close(dir_fd)
         return out

@@ -528,6 +528,205 @@ def _normalize_optional_group_chat_id(chat_id: Any) -> Optional[int]:
     return chat_id if chat_id < 0 else None
 
 
+_GROUP_PROJECT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_GROUP_PROJECT_CLEAR_TOKENS = frozenset({"default", "reset", "clear", "none", "default-cli-project"})
+_GROUP_PROJECT_RESERVED_SLUGS = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def _validate_strict_group_chat_id(chat_id: Any) -> int:
+    """Validate strictly negative integer Telegram group/supergroup chat ID (never bool/str/None/0/>0)."""
+    if type(chat_id) is not int or chat_id >= 0:
+        raise ValueError(f"Invalid group chat_id (expected negative int): {chat_id!r}")
+    return chat_id
+
+
+def _normalize_group_project_slug(project_id: Any) -> Optional[str]:
+    """Validate a group project slug or clear token; returns normalized slug or `None` to clear."""
+    if project_id is None:
+        return None
+    if not isinstance(project_id, str):
+        raise ValueError(f"Invalid group project_id type: {type(project_id).__name__}")
+    cleaned = project_id.strip()
+    if not cleaned or cleaned.lower() in _GROUP_PROJECT_CLEAR_TOKENS:
+        return None
+    if (
+        len(cleaned) > 64
+        or cleaned.lower() in _GROUP_PROJECT_RESERVED_SLUGS
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not _GROUP_PROJECT_SLUG_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(f"Invalid group project slug: {project_id!r}")
+    return cleaned
+
+
+def _reject_symlink_config_file() -> None:
+    """Fail closed if bus dir, config parent dir, or team_config.json itself is a symlink or invalid type."""
+    cfg_path = _config_file()
+    bus_dir = _effective_bus_dir()
+    cfg_parent = os.path.dirname(cfg_path)
+    for label, candidate, expect_dir in (
+        ("bus_dir", bus_dir, True),
+        ("team_config parent dir", cfg_parent, True),
+        ("team_config.json", cfg_path, False),
+    ):
+        if not candidate:
+            continue
+        check_path = candidate.rstrip(os.sep) or os.sep
+        try:
+            st = os.lstat(check_path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"Unable to inspect {label} safely: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{label} must not be a symlink")
+        if expect_dir and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{label} must be a directory")
+        if not expect_dir and not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+
+
+def _read_group_project_from_cfg(cfg: Dict[str, Any], group_cid: int) -> Optional[str]:
+    """Read pure string slug from `cfg['group_projects'][str(group_cid)]` without coercion."""
+    if not isinstance(cfg, dict):
+        return None
+    gmap = cfg.get("group_projects")
+    if not isinstance(gmap, dict):
+        return None
+    raw_val = gmap.get(str(group_cid))
+    if not isinstance(raw_val, str):
+        return None
+    try:
+        return _normalize_group_project_slug(raw_val)
+    except ValueError:
+        return None
+
+
+def get_group_project(chat_id: Any, *, default: Optional[str] = None) -> Optional[str]:
+    """Return the persisted pure-string project slug for a negative group `chat_id`."""
+    group_cid = _validate_strict_group_chat_id(chat_id)
+    _reject_symlink_config_file()
+    if not os.path.isdir(_effective_bus_dir()):
+        return default
+    with _bus_read_lock():
+        _reject_symlink_config_file()
+        cfg = _load_team_config_unlocked()
+    slug = _read_group_project_from_cfg(cfg, group_cid)
+    return slug if slug is not None else default
+
+
+def set_group_project(
+    chat_id: Any,
+    project_id: Any,
+    *,
+    updated_by: str = "",
+) -> Optional[str]:
+    """Atomically set or clear `team_config.json['group_projects'][str(chat_id)]` as a pure string slug.
+
+    Metadata (`updated_at`, `updated_by`) is stored separately under `group_project_meta`.
+    Passing `None`, `""`, `"default"`, `"reset"`, `"clear"`, `"none"`, or `"default-cli-project"`
+    atomically deletes both the group key and its metadata entry.
+    """
+    group_cid = _validate_strict_group_chat_id(chat_id)
+    slug = _normalize_group_project_slug(project_id)
+    key = str(group_cid)
+    _reject_symlink_config_file()
+    with _bus_lock():
+        _reject_symlink_config_file()
+        cfg = _load_team_config_unlocked()
+        raw_gmap = cfg.get("group_projects")
+        gmap = dict(raw_gmap) if isinstance(raw_gmap, dict) else {}
+        raw_gmeta = cfg.get("group_project_meta")
+        gmeta = dict(raw_gmeta) if isinstance(raw_gmeta, dict) else {}
+        if slug is None:
+            gmap.pop(key, None)
+            gmeta.pop(key, None)
+            if gmap:
+                cfg["group_projects"] = gmap
+            else:
+                cfg.pop("group_projects", None)
+            if gmeta:
+                cfg["group_project_meta"] = gmeta
+            else:
+                cfg.pop("group_project_meta", None)
+        else:
+            gmap[key] = slug
+            gmeta[key] = {
+                "updated_at": round(time.time(), 3),
+                "updated_by": str(updated_by or "").strip()[:80],
+            }
+            cfg["group_projects"] = gmap
+            cfg["group_project_meta"] = gmeta
+        _atomic_write_json(_config_file(), cfg)
+    return slug
+
+
+def _lookup_registered_project(
+    project_ref: str,
+    *,
+    projects_dir: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """Look up a registered Antigravity CLI project by ID or name (read-only, no symlink JSON)."""
+    ref = str(project_ref or "").strip()
+    if not ref:
+        return None
+    pdir = (
+        str(projects_dir).strip()
+        if projects_dir
+        else (os.environ.get("AGY_PROJECTS_DIR") or "").strip()
+        or os.path.join(os.path.expanduser("~"), ".gemini", "config", "projects")
+    )
+    if not os.path.isdir(pdir) or os.path.islink(pdir):
+        return None
+    home_dir = os.path.expanduser("~")
+    ref_lower = ref.lower()
+    for fn in sorted(os.listdir(pdir)):
+        if not fn.endswith(".json"):
+            continue
+        fp = os.path.join(pdir, fn)
+        if os.path.islink(fp) or not os.path.isfile(fp):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = str(data.get("id") or os.path.splitext(fn)[0]).strip()
+        name = str(data.get("name") or pid).strip()
+        if not pid or (ref != pid and ref_lower != name.lower()):
+            continue
+        wdir = ""
+        pres = data.get("projectResources")
+        res_list = pres.get("resources") if isinstance(pres, dict) else None
+        if isinstance(res_list, list):
+            for r in res_list:
+                if not isinstance(r, dict):
+                    continue
+                git_f = r.get("gitFolder")
+                furi = r.get("folderUri") or (git_f.get("folderUri") if isinstance(git_f, dict) else "") or ""
+                if isinstance(furi, str) and furi.startswith("file://"):
+                    cand = os.path.realpath(furi[len("file://"):])
+                    if os.path.isdir(cand):
+                        wdir = cand
+                        break
+        if not wdir:
+            raw_wd = data.get("workdir")
+            if isinstance(raw_wd, str) and raw_wd.strip():
+                cand = os.path.realpath(os.path.expanduser(raw_wd.strip()))
+                if os.path.isdir(cand):
+                    wdir = cand
+        if not wdir and name:
+            cand = os.path.join(home_dir, name)
+            if os.path.isdir(cand):
+                wdir = os.path.realpath(cand)
+        return {"id": pid, "name": name, "workdir": wdir}
+    return None
+
+
 def _entry_has_model_override(entry: Any) -> bool:
     """Return True when a config entry explicitly specifies model mode/value."""
     return isinstance(entry, dict) and any(
@@ -582,7 +781,35 @@ def has_group_model_override(handle: str, chat_id: Any) -> bool:
 
 
 def _load_team_config_unlocked() -> Dict[str, Any]:
-    data = _read_json(_config_file(), None)
+    cfg_path = _config_file()
+    _reject_symlink_config_file()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(cfg_path, flags)
+    except FileNotFoundError:
+        return {"version": 1, "bots": {}}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("team_config.json must not be a symlink") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ValueError(f"team_config.json path invalid: {exc}") from exc
+        return {"version": 1, "bots": {}}
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError("team_config.json must be a regular file")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1  # ownership transferred to file object
+            try:
+                data = json.load(f)
+            except Exception:
+                return {"version": 1, "bots": {}}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if not isinstance(data, dict):
         return {"version": 1, "bots": {}}
     bots = data.get("bots")
@@ -1778,6 +2005,7 @@ def dispatch_assignments(
     max_retries: Optional[int] = None,
     parent_job_id: str = "",
     auth_token: Optional[str] = None,
+    projects_dir: Optional[str] = None,
     _config_override_audit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate and enqueue 1..FAN_OUT_MAX delegation jobs atomically onto target bot inboxes."""
@@ -1923,7 +2151,9 @@ def dispatch_assignments(
     group_id = f"batch-{uuid.uuid4().hex[:8]}"
     created_jobs: List[Dict[str, Any]] = []
 
+    _reject_symlink_config_file()
     with _bus_lock():
+        _reject_symlink_config_file()
         eff_bus = _effective_bus_dir()
         roster_raw = _read_json(_roster_file(), {"bots": {}})
         cfg_raw = _load_team_config_unlocked()
@@ -2114,6 +2344,26 @@ def dispatch_assignments(
             and (not _is_external_agent_origin(arg_p_origin))
             and (not _is_external_agent_origin(eff_origin))
         )
+        _origin_skey_str = str(origin_scope_key or "").strip()
+        _origin_is_virtual_skey = _origin_skey_str.startswith(("web:", "room:", "team_mirror:", "bus:"))
+        _origin_group_cid = (
+            origin_chat_id
+            if (_is_strict_group_chat_id(origin_chat_id) and not _origin_is_virtual_skey)
+            else None
+        )
+        _inherited_gp_slug = None
+        _inherited_gp_wdir = ""
+        if _origin_group_cid is not None:
+            _reject_symlink_config_file()
+            _raw_gp = _read_group_project_from_cfg(cfg_raw, _origin_group_cid)
+            if _raw_gp:
+                _reg_gp = _lookup_registered_project(_raw_gp, projects_dir=projects_dir)
+                if _reg_gp:
+                    _inherited_gp_slug = _reg_gp["id"]
+                    _inherited_gp_wdir = _reg_gp.get("workdir") or ""
+                else:
+                    _inherited_gp_slug = _raw_gp
+
         for idx, ((spec, target, spec_team, child_origin), jid) in enumerate(zip(resolved_specs, job_ids)):
             prompt_str = str(spec.get("prompt") or "").strip()
             child_is_remote = _is_remote_origin(child_origin)
@@ -2185,6 +2435,23 @@ def dispatch_assignments(
                 prio_level = DISPATCH_PRIORITY_MAP[DEFAULT_DISPATCH_PRIORITY]
             req_browser = bool(spec.get("requires_browser", False))
 
+            _raw_spec_proj = str(spec.get("project") or "").strip()
+            _raw_spec_wdir = str(spec.get("workdir") or "").strip()
+            if _origin_group_cid is not None:
+                if not _raw_spec_proj and not _raw_spec_wdir and _inherited_gp_slug:
+                    job_project = _inherited_gp_slug
+                    job_workdir = _inherited_gp_wdir
+                elif _raw_spec_proj:
+                    _reg_spec = _lookup_registered_project(_raw_spec_proj, projects_dir=projects_dir)
+                    job_project = _reg_spec["id"] if _reg_spec else _raw_spec_proj
+                    job_workdir = _raw_spec_wdir
+                else:
+                    job_project = ""
+                    job_workdir = _raw_spec_wdir
+            else:
+                job_project = _raw_spec_proj
+                job_workdir = _raw_spec_wdir
+
             job = {
                 "job_id": jid,
                 "group_id": group_id,
@@ -2204,8 +2471,8 @@ def dispatch_assignments(
                 "from_bot": sender,
                 "target_bot": target["handle"],
                 "prompt": prompt_str,
-                "project": str(spec.get("project") or ""),
-                "workdir": str(spec.get("workdir") or ""),
+                "project": job_project,
+                "workdir": job_workdir,
                 "model": str(spec.get("model") or ""),
                 "effort": str(spec.get("effort") or ""),
                 "mode": final_mode,

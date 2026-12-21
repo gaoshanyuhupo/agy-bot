@@ -158,6 +158,7 @@ _VIEW_ONLY_WHEN_EMPTY_COMMANDS = frozenset({
     "/model",
     "/effort",
     "/project",
+    "/projects",
     "/team",
     "/bots",
     "/browser",

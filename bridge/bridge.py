@@ -623,12 +623,54 @@ def scope_key_for(chat_id, thread_id=None):
     return f"{int(chat_id)}"
 
 
+_NON_GROUP_SCOPE_PREFIXES = ("web:", "room:", "team_mirror:", "bus:")
+
+
+def _is_non_group_virtual_scope(scope_key):
+    s = str(scope_key or "").strip()
+    return bool(s and s.startswith(_NON_GROUP_SCOPE_PREFIXES))
+
+
+def _scope_belongs_to_group(scope_key, group_cid):
+    """Return True iff `scope_key` belongs strictly to negative group `group_cid`.
+
+    Excludes `web:`/`room:`/`team_mirror:`/`bus:` and avoids prefix collisions
+    such as `-100123` matching `-1001234`.
+    """
+    if type(group_cid) is not int or group_cid >= 0:
+        return False
+    s = str(scope_key or "").strip()
+    if not s or _is_non_group_virtual_scope(s):
+        return False
+    gid_str = str(group_cid)
+    return s == gid_str or s.startswith(gid_str + ":")
+
+
+def _collect_group_scope_keys(group_cid, *, extra_keys=()):
+    """Collect all existing state/session scope keys belonging strictly to `group_cid`."""
+    if type(group_cid) is not int or group_cid >= 0:
+        return []
+    found = [str(group_cid)]
+    for k in extra_keys:
+        if k and _scope_belongs_to_group(k, group_cid):
+            found.append(str(k))
+    with state_lock:
+        for k in list((state.get("scopes") or {}).keys()):
+            if _scope_belongs_to_group(k, group_cid):
+                found.append(str(k))
+    with session_lock:
+        for k in list(_session_pool.keys()):
+            if _scope_belongs_to_group(k, group_cid):
+                found.append(str(k))
+    return list(dict.fromkeys(found))
+
+
 def parse_scope_key(scope_key):
     """Decode `scope_key` back into `(chat_id: int|None, thread_id: int|None)`."""
     if not scope_key or scope_key == "default":
         return PRIMARY_CHAT_ID, None
     s = str(scope_key)
-    if s.startswith("web:"):
+    if _is_non_group_virtual_scope(s):
         return 0, None
     if ":" in s:
         c_part, t_part = s.split(":", 1)
@@ -792,15 +834,17 @@ def _sync_top_level_mirrors_locked():
 
 
 def _is_group_scope_key(scope_key):
+    if _is_non_group_virtual_scope(scope_key):
+        return False
     cid, _ = parse_scope_key(scope_key)
-    return bool(cid is not None and int(cid) < 0)
+    return bool(type(cid) is int and cid < 0)
 
 
 def _is_group_main_scope_key(scope_key):
-    if not scope_key or ":ro:" in str(scope_key):
+    if not scope_key or _is_non_group_virtual_scope(scope_key) or ":ro:" in str(scope_key):
         return False
     cid, tid = parse_scope_key(scope_key)
-    return bool(cid is not None and int(cid) < 0 and tid is None)
+    return bool(type(cid) is int and cid < 0 and tid is None)
 
 
 def _scope_model_from_bot_config(cfg=None, *, chat_id=None):
@@ -1136,7 +1180,7 @@ def current_project(scope_key=None):
         return sc.get("project") or None
 
 
-def list_agy_projects():
+def list_agy_projects(*, include_git_remote=True):
     """Return list of dicts: {id, name, workdir, repo_url} from ~/.gemini/config/projects/*.json."""
     items = []
     seen_ids = set()
@@ -1179,7 +1223,7 @@ def list_agy_projects():
                     if os.path.isdir(cand):
                         wdir = os.path.realpath(cand)
             final_wdir = wdir or WORKDIR
-            if not repo_url and os.path.isdir(os.path.join(final_wdir, ".git")):
+            if include_git_remote and not repo_url and os.path.isdir(os.path.join(final_wdir, ".git")):
                 try:
                     gr = subprocess.run(
                         ["git", "-C", final_wdir, "config", "--get", "remote.origin.url"],
@@ -1220,7 +1264,7 @@ def _resolve_bbw_group_chat_ids():
             continue
     try:
         cfg_path = os.path.join(_effective_bus_dir(), "team_config.json")
-        if os.path.isfile(cfg_path):
+        if os.path.isfile(cfg_path) and not os.path.islink(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as fh:
                 cfg = json.load(fh)
             if isinstance(cfg, dict):
@@ -1237,13 +1281,22 @@ def _resolve_bbw_group_chat_ids():
                 gmap = cfg.get("group_projects")
                 if isinstance(gmap, dict):
                     for gk, gv in gmap.items():
-                        if str(gv or "").strip() == "bbw":
-                            try:
-                                v = int(str(gk).strip())
-                                if v < 0:
-                                    ids.add(v)
-                            except ValueError:
-                                pass
+                        if not isinstance(gv, str):
+                            continue
+                        gv_clean = gv.strip()
+                        if not gv_clean:
+                            continue
+                        try:
+                            v = int(str(gk).strip())
+                        except ValueError:
+                            continue
+                        if v >= 0:
+                            continue
+                        if gv_clean == "bbw":
+                            ids.add(v)
+                        else:
+                            # Explicit non-bbw override in group_projects beats legacy bbw_chat_ids & env.
+                            ids.discard(v)
     except Exception:
         pass
     return ids
@@ -1255,21 +1308,171 @@ def _is_unify_bbw_project_enabled():
 
 
 def _resolve_default_group_project_for_scope(scope_key, explicit_project=None):
-    """Default brand-new BBW group sessions to `bbw` when unify switch is enabled and no explicit project is set."""
+    """Resolve effective default project for a negative group scope.
+
+    Precedence:
+    1. `explicit_project` if non-empty.
+    2. `team_config.json['group_projects'][str(chat_id)]` (any registered project, even when
+       `AGY_STUDIO_UNIFY_BBW_PROJECT=0`, strictly overriding legacy `bbw_chat_ids`).
+    3. Legacy `bbw` fallback ONLY when `group_projects` is unset/cleared and
+       `AGY_STUDIO_UNIFY_BBW_PROJECT=1`.
+    Virtual scopes (`web:`, `room:`, `team_mirror:`, `bus:`) always return `None`.
+    """
     if explicit_project:
         return explicit_project
-    if not _is_unify_bbw_project_enabled():
-        return None
     skey_str = str(scope_key or "").strip()
-    if not skey_str or skey_str.startswith(("web:", "room:", "team_mirror:", "bus:")):
+    if not skey_str or _is_non_group_virtual_scope(skey_str):
         return None
     cid, _tid = parse_scope_key(skey_str)
-    if cid is None or int(cid) >= 0 or int(cid) not in _resolve_bbw_group_chat_ids():
+    if type(cid) is not int or cid >= 0:
         return None
-    for item in list_agy_projects():
+    try:
+        gp_slug = bot_bus.get_group_project(cid)
+    except Exception:
+        gp_slug = None
+    if gp_slug:
+        for item in list_agy_projects(include_git_remote=False):
+            if gp_slug == item["id"] or gp_slug.lower() == item["name"].lower():
+                return item["id"]
+        return None
+    if not _is_unify_bbw_project_enabled():
+        return None
+    if cid not in _resolve_bbw_group_chat_ids():
+        return None
+    for item in list_agy_projects(include_git_remote=False):
         if item.get("id") == "bbw":
             return "bbw"
     return None
+
+
+def _sync_group_project_for_scope(scope_key, *, exec_scope_key=None):
+    """Sync a group scope (and optional `:ro:` sub-scope) against `group_projects[str(chat_id)]`.
+
+    Handles both switching to a registered project and resetting back to default/bbw fallback
+    when `group_projects[str(chat_id)]` is removed or cleared by another bot.
+    """
+    if team_mirror_runtime.current():
+        return {"synced": False, "changed": False, "project": None, "workdir": None, "group_project": None}
+    skey_str = str(scope_key or "").strip()
+    if not skey_str or _is_non_group_virtual_scope(skey_str):
+        return {"synced": False, "changed": False, "project": None, "workdir": None, "group_project": None}
+    group_cid = _group_chat_id_from_scope(skey_str)
+    if group_cid is None:
+        return {"synced": False, "changed": False, "project": None, "workdir": None, "group_project": None}
+
+    try:
+        gp_slug = bot_bus.get_group_project(group_cid)
+    except Exception:
+        return {"synced": False, "changed": False, "project": None, "workdir": None, "group_project": None}
+
+    legacy_bbw_mode = False
+    if gp_slug:
+        projs = list_agy_projects(include_git_remote=False)
+        target_pid = None
+        target_wdir = None
+        for item in projs:
+            if gp_slug == item["id"] or gp_slug.lower() == item["name"].lower():
+                target_pid = item["id"]
+                target_wdir = item["workdir"]
+                break
+        if target_pid is None:
+            return {"synced": False, "changed": False, "project": None, "workdir": None, "group_project": gp_slug}
+        is_def = (target_pid == "default-cli-project" and os.path.realpath(target_wdir or WORKDIR) == WORKDIR)
+        desired_pid = None if is_def else target_pid
+        desired_wdir = None if is_def else target_wdir
+    else:
+        with state_lock:
+            _sc_peek = _ensure_scope_locked(skey_str)
+            _cur_p_peek = _sc_peek.get("project") or None
+            _cur_w_peek = _sc_peek.get("workdir") or None
+            if exec_scope_key and exec_scope_key != skey_str:
+                _ro_peek = _ensure_scope_locked(exec_scope_key)
+                _ro_p_peek = _ro_peek.get("project") or None
+                _ro_w_peek = _ro_peek.get("workdir") or None
+            else:
+                _ro_p_peek = None
+                _ro_w_peek = None
+        if not any((_cur_p_peek, _cur_w_peek, _ro_p_peek, _ro_w_peek)):
+            return {"synced": True, "changed": False, "project": None, "workdir": None, "group_project": None}
+        fallback_pid = _resolve_default_group_project_for_scope(skey_str, explicit_project=None)
+        if fallback_pid == "bbw":
+            projs = list_agy_projects(include_git_remote=False)
+            legacy_bbw_mode = True
+            desired_pid = "bbw"
+            desired_wdir = next((it["workdir"] for it in projs if it.get("id") == "bbw"), None)
+        else:
+            desired_pid = None
+            desired_wdir = None
+
+    with state_lock:
+        sc = _ensure_scope_locked(skey_str)
+        cur_proj = sc.get("project") or None
+        cur_wdir = sc.get("workdir") or None
+        if legacy_bbw_mode and cur_proj in (None, "bbw") and (cur_proj == "bbw" or cur_wdir is None):
+            changed = False
+        elif desired_wdir is not None:
+            cur_wdir_real = os.path.realpath(os.path.expanduser(cur_wdir)) if cur_wdir else None
+            des_wdir_real = os.path.realpath(os.path.expanduser(desired_wdir))
+            changed = (cur_proj != desired_pid) or (cur_wdir_real != des_wdir_real)
+        else:
+            changed = (cur_proj != desired_pid) or (cur_wdir is not None)
+        if changed:
+            sc["project"] = desired_pid
+            sc["workdir"] = desired_wdir
+            sc["conversation_id"] = None
+            sc["pending_undo_notice"] = None
+            sc.pop("pending_undo_notice_cid", None)
+        main_changed = changed
+        ro_keys_to_invalidate = []
+        target_ro_keys = [exec_scope_key] if (exec_scope_key and exec_scope_key != skey_str) else []
+        if main_changed:
+            ro_prefix = f"{skey_str}:ro:"
+            for pk in list((state.get("scopes") or {}).keys()):
+                if pk.startswith(ro_prefix) and pk not in target_ro_keys:
+                    target_ro_keys.append(pk)
+        for rk in target_ro_keys:
+            ro_sc = _ensure_scope_locked(rk)
+            ro_proj = ro_sc.get("project") or None
+            ro_wdir = ro_sc.get("workdir") or None
+            if legacy_bbw_mode and ro_proj in (None, "bbw") and (ro_proj == "bbw" or ro_wdir is None):
+                ro_changed = False
+            elif desired_wdir is not None:
+                ro_wdir_real = os.path.realpath(os.path.expanduser(ro_wdir)) if ro_wdir else None
+                des_wdir_real = os.path.realpath(os.path.expanduser(desired_wdir))
+                ro_changed = (ro_proj != desired_pid) or (ro_wdir_real != des_wdir_real)
+            else:
+                ro_changed = (ro_proj != desired_pid) or (ro_wdir is not None)
+            if main_changed or ro_changed:
+                ro_sc["project"] = desired_pid
+                ro_sc["workdir"] = desired_wdir
+                ro_sc["conversation_id"] = None
+                ro_sc["pending_undo_notice"] = None
+                ro_sc.pop("pending_undo_notice_cid", None)
+                ro_keys_to_invalidate.append(rk)
+                changed = True
+
+    if changed:
+        save_state()
+        if main_changed:
+            invalidate_session("group_project_sync", scope_key=skey_str)
+        for rk in ro_keys_to_invalidate:
+            invalidate_session("group_project_sync", scope_key=rk)
+        if main_changed:
+            with session_lock:
+                pool_ro_keys = [
+                    pk for pk in list(_session_pool.keys())
+                    if pk.startswith(f"{skey_str}:ro:") and pk not in ro_keys_to_invalidate
+                ]
+            for rk in pool_ro_keys:
+                invalidate_session("group_project_sync", scope_key=rk)
+
+    return {
+        "synced": True,
+        "changed": changed,
+        "project": desired_pid,
+        "workdir": desired_wdir,
+        "group_project": gp_slug,
+    }
 
 
 def _record_session_origin_safe(
@@ -1425,9 +1628,10 @@ def _current_bot_handle():
 
 def _group_chat_id_from_scope(scope_key=None):
     """Return strict negative integer group chat_id parsed from `scope_key`, or None."""
-    if not scope_key or str(scope_key).startswith(("room:", "bus:", "team_mirror:")):
+    s = str(scope_key or "").strip()
+    if not s or _is_non_group_virtual_scope(s):
         return None
-    cid, _ = parse_scope_key(scope_key)
+    cid, _ = parse_scope_key(s)
     return cid if (type(cid) is int and cid < 0) else None
 
 
@@ -6848,6 +7052,9 @@ def _describe_active_busy_task():
         desc = f"【{lbl}】（单号 {active_jid}）" if lbl else f"派单 {active_jid}"
         return True, desc, pending
     if active_scope:
+        sc_str = str(active_scope)
+        if sc_str.startswith(("web:", "room:", "team_mirror:")):
+            return True, "后台私聊任务（已隔离上下文）", pending
         sc_cid, _ = parse_scope_key(active_scope)
         if (sc_cid and int(sc_cid) > 0) or (active_chat and int(active_chat) > 0):
             return True, "后台私聊任务（已隔离上下文）", pending
@@ -7293,6 +7500,15 @@ def run_agy(
             chain_id=chain_id,
         )
 
+    if (
+        not team_mirror_runtime.current()
+        and not is_web_turn
+        and override_project is None
+        and override_workdir is None
+        and _group_chat_id_from_scope(skey) is not None
+    ):
+        _sync_group_project_for_scope(skey, exec_scope_key=exec_skey)
+
     with state_lock:
         sc = _ensure_scope_locked(skey)
         mode = "safe" if session_readonly else sc.get("mode", "auto")
@@ -7307,7 +7523,7 @@ def run_agy(
             undo_notice = None
         else:
             conv = override_cid if override_cid is not None else sc.get("conversation_id")
-            if conv is None and project is None and not is_web_turn:
+            if conv is None and project is None and not is_web_turn and not team_mirror_runtime.current():
                 project = _resolve_default_group_project_for_scope(skey, explicit_project=project)
             by_cid_notices = state.get("pending_undo_notices_by_cid")
             if is_web_turn:
@@ -10163,7 +10379,7 @@ def scheduler_loop():
 def _resolve_project_id_by_name_or_id(raw_proj):
     if not raw_proj:
         return None
-    for item in list_agy_projects():
+    for item in list_agy_projects(include_git_remote=False):
         if raw_proj == item["id"] or raw_proj.lower() == item["name"].lower():
             return item["id"]
     return raw_proj
@@ -10557,15 +10773,52 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     else:
         _raw_bus_cid = 0
     _bus_group_cid = _raw_bus_cid if _raw_bus_cid < 0 else None
+    _explicit_proj = str(job.get("project") or "").strip() if _bus_group_cid is not None else ""
+    _explicit_wdir = str(job.get("workdir") or "").strip() if _bus_group_cid is not None else ""
+    if _bus_group_cid is not None and not (_explicit_proj and _explicit_wdir):
+        # Sync local group state before resolving defaults so a reset group cannot leak stale state.
+        # Jobs with both explicit project and workdir (PG6 in-flight jobs) stay completely untouched.
+        _sync_group_project_for_scope(str(_bus_group_cid))
     cfg = _current_bot_cfg(chat_id=_bus_group_cid)
-    sc = get_scope_state(PRIMARY_SCOPE_KEY)
-    exec_workdir = job.get("workdir") or cfg.get("default_workdir") or sc.get("workdir") or WORKDIR
-    exec_workdir = os.path.realpath(os.path.expanduser(exec_workdir))
-    if not os.path.isdir(exec_workdir):
-        exec_workdir = WORKDIR
-
-    raw_proj = job.get("project") or cfg.get("default_project") or ""
-    exec_project = _resolve_project_id_by_name_or_id(raw_proj)
+    if _bus_group_cid is not None:
+        # Strict group isolation: NEVER fall back to PRIMARY_SCOPE_KEY (DM).
+        # Precedence: job explicit -> group_projects[_bus_group_cid] -> cfg default -> WORKDIR.
+        _gp_slug = ""
+        _gp_wdir = ""
+        if not _explicit_proj and not _explicit_wdir:
+            try:
+                _gp_slug = bot_bus.get_group_project(_bus_group_cid) or ""
+            except Exception:
+                _gp_slug = ""
+            if _gp_slug:
+                for _item in list_agy_projects(include_git_remote=False):
+                    if _gp_slug == _item["id"] or _gp_slug.lower() == _item["name"].lower():
+                        _gp_slug = _item["id"]
+                        _gp_wdir = _item["workdir"]
+                        break
+        raw_proj = _explicit_proj or _gp_slug or str(cfg.get("default_project") or "").strip()
+        _raw_wdir = _explicit_wdir or _gp_wdir or cfg.get("default_workdir") or WORKDIR
+        if not _explicit_wdir and not _gp_wdir and raw_proj:
+            for _item in list_agy_projects(include_git_remote=False):
+                if raw_proj == _item["id"] or raw_proj.lower() == _item["name"].lower():
+                    _raw_wdir = _item["workdir"]
+                    break
+        exec_workdir = os.path.realpath(os.path.expanduser(_raw_wdir))
+        if not os.path.isdir(exec_workdir):
+            exec_workdir = WORKDIR
+        exec_project = _resolve_project_id_by_name_or_id(raw_proj)
+        exec_effort = job.get("effort") or cfg.get("default_effort") or ENV_BOT_EFFORT or None
+        exec_mode = job.get("mode") or "auto"
+    else:
+        sc = get_scope_state(PRIMARY_SCOPE_KEY)
+        exec_workdir = job.get("workdir") or cfg.get("default_workdir") or sc.get("workdir") or WORKDIR
+        exec_workdir = os.path.realpath(os.path.expanduser(exec_workdir))
+        if not os.path.isdir(exec_workdir):
+            exec_workdir = WORKDIR
+        raw_proj = job.get("project") or cfg.get("default_project") or ""
+        exec_project = _resolve_project_id_by_name_or_id(raw_proj)
+        exec_effort = job.get("effort") or sc.get("effort") or ENV_BOT_EFFORT or None
+        exec_mode = job.get("mode") or sc.get("mode") or "auto"
     job_model_override = (job.get("model") or "").strip()
     if job_model_override and job_model_override != MODEL_FOLLOW_DM:
         exec_model = job_model_override
@@ -10577,8 +10830,6 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             exec_model = _resolve_dm_effective_model()
         else:
             exec_model = ENV_BOT_MODEL or None
-    exec_effort = job.get("effort") or sc.get("effort") or ENV_BOT_EFFORT or None
-    exec_mode = job.get("mode") or sc.get("mode") or "auto"
     config_fp_err = None
     try:
         bot_bus.verify_job_config_fingerprint(
@@ -14111,9 +14362,12 @@ def _latest_session_for_project(project_id, workdir, exclude_cids=None):
         return None
 
 
-def _switch_project(target_arg, scope_key=None):
+def _switch_project(target_arg, scope_key=None, *, updated_by=""):
     """Switch active Antigravity CLI project & workdir for `scope_key`. Returns (ok, info_dict_or_err)."""
+    if team_mirror_runtime.current():
+        return False, "Team context: /project is unavailable."
     skey = scope_key or PRIMARY_SCOPE_KEY
+    group_cid = _group_chat_id_from_scope(skey)
     arg_clean = (target_arg or "").strip()
     projs = list_agy_projects()
     matched = None
@@ -14141,8 +14395,48 @@ def _switch_project(target_arg, scope_key=None):
         return False, f"未找到项目 <code>{html_mod.escape(arg_clean)}</code>（输入 <code>/project</code> 查看列表）"
 
     is_default = (matched["id"] == "default-cli-project" and os.path.realpath(matched["workdir"]) == WORKDIR)
+    if group_cid is not None and not is_default and not matched.get("id"):
+        return False, "群内仅允许切换至已注册项目或 <code>default</code>/<code>reset</code>/<code>clear</code>，禁止写入未注册路径。"
+
     new_pid = None if is_default else matched["id"]
     new_wdir = None if is_default else matched["workdir"]
+
+    if group_cid is not None:
+        try:
+            bot_bus.set_group_project(
+                group_cid,
+                None if is_default else matched["id"],
+                updated_by=updated_by,
+            )
+        except ValueError as exc:
+            return False, f"群项目保存失败：<code>{html_mod.escape(str(exc))}</code>"
+        target_skeys = _collect_group_scope_keys(group_cid, extra_keys=(skey,))
+        resume_cid = None
+        with state_lock:
+            for tk in target_skeys:
+                sc_t = _ensure_scope_locked(tk)
+                cur_t_proj = sc_t.get("project") or None
+                cur_t_wdir = sc_t.get("workdir") or None
+                same_t = (cur_t_proj == new_pid) and (cur_t_wdir == new_wdir)
+                sc_t["project"] = new_pid
+                sc_t["workdir"] = new_wdir
+                if not same_t:
+                    sc_t["conversation_id"] = None
+                    sc_t["pending_undo_notice"] = None
+                    sc_t.pop("pending_undo_notice_cid", None)
+                if tk == skey and same_t:
+                    resume_cid = sc_t.get("conversation_id")
+        save_state()
+        for tk in target_skeys:
+            invalidate_session("project_switch", scope_key=tk)
+        return True, {
+            "id": matched["id"] or "default-cli-project",
+            "name": matched["name"],
+            "workdir": matched["workdir"],
+            "repo_url": matched.get("repo_url") or "",
+            "conversation_id": resume_cid,
+        }
+
     with state_lock:
         prim_scope = state.get("primary_scope") or PRIMARY_SCOPE_KEY
         cur_sc = (state.get("scopes") or {}).get(skey) or {}
@@ -14174,9 +14468,15 @@ def _switch_project(target_arg, scope_key=None):
     }
 
 
-def cmd_project(chat_id, arg, thread_id=None, scope_key=None):
+def cmd_project(chat_id, arg, thread_id=None, scope_key=None, from_user=None):
+    if team_mirror_runtime.current():
+        send(chat_id, "Team context: this command is not isolation-adapted and is unavailable.",
+             thread_id=team_mirror_runtime.current()["thread_id"])
+        return
     skey = scope_key or scope_key_for(chat_id, thread_id)
     if not arg:
+        if _group_chat_id_from_scope(skey) is not None:
+            _sync_group_project_for_scope(skey)
         cur_p = current_project(skey) or "default-cli-project"
         cur_w = current_workdir(skey)
         projs = list_agy_projects()
@@ -14195,7 +14495,19 @@ def cmd_project(chat_id, arg, thread_id=None, scope_key=None):
              reply_markup=make_project_keyboard(cur_p, scope_key=skey), thread_id=thread_id)
         return
 
-    ok, info = _switch_project(arg, scope_key=skey)
+    role = _get_user_role(chat_id, from_user=from_user, allow_uid_fallback=False)
+    if role != "admin":
+        send(
+            chat_id,
+            access_control.format_rbac_denied_message("/project"),
+            parse_mode="HTML",
+            thread_id=thread_id,
+        )
+        return
+    actor_raw = ""
+    if isinstance(from_user, dict):
+        actor_raw = str(from_user.get("username") or from_user.get("id") or "")
+    ok, info = _switch_project(arg, scope_key=skey, updated_by=actor_raw)
     if not ok:
         send(chat_id, f"⚠️ {info}", parse_mode="HTML", thread_id=thread_id)
         return
@@ -17155,6 +17467,7 @@ def cmd_delegate(chat_id, raw_rest="", thread_id=None, scope_key=None, origin_ms
             origin_thread_id=norm_tid,
             origin_msg_id=origin_msg_id,
             default_notify_group=(int(chat_id or 0) < 0 and BUS_CHAT_MODE == "conversational"),
+            projects_dir=PROJECTS_DIR,
         )
     except Exception as e:
         send(chat_id, f"⚠️ 直派失败：<code>{html_mod.escape(str(e))}</code>", parse_mode="HTML", thread_id=norm_tid)
@@ -17254,7 +17567,7 @@ def cmd_status(chat_id, thread_id=None, scope_key=None):
         active_is_private = False
         if active_scope:
             sc_str = str(active_scope)
-            if sc_str.startswith("web:"):
+            if sc_str.startswith(("web:", "room:", "team_mirror:")):
                 active_is_private = True
             elif sc_str.startswith("bus:"):
                 job_id_hint = _active_bus_job_id or sc_str[4:]
@@ -18100,6 +18413,43 @@ def _handle_callback_resolved(cb):
         exact_chat = (msg.get("chat") or {}).get("id")
         _handle_approval_callback(cb_id, exact_chat, thread_id, msg_id, panel_data, from_user=from_user)
         return
+    # Project change callbacks MUST be intercepted BEFORE any default `from_user.id` chat_id fallback.
+    if isinstance(panel_data, str) and (panel_data.startswith("project:") or panel_data.startswith("proj:")):
+        exact_chat = (msg.get("chat") or {}).get("id")
+        if type(exact_chat) is not int or exact_chat == 0:
+            tg("answerCallbackQuery", callback_query_id=cb_id,
+               text="🔒 项目切换回调缺少有效会话 ID，已拒绝", show_alert=True)
+            return
+        cb_role = _get_user_role(exact_chat, from_user=from_user, allow_uid_fallback=False)
+        if cb_role != "admin":
+            tg("answerCallbackQuery", callback_query_id=cb_id,
+               text=access_control.format_rbac_denied_message(panel_data, is_callback=True), show_alert=True)
+            return
+        if team_mirror_runtime.current():
+            tg("answerCallbackQuery", callback_query_id=cb_id,
+               text="Team context: /project is unavailable.", show_alert=True)
+            return
+        cb_skey = scope_key_for(exact_chat, thread_id)
+        target_pid = panel_data.split(":", 1)[1]
+        actor_raw = ""
+        if isinstance(from_user, dict):
+            actor_raw = str(from_user.get("username") or from_user.get("id") or "")
+        ok, info = _switch_project(target_pid, scope_key=cb_skey, updated_by=actor_raw)
+        if ok:
+            tg("answerCallbackQuery", callback_query_id=cb_id, text=f"Project → {info['name']}")
+            if msg_id:
+                kb = make_project_keyboard(info["id"], scope_key=cb_skey)
+                tg("editMessageReplyMarkup", chat_id=exact_chat, message_id=msg_id, reply_markup=kb)
+            sess_note = f"续接会话 <code>{info['conversation_id'][:8]}</code>" if info["conversation_id"] else "新建会话"
+            send(
+                exact_chat,
+                f"✅ 已切换至项目 <b>{html_mod.escape(info['name'])}</b> (<code>{html_mod.escape(info['workdir'])}</code> · {sess_note})",
+                parse_mode="HTML",
+                thread_id=thread_id,
+            )
+        else:
+            tg("answerCallbackQuery", callback_query_id=cb_id, text="Project not found", show_alert=True)
+        return
     chat_id = msg.get("chat", {}).get("id") or from_user.get("id")
     if isinstance(panel_data, str) and (panel_data.startswith(("team:", "~tp"))
                                         or panel_data == "action:team"):
@@ -18518,25 +18868,7 @@ def _handle_callback_resolved(cb):
 
     elif data == "action:project":
         tg("answerCallbackQuery", callback_query_id=cb_id)
-        cmd_project(chat_id, "", thread_id=thread_id, scope_key=skey)
-
-    elif data.startswith("project:"):
-        target_pid = data.split(":", 1)[1]
-        ok, info = _switch_project(target_pid, scope_key=skey)
-        if ok:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text=f"Project → {info['name']}")
-            if msg_id:
-                kb = make_project_keyboard(info["id"], scope_key=skey)
-                tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg_id, reply_markup=kb)
-            sess_note = f"续接会话 <code>{info['conversation_id'][:8]}</code>" if info["conversation_id"] else "新建会话"
-            send(
-                chat_id,
-                f"✅ 已切换至项目 <b>{html_mod.escape(info['name'])}</b> (<code>{html_mod.escape(info['workdir'])}</code> · {sess_note})",
-                parse_mode="HTML",
-                thread_id=thread_id,
-            )
-        else:
-            tg("answerCallbackQuery", callback_query_id=cb_id, text="Project not found", show_alert=True)
+        cmd_project(chat_id, "", thread_id=thread_id, scope_key=skey, from_user=from_user)
 
     elif data == "action:model":
         tg("answerCallbackQuery", callback_query_id=cb_id)
@@ -19523,7 +19855,7 @@ def handle_message(msg):
         elif cmd in ("/schedule", "/cron", "/timer", "/timers"):
             cmd_schedule(chat_id, raw_rest, thread_id=thread_id, scope_key=skey)
         elif cmd in ("/project", "/projects"):
-            cmd_project(chat_id, raw_rest, thread_id=thread_id, scope_key=skey)
+            cmd_project(chat_id, raw_rest, thread_id=thread_id, scope_key=skey, from_user=from_user)
         elif cmd == "/model":
             cmd_model(chat_id, raw_rest, thread_id=thread_id, scope_key=skey)
         elif cmd in ("/browser", "/profile"):
