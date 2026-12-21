@@ -59,6 +59,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "memory_guard.py",
     "formatting.py",
     "access_control.py",
+    "action_approval.py",
     "model_failover.py",
     "provider_reply_gate.py",
     "cost_usage.py",

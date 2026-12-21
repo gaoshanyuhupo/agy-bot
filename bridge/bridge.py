@@ -87,6 +87,11 @@ except ImportError:
     from bridge import access_control
 
 try:
+    import action_approval
+except ImportError:
+    from bridge import action_approval
+
+try:
     import model_failover
 except ImportError:
     from bridge import model_failover
@@ -10574,6 +10579,20 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             exec_model = ENV_BOT_MODEL or None
     exec_effort = job.get("effort") or sc.get("effort") or ENV_BOT_EFFORT or None
     exec_mode = job.get("mode") or sc.get("mode") or "auto"
+    config_fp_err = None
+    try:
+        bot_bus.verify_job_config_fingerprint(
+            job,
+            effective_context={
+                "workdir": exec_workdir,
+                "mode": exec_mode,
+                "project": raw_proj,
+                "team_id": job.get("team_id") or "",
+            },
+        )
+    except action_approval.ApprovalError as fp_exc:
+        _changed = fp_exc.payload.get("changed_fields") or []
+        config_fp_err = f"CONFIG_FINGERPRINT_MISMATCH: changed_fields={_changed}"
     from_bot = job.get("from_bot") or "coordinator"
     thread_key = (job.get("thread_key") or "").strip()
     resume_cid = (job.get("resume_cid") or "").strip()
@@ -10619,7 +10638,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
 
     mirror_msg_id = None
     label = job.get("label") or (job.get("prompt") or "")[:36]
-    if mirror_chat and not browser_slot_err:
+    if mirror_chat and not browser_slot_err and not config_fp_err:
         if BUS_CHAT_MODE == "conversational":
             receipt_html = (
                 f"👋 收到来自 <code>@{html_mod.escape(from_bot)}</code> 的派单，我开始处理："
@@ -10675,6 +10694,13 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
     job_tainted = bool(job.get("tainted", False)) or bool(job.get("untrusted", False)) or bool(job.get("readonly", False))
 
     try:
+        if config_fp_err:
+            final_status = "error"
+            err_code = "CONFIG_FINGERPRINT_MISMATCH"
+            err_msg = config_fp_err
+            usage = _summarize_driver_usage(None, started_ts)
+            log("Bus job %s aborted fail-closed: %s" % (job_id, err_msg))
+            return
         if browser_slot_err:
             final_status = "error"
             err_code = "BROWSER_SLOT_BUSY"
@@ -18008,14 +18034,73 @@ def handle_callback(cb):
         return None
 
 
+def _default_approval_store():
+    return action_approval.ApprovalStore(os.path.join(_effective_bus_dir(), "approvals"))
+
+
+def _handle_approval_callback(cb_id, exact_chat, thread_id, msg_id, data, from_user=None):
+    # Strictly fail-closed: NO sender-ID fallback, admin role only, origin_chat_id bound.
+    if type(exact_chat) is not int or exact_chat == 0:
+        tg("answerCallbackQuery", callback_query_id=cb_id,
+           text="🔒 审批回调缺少有效会话 ID，已拒绝", show_alert=True)
+        return
+    role = _get_user_role(exact_chat, from_user=from_user, allow_uid_fallback=False)
+    if role != "admin":
+        tg("answerCallbackQuery", callback_query_id=cb_id,
+           text=access_control.format_rbac_denied_message("approval", is_callback=True), show_alert=True)
+        return
+    parsed = action_approval.parse_approval_callback_data(data)
+    if parsed is None:
+        tg("answerCallbackQuery", callback_query_id=cb_id,
+           text="无效的审批按钮数据", show_alert=True)
+        return
+    decision, approval_id = parsed
+    actor_raw = ""
+    if isinstance(from_user, dict):
+        actor_raw = str(from_user.get("username") or from_user.get("id") or "")
+    actor_raw = actor_raw.strip() or f"uid_{exact_chat}"
+    store = _default_approval_store()
+    try:
+        rec = store.decide_approval(
+            approval_id,
+            decision,
+            decided_by=actor_raw,
+            chat_id=exact_chat,
+            allow_cross_chat=False,
+        )
+    except action_approval.ApprovalError as exc:
+        safe_txt = f"🔒 {exc.error_code}"
+        tg("answerCallbackQuery", callback_query_id=cb_id, text=safe_txt[:180], show_alert=True)
+        return
+    verdict = "已批准" if rec.get("status") == "approved" else "已拒绝"
+    tg("answerCallbackQuery", callback_query_id=cb_id, text=f"{verdict} ({approval_id})")
+    if msg_id:
+        safe_action = html_mod.escape(action_approval._redact_text(str(rec.get("action") or "")))
+        safe_actor = html_mod.escape(action_approval._redact_text(actor_raw))
+        tg("editMessageText", chat_id=exact_chat, message_id=msg_id,
+           text=(
+               f"{'✅' if rec.get('status') == 'approved' else '❌'} <b>审批{verdict}</b>\n"
+               f"• 审批单：<code>{html_mod.escape(approval_id)}</code>\n"
+               f"• 动作：<code>{safe_action}</code>\n"
+               f"• 处理人：<code>{safe_actor}</code>"
+           ),
+           parse_mode="HTML",
+           reply_markup={"inline_keyboard": []})
+
+
 def _handle_callback_resolved(cb):
     cb_id = cb.get("id")
     from_user = cb.get("from", {})
     msg = cb.get("message", {})
-    chat_id = msg.get("chat", {}).get("id") or from_user.get("id")
     thread_id = _extract_thread_id(msg)
     msg_id = msg.get("message_id")
     panel_data = cb.get("data", "")
+    # Approval callbacks MUST be intercepted BEFORE any default `from_user.id` chat_id fallback.
+    if isinstance(panel_data, str) and panel_data.startswith("apv:"):
+        exact_chat = (msg.get("chat") or {}).get("id")
+        _handle_approval_callback(cb_id, exact_chat, thread_id, msg_id, panel_data, from_user=from_user)
+        return
+    chat_id = msg.get("chat", {}).get("id") or from_user.get("id")
     if isinstance(panel_data, str) and (panel_data.startswith(("team:", "~tp"))
                                         or panel_data == "action:team"):
         # Panel callbacks never use a sender-ID fallback for a missing chat.

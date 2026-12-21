@@ -323,6 +323,10 @@ _FORBIDDEN_DISPATCH_SPEC_KEYS = frozenset(
         "lb_takeover_kind",
         "lb_session_gen",
         "lb_takeover_gen",
+        "config_override_audit",
+        "_config_override_audit",
+        "config_fingerprint",
+        "config_fingerprint_meta",
     }
 )
 
@@ -1134,6 +1138,32 @@ def _federation_mod():
         return None
 
 
+def _action_approval_mod():
+    try:
+        if __package__:
+            from . import action_approval as _apv  # type: ignore
+        else:
+            import action_approval as _apv  # type: ignore
+        return _apv
+    except ImportError:
+        return None
+
+
+def verify_job_config_fingerprint(
+    job: Dict[str, Any],
+    effective_context: Optional[Dict[str, Any]] = None,
+    *,
+    strict: Optional[bool] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Verify a job's persisted `config_fingerprint` (fail-closed on drift/tamper)."""
+    apv_mod = _action_approval_mod()
+    if apv_mod is None:
+        return {"ok": True, "legacy": True, "changed_fields": []}
+    eff_strict = apv_mod.is_strict_config_fingerprint(env=env, override=strict)
+    return apv_mod.verify_config_fingerprint(job, effective_context=effective_context, strict=eff_strict)
+
+
 def _reject_unsafe_actor_id(raw: Any, *, field: str = "agent_id") -> str:
     """Fail-closed against path traversal, null bytes, or illegal dots in actor/agent IDs."""
     if not isinstance(raw, str):
@@ -1748,6 +1778,7 @@ def dispatch_assignments(
     max_retries: Optional[int] = None,
     parent_job_id: str = "",
     auth_token: Optional[str] = None,
+    _config_override_audit: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate and enqueue 1..FAN_OUT_MAX delegation jobs atomically onto target bot inboxes."""
     _reject_unsafe_actor_id(from_bot, field="from_bot")
@@ -2233,6 +2264,13 @@ def dispatch_assignments(
                 job["target_driver"] = str(target.get("driver") or "")
                 job["target_transport"] = str(target.get("transport") or "")
                 job["target_kind"] = str(target.get("kind") or "")
+            _apv_mod = _action_approval_mod()
+            if _apv_mod is not None:
+                _fp_info = _apv_mod.build_config_fingerprint_meta(job)
+                job["config_fingerprint"] = _fp_info["config_fingerprint"]
+                job["config_fingerprint_meta"] = _fp_info["config_fingerprint_meta"]
+            if _config_override_audit is not None:
+                job["config_override_audit"] = dict(_config_override_audit)
             _atomic_write_json(_job_path(jid), job)
             _drop_inbox_packet_unlocked(
                 target["handle"],
@@ -3630,6 +3668,11 @@ def dispatch_jobs_in_dir(
                     "usage": {},
                 }
                 safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "", jid)
+                _apv_mod = _action_approval_mod()
+                if _apv_mod is not None:
+                    _fp_info = _apv_mod.build_config_fingerprint_meta(job)
+                    job["config_fingerprint"] = _fp_info["config_fingerprint"]
+                    job["config_fingerprint_meta"] = _fp_info["config_fingerprint_meta"]
                 _atomic_write_json(os.path.join(jobs_dir, f"{safe_id}.json"), job)
 
                 bot_inbox = os.path.join(inbox_dir, th)
@@ -3802,8 +3845,13 @@ def reconcile_job(
     acceptance_evidence: Optional[List[Dict[str, Any]]] = None,
     auth_token: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
+    approval_id: Optional[str] = None,
+    require_approval: Optional[bool] = None,
+    approval_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Reconcile an `unknown_effect` job with strict coordinator RBAC and audit trail."""
+    if require_approval is not None and type(require_approval) is not bool:
+        raise ValueError("require_approval must be a boolean")
     _reject_unsafe_actor_id(requester_bot, field="requester_bot")
     req = normalize_handle(requester_bot or "")
     if not req:
@@ -3896,6 +3944,32 @@ def reconcile_job(
 
         now = time.time()
         clean_note = str(note or "").strip()[:1000]
+
+        apv_mod = _action_approval_mod()
+        if apv_mod is not None and apv_mod.is_approval_required(env=eff_env, override=require_approval):
+            store = approval_store or apv_mod.ApprovalStore(os.path.join(eff_bus, "approvals"))
+            origin_cid = job.get("origin_chat_id")
+            origin_tid = job.get("origin_thread_id")
+            canonical_args = {
+                "action": "reconcile",
+                "job_id": job_id,
+                "resolution": res_norm,
+                "note": clean_note,
+                "result_text": str(result_text or ""),
+                "error": str(error or ""),
+                "acceptance_evidence": acceptance_evidence,
+            }
+            store.require_or_consume(
+                approval_id,
+                "team_job.reconcile",
+                canonical_args,
+                actor_id=req,
+                team_id=job_team_id,
+                origin_chat_id=(origin_cid if type(origin_cid) is int else 0),
+                origin_thread_id=(origin_tid if type(origin_tid) is int else None),
+                summary=f"reconcile {job_id} -> {res_norm}",
+            )
+
         audit_entry: Dict[str, Any] = {
             "actor": req,
             "reconciled_at": now,
@@ -3951,7 +4025,18 @@ def retry_job(
     caller_tainted: Optional[bool] = None,
     caller_max_runtime_mode: Optional[str] = None,
     auth_token: Optional[str] = None,
+    approval_id: Optional[str] = None,
+    allow_config_override: bool = False,
+    config_overrides: Optional[Dict[str, Any]] = None,
+    strict_config_fingerprint: Optional[bool] = None,
+    approval_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
+    if type(allow_config_override) is not bool:
+        raise ValueError("allow_config_override must be a boolean")
+    if strict_config_fingerprint is not None and type(strict_config_fingerprint) is not bool:
+        raise ValueError("strict_config_fingerprint must be a boolean")
+    if config_overrides is not None and not isinstance(config_overrides, dict):
+        raise ValueError("config_overrides must be a dict")
     if requester_bot:
         _reject_unsafe_actor_id(requester_bot, field="requester_bot")
     # P0-1: Read current session security context (caller args monotonically intersected with env)
@@ -4034,6 +4119,116 @@ def retry_job(
             else:
                 reg_caller_trust = raw_reg_caller_trust
     eff_team_id = eff_caller_team or prev_team_id
+
+    # AP7: Config-fingerprint drift verification & optional approved override
+    apv_mod = _action_approval_mod()
+    config_override_audit: Optional[Dict[str, Any]] = None
+    override_fields: Dict[str, Any] = {}
+    if config_overrides:
+        if apv_mod is not None:
+            bad_ov = [k for k in config_overrides.keys() if k not in apv_mod.CONFIG_FINGERPRINT_FIELDS]
+            if bad_ov:
+                raise ValueError(f"Unsupported config_overrides field(s): {sorted(bad_ov)}")
+        override_fields = dict(config_overrides)
+
+    if apv_mod is not None:
+        eff_strict_fp = apv_mod.is_strict_config_fingerprint(override=strict_config_fingerprint)
+        stored_meta_raw = prev.get("config_fingerprint_meta")
+        stored_meta = stored_meta_raw if isinstance(stored_meta_raw, dict) else None
+        base_ro = bool(prev.get("readonly", False)) or bool(stored_meta.get("readonly", False) if stored_meta else False)
+        base_untr = (
+            bool(prev.get("untrusted", False))
+            or bool(prev.get("tainted", False))
+            or bool(stored_meta.get("untrusted", False) if stored_meta else False)
+        )
+        # Never allow weakening readonly/untrusted via override (even with approval_id).
+        if "readonly" in override_fields:
+            if type(override_fields["readonly"]) is not bool:
+                raise ValueError("config_overrides.readonly must be a boolean")
+            if base_ro and not override_fields["readonly"]:
+                raise PermissionError("PRIVILEGE_ESCALATION_DENIED: readonly cannot be weakened by config override")
+        if "untrusted" in override_fields:
+            if type(override_fields["untrusted"]) is not bool:
+                raise ValueError("config_overrides.untrusted must be a boolean")
+            if base_untr and not override_fields["untrusted"]:
+                raise PermissionError("PRIVILEGE_ESCALATION_DENIED: untrusted cannot be weakened by config override")
+        for _bk in ("worktree", "worktree_strict", "require_evidence", "retryable"):
+            if _bk in override_fields and type(override_fields[_bk]) is not bool:
+                raise ValueError(f"config_overrides.{_bk} must be a boolean")
+
+        fp_changed: List[str] = []
+        fp_legacy = not (isinstance(prev.get("config_fingerprint"), str) and prev["config_fingerprint"].strip())
+        try:
+            apv_mod.verify_config_fingerprint(prev, strict=eff_strict_fp)
+        except apv_mod.ApprovalError as fp_exc:
+            fp_changed = list(fp_exc.payload.get("changed_fields") or ["config_fingerprint"])
+
+        candidate_job = dict(prev)
+        if override_fields and stored_meta is not None and fp_changed:
+            for _fk in apv_mod.CONFIG_FINGERPRINT_FIELDS:
+                if _fk in stored_meta:
+                    candidate_job[_fk] = stored_meta[_fk]
+        if override_fields:
+            candidate_job.update(override_fields)
+            base_for_diff = (
+                apv_mod.build_config_fingerprint_meta(stored_meta)["config_fingerprint_meta"]
+                if stored_meta is not None
+                else apv_mod.build_config_fingerprint_meta(prev)["config_fingerprint_meta"]
+            )
+            cand_meta = apv_mod.build_config_fingerprint_meta(candidate_job)["config_fingerprint_meta"]
+            ov_changed = apv_mod.diff_config_fingerprint_fields(base_for_diff, cand_meta)
+            fp_changed = sorted(set(fp_changed) | set(ov_changed))
+
+        if fp_changed:
+            # Re-verify readonly/untrusted cannot be weakened even by on-disk tamper + approval_id
+            cand_ro = bool(candidate_job.get("readonly", False))
+            cand_untr = bool(candidate_job.get("untrusted", False))
+            if (base_ro and not cand_ro) or (base_untr and not cand_untr):
+                raise PermissionError(
+                    "PRIVILEGE_ESCALATION_DENIED: readonly/untrusted cannot be weakened by config override"
+                )
+            if not (allow_config_override is True and isinstance(approval_id, str) and approval_id.strip()):
+                raise apv_mod.ApprovalError(
+                    "CONFIG_FINGERPRINT_MISMATCH",
+                    f"CONFIG_FINGERPRINT_MISMATCH: changed_fields={fp_changed}",
+                    http_status=409,
+                    payload={"changed_fields": fp_changed},
+                )
+            old_fp = (
+                str(prev.get("config_fingerprint") or "").strip().lower()
+                if not fp_legacy
+                else apv_mod.build_config_fingerprint_meta(prev)["config_fingerprint"]
+            )
+            new_fp = apv_mod.build_config_fingerprint_meta(candidate_job)["config_fingerprint"]
+            store = approval_store or apv_mod.ApprovalStore(os.path.join(eff_bus, "approvals"))
+            norm_actor = normalize_handle(requester_bot or prev.get("from_bot") or "") or "operator"
+            override_args = {
+                "job_id": job_id,
+                "old_config_fingerprint": old_fp,
+                "new_config_fingerprint": new_fp,
+                "changed_fields": fp_changed,
+            }
+            consumed = store.verify_and_consume(
+                approval_id,
+                "job.config_override",
+                override_args,
+                actor_id=norm_actor,
+                team_id=eff_team_id,
+            )
+            config_override_audit = {
+                "approval_id": consumed["approval_id"],
+                "approved_by": consumed.get("decided_by") or "",
+                "overridden_at": consumed.get("consumed_at") or time.time(),
+                "old_config_fingerprint": old_fp,
+                "new_config_fingerprint": new_fp,
+                "changed_fields": fp_changed,
+            }
+            prev = candidate_job
+            # Re-sync prev_team_id/eff_team_id if overridden with explicit approval
+            if "team_id" in override_fields:
+                eff_team_id = validate_team_id(override_fields["team_id"])
+            if "require_evidence" in override_fields:
+                require_evidence = override_fields["require_evidence"]
 
     # ER2: Unreconciled unknown_effect jobs MUST NEVER be blindly replayed (even with force_non_idempotent=True).
     prev_status = str(prev.get("status") or "").strip().lower()
@@ -4172,6 +4367,9 @@ def retry_job(
     }
     if estimated_usd is not None:
         spec["estimated_usd"] = eff_est_usd
+    _da_extra: Dict[str, Any] = {}
+    if config_override_audit is not None:
+        _da_extra["_config_override_audit"] = config_override_audit
     res = dispatch_assignments(
         requester_bot or prev.get("from_bot") or "",
         [spec],
@@ -4195,6 +4393,7 @@ def retry_job(
         max_retries=eff_max_retries,
         parent_job_id=job_id,
         auth_token=auth_token,
+        **_da_extra,
     )
     return res["jobs"][0]
 
@@ -5384,8 +5583,15 @@ def cleanup_job_worktree(
     *,
     requester_bot: str = "",
     auth_token: Optional[str] = None,
+    approval_id: Optional[str] = None,
+    require_approval: Optional[bool] = None,
+    approval_store: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Explicitly clean up a job's preserved worktree and branch after review/merge."""
+    if type(force) is not bool:
+        raise ValueError("force must be a boolean")
+    if require_approval is not None and type(require_approval) is not bool:
+        raise ValueError("require_approval must be a boolean")
     if requester_bot:
         _reject_unsafe_actor_id(requester_bot, field="requester_bot")
     job = get_job(job_id)
@@ -5402,6 +5608,30 @@ def cleanup_job_worktree(
                 job=job,
                 bus_dir=eff_bus,
                 auth_token=auth_token,
+            )
+
+    if force is True:
+        apv_mod = _action_approval_mod()
+        if apv_mod is not None and apv_mod.is_approval_required(override=require_approval):
+            eff_bus = _effective_bus_dir()
+            store = approval_store or apv_mod.ApprovalStore(os.path.join(eff_bus, "approvals"))
+            norm_req = normalize_handle(requester_bot or "") or "local_operator"
+            origin_cid = job.get("origin_chat_id")
+            origin_tid = job.get("origin_thread_id")
+            canonical_args = {
+                "action": "cleanup_worktree",
+                "job_id": job_id,
+                "force": True,
+            }
+            store.require_or_consume(
+                approval_id,
+                "team_job.cleanup_worktree",
+                canonical_args,
+                actor_id=norm_req,
+                team_id=str(job.get("team_id") or ""),
+                origin_chat_id=(origin_cid if type(origin_cid) is int else 0),
+                origin_thread_id=(origin_tid if type(origin_tid) is int else None),
+                summary=f"cleanup_worktree force=True {job_id}",
             )
 
     wt = (

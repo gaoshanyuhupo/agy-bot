@@ -22,6 +22,7 @@ import threading
 from typing import Any, Dict, FrozenSet, List, Optional
 
 try:
+    import action_approval
     import bot_bus
     import federation_registry
     import mcp_tool_discovery
@@ -30,6 +31,7 @@ except ImportError:
     _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
     if _THIS_DIR not in sys.path:
         sys.path.insert(0, _THIS_DIR)
+    import action_approval
     import bot_bus
     import federation_registry
     import mcp_tool_discovery
@@ -448,6 +450,14 @@ def _build_permitted_tool_schemas(allowed: FrozenSet[str]) -> List[Dict[str, Any
                     "force": {
                         "type": "boolean",
                         "description": "For action=cleanup_worktree: force removal even if uncommitted changes or unmerged commits remain (default false).",
+                    },
+                    "approval_id": {
+                        "type": "string",
+                        "description": "Optional one-time action approval token bound to exact (action, args, actor_id, team_id).",
+                    },
+                    "allow_config_override": {
+                        "type": "boolean",
+                        "description": "For action=retry: allow approved config-fingerprint override (strict bool, default false).",
                     },
                 },
                 "required": ["action"],
@@ -1321,48 +1331,75 @@ def _handle_team_job(args: Dict[str, Any]) -> Dict[str, Any]:
         raw_force_ni = args.get("force_non_idempotent")
         if raw_force_ni is not None and not isinstance(raw_force_ni, bool):
             raise ValueError("force_non_idempotent must be a boolean")
-        job = bot_bus.retry_job(
-            jid,
-            requester_bot=me,
-            prompt_override=str(args.get("prompt_override") or ""),
-            force_non_idempotent=bool(raw_force_ni) if raw_force_ni is not None else False,
-            caller_team_id=sec["team_id"],
-            caller_agent_origin=sec["agent_origin"],
-            caller_trust_level=eff_trust,
-            caller_readonly=eff_readonly,
-            caller_untrusted=eff_untrusted,
-            caller_tainted=eff_untrusted,
-            caller_max_runtime_mode=sec["max_runtime_mode"],
-            auth_token=_federation_auth_token(),
-        )
+        raw_allow_ov = args.get("allow_config_override", False)
+        if type(raw_allow_ov) is not bool:
+            raise ValueError("allow_config_override must be a boolean")
+        raw_apv_id = args.get("approval_id")
+        if raw_apv_id is not None and not isinstance(raw_apv_id, str):
+            raise ValueError("approval_id must be a string")
+        try:
+            job = bot_bus.retry_job(
+                jid,
+                requester_bot=me,
+                prompt_override=str(args.get("prompt_override") or ""),
+                force_non_idempotent=bool(raw_force_ni) if raw_force_ni is not None else False,
+                caller_team_id=sec["team_id"],
+                caller_agent_origin=sec["agent_origin"],
+                caller_trust_level=eff_trust,
+                caller_readonly=eff_readonly,
+                caller_untrusted=eff_untrusted,
+                caller_tainted=eff_untrusted,
+                caller_max_runtime_mode=sec["max_runtime_mode"],
+                auth_token=_federation_auth_token(),
+                approval_id=raw_apv_id,
+                allow_config_override=raw_allow_ov,
+            )
+        except action_approval.ApprovalError as exc:
+            return _tool_text(exc.payload, is_error=True)
         return _tool_text({"retried": bot_bus.summarize_job_brief(job)})
 
     if action == "reconcile":
         sec = _session_security_env()
         _assert_dispatch_allowed(sec, action="team_job(reconcile)")
-        job = bot_bus.reconcile_job(
-            jid,
-            requester_bot=me,
-            resolution=str(args.get("resolution") or ""),
-            note=str(args.get("note") or ""),
-            result_text=str(args.get("result_text") or ""),
-            error=str(args.get("error") or ""),
-            acceptance_evidence=args.get("acceptance_evidence"),
-            auth_token=_federation_auth_token(),
-            env=dict(os.environ),
-        )
+        raw_apv_id = args.get("approval_id")
+        if raw_apv_id is not None and not isinstance(raw_apv_id, str):
+            raise ValueError("approval_id must be a string")
+        try:
+            job = bot_bus.reconcile_job(
+                jid,
+                requester_bot=me,
+                resolution=str(args.get("resolution") or ""),
+                note=str(args.get("note") or ""),
+                result_text=str(args.get("result_text") or ""),
+                error=str(args.get("error") or ""),
+                acceptance_evidence=args.get("acceptance_evidence"),
+                auth_token=_federation_auth_token(),
+                env=dict(os.environ),
+                approval_id=raw_apv_id,
+            )
+        except action_approval.ApprovalError as exc:
+            return _tool_text(exc.payload, is_error=True)
         return _tool_text({"reconciled": bot_bus.summarize_job_brief(job)})
 
     if action == "cleanup_worktree":
         sec = _session_security_env()
         _assert_dispatch_allowed(sec, action="team_job(cleanup_worktree)")
-        force = bool(args.get("force", False))
-        res = bot_bus.cleanup_job_worktree(
-            jid,
-            force=force,
-            requester_bot=me,
-            auth_token=_federation_auth_token(),
-        )
+        raw_force = args.get("force", False)
+        if type(raw_force) is not bool:
+            raise ValueError("force must be a boolean")
+        raw_apv_id = args.get("approval_id")
+        if raw_apv_id is not None and not isinstance(raw_apv_id, str):
+            raise ValueError("approval_id must be a string")
+        try:
+            res = bot_bus.cleanup_job_worktree(
+                jid,
+                force=raw_force,
+                requester_bot=me,
+                auth_token=_federation_auth_token(),
+                approval_id=raw_apv_id,
+            )
+        except action_approval.ApprovalError as exc:
+            return _tool_text(exc.payload, is_error=True)
         return _tool_text(res, is_error=not bool(res.get("ok")))
 
     return _tool_text(f"Unknown action: {action}", is_error=True)

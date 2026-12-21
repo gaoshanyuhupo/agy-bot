@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 if __package__:
+    from . import action_approval  # type: ignore
     from . import agent_driver  # type: ignore
     from . import bot_bus  # type: ignore
     from . import content_pipeline  # type: ignore
@@ -62,6 +63,7 @@ else:
     _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
     if _THIS_DIR not in sys.path:
         sys.path.insert(0, _THIS_DIR)
+    import action_approval  # type: ignore
     import agent_driver  # type: ignore
     import bot_bus  # type: ignore
     import content_pipeline  # type: ignore
@@ -206,6 +208,7 @@ class HubError(Exception):
         *,
         rpc_code: int = -32000,
         headers: Optional[Dict[str, str]] = None,
+        data: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(message)
         self.http_status = int(http_status)
@@ -213,6 +216,7 @@ class HubError(Exception):
         self.message = str(message)
         self.rpc_code = int(rpc_code)
         self.headers = dict(headers or {})
+        self.data = dict(data) if isinstance(data, dict) else {}
 
 
 # ---------------------------------------------------------------- Helpers: Loopback, Bus Binding, Replay, Rate Limit
@@ -930,12 +934,86 @@ class HostServerBridge:
         home_dir: Optional[str] = None,
         reload_sentinel_dir: str = "/tmp",
         audit_logger: Optional[AuditLogger] = None,
+        require_approval: Optional[bool] = None,
+        approval_store: Optional[Any] = None,
+        env: Optional[Mapping[str, str]] = None,
     ):
         self.bus_dir = federation_registry._resolve_bus_dir(bus_dir)
         self.repo_root = os.path.abspath(repo_root)
         self.home_dir = os.path.abspath(home_dir) if home_dir else os.path.expanduser("~")
         self.reload_sentinel_dir = os.path.abspath(reload_sentinel_dir)
         self.audit = audit_logger or AuditLogger(self.bus_dir)
+        self._require_approval = require_approval
+        self._approval_store = approval_store
+        self._env = env
+
+    def _require_action_approval(
+        self,
+        auth: Dict[str, Any],
+        action: str,
+        args: Mapping[str, Any],
+        *,
+        raw_token: str = "",
+        summary: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        if not action_approval.is_approval_required(env=self._env, override=self._require_approval):
+            return None
+        actor = str(auth.get("actor_id") or "")
+        extra_sec = [raw_token] if raw_token else []
+        raw_tid = args.get("team_id")
+        if raw_tid is not None and not isinstance(raw_tid, str):
+            raise HubError(400, "INVALID_ARGS", "`team_id` must be a string", rpc_code=-32602)
+        allowed_teams = [str(t).strip() for t in (auth.get("allowed_teams") or ()) if str(t).strip()]
+        if raw_tid is not None and raw_tid.strip() and allowed_teams and raw_tid.strip() not in allowed_teams:
+            self.audit.record(
+                "host_bridge",
+                actor_id=actor,
+                action=action,
+                outcome="denied",
+                http_status=403,
+                reason="APPROVAL_SCOPE_MISMATCH",
+                extra_secrets=extra_sec,
+            )
+            raise HubError(
+                403,
+                "APPROVAL_SCOPE_MISMATCH",
+                "team_id outside allowed_teams",
+                rpc_code=-32003,
+            )
+        if isinstance(raw_tid, str) and raw_tid.strip():
+            eff_team = raw_tid.strip()
+        elif len(allowed_teams) == 1:
+            eff_team = allowed_teams[0]
+        else:
+            eff_team = str(auth.get("team_id") or "").strip()
+        store = self._approval_store or action_approval.ApprovalStore(os.path.join(self.bus_dir, "approvals"))
+        try:
+            return store.require_or_consume(
+                args.get("approval_id"),
+                action,
+                args,
+                actor_id=actor,
+                team_id=eff_team,
+                summary=summary,
+            )
+        except action_approval.ApprovalError as exc:
+            self.audit.record(
+                "host_bridge",
+                actor_id=actor,
+                action=action,
+                outcome="denied",
+                http_status=exc.http_status,
+                reason=exc.error_code,
+                detail={"approval_id": exc.payload.get("approval_id") or ""},
+                extra_secrets=extra_sec,
+            )
+            raise HubError(
+                exc.http_status,
+                exc.error_code,
+                exc.message,
+                rpc_code=-32003,
+                data=exc.payload,
+            ) from exc
 
     def _require_eligible(self, auth: Dict[str, Any], action: str, raw_token: str = "") -> Dict[str, Any]:
         ok, reason = check_host_server_eligibility(auth)
@@ -1048,6 +1126,13 @@ class HostServerBridge:
         else:  # write
             if "content" not in args or not isinstance(args.get("content"), str):
                 raise HubError(400, "INVALID_CONTENT", "`content` string is required for write", rpc_code=-32602)
+            self._require_action_approval(
+                auth,
+                "host_files.write",
+                args,
+                raw_token=raw_token,
+                summary=f"host_files.write {real_p}",
+            )
             content = args["content"]
             parent = os.path.dirname(real_p)
             if parent:
@@ -1108,6 +1193,14 @@ class HostServerBridge:
         except (TypeError, ValueError) as exc:
             raise HubError(400, "INVALID_EXEC_ARGS", "Invalid `timeout_sec`", rpc_code=-32602) from exc
         timeout_sec = max(0.5, min(MAX_HOST_EXEC_TIMEOUT_SEC, raw_timeout))
+
+        self._require_action_approval(
+            auth,
+            "host_exec",
+            args,
+            raw_token=raw_token,
+            summary=f"host_exec {tokens[0]} ({len(tokens)} args)",
+        )
 
         child_env = build_sanitized_exec_env()
         proc: Optional[subprocess.Popen] = None
@@ -1225,6 +1318,15 @@ class HostServerBridge:
                     f"Invalid service unit name: {service!r}",
                     rpc_code=-32602,
                 )
+
+        if action in action_approval.HOST_SERVICES_WRITE_ACTIONS:
+            self._require_action_approval(
+                auth,
+                f"host_services.{action}",
+                args,
+                raw_token=raw_token,
+                summary=f"host_services.{action} {service}",
+            )
 
         if action == "reload" and service in _RELOAD_SENTINEL_MAP:
             sentinel_name = _RELOAD_SENTINEL_MAP[service]
@@ -2496,6 +2598,7 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "command": {"type": "string"},
                 "workdir": {"type": "string"},
                 "timeout_sec": {"type": "number"},
+                "approval_id": {"type": "string"},
             },
         },
     },
@@ -2509,6 +2612,7 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "path": {"type": "string"},
                 "content": {"type": "string"},
                 "max_bytes": {"type": "integer"},
+                "approval_id": {"type": "string"},
             },
             "required": ["action", "path"],
         },
@@ -2522,6 +2626,7 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "action": {"type": "string", "enum": ["status", "list", "logs", "reload", "restart", "start", "stop"]},
                 "service": {"type": "string"},
                 "lines": {"type": "integer"},
+                "approval_id": {"type": "string"},
             },
             "required": ["action"],
         },
@@ -2800,6 +2905,7 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
             home_dir=self.home_dir,
             reload_sentinel_dir=reload_sentinel_dir,
             audit_logger=self.audit,
+            env=e,
         )
         self.pipeline = content_pipeline.ContentPipeline(
             root_dir=pipeline_dir,
@@ -5301,13 +5407,17 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                     exc.message,
                     extra_secrets=([raw_token] if raw_token else ()),
                 )
+                err_data = {"code": exc.error_code}
+                for _dk, _dv in (exc.data or {}).items():
+                    if _dk not in ("ok", "error_code", "message", "code"):
+                        err_data[_dk] = _dv
                 return exc.http_status, {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "error": {
                         "code": exc.rpc_code,
                         "message": safe_msg,
-                        "data": {"code": exc.error_code},
+                        "data": err_data,
                     },
                 }
 
@@ -6786,9 +6896,13 @@ class _FederationHubHandler(http.server.BaseHTTPRequestHandler):
                 self.server._scrub_pipeline_error(exc.message),
                 extra_secrets=([raw_token] if raw_token else ()),
             )
+            err_body: Dict[str, Any] = {"ok": False, "error": exc.error_code, "message": safe_msg}
+            for _dk, _dv in (exc.data or {}).items():
+                if _dk not in ("ok", "error", "message"):
+                    err_body[_dk] = _dv
             self._send_json(
                 exc.http_status,
-                {"ok": False, "error": exc.error_code, "message": safe_msg},
+                err_body,
                 extra_headers=extra_h,
                 close_conn=close_conn,
                 extra_secrets=([raw_token] if raw_token else ()),

@@ -2177,6 +2177,9 @@ class TestAutoSafeRemovalAndEmptyReplyRecovery(unittest.TestCase):
             bot_bus.finish_job(ro_spec_job["job_id"], status="error", error="boom")
             job_path = Path(bot_bus.JOBS_DIR) / f"{ro_spec_job['job_id']}.json"
             jdoc = json.loads(job_path.read_text(encoding="utf-8"))
+            # Simulate legacy pre-fingerprint job whose trust_level is readonly_guest (fingerprinted tamper fails closed in AP7)
+            jdoc.pop("config_fingerprint", None)
+            jdoc.pop("config_fingerprint_meta", None)
             jdoc["readonly"] = False
             jdoc["trust_level"] = "readonly_guest"
             jdoc["mode"] = "auto"
