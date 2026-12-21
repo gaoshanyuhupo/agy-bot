@@ -24,6 +24,7 @@ import re
 import stat
 import threading
 import time
+import types
 import uuid
 
 try:
@@ -390,9 +391,11 @@ def _studio_ipc_get_meta():
         effective_model = h.ENV_BOT_MODEL or dm_eff
     default_effort = str(sc.get("effort") or cfg.get("default_effort") or h.ENV_BOT_EFFORT or "").strip().lower()
     with h.session_lock:
-        busy = bool(h.turn_running)
-        active_web_id = h.turn_running_web_id
-        active_cid = h.turn_running_cid
+        slots = _active_slots_locked(h)
+        busy = bool(slots)
+        web_slot = next((s for s in slots if s.web_id), slots[0] if slots else None)
+        active_web_id = web_slot.web_id if web_slot is not None else None
+        active_cid = web_slot.cid if web_slot is not None else None
     return {
         "handle": h._current_bot_handle(),
         "display_name": h.BOT_META.get("first_name") or h._current_bot_handle(),
@@ -412,6 +415,56 @@ def _studio_ipc_get_meta():
     }
 
 
+def _active_slots_locked(h):
+    """Return list of active turn slots (multi-slot safe, backward-compatible with legacy mock hosts)."""
+    iter_fn = getattr(h, "_iter_active_slots_locked", None)
+    if callable(iter_fn):
+        return list(iter_fn())
+    if getattr(h, "turn_running", False):
+        return [
+            types.SimpleNamespace(
+                gen=getattr(h, "turn_gen", 0),
+                scope_key=getattr(h, "turn_running_scope", None),
+                chat_id=getattr(h, "turn_running_chat", None),
+                cid=getattr(h, "turn_running_cid", None),
+                web_id=getattr(h, "turn_running_web_id", None),
+                worktree_id=getattr(h, "turn_running_worktree_id", None),
+                qid=getattr(h, "turn_running_qid", None),
+                priority=getattr(h, "turn_running_priority", None),
+                bus_job_id=getattr(h, "_active_bus_job_id", None),
+                cancel_ev=None,
+            )
+        ]
+    return []
+
+
+def _cancel_slot_locked(h, slot):
+    """Cancel ONLY the targeted `slot` under `h.session_lock` without affecting sibling active slots."""
+    active_map = getattr(h, "_active_turns", None)
+    cancel_ev = getattr(slot, "cancel_ev", None)
+    if isinstance(active_map, dict) and slot.scope_key in active_map and cancel_ev is not None:
+        cancel_ev.set()
+        if hasattr(slot, "waiting_bg"):
+            slot.waiting_bg = False
+        if hasattr(slot, "waiting_bg_since"):
+            slot.waiting_bg_since = None
+        sync_fn = getattr(h, "_sync_legacy_turn_mirrors_locked", None)
+        if callable(sync_fn):
+            sync_fn()
+    else:
+        h.cancel_requested = True
+
+
+def _slot_matches_busy_target(slot, *, scope_key=None, cid=None, worktree_id=None):
+    if scope_key and slot.scope_key == scope_key:
+        return True
+    if cid and slot.cid == cid:
+        return True
+    if worktree_id and slot.worktree_id == worktree_id:
+        return True
+    return False
+
+
 # ---------------------------------------------------------------- Turn, Job & Schedule Handlers
 def _studio_ipc_enqueue_turn(req):
     h = _h()
@@ -426,13 +479,28 @@ def _studio_ipc_enqueue_turn(req):
 
     # Snapshot running state safely without nesting job_q._cond and session_lock.
     with h.session_lock:
-        cur_running = bool(h.turn_running)
-        cur_running_cid = h.turn_running_cid
-        cur_running_web_id = h.turn_running_web_id
+        slots = _active_slots_locked(h)
+        cur_running = bool(slots)
+        matched_cid_slot = next((s for s in slots if cid and s.cid == cid), None)
+        matched_web_slot = (
+            matched_cid_slot
+            if matched_cid_slot is not None
+            else (next((s for s in slots if s.web_id), None) if len(slots) == 1 else None)
+        )
+        cur_running_cid = (
+            matched_cid_slot.cid
+            if matched_cid_slot is not None
+            else (matched_web_slot.cid if matched_web_slot is not None else None)
+        )
+        cur_running_web_id = (
+            matched_cid_slot.web_id
+            if matched_cid_slot is not None
+            else (matched_web_slot.web_id if matched_web_slot is not None else None)
+        )
 
     target_abort_tid = None
     should_interrupt_running = False
-    running_same_cid = bool(cid and cur_running and cur_running_cid == cid)
+    running_same_cid = matched_cid_slot is not None
 
     if cid:
         active_tid = h._studio_ipc_buffer.find_active_turn_for_cid(cid)
@@ -614,20 +682,21 @@ def _studio_ipc_enqueue_turn(req):
             to_kill = None
             aborted_running = False
             with h.session_lock:
-                if (
-                    h.turn_running
-                    and h.turn_running_qid != new_qid
-                    and h.turn_running_web_id != turn_id
-                    and (
-                        (h.turn_running_web_id == target_abort_tid)
-                        or (not h.turn_running_web_id and cid and h.turn_running_cid == cid)
-                    )
-                ):
-                    h.cancel_requested = True
-                    target_sk = h.turn_running_scope
-                    if target_sk:
-                        to_kill = h._session_pool.pop(target_sk, None)
-                    aborted_running = True
+                for slot in _active_slots_locked(h):
+                    if (
+                        slot.qid != new_qid
+                        and slot.web_id != turn_id
+                        and (
+                            (slot.web_id == target_abort_tid)
+                            or (not slot.web_id and cid and slot.cid == cid)
+                        )
+                    ):
+                        _cancel_slot_locked(h, slot)
+                        target_sk = slot.scope_key
+                        if target_sk:
+                            to_kill = h._session_pool.pop(target_sk, None)
+                        aborted_running = True
+                        break
             if aborted_running:
                 interrupted_turn_id = target_abort_tid
                 h._studio_ipc_buffer.mark_aborted(target_abort_tid)
@@ -668,12 +737,14 @@ def _studio_ipc_abort_turn(turn_id, user_id):
     to_kill = None
     aborted_running = False
     with h.session_lock:
-        if h.turn_running and h.turn_running_web_id == turn_id:
-            h.cancel_requested = True
-            target_sk = h.turn_running_scope
-            if target_sk:
-                to_kill = h._session_pool.pop(target_sk, None)
-            aborted_running = True
+        for slot in _active_slots_locked(h):
+            if slot.web_id == turn_id:
+                _cancel_slot_locked(h, slot)
+                target_sk = slot.scope_key
+                if target_sk:
+                    to_kill = h._session_pool.pop(target_sk, None)
+                aborted_running = True
+                break
 
     if aborted_running:
         h._studio_ipc_buffer.mark_aborted(turn_id)
@@ -709,13 +780,11 @@ def _studio_ipc_cancel_job(job_id, user_id):
 
     matched_running = False
     with h.session_lock:
-        if (
-            h.turn_running
-            and h._active_bus_job_id == job_id
-            and h.turn_running_scope == f"bus:{job_id}"
-        ):
-            h.cancel_requested = True
-            matched_running = True
+        for slot in _active_slots_locked(h):
+            if slot.bus_job_id == job_id and slot.scope_key == f"bus:{job_id}":
+                _cancel_slot_locked(h, slot)
+                matched_running = True
+                break
 
     if matched_running:
         return 200, {
@@ -1323,13 +1392,9 @@ def _studio_ipc_apply_checkpoint(req, *, reverse=False):
 
         # 2. Check active session lock & non-blocking ConversationLease
         with h.session_lock:
-            busy_now = bool(
-                h.turn_running
-                and (
-                    h.turn_running_scope == matched_skey
-                    or (entry_cid and h.turn_running_cid == entry_cid)
-                    or (ent_wt_id and h.turn_running_worktree_id == ent_wt_id)
-                )
+            busy_now = any(
+                _slot_matches_busy_target(s, scope_key=matched_skey, cid=entry_cid, worktree_id=ent_wt_id)
+                for s in _active_slots_locked(h)
             )
         if busy_now or (entry_cid and h._studio_ipc_buffer.find_active_turn_for_cid(entry_cid)):
             return 409, {"ok": False, "code": "session_busy", "error": "会话正在执行中，暂不可回滚/重做（session_busy）"}
@@ -1343,10 +1408,9 @@ def _studio_ipc_apply_checkpoint(req, *, reverse=False):
         try:
             # Re-verify session_lock after acquiring cross-process lease
             with h.session_lock:
-                if h.turn_running and (
-                    h.turn_running_scope == matched_skey
-                    or (entry_cid and h.turn_running_cid == entry_cid)
-                    or (ent_wt_id and h.turn_running_worktree_id == ent_wt_id)
+                if any(
+                    _slot_matches_busy_target(s, scope_key=matched_skey, cid=entry_cid, worktree_id=ent_wt_id)
+                    for s in _active_slots_locked(h)
                 ):
                     return 409, {"ok": False, "code": "session_busy", "error": "会话正在执行中（session_busy）"}
 
@@ -1502,13 +1566,11 @@ def _studio_ipc_cleanup_worktree(req):
 
         # 2. Check active turn under session_lock ONLY (never nested with state_lock or job_q._cond).
         with h.session_lock:
-            busy_now = bool(
-                h.turn_running
-                and (
-                    h.turn_running_worktree_id == wt_id
-                    or (h.turn_running_scope in bound_scopes)
-                    or (h.turn_running_cid and h.turn_running_cid in bound_cids)
-                )
+            busy_now = any(
+                (s.worktree_id == wt_id)
+                or (s.scope_key in bound_scopes)
+                or (bool(s.cid) and s.cid in bound_cids)
+                for s in _active_slots_locked(h)
             )
         if busy_now:
             return 409, {
@@ -1549,10 +1611,11 @@ def _studio_ipc_cleanup_worktree(req):
             # Re-verify session_lock & pop any idle warm AgentSession whose cwd is inside this worktree.
             warm_to_close = []
             with h.session_lock:
-                if h.turn_running and (
-                    h.turn_running_worktree_id == wt_id
-                    or (h.turn_running_scope in bound_scopes)
-                    or (h.turn_running_cid and h.turn_running_cid in bound_cids)
+                if any(
+                    (s.worktree_id == wt_id)
+                    or (s.scope_key in bound_scopes)
+                    or (bool(s.cid) and s.cid in bound_cids)
+                    for s in _active_slots_locked(h)
                 ):
                     return 409, {
                         "ok": False,
@@ -1668,8 +1731,9 @@ def _studio_ipc_get_bot_config():
 
     default_effort = str(sc.get("effort") or cfg.get("default_effort") or h.ENV_BOT_EFFORT or "").strip().lower()
     with h.session_lock:
-        busy = bool(h.turn_running)
-        run_prio = getattr(h, "turn_running_priority", None) if busy else None
+        slots = _active_slots_locked(h)
+        busy = bool(slots)
+        run_prio = slots[0].priority if slots else None
     return {
         "handle": h._current_bot_handle(),
         "display_name": _redact_ipc_text(h.BOT_META.get("first_name") or h._current_bot_handle(), max_len=64),
@@ -1996,6 +2060,9 @@ def _schedule_ipc_hot_reload(delay_sec=0.25):
         except OSError as exc:
             h.log("Failed to touch RELOAD_TRIGGER: %r" % exc)
         try:
+            set_drain = getattr(h.job_q, "set_draining", None)
+            if callable(set_drain):
+                set_drain(True)
             jq = _mod("job_queue", _default_job_queue, host=h)
             with jq.enqueue_priority(jq.PRIORITY_P0):
                 h.job_q.put((0, None, h.PRIMARY_SCOPE_KEY, "__RELOAD__"))
@@ -2019,8 +2086,9 @@ def _recycle_warm_sessions_for_account_switch(reason="account_switch", account_i
     recycled_idle = 0
     deferred_running = 0
     with h.session_lock:
+        active_scopes = {s.scope_key for s in _active_slots_locked(h)}
         for sk in list(h._session_pool.keys()):
-            if h.turn_running and h.turn_running_scope == sk:
+            if sk in active_scopes:
                 h.session_dirty_scopes.add(sk)
                 deferred_running += 1
                 h.log("Marked running session dirty for account switch (%s · scope=%s)" % (reason, sk))
@@ -2420,11 +2488,11 @@ def _studio_ipc_tg_group_send(req):
                     (int(mirror_chat_id), mirror_thread_id, skey, item_payload),
                     skey,
                 )
-                preempted_active, _other_scope_busy, to_kill, _preempted_gen = h._preempt_active_turn_for_scope(
+                preempted_active, _other_scope_busy, to_kill_list, _preempted_gen = h._preempt_active_turn_for_scope(
                     skey,
                     exclude_qid=new_qid,
                 )
-                if to_kill is not None:
+                for to_kill in to_kill_list:
                     h.close_session_async(to_kill, force=True)
                 interrupted_current = bool(preempted_active or marked_dispatched > 0)
             elif priority == "urgent":
@@ -2508,11 +2576,11 @@ def _studio_ipc_room_turn(req):
                 (0, None, scope_key, ("__ROOM_TURN__", room_req)),
                 scope_key,
             )
-            preempted_active, _other_scope_busy, to_kill, _preempted_gen = h._preempt_active_turn_for_scope(
+            preempted_active, _other_scope_busy, to_kill_list, _preempted_gen = h._preempt_active_turn_for_scope(
                 scope_key,
                 exclude_qid=new_qid,
             )
-            if to_kill is not None:
+            for to_kill in to_kill_list:
                 h.close_session_async(to_kill, force=True)
             interrupted_current = bool(preempted_active or marked_dispatched > 0)
         elif priority == "urgent":

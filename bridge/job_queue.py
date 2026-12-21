@@ -195,6 +195,9 @@ class _JobQueue:
         self._dispatched = collections.deque()  # currently executing items until task_done()
         self._dispatched_cancel_flags = {}      # qid -> "cancel" | "preempt" (for dequeue->run_agy window)
         self._dispatched_priorities = {}        # qid -> int (0..3)
+        self._draining = False                  # True when hot-reload/shutdown draining stops non-control dispatch
+        self._busy_cids = set()                 # explicitly registered active conversation_ids (guarded by _cond ONLY)
+        self._cid_resolver = None               # optional lock-free callable(item) -> str | None
         self._persist_path = persist_path
         self._use_global_queue_file = bool(use_global_queue_file)
         self._host = host
@@ -223,6 +226,101 @@ class _JobQueue:
             if len(item) == 2:
                 return _host_scope_key_for(item[0], None, host=self._get_host())
         return None
+
+    def _item_dispatch_scope(self, item):
+        """Effective concurrency-serialization key for an item.
+
+        - `__BUS_JOB__`: `bus:<job_id>` (isolated per job)
+        - `__CHAT_TURN__` with `user_role == "readonly"`: `<scope>:ro:<uid>`
+        - All other items targeting a scope (`__CHAT_TURN__`, `__COMPACT__`, `__WEB_TURN__`,
+          `__ROOM_TURN__`, `__SCHEDULED__`, raw text): exact `scope_key` so same-scope
+          turns strictly serialize while distinct scopes run in parallel with zero HOL blocking.
+        """
+        skey = self._item_scope(item)
+        payload = _extract_item_payload(item)
+        if isinstance(payload, tuple) and len(payload) == 2:
+            tag, val = payload
+            if tag == "__BUS_JOB__" and val:
+                return f"bus:{val}"
+            if tag == "__CHAT_TURN__" and isinstance(val, dict):
+                if str(val.get("user_role") or "admin") == "readonly":
+                    uid = val.get("user_id")
+                    return f"{skey}:ro:{uid if uid is not None else 'guest'}"
+        return skey
+
+    def _resolve_item_cid(self, item):
+        """Best-effort lock-free conversation_id lookup for `item` (never acquires host locks)."""
+        payload = _extract_item_payload(item)
+        if isinstance(payload, tuple) and len(payload) == 2:
+            tag, val = payload
+            if tag in ("__WEB_TURN__", "__ROOM_TURN__", "__CHAT_TURN__") and isinstance(val, dict):
+                explicit = str(val.get("cid") or "").strip()
+                if explicit:
+                    return explicit
+        resolver = self._cid_resolver
+        if callable(resolver):
+            try:
+                resolved = resolver(item)
+                if resolved:
+                    return str(resolved).strip()
+            except Exception:
+                return None
+        return None
+
+    def set_cid_resolver(self, resolver):
+        """Install an optional lock-free callable(item) -> cid | None for queue-level cid exclusion."""
+        with self._cond:
+            self._cid_resolver = resolver
+
+    def register_active_cid(self, cid):
+        """Mark `cid` as actively held by an executing turn (strictly under `self._cond` ONLY)."""
+        c = str(cid or "").strip()
+        if not c:
+            return
+        with self._cond:
+            self._busy_cids.add(c)
+
+    def unregister_active_cid(self, cid):
+        """Release `cid` from active tracking and wake waiting workers (under `self._cond` ONLY)."""
+        c = str(cid or "").strip()
+        if not c:
+            return
+        with self._cond:
+            self._busy_cids.discard(c)
+            self._cond.notify_all()
+
+    def set_draining(self, draining=True):
+        """Toggle draining mode; while draining only control sentinels may be dequeued."""
+        with self._cond:
+            self._draining = bool(draining)
+            self._cond.notify_all()
+
+    def is_draining(self):
+        with self._cond:
+            return bool(self._draining)
+
+    def active_dispatched_count(self):
+        with self._cond:
+            return len(self._dispatched)
+
+    def dispatched_scopes(self):
+        with self._cond:
+            return {
+                self._item_dispatch_scope(ent["item"])
+                for ent in self._dispatched
+                if not self._is_control_sentinel(ent["item"])
+            }
+
+    def is_scope_busy(self, scope_key):
+        if not scope_key:
+            return False
+        target = str(scope_key)
+        with self._cond:
+            return any(
+                (not self._is_control_sentinel(ent["item"]))
+                and _is_same_scope_or_readonly_child(self._item_dispatch_scope(ent["item"]), target)
+                for ent in self._dispatched
+            )
 
     @staticmethod
     def _is_control_sentinel(item):
@@ -648,21 +746,57 @@ class _JobQueue:
         with self._cond:
             return self._dispatched_cancel_flags.pop(qid, None)
 
-    def get_entry(self):
+    def get_entry(self, can_dispatch=None, *, scope_serial=False):
         with self._cond:
             while True:
                 while not self._entries:
                     self._cond.wait()
                 now_mono = float(self._clock())
+                busy_scopes = set()
+                busy_cids_dispatched = set()
+                if scope_serial:
+                    for dent in self._dispatched:
+                        if self._is_control_sentinel(dent["item"]):
+                            continue
+                        dsk = self._item_dispatch_scope(dent["item"])
+                        if dsk is not None:
+                            busy_scopes.add(dsk)
+                        dcid = self._resolve_item_cid(dent["item"])
+                        if dcid:
+                            busy_cids_dispatched.add(dcid)
                 best_idx = None
                 best_key = None
                 earliest_nb = None
+                has_blocked_ready = False
                 for idx, ent in enumerate(self._entries):
                     nb = float(ent.get("not_before") or 0.0)
                     if nb > now_mono:
                         if earliest_nb is None or nb < earliest_nb:
                             earliest_nb = nb
                         continue
+                    item = ent["item"]
+                    is_sentinel = self._is_control_sentinel(item)
+                    if not is_sentinel:
+                        if self._draining:
+                            has_blocked_ready = True
+                            continue
+                        if scope_serial:
+                            ent_scope = self._item_dispatch_scope(item)
+                            if ent_scope is not None and ent_scope in busy_scopes:
+                                has_blocked_ready = True
+                                continue
+                            ent_cid = self._resolve_item_cid(item)
+                            if ent_cid and (ent_cid in self._busy_cids or ent_cid in busy_cids_dispatched):
+                                has_blocked_ready = True
+                                continue
+                    if can_dispatch is not None:
+                        try:
+                            if not can_dispatch(item):
+                                has_blocked_ready = True
+                                continue
+                        except Exception:
+                            has_blocked_ready = True
+                            continue
                     key = (self._effective_priority(ent, now_mono), int(ent.get("seq", 0)))
                     if best_key is None or key < best_key:
                         best_key = key
@@ -675,7 +809,12 @@ class _JobQueue:
                         self._dispatched_priorities[entry["qid"]] = int(entry.get("priority", PRIORITY_P2))
                         self._persist_locked()
                     return entry["qid"], entry["item"]
-                wait_s = max(0.001, (earliest_nb - now_mono) if earliest_nb is not None else 0.05)
+                if earliest_nb is not None:
+                    wait_s = max(0.001, earliest_nb - now_mono)
+                elif has_blocked_ready:
+                    wait_s = 0.05
+                else:
+                    wait_s = 0.05
                 if self._has_custom_clock:
                     wait_s = min(wait_s, 0.05)
                 self._cond.wait(timeout=wait_s)
@@ -711,12 +850,17 @@ class _JobQueue:
                     if ent["qid"] == qid:
                         del self._dispatched[idx]
                         self._persist_locked()
+                        self._cond.notify_all()
                         return
+                # Sentinel (__RELOAD__/__SHUTDOWN__) or stale qid: never pop an unrelated active task.
+                self._cond.notify_all()
+                return
             if self._dispatched:
                 popped = self._dispatched.popleft()
                 self._dispatched_cancel_flags.pop(popped["qid"], None)
                 self._dispatched_priorities.pop(popped["qid"], None)
                 self._persist_locked()
+            self._cond.notify_all()
 
     def count_scope(self, scope_key):
         with self._cond:

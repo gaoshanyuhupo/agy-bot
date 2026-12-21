@@ -1414,7 +1414,7 @@ class TestC7CancelRbacStatusRedactionAndDraftUx(unittest.TestCase):
 
     def test_busy_queue_notice_cancel_button_rbac_in_conversational_and_status_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             with bridge.session_lock:
                 bridge.turn_running = True
                 bridge.turn_running_scope = str(ADMIN_UID)
@@ -1550,7 +1550,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
     def test_c1_rbac_fail_closed_urgent_bang_and_preempt_card_zero_mutation(self):
         """C1: readonly/denied users blocked on /urgent, ! <msg>, mentions & forged callbacks; 0 state mutation."""
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.BOT_META.update({"bot_id": 1001, "handle": "example_main_bot", "resolved": True})
             skey = str(GROUP_CHAT_ID)
             active_sess = _FakeAgySession([], cid="conv-c1-active")
@@ -1632,7 +1632,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
     def test_c2_prefix_mention_parsing_group_isolation_and_punctuation_guards(self):
         """C2: Pure punctuation / no-space / empty /urgent / @bot_two ignored; @example_main_bot stripped cleanly."""
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.BOT_META.update({"bot_id": 1001, "handle": "example_main_bot", "resolved": True})
 
             normal_enqueued = []
@@ -1738,7 +1738,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
     def test_c3_active_non_waiting_bg_preemption_order_preservation_and_idle_path(self):
         """C3: Preempt active non-waiting_bg turn, kill AgySession, preserve [M_urgent, Q1, Q2], and handle idle."""
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.RELOAD_TRIGGER = os.path.join(tmp, "no_reload.flag")
             skey = str(ADMIN_UID)
 
@@ -1846,7 +1846,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
     def test_c4_cross_scope_isolation_never_kills_other_group_topic_bus_or_web(self):
         """C4: Urgent in scope_B never kills scope_A (other group / topic / bus / web); queues at front with notice."""
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             scope_b = f"{GROUP_CHAT_ID}:{TOPIC_B}"
 
             for active_scope, label in (
@@ -1906,7 +1906,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
     def test_c5_preempt_card_scope_check_stale_qid_double_click_len_and_429_cooldown(self):
         """C5: action:preempt:<qid> cross-scope guard, stale/dispatched guard, concurrent double-click, <=64B, 429 safe."""
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             scope_a = f"{GROUP_CHAT_ID}:{TOPIC_A}"
 
             sess_a = _FakeAgySession([], cid="conv-c5-a")
@@ -2056,7 +2056,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
         """C6: Deterministic dequeue->run_agy window interception for /cancel & /urgent + multi-thread deadlock stress."""
         with tempfile.TemporaryDirectory() as tmp:
             # Part 1: Deterministic barrier between job_q.get_entry() and worker() claiming session_lock -> /cancel
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.RELOAD_TRIGGER = os.path.join(tmp, "no_reload_c6a.flag")
             skey = str(ADMIN_UID)
 
@@ -2279,7 +2279,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
         """Blocker #1 regression: Web Studio tg_group_send, room_turn, and enqueue_turn interrupt_current=True."""
         # --- Part A: _studio_ipc_tg_group_send idle + worker races into Step W1 -> NO self-suicide ---
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.RELOAD_TRIGGER = os.path.join(tmp, "no_reload_b1a.flag")
             skey = bridge.scope_key_for(GROUP_CHAT_ID, TOPIC_A)
 
@@ -2361,7 +2361,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
 
         # --- Part B: _studio_ipc_tg_group_send with active old turn in same scope -> interrupts old & runs new ---
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.RELOAD_TRIGGER = os.path.join(tmp, "no_reload_b1b.flag")
             skey = bridge.scope_key_for(GROUP_CHAT_ID, TOPIC_A)
 
@@ -2446,7 +2446,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
 
         # --- Part C: _studio_ipc_room_turn idle race (NO self-suicide) + active room turn preemption ---
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.RELOAD_TRIGGER = os.path.join(tmp, "no_reload_b1c.flag")
             room_scope = "room:demo_room"
 
@@ -2509,7 +2509,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
                     self.assertFalse(tw.is_alive())
 
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.RELOAD_TRIGGER = os.path.join(tmp, "no_reload_b1c2.flag")
             room_scope = "room:demo_room"
 
@@ -2588,7 +2588,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
 
         # --- Part D: _studio_ipc_enqueue_turn guard never cancels newly enqueued web turn ---
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             cid = "conv_b1_web_0001"
             old_tid = "turn-old-0001"
             bridge._studio_ipc_buffer.create_turn(
@@ -2642,7 +2642,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
                 for reused_warm in (False, True):
                     with self.subTest(trigger=trigger_kind, is_web=is_web, reused_warm=reused_warm):
                         with tempfile.TemporaryDirectory() as tmp:
-                            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+                            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
                             skey = f"web:{ADMIN_UID}:conv-b2" if is_web else str(ADMIN_UID)
                             sent_msgs = []
                             web_events = []
@@ -2696,7 +2696,7 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
     def test_c6_bus_job_cancel_after_worker_preclaim_skips_popen_and_finishes_cancelled(self):
         """Blocker #3 regression: worker Step W1 pre-claim -> /cancel during _execute_bus_job prep -> 0 Popen & cancelled."""
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0"})
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_BUS_FAST_CHAT": "0", "AGY_TG_MAX_CONCURRENT_SCOPES": "1"})
             bridge.RELOAD_TRIGGER = os.path.join(tmp, "no_reload_b3.flag")
             job_id = "job-b3-cancel01"
             bridge.bot_bus._ensure_dirs()
@@ -2754,8 +2754,9 @@ class TestUrgentPreemptionAndDequeueRace(unittest.TestCase):
                     self.assertTrue(bridge.turn_running)
                     self.assertEqual(f"bus:{job_id}", bridge.turn_running_scope)
 
-                    # Admin fires /cancel during _execute_bus_job preparation (before Popen)
-                    bridge.cancel_current_task(ADMIN_UID, scope_key=str(ADMIN_UID))
+                    # Admin fires /cancel targeting the bus job scope during preparation (before Popen).
+                    # Wave C WC4 strictly prohibits cross-scope cancellation from DM without `clear_all=True`.
+                    bridge.cancel_current_task(ADMIN_UID, scope_key=f"bus:{job_id}")
                     self.assertTrue(bridge.cancel_requested)
                     cancel_applied.set()
 

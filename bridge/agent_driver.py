@@ -811,6 +811,7 @@ def build_base_session_env(
     bot_handle: Optional[str] = None,
     chat_id: Optional[int] = None,
     thread_id: Optional[int] = None,
+    outbox_dir: Optional[str] = None,
     host=None,
 ) -> Dict[str, str]:
     """Build hardened child-process environment shared by all Agent Drivers.
@@ -850,7 +851,14 @@ def build_base_session_env(
     env["PATH"] = os.path.join(home, ".local/bin") + ":" + env.get("PATH", "")
     env.setdefault("HOME", home)
 
-    outbox = _host_attr("BOT_OUTBOX_DIR", None, host=host)
+    if not outbox_dir and scope_key:
+        scope_ob_fn = _host_attr("_outbox_dir_for_scope", None, host=host)
+        if callable(scope_ob_fn):
+            try:
+                outbox_dir = scope_ob_fn(scope_key)
+            except Exception:
+                outbox_dir = None
+    outbox = outbox_dir or _host_attr("BOT_OUTBOX_DIR", None, host=host)
     if outbox:
         env["AGY_OUTBOX_DIR"] = str(outbox)
 
@@ -2642,6 +2650,22 @@ def close_session_async(sess, force=False):
     threading.Thread(target=sess.close, kwargs={"force": force}, daemon=True).start()
 
 
+def _is_host_scope_active(h, scope_key) -> bool:
+    """Return True if `scope_key` is actively executing in any slot on `h` (multi-slot safe)."""
+    if h is None or not scope_key:
+        return False
+    active_turns = getattr(h, "_active_turns", None)
+    if isinstance(active_turns, dict) and active_turns:
+        return scope_key in active_turns
+    fn = getattr(h, "_is_scope_active_locked", None)
+    if callable(fn):
+        try:
+            return bool(fn(scope_key))
+        except Exception:
+            pass
+    return bool(getattr(h, "turn_running", False) and getattr(h, "turn_running_scope", None) == scope_key)
+
+
 def invalidate_session(reason="", force=False, scope_key=None, *, host=None):
     """Recycle warm session(s) immediately if idle, or mark dirty to recycle right after active turn."""
     h = _resolve_host(host)
@@ -2651,7 +2675,7 @@ def invalidate_session(reason="", force=False, scope_key=None, *, host=None):
     with h.session_lock:
         targets = [scope_key] if scope_key is not None else list(h._session_pool.keys())
         for sk in targets:
-            if h.turn_running and h.turn_running_scope == sk and not force:
+            if _is_host_scope_active(h, sk) and not force:
                 h.session_dirty_scopes.add(sk)
                 _host_log(
                     "Marked active session dirty (%s · scope=%s); will recycle after current turn" % (reason, sk),
@@ -2693,7 +2717,7 @@ def idle_session_reaper(*, host=None):
         to_close = []
         with h.session_lock:
             for sk in list(h._session_pool.keys()):
-                if h.turn_running and h.turn_running_scope == sk:
+                if _is_host_scope_active(h, sk):
                     continue
                 sess = h._session_pool.get(sk)
                 if sess is not None and (now - sess.last_used) > ttl:
@@ -2736,7 +2760,9 @@ def _acquire_session(
 
     primary_sk = getattr(h, "PRIMARY_SCOPE_KEY", "default") if h is not None else "default"
     skey = scope_key or primary_sk
-    max_warm = getattr(h, "MAX_WARM_SESSIONS", 4) if h is not None else 4
+    raw_max_warm = int(getattr(h, "MAX_WARM_SESSIONS", 4) or 4) if h is not None else 4
+    raw_max_conc = int(getattr(h, "MAX_CONCURRENT_SCOPES", 1) or 1) if h is not None else 1
+    max_warm = max(raw_max_warm, raw_max_conc)
     to_close = []
     same_conv_to_close = []
 
@@ -2768,7 +2794,7 @@ def _acquire_session(
                     to_close.append(existing)
             if conv:
                 for k, s in list(h._session_pool.items()):
-                    if k != skey and s.cid == conv and not (h.turn_running and h.turn_running_scope == k):
+                    if k != skey and s.cid == conv and not _is_host_scope_active(h, k):
                         h._session_pool.pop(k, None)
                         same_conv_to_close.append(s)
                         _host_log(
@@ -2779,7 +2805,7 @@ def _acquire_session(
                 candidates = [
                     (s.last_used, k, s)
                     for k, s in h._session_pool.items()
-                    if not (h.turn_running and k == h.turn_running_scope)
+                    if not _is_host_scope_active(h, k)
                 ]
                 if not candidates:
                     break

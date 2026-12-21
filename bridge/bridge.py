@@ -252,6 +252,7 @@ _HOT_RELOAD_ENV_WHITELIST = frozenset({
     "AGY_STUDIO_UNIFY_BBW_PROJECT",
     "AGY_STUDIO_TITLE_CACHE_FILE",
     "AGY_STUDIO_WORKBENCH_STATE_FILE",
+    "AGY_TG_MAX_CONCURRENT_SCOPES",
 })
 _HOT_RELOAD_ENV_MAX_BYTES = 262144
 
@@ -396,8 +397,35 @@ def _parse_nonneg_float_env(name, default):
     return val
 
 
+DEFAULT_MAX_CONCURRENT_SCOPES = 3
+MIN_MAX_CONCURRENT_SCOPES = 1
+MAX_MAX_CONCURRENT_SCOPES = 8
+
+
+def _parse_max_concurrent_scopes(raw=None, default=DEFAULT_MAX_CONCURRENT_SCOPES):
+    """Parse `AGY_TG_MAX_CONCURRENT_SCOPES` (valid range 1..8; invalid/<=0/bool -> fail-safe default)."""
+    if raw is None:
+        return int(default)
+    if isinstance(raw, bool):
+        return int(default)
+    if isinstance(raw, int):
+        val = raw
+    else:
+        s = str(raw).strip()
+        if not s:
+            return int(default)
+        try:
+            val = int(s)
+        except (TypeError, ValueError):
+            return int(default)
+    if val <= 0:
+        return int(default)
+    return max(MIN_MAX_CONCURRENT_SCOPES, min(MAX_MAX_CONCURRENT_SCOPES, val))
+
+
 IDLE_SESSION_TTL = int(os.environ.get("AGY_TG_IDLE_TTL", "2700"))
-MAX_WARM_SESSIONS = int(os.environ.get("AGY_TG_MAX_WARM_SESSIONS", "4"))
+MAX_CONCURRENT_SCOPES = _parse_max_concurrent_scopes(os.environ.get("AGY_TG_MAX_CONCURRENT_SCOPES"))
+MAX_WARM_SESSIONS = max(int(os.environ.get("AGY_TG_MAX_WARM_SESSIONS", "4")), MAX_CONCURRENT_SCOPES)
 BG_WAIT_TIMEOUT = _parse_nonneg_float_env("AGY_BG_WAIT_TIMEOUT", 300.0)
 TURN_SILENCE_TIMEOUT = _parse_nonneg_float_env("AGY_TURN_SILENCE_TIMEOUT", 420.0)
 TURN_ACTIVE_BG_MAX_TIMEOUT = _parse_nonneg_float_env("AGY_TURN_ACTIVE_BG_MAX_TIMEOUT", 1800.0)
@@ -618,24 +646,435 @@ _draft_id_lock = live_streamer._draft_id_lock
 _draft_id_seq = live_streamer._draft_id_seq
 alloc_draft_pair = live_streamer.alloc_draft_pair
 
-# Session & turn lifecycle state
+class ActiveTurnSlot:
+    """Per-scope/per-turn execution slot for bounded cross-scope parallelism (Wave C)."""
+
+    __slots__ = (
+        "gen",
+        "scope_key",
+        "chat_id",
+        "thread_id",
+        "cid",
+        "web_id",
+        "worktree_id",
+        "qid",
+        "priority",
+        "lb_kind",
+        "bus_job_id",
+        "outbox_dir",
+        "started_ts",
+        "waiting_bg",
+        "waiting_bg_since",
+        "preempted",
+        "cancel_ev",
+    )
+
+    def __init__(
+        self,
+        *,
+        gen,
+        scope_key,
+        chat_id=0,
+        thread_id=None,
+        cid=None,
+        web_id=None,
+        worktree_id=None,
+        qid=None,
+        priority=None,
+        lb_kind=None,
+        bus_job_id=None,
+        outbox_dir=None,
+        started_ts=None,
+    ):
+        self.gen = int(gen)
+        self.scope_key = str(scope_key or "")
+        self.chat_id = chat_id
+        self.thread_id = thread_id
+        self.cid = cid
+        self.web_id = web_id
+        self.worktree_id = worktree_id
+        self.qid = qid
+        self.priority = priority
+        self.lb_kind = lb_kind
+        self.bus_job_id = bus_job_id
+        self.outbox_dir = outbox_dir
+        self.started_ts = float(started_ts if started_ts is not None else time.time())
+        self.waiting_bg = False
+        self.waiting_bg_since = None
+        self.preempted = False
+        self.cancel_ev = threading.Event()
+
+
+# Session & turn lifecycle state (multi-slot primary table + legacy mirrors for compatibility)
 session_lock = threading.Lock()
 _session_pool = {}          # scope_key -> warm AgySession instance
-turn_running = False        # True ONLY while run_agy / run_compact is executing a turn
-turn_running_priority = None  # None | 0 | 1 | 2 | 3 (read-only observation of active turn priority)
-turn_running_scope = None   # scope_key of currently executing interactive turn
-turn_running_chat = None    # chat_id of currently executing interactive turn
-turn_running_web_id = None  # turn_id if currently executing turn is a Web Studio IPC turn
-turn_running_cid = None     # conversation_id of currently executing interactive turn
-turn_running_worktree_id = None  # worktree_id if currently executing turn is isolated in a worktree
-turn_running_qid = None     # queue entry qid of currently executing worker job
-turn_running_lb_kind = None # live_browser takeover kind ("takeover_ack" | "handback" | None)
-turn_gen = 0                # Monotonically increasing generation counter per run_agy turn
-turn_waiting_bg = False     # True while current turn finished intermediate step and waits on bg event
-turn_waiting_bg_since = None  # Timestamp (time.time()) when current turn entered waiting_bg
-turn_preempted_gen = None   # Generation ID of the turn preempted by same-scope admin message
+_active_turns = {}          # scope_key -> ActiveTurnSlot
+_active_turns_by_gen = {}   # gen -> ActiveTurnSlot
+_active_cids = set()        # conversation_ids actively bound to executing turns
+_active_cid_owners = {}     # cid -> gen
+_recent_turn_intervals = deque(maxlen=64)  # (started_ts, finished_ts, gen) for same-process overlap checks
+_draining = False           # True once hot-reload/shutdown draining starts
+_reload_in_progress = False
+_reload_pending_notify = (None, None)
+_scope_cid_mirror = {}      # lock-free atomic snapshot: scope_key -> conversation_id
+
+turn_running = False        # Legacy mirror: True while any turn slot is executing
+turn_running_priority = None  # Legacy mirror: None | 0 | 1 | 2 | 3
+turn_running_scope = None   # Legacy mirror: scope_key of primary active slot
+turn_running_chat = None    # Legacy mirror: chat_id of primary active slot
+turn_running_web_id = None  # Legacy mirror: turn_id of primary active Web slot
+turn_running_cid = None     # Legacy mirror: conversation_id of primary active slot
+turn_running_worktree_id = None  # Legacy mirror: worktree_id of primary active slot
+turn_running_qid = None     # Legacy mirror: queue entry qid of primary active slot
+turn_running_lb_kind = None # Legacy mirror: live_browser takeover kind
+turn_gen = 0                # Monotonically increasing generation counter per turn
+turn_waiting_bg = False     # Legacy mirror: primary slot waiting_bg
+turn_waiting_bg_since = None  # Legacy mirror: primary slot waiting_bg_since
+turn_preempted_gen = None   # Legacy mirror: preempted gen of primary slot
 session_dirty_scopes = set()  # scope_keys whose warm session must recycle after active turn
-cancel_requested = False    # True if user triggered /cancel or native Stop button
+cancel_requested = False    # Legacy mirror: True if primary active slot is cancelled
+
+
+def _effective_max_concurrent_scopes():
+    return _parse_max_concurrent_scopes(globals().get("MAX_CONCURRENT_SCOPES"), DEFAULT_MAX_CONCURRENT_SCOPES)
+
+
+def _outbox_dir_for_scope(scope_key):
+    """Return an isolated per-scope (or per-bus-job) outbox subdirectory under `BOT_OUTBOX_DIR`."""
+    if not scope_key:
+        return BOT_OUTBOX_DIR
+    sk_str = str(scope_key)
+    digest = hashlib.sha1(sk_str.encode("utf-8", errors="replace")).hexdigest()[:12]
+    prefix = "job" if sk_str.startswith("bus:") else "scope"
+    path = os.path.join(BOT_OUTBOX_DIR, f"{prefix}-{digest}")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    except OSError:
+        return BOT_OUTBOX_DIR
+    return path
+
+
+def _refresh_scope_cid_mirror_locked():
+    """Replace `_scope_cid_mirror` atomically (call while holding `state_lock`)."""
+    global _scope_cid_mirror
+    snap = {}
+    scopes = state.get("scopes") if isinstance(state, dict) else None
+    if isinstance(scopes, dict):
+        for sk, sc in scopes.items():
+            if isinstance(sc, dict):
+                c = sc.get("conversation_id")
+                if c:
+                    snap[str(sk)] = str(c)
+    _scope_cid_mirror = snap
+
+
+def _lockfree_cid_for_queue_item(item):
+    """Lock-free resolver passed to `job_q.set_cid_resolver(...)` (NEVER acquires state_lock/session_lock)."""
+    if not isinstance(item, tuple) or len(item) < 4:
+        return None
+    _chat_id, _tid, skey, payload = item[0], item[1], item[2], item[3]
+    if isinstance(payload, tuple) and len(payload) == 2:
+        tag, val = payload
+        if tag in ("__WEB_TURN__", "__ROOM_TURN__", "__CHAT_TURN__") and isinstance(val, dict):
+            explicit = val.get("cid")
+            if explicit:
+                return str(explicit)
+            if tag == "__CHAT_TURN__" and str(val.get("user_role") or "admin") == "readonly":
+                uid = val.get("user_id")
+                skey = f"{skey}:ro:{uid if uid is not None else 'guest'}"
+    return _scope_cid_mirror.get(str(skey)) if skey else None
+
+
+job_q.set_cid_resolver(_lockfree_cid_for_queue_item)
+
+
+def _sync_legacy_turn_mirrors_locked():
+    """Keep legacy `turn_running*` / `cancel_requested` / `_active_bus_job_id` mirrors in sync (hold `session_lock`)."""
+    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat
+    global turn_running_web_id, turn_running_cid, turn_running_worktree_id, turn_running_qid
+    global turn_running_lb_kind, turn_waiting_bg, turn_waiting_bg_since, turn_preempted_gen
+    global cancel_requested, _active_bus_job_id
+    if not _active_turns:
+        turn_running = False
+        turn_running_priority = None
+        turn_running_scope = None
+        turn_running_chat = None
+        turn_running_web_id = None
+        turn_running_cid = None
+        turn_running_worktree_id = None
+        turn_running_qid = None
+        turn_running_lb_kind = None
+        turn_waiting_bg = False
+        turn_waiting_bg_since = None
+        turn_preempted_gen = None
+        cancel_requested = False
+        _active_bus_job_id = None
+        return
+    primary = next(reversed(_active_turns.values()))
+    turn_running = True
+    turn_running_priority = primary.priority
+    turn_running_scope = primary.scope_key
+    turn_running_chat = primary.chat_id
+    turn_running_web_id = primary.web_id
+    turn_running_cid = primary.cid
+    turn_running_worktree_id = primary.worktree_id
+    turn_running_qid = primary.qid
+    turn_running_lb_kind = primary.lb_kind
+    turn_waiting_bg = bool(primary.waiting_bg)
+    turn_waiting_bg_since = primary.waiting_bg_since
+    turn_preempted_gen = primary.gen if primary.preempted else None
+    cancel_requested = bool(primary.cancel_ev.is_set())
+    bus_slot = next((s for s in _active_turns.values() if s.bus_job_id), None)
+    _active_bus_job_id = bus_slot.bus_job_id if bus_slot is not None else None
+
+
+def _iter_active_slots_locked():
+    """Return active `ActiveTurnSlot` objects (or synthetic legacy slot if a test mutated `turn_running` directly)."""
+    if _active_turns:
+        return list(_active_turns.values())
+    if turn_running:
+        legacy = ActiveTurnSlot(
+            gen=turn_gen or 0,
+            scope_key=turn_running_scope or "",
+            chat_id=turn_running_chat,
+            cid=turn_running_cid,
+            web_id=turn_running_web_id,
+            worktree_id=turn_running_worktree_id,
+            qid=turn_running_qid,
+            priority=turn_running_priority,
+            lb_kind=turn_running_lb_kind,
+            bus_job_id=_active_bus_job_id,
+        )
+        legacy.waiting_bg = bool(turn_waiting_bg)
+        legacy.waiting_bg_since = turn_waiting_bg_since
+        legacy.preempted = bool(turn_preempted_gen == turn_gen) if turn_gen else False
+        if cancel_requested:
+            legacy.cancel_ev.set()
+        return [legacy]
+    return []
+
+
+def _active_count_locked():
+    return len(_active_turns) if _active_turns else (1 if turn_running else 0)
+
+
+def _is_scope_active_locked(scope_key):
+    if not scope_key:
+        return False
+    if _active_turns:
+        return scope_key in _active_turns
+    return bool(turn_running and turn_running_scope == scope_key)
+
+
+def _is_same_scope_active_locked(scope_key):
+    if not scope_key:
+        return False
+    if _active_turns:
+        return any(_is_same_scope_or_readonly_child(sk, scope_key) for sk in _active_turns)
+    return bool(turn_running and _is_same_scope_or_readonly_child(turn_running_scope, scope_key))
+
+
+def _is_slot_cancelled_locked(my_turn_gen):
+    if my_turn_gen is not None:
+        slot = _active_turns_by_gen.get(my_turn_gen)
+        if slot is not None:
+            if slot.cancel_ev.is_set():
+                return True
+            # Legacy compatibility: single-slot tests may flip `bridge.cancel_requested = True` directly.
+            if len(_active_turns) <= 1 and cancel_requested:
+                return True
+            return False
+    return bool(cancel_requested)
+
+
+def _is_slot_preempted_locked(my_turn_gen):
+    if my_turn_gen is not None:
+        slot = _active_turns_by_gen.get(my_turn_gen)
+        if slot is not None:
+            if slot.preempted:
+                return True
+            # Legacy compatibility: single-slot tests may set `bridge.turn_preempted_gen = gen` directly.
+            if len(_active_turns) <= 1 and turn_preempted_gen == my_turn_gen:
+                return True
+            return False
+        return bool(turn_preempted_gen == my_turn_gen)
+    return False
+
+
+def _is_turn_gen_cancelled(my_turn_gen):
+    with session_lock:
+        return _is_slot_cancelled_locked(my_turn_gen)
+
+
+def _claim_turn_slot_locked(
+    *,
+    scope_key,
+    chat_id=0,
+    thread_id=None,
+    cid=None,
+    web_id=None,
+    worktree_id=None,
+    qid=None,
+    priority=None,
+    lb_kind=None,
+    bus_job_id=None,
+    outbox_dir=None,
+    claimed_turn_gen=None,
+):
+    """Create or update an `ActiveTurnSlot` under `session_lock` and sync legacy mirrors."""
+    global turn_gen
+    if claimed_turn_gen is not None:
+        existing = _active_turns_by_gen.get(claimed_turn_gen)
+        if existing is not None:
+            old_sk = existing.scope_key
+            if scope_key and scope_key != old_sk:
+                if _active_turns.get(old_sk) is existing:
+                    _active_turns.pop(old_sk, None)
+                existing.scope_key = str(scope_key)
+                _active_turns[existing.scope_key] = existing
+            if chat_id is not None:
+                existing.chat_id = chat_id
+            if thread_id is not None:
+                existing.thread_id = thread_id
+            if cid is not None:
+                existing.cid = cid
+            if web_id is not None:
+                existing.web_id = web_id
+            if worktree_id is not None:
+                existing.worktree_id = worktree_id
+            if qid is not None:
+                existing.qid = qid
+            if priority is not None:
+                existing.priority = priority
+            if lb_kind is not None:
+                existing.lb_kind = lb_kind
+            if bus_job_id is not None:
+                existing.bus_job_id = bus_job_id
+            if outbox_dir is not None:
+                existing.outbox_dir = outbox_dir
+            _sync_legacy_turn_mirrors_locked()
+            return existing
+        my_gen = int(claimed_turn_gen)
+    else:
+        turn_gen += 1
+        my_gen = turn_gen
+    slot = ActiveTurnSlot(
+        gen=my_gen,
+        scope_key=scope_key,
+        chat_id=chat_id,
+        thread_id=thread_id,
+        cid=cid,
+        web_id=web_id,
+        worktree_id=worktree_id,
+        qid=qid,
+        priority=priority,
+        lb_kind=lb_kind,
+        bus_job_id=bus_job_id,
+        outbox_dir=outbox_dir,
+    )
+    _active_turns[slot.scope_key] = slot
+    _active_turns_by_gen[my_gen] = slot
+    _sync_legacy_turn_mirrors_locked()
+    return slot
+
+
+def _release_turn_slot_locked(my_turn_gen, *, record_interval=True):
+    """Remove `my_turn_gen` slot under `session_lock` and record its interval for overlap detection."""
+    slot = _active_turns_by_gen.pop(my_turn_gen, None)
+    if slot is not None:
+        if _active_turns.get(slot.scope_key) is slot:
+            _active_turns.pop(slot.scope_key, None)
+        if record_interval:
+            _recent_turn_intervals.append((slot.started_ts, time.time(), slot.gen))
+        _sync_legacy_turn_mirrors_locked()
+        return slot
+    if turn_gen == my_turn_gen and not _active_turns:
+        _sync_legacy_turn_mirrors_locked()
+    return None
+
+
+def _try_claim_cid_locked(cid, owner_gen):
+    """Claim hard in-process single-writer mutex on `cid` for `owner_gen` (hold `session_lock`)."""
+    c = str(cid or "").strip()
+    if not c:
+        return True
+    cur_owner = _active_cid_owners.get(c)
+    if cur_owner is not None and cur_owner != owner_gen:
+        return False
+    _active_cids.add(c)
+    _active_cid_owners[c] = owner_gen
+    return True
+
+
+def _release_cid_locked(cid, owner_gen):
+    """Release in-process single-writer mutex on `cid` only if held by `owner_gen` (hold `session_lock`)."""
+    c = str(cid or "").strip()
+    if not c:
+        return False
+    if _active_cid_owners.get(c) == owner_gen:
+        _active_cid_owners.pop(c, None)
+        _active_cids.discard(c)
+        return True
+    return False
+
+
+def _release_all_cids_for_gen_locked(owner_gen):
+    """Release every cid mutex owned by `owner_gen` (prevents orphaned locks across cid changes)."""
+    released = []
+    for c, og in list(_active_cid_owners.items()):
+        if og == owner_gen:
+            _active_cid_owners.pop(c, None)
+            _active_cids.discard(c)
+            released.append(c)
+    return released
+
+
+def _has_other_active_or_overlapping_turn(since_ts=0.0, exclude_gen=None):
+    """Return True if another turn inside THIS process is currently active or overlapped `[since_ts, now]`."""
+    since = _safe_ts(since_ts) or 0.0
+    now = time.time()
+    with session_lock:
+        for slot in _iter_active_slots_locked():
+            if exclude_gen is not None and slot.gen == exclude_gen:
+                continue
+            return True
+        if since > 0:
+            for iv_start, iv_end, iv_gen in _recent_turn_intervals:
+                if exclude_gen is not None and iv_gen == exclude_gen:
+                    continue
+                if iv_end >= since and iv_start <= now:
+                    return True
+    return False
+
+
+def _set_slot_waiting_bg_locked(my_turn_gen, waiting, since_ts=None):
+    slot = _active_turns_by_gen.get(my_turn_gen)
+    if slot is not None:
+        if waiting and not slot.preempted:
+            slot.waiting_bg = True
+            slot.waiting_bg_since = since_ts
+        elif not waiting:
+            slot.waiting_bg = False
+            slot.waiting_bg_since = None
+        _sync_legacy_turn_mirrors_locked()
+        return
+    global turn_waiting_bg, turn_waiting_bg_since
+    if turn_gen == my_turn_gen:
+        if waiting and turn_preempted_gen != my_turn_gen:
+            turn_waiting_bg = True
+            turn_waiting_bg_since = since_ts
+        elif not waiting:
+            turn_waiting_bg = False
+            turn_waiting_bg_since = None
+
+
+def _is_busy_for_scope(scope_key):
+    """Return True if `scope_key` itself is busy OR all concurrent slots are occupied."""
+    max_c = _effective_max_concurrent_scopes()
+    with session_lock:
+        same_busy = _is_same_scope_active_locked(scope_key)
+        active_cnt = _active_count_locked()
+    return same_busy or (active_cnt >= max_c)
 
 _studio_ipc_buffer = studio_ipc.TurnEventBuffer()
 _studio_ipc_server = None
@@ -1150,6 +1589,7 @@ def update_scope_state(scope_key=None, **updates):
         sc = _ensure_scope_locked(scope_key)
         sc.update(updates)
         _sync_top_level_mirrors_locked()
+        _refresh_scope_cid_mirror_locked()
 
 
 def _resolve_dm_raw_model():
@@ -1815,6 +2255,7 @@ except Exception:
 def save_state():
     with state_lock:
         _sync_top_level_mirrors_locked()
+        _refresh_scope_cid_mirror_locked()
         tmp = STATE_FILE + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
@@ -1836,9 +2277,14 @@ def log(msg):
 
 
 def sig_handler(signum, frame):
-    global shutting_down
+    global shutting_down, _draining
     log("Received signal %d, initiating graceful shutdown..." % signum)
     shutting_down = True
+    _draining = True
+    try:
+        job_q.set_draining(True)
+    except Exception:
+        pass
 
 
 _TG_FLOOD_LOCK = threading.Lock()
@@ -4646,12 +5092,14 @@ def _expand_home_refs_in_text(text):
     return _HOME_TOKEN_IN_TEXT_RE.sub(lambda m: m.group(1) + home_prefix, text)
 
 
-def _claim_shared_image(rp, mtime):
-    """Atomically claim `(realpath, mtime)` for `BOT_INSTANCE_ID` so another bridge instance
-    sharing a workspace directory or `/tmp` can never cross-send the same image.
+def _claim_shared_image(rp, mtime, owner=None):
+    """Atomically claim `(realpath, mtime)` for `BOT_INSTANCE_ID` (and optional turn/scope `owner`)
+    so neither another bridge instance nor a concurrent turn in the same bridge process
+    sharing a workspace directory or `/tmp` can cross-send the same image.
     """
     lock_path = IMG_CLAIMS_FILE + ".lock"
     key = f"{rp}|{mtime:.2f}"
+    owner_tag = f"{BOT_INSTANCE_ID}:{owner}" if owner else BOT_INSTANCE_ID
     now = time.time()
     try:
         with open(lock_path, "a+", encoding="utf-8") as lf:
@@ -4671,9 +5119,13 @@ def _claim_shared_image(rp, mtime):
                 if isinstance(v, dict) and (now - float(v.get("ts") or 0)) < 3600
             }
             existing = claims.get(key)
-            if existing and existing.get("bot") != BOT_INSTANCE_ID:
-                return False
-            claims[key] = {"bot": BOT_INSTANCE_ID, "ts": now}
+            if existing:
+                ex_owner = existing.get("owner") or existing.get("bot")
+                if existing.get("bot") != BOT_INSTANCE_ID or (owner and ex_owner != owner_tag):
+                    return False
+                if not owner and ex_owner != BOT_INSTANCE_ID:
+                    return False
+            claims[key] = {"bot": BOT_INSTANCE_ID, "owner": owner_tag, "ts": now}
             tmp_f = IMG_CLAIMS_FILE + ".tmp"
             with open(tmp_f, "w", encoding="utf-8") as wf:
                 json.dump(claims, wf)
@@ -4831,6 +5283,8 @@ def collect_step_images(
     turn_start_line=0,
     workdir=None,
     allow_brain_access=True,
+    outbox_dir=None,
+    turn_gen=None,
 ):
     """Find newly generated, updated, or explicitly referenced image files belonging strictly to THIS bot's turn."""
     candidates = []
@@ -4839,8 +5293,10 @@ def collect_step_images(
     active_wdir_rp = os.path.realpath(active_wdir)
     workdir_rp = os.path.realpath(WORKDIR)
     brain_root_rp = os.path.realpath(BRAIN_ROOT) if allow_brain_access else ""
-    outbox_rp = os.path.realpath(BOT_OUTBOX_DIR)
+    eff_outbox = outbox_dir or BOT_OUTBOX_DIR
+    outbox_rp = os.path.realpath(eff_outbox)
     upload_rp = os.path.realpath(UPLOADDIR)
+    claim_owner = f"gen:{turn_gen}" if turn_gen is not None else None
     active_wdir_prefix = active_wdir_rp.rstrip(os.sep) + os.sep
     roots_list = [active_wdir_prefix, workdir_rp.rstrip(os.sep) + os.sep, "/tmp/"]
     if allow_brain_access:
@@ -4923,7 +5379,7 @@ def collect_step_images(
             if _is_unchanged_before_file(p, rp, st.st_mtime):
                 return
         is_isolated = any(rp.startswith(ir) for ir in isolated_roots)
-        if not is_isolated and not _claim_shared_image(rp, st.st_mtime):
+        if not is_isolated and not _claim_shared_image(rp, st.st_mtime, owner=claim_owner):
             return
         if (rp, st.st_mtime) not in candidates:
             candidates.append((rp, st.st_mtime))
@@ -4993,9 +5449,9 @@ def collect_step_images(
                     if os.path.splitext(fn)[1].lower() in IMAGE_EXTS:
                         try_add(os.path.join(root, fn), explicit=False, from_reply_text=False)
 
-    if os.path.isdir(BOT_OUTBOX_DIR):
+    if os.path.isdir(eff_outbox):
         try:
-            with os.scandir(BOT_OUTBOX_DIR) as it:
+            with os.scandir(eff_outbox) as it:
                 for entry in it:
                     if entry.is_file(follow_symlinks=False) and os.path.splitext(entry.name)[1].lower() in IMAGE_EXTS:
                         try_add(entry.path, explicit=False, from_reply_text=False)
@@ -5003,9 +5459,14 @@ def collect_step_images(
             pass
 
     # 4. Shared top-level `active_wdir` & `/tmp` fallback ONLY when THIS bot's turn actually invoked
-    #    a visual/QR/browser tool AND no sibling bridge is concurrently active or overlapped this turn.
+    #    a visual/QR/browser tool AND neither a sibling bridge NOR another concurrent/overlapping turn
+    #    inside THIS process is active.
     #    Never scans default `WORKDIR` when `realpath(active_wdir) != realpath(WORKDIR)`.
-    if has_visual_tool and not _other_bridge_is_busy(since_ts=turn_started):
+    if (
+        has_visual_tool
+        and not _other_bridge_is_busy(since_ts=turn_started)
+        and not _has_other_active_or_overlapping_turn(since_ts=turn_started, exclude_gen=turn_gen)
+    ):
         scan_dirs = [active_wdir]
         if active_wdir_rp != os.path.realpath("/tmp"):
             scan_dirs.append("/tmp")
@@ -5094,6 +5555,8 @@ def _create_md_candidate_validator(
     allow_peer_outbox=False,
     identities_out=None,
     turn_sent_md_rps=None,
+    outbox_dir=None,
+    claim_owner=None,
 ):
     """Build a shared fail-closed `.md` candidate validator (enforcing C2, C3, C4, C5)
     reused by both `collect_step_markdown_files` and Bus Job `artifacts` filtering.
@@ -5110,8 +5573,9 @@ def _create_md_candidate_validator(
     workdir_rp = os.path.realpath(WORKDIR)
     home_rp = os.path.realpath(HOME) if HOME else ""
     brain_root_rp = os.path.realpath(BRAIN_ROOT) if BRAIN_ROOT else ""
-    outbox_abs = os.path.abspath(BOT_OUTBOX_DIR)
-    outbox_rp = os.path.realpath(BOT_OUTBOX_DIR)
+    eff_outbox = outbox_dir or BOT_OUTBOX_DIR
+    outbox_abs = os.path.abspath(eff_outbox)
+    outbox_rp = os.path.realpath(eff_outbox)
     upload_rp = os.path.realpath(UPLOADDIR)
     tmp_root_rp = os.path.realpath("/tmp")
 
@@ -5291,7 +5755,7 @@ def _create_md_candidate_validator(
             (not bypass_freshness)
             and claim
             and (claim_isolated or not is_isolated)
-            and not _claim_shared_image(rp, st.st_mtime)
+            and not _claim_shared_image(rp, st.st_mtime, owner=claim_owner)
         ):
             return False
 
@@ -5322,6 +5786,8 @@ def collect_step_markdown_files(
     allow_send_file_markers=False,
     send_file_markers=None,
     turn_sent_md_rps=None,
+    outbox_dir=None,
+    turn_gen=None,
 ):
     """Collect newly generated/updated `.md` documents from the 4 controlled sources ONLY
     (never blind-scans shared `active_wdir`, default `WORKDIR`, or `/tmp`; skipped during `live_watch`).
@@ -5336,6 +5802,8 @@ def collect_step_markdown_files(
     if max_md <= 0:
         return []
 
+    eff_outbox = outbox_dir or BOT_OUTBOX_DIR
+    claim_owner = f"gen:{turn_gen}" if turn_gen is not None else None
     try_add_md, candidates, own_brain_dir = _create_md_candidate_validator(
         cid=cid,
         turn_started=turn_started,
@@ -5349,6 +5817,8 @@ def collect_step_markdown_files(
         allow_peer_outbox=False,
         identities_out=_identities_out,
         turn_sent_md_rps=turn_sent_md_rps,
+        outbox_dir=eff_outbox,
+        claim_owner=claim_owner,
     )
 
     # 0. Authorized `[[SEND_FILE:<path>]]` markers (strictly gated by `allow_send_file_markers`)
@@ -5382,10 +5852,10 @@ def collect_step_markdown_files(
     ):
         try_add_md(tp, explicit=True, bypass_freshness=False)
 
-    # 3. Current bot's dedicated outbox (`BOT_OUTBOX_DIR/*.md`, strictly follow_symlinks=False; NEVER bypasses freshness)
-    if os.path.isdir(BOT_OUTBOX_DIR):
+    # 3. Current bot/turn's dedicated outbox (`eff_outbox/*.md`, strictly follow_symlinks=False; NEVER bypasses freshness)
+    if os.path.isdir(eff_outbox):
         try:
-            with os.scandir(BOT_OUTBOX_DIR) as it:
+            with os.scandir(eff_outbox) as it:
                 for entry in it:
                     if (
                         entry.is_file(follow_symlinks=False)
@@ -5534,6 +6004,8 @@ def push_step_images(
     allow_send_file_markers=False,
     send_file_markers=None,
     turn_sent_md_rps=None,
+    outbox_dir=None,
+    turn_gen=None,
 ):
     img_scan_text = _strip_send_file_markers(step_text) if step_text else step_text
     imgs = collect_step_images(
@@ -5547,6 +6019,8 @@ def push_step_images(
         turn_start_line=turn_start_line,
         workdir=workdir,
         allow_brain_access=allow_brain_access,
+        outbox_dir=outbox_dir,
+        turn_gen=turn_gen,
     )
     flooded = False
     if imgs:
@@ -5611,6 +6085,8 @@ def push_step_images(
         allow_send_file_markers=allow_send_file_markers,
         send_file_markers=send_file_markers,
         turn_sent_md_rps=turn_sent_md_rps,
+        outbox_dir=outbox_dir,
+        turn_gen=turn_gen,
     )
     if not md_files:
         return
@@ -6170,7 +6646,7 @@ def _attempt_empty_reply_continuation(
     my_turn_gen,
 ):
     """Send at most 1 continuation prompt to the same session when SUCCESS produced empty text."""
-    if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+    if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
         return "", None
     def continuation_error(reason):
         if not strict_continuation:
@@ -6220,7 +6696,7 @@ def _attempt_empty_reply_continuation(
         return "", gate_error
     # Reacquisition may select a different actual route; do not guess by model.
     strict_continuation = _reply_gate_limit(target_sess, active_model) is not None
-    if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+    if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
         return "", _reply_gate_result(conv, "任务已取消或被取代")
     cont_supports_transcript = _session_supports_transcript_liveness(target_sess)
     cont_start_line = (
@@ -6243,7 +6719,7 @@ def _attempt_empty_reply_continuation(
         cont_timeout = min(cont_timeout, float(TURN_SILENCE_TIMEOUT))
     deadline = time.time() + cont_timeout
     while True:
-        if cancel_requested:
+        if _is_turn_gen_cancelled(my_turn_gen):
             aborted_reason = "empty_reply_continuation_cancelled"
             break
         if shutting_down:
@@ -6466,16 +6942,16 @@ def _is_turn_gen_preempted(my_turn_gen):
     if my_turn_gen is None:
         return False
     with session_lock:
-        return turn_preempted_gen == my_turn_gen
+        return _is_slot_preempted_locked(my_turn_gen)
 
 
 def _sleep_interruptible(seconds, *, my_turn_gen=None):
     deadline = time.time() + max(0.0, seconds)
     while time.time() < deadline:
-        if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+        if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
             return False
         time.sleep(min(0.2, max(0.01, deadline - time.time())))
-    return not (cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen))
+    return not (_is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen))
 
 
 def _reply_gate_limit(sess, model):
@@ -6617,7 +7093,7 @@ def _guard_provider_reply_task(sess, *, conv, scope_key, model, readonly=False,
         limit = _reply_gate_limit(sess, model)
         if limit is None:
             return sess, False, None
-        if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+        if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
             raise provider_reply_gate.GateError("任务已取消或被新任务取代")
         caps = getattr(sess, "capabilities", None)
         if caps is None or getattr(caps, "supports_transcript_liveness", None) is not True:
@@ -6658,13 +7134,13 @@ def _guard_provider_reply_task(sess, *, conv, scope_key, model, readonly=False,
         # accept an unverified checkpoint from an interrupted compact operation.
         _reply_gate_remember(scope_key, conv, before, failure_line=before.lines, pending=True)
         try:
-            if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+            if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
                 raise provider_reply_gate.GateError("任务已取消或被新任务取代")
             sess.send_user_prompt("/compact", raw_slash=True)
             deadline = time.monotonic() + 120.0
             result = None
             while True:
-                if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
                     raise provider_reply_gate.GateError("压缩期间任务已取消或被取代")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -6690,7 +7166,7 @@ def _guard_provider_reply_task(sess, *, conv, scope_key, model, readonly=False,
             provider_reply_gate.verify_compaction(before, after, limit=limit if reply_trigger else None)
             if after.replies >= limit:
                 raise provider_reply_gate.GateError("压缩后回复计量仍达到阈值")
-            if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+            if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
                 raise provider_reply_gate.GateError("压缩后任务已取消或被取代")
             if not sess.is_alive():
                 raise provider_reply_gate.GateError("压缩后会话不可用")
@@ -6792,7 +7268,7 @@ def _execute_compact_on_session(
     last_err = ""
 
     for attempt in (1, 2):
-        if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+        if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
             return False, time.time() - t0, "cancelled"
         acq_kw = {
             "force_new": (attempt > 1),
@@ -6810,7 +7286,7 @@ def _execute_compact_on_session(
             eng = getattr(sess_caps, "engine_name", None) or getattr(sess, "driver_name", "unknown")
             log("Driver %s does not support /compact; skipping gracefully without terminating session" % eng)
             return False, time.time() - t0, f"driver '{eng}' does not support /compact"
-        if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+        if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
             invalidate_session("compact_cancelled", force=True, scope_key=scope_key)
             return False, time.time() - t0, "cancelled"
         # Configured routes never enter legacy retry/recovered-error handling.
@@ -6834,13 +7310,13 @@ def _execute_compact_on_session(
 
         if strict_before is not None:
             try:
-                if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
                     raise provider_reply_gate.GateError("compaction cancelled")
                 sess.send_user_prompt(slash_cmd, raw_slash=True)
                 deadline = time.monotonic() + 120.0
                 res = None
                 while True:
-                    if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+                    if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
                         raise provider_reply_gate.GateError("compaction cancelled")
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -6866,7 +7342,7 @@ def _execute_compact_on_session(
                     strict_before, after,
                     limit=strict_limit if strict_before.replies >= strict_limit else None,
                 )
-                if (cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen)
+                if (_is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen)
                         or not sess.is_alive()):
                     raise provider_reply_gate.GateError("compaction cancelled or session ended")
                 _reply_gate_remember(scope_key, conv, after)
@@ -6895,7 +7371,7 @@ def _execute_compact_on_session(
 
         res = None
         got_ev = False
-        while not cancel_requested and not shutting_down and not _is_turn_gen_preempted(my_turn_gen):
+        while not _is_turn_gen_cancelled(my_turn_gen) and not shutting_down and not _is_turn_gen_preempted(my_turn_gen):
             ev = sess.next_event(timeout=0.25)
             if ev is None:
                 continue
@@ -6910,7 +7386,7 @@ def _execute_compact_on_session(
                 res = ev.get("result") or ev
                 break
 
-        if cancel_requested or shutting_down or _is_turn_gen_preempted(my_turn_gen):
+        if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or _is_turn_gen_preempted(my_turn_gen):
             invalidate_session("compact_cancelled", force=True, scope_key=scope_key)
             return False, time.time() - t0, "cancelled"
 
@@ -6957,10 +7433,10 @@ def _execute_compact_on_session(
 def _maybe_post_turn_auto_compact(
     chat_id, conv, mode, model, effort,
     project=None, workdir=None, thread_id=None, scope_key=None,
-    is_worktree=False,
+    is_worktree=False, my_turn_gen=None,
 ):
     """After a turn completes cleanly, proactively compact if active context crossed auto_compact_tokens."""
-    if cancel_requested or shutting_down or not conv:
+    if _is_turn_gen_cancelled(my_turn_gen) or shutting_down or not conv:
         return
     compact_ok, compact_eng = _check_compact_support(scope_key, conv=conv)
     if not compact_ok:
@@ -6985,7 +7461,7 @@ def _maybe_post_turn_auto_compact(
     )
     c_streamer.start()
     try:
-        compact_kw = {}
+        compact_kw = {"my_turn_gen": my_turn_gen}
         if is_worktree:
             compact_kw["is_worktree"] = True
         ok, dur_s, err_str = _execute_compact_on_session(
@@ -6995,7 +7471,7 @@ def _maybe_post_turn_auto_compact(
     finally:
         c_streamer.stop()
 
-    if cancel_requested or shutting_down:
+    if _is_turn_gen_cancelled(my_turn_gen) or shutting_down:
         return
     if ok:
         _clear_auto_compact_fail_streak(conv)
@@ -7038,9 +7514,6 @@ def _maybe_post_turn_auto_compact(
 
 def run_compact(chat_id, instruction="", thread_id=None, scope_key=None, claimed_turn_gen=None, claimed_qid=None):
     """Execute explicit `/compact` job requested by user via command or button."""
-    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_qid
-    global turn_gen, turn_preempted_gen, cancel_requested
-
     skey = scope_key or scope_key_for(chat_id, thread_id)
     sc = get_scope_state(skey)
     mode = sc.get("mode", "auto")
@@ -7058,36 +7531,31 @@ def run_compact(chat_id, instruction="", thread_id=None, scope_key=None, claimed
     before_k = format_tokens_k(before_stats["ctx_tokens"])
 
     with session_lock:
-        if claimed_turn_gen is not None:
-            my_turn_gen = claimed_turn_gen
-            turn_running = True
-            turn_running_scope = skey
-            turn_running_chat = chat_id
-            if claimed_qid is not None:
-                turn_running_qid = claimed_qid
-        else:
-            turn_gen += 1
-            my_turn_gen = turn_gen
-            turn_running = True
-            turn_running_priority = None
-            turn_running_scope = skey
-            turn_running_chat = chat_id
-            turn_running_qid = claimed_qid
-            turn_preempted_gen = None
-            cancel_requested = False
-        already_aborted = bool(cancel_requested or shutting_down or turn_preempted_gen == my_turn_gen)
+        my_slot = _claim_turn_slot_locked(
+            scope_key=skey,
+            chat_id=chat_id,
+            thread_id=thread_id,
+            cid=conv,
+            qid=claimed_qid,
+            outbox_dir=_outbox_dir_for_scope(skey),
+            claimed_turn_gen=claimed_turn_gen,
+        )
+        my_turn_gen = my_slot.gen
+        cid_ok = _try_claim_cid_locked(conv, my_turn_gen)
+        already_aborted = bool(my_slot.cancel_ev.is_set() or shutting_down or my_slot.preempted)
 
+    if not cid_ok:
+        with session_lock:
+            _release_turn_slot_locked(my_turn_gen, record_interval=False)
+        send(chat_id, "⏳ 当前对话正在被其他任务占用，请稍后再执行 /compact。", thread_id=thread_id)
+        return
+
+    job_q.register_active_cid(conv)
     if already_aborted:
         with session_lock:
-            if turn_gen == my_turn_gen:
-                turn_running = False
-                turn_running_priority = None
-                turn_running_scope = None
-                turn_running_chat = None
-                turn_running_qid = None
-                if turn_preempted_gen == my_turn_gen:
-                    turn_preempted_gen = None
-                cancel_requested = False
+            _release_cid_locked(conv, my_turn_gen)
+            _release_turn_slot_locked(my_turn_gen, record_interval=False)
+        job_q.unregister_active_cid(conv)
         return
 
     c_streamer = LiveDraftStreamer(
@@ -7109,20 +7577,14 @@ def run_compact(chat_id, instruction="", thread_id=None, scope_key=None, claimed
         c_streamer.stop()
         recycle = None
         with session_lock:
-            was_cancelled = bool(cancel_requested)
-            was_preempted = (turn_preempted_gen == my_turn_gen)
-            if turn_gen == my_turn_gen:
-                turn_running = False
-                turn_running_priority = None
-                turn_running_scope = None
-                turn_running_chat = None
-                turn_running_qid = None
-                if turn_preempted_gen == my_turn_gen:
-                    turn_preempted_gen = None
-                cancel_requested = False
+            was_cancelled = my_slot.cancel_ev.is_set()
+            was_preempted = bool(my_slot.preempted)
+            _release_cid_locked(conv, my_turn_gen)
+            _release_turn_slot_locked(my_turn_gen)
             if skey in session_dirty_scopes and skey in _session_pool:
                 recycle = _session_pool.pop(skey, None)
                 session_dirty_scopes.discard(skey)
+        job_q.unregister_active_cid(conv)
         if recycle is not None:
             close_session_async(recycle, force=False)
 
@@ -7281,16 +7743,97 @@ def _is_fast_chat_candidate(text, *, has_media=False, is_mention=False):
     return any(hint in low for hint in _FAST_CHAT_HINTS)
 
 
-def _describe_active_busy_task():
-    """Return `(busy, task_label, pending_count)` safely under `session_lock`."""
+_FAST_BUSY_CHAT_ID_RE = re.compile(r"-\d{4,}(?::\d+)?")
+
+
+def _sanitize_fast_busy_desc(desc, *, for_scope=None):
+    """Strip any foreign negative group chat_id / thread_id / scope泄露 from busy labels."""
+    raw = str(desc or "").strip()
+    if not raw:
+        return "后台任务"
+    if for_scope and raw.startswith("会话 ") and raw[3:].strip() == str(for_scope):
+        return "当前会话正在处理的任务"
+    if _FAST_BUSY_CHAT_ID_RE.search(raw):
+        return "其他会话的后台任务"
+    return raw
+
+
+def _parse_fast_reply_json_payload(raw_out):
+    """Parse the last valid JSON dict from `raw_out` (handles multi-line/trailing logs + nested result)."""
+    text = (raw_out or "").strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    dec = json.JSONDecoder()
+    last_dict = None
+    pos = 0
+    length = len(text)
+    while pos < length:
+        brace = text.find("{", pos)
+        if brace < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(text, brace)
+            if isinstance(obj, dict):
+                last_dict = obj
+            pos = max(end, brace + 1)
+        except Exception:
+            pos = brace + 1
+    return last_dict
+
+
+def _extract_fast_reply_fields(parsed):
+    """Extract `(reply_text, fast_cid, status, error_text, denied_actions)` from parsed fast-reply JSON."""
+    if not isinstance(parsed, dict):
+        return "", None, "", "", []
+    nested = parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
+    reply_text = str(parsed.get("response") or nested.get("response") or "").strip()
+    fast_cid = parsed.get("conversation_id") or nested.get("conversation_id")
+    status = str(parsed.get("status") or nested.get("status") or "").strip().upper()
+    error_text = str(parsed.get("error") or nested.get("error") or "").strip()
+    denied = parsed.get("denied_actions")
+    if not isinstance(denied, list):
+        denied = nested.get("denied_actions")
+    if not isinstance(denied, list):
+        denied = []
+    return reply_text, (str(fast_cid).strip() if fast_cid else None), status, error_text, denied
+
+
+def _describe_active_busy_task(for_scope=None):
+    """Return `(busy, task_label, pending_count)` safely under `session_lock` with zero cross-group leakage."""
+    max_c = _effective_max_concurrent_scopes()
     with session_lock:
-        busy = bool(turn_running)
-        active_jid = _active_bus_job_id
-        active_scope = turn_running_scope
-        active_chat = turn_running_chat
+        slots = _iter_active_slots_locked()
+        active_cnt = len(slots)
+        # Preserve single-slot legacy compatibility for callers that don't pass `for_scope`
+        if for_scope is not None:
+            same_slots = [s for s in slots if _is_same_scope_or_readonly_child(s.scope_key, for_scope)]
+            primary = same_slots[0] if same_slots else (slots[0] if active_cnt >= max_c else None)
+            busy = bool(same_slots) or (active_cnt >= max_c)
+            is_same_target = bool(same_slots)
+        else:
+            primary = slots[0] if slots else None
+            busy = bool(slots)
+            is_same_target = False
+        active_jid = primary.bus_job_id if primary is not None else None
+        active_scope = primary.scope_key if primary is not None else None
+        active_chat = primary.chat_id if primary is not None else None
+
     pending = job_q.qsize()
     if not busy:
         return False, "", pending
+
+    if for_scope is not None:
+        if is_same_target:
+            return True, "当前会话正在处理的任务", pending
+        return True, f"其他会话的后台任务（并发槽位已满 {active_cnt}/{max_c}）", pending
+
+    # Legacy `for_scope=None` path: strictly redact private/DM/web/room/team_mirror AND never leak foreign group IDs
     if active_jid:
         job = bot_bus.get_job(active_jid) or {}
         origin_cid = int(job.get("origin_chat_id") or 0)
@@ -7299,9 +7842,7 @@ def _describe_active_busy_task():
             origin_cid = int(parsed_cid or 0)
         if origin_cid > 0 or (origin_cid == 0 and active_chat and int(active_chat) > 0):
             return True, "后台私聊任务（已隔离上下文）", pending
-        lbl = (job.get("label") or "").strip()
-        desc = f"【{lbl}】（单号 {active_jid}）" if lbl else f"派单 {active_jid}"
-        return True, desc, pending
+        return True, "其他会话的后台任务（已隔离上下文）", pending
     if active_scope:
         sc_str = str(active_scope)
         if sc_str.startswith(("web:", "room:", "team_mirror:")):
@@ -7309,7 +7850,7 @@ def _describe_active_busy_task():
         sc_cid, _ = parse_scope_key(active_scope)
         if (sc_cid and int(sc_cid) > 0) or (active_chat and int(active_chat) > 0):
             return True, "后台私聊任务（已隔离上下文）", pending
-        return True, f"会话 {active_scope}", pending
+        return True, "其他会话的后台任务（已隔离上下文）", pending
     if active_chat and int(active_chat) > 0:
         return True, "后台私聊任务（已隔离上下文）", pending
     return True, "上一条任务", pending
@@ -7348,6 +7889,7 @@ def _run_fast_group_reply(
     norm_tid = _normalize_thread_id(thread_id)
     skey = scope_key or scope_key_for(chat_id, norm_tid)
     my_handle = _current_bot_handle()
+    safe_busy_desc = _sanitize_fast_busy_desc(busy_desc, for_scope=skey)
     try:
         with state_lock:
             sc = _ensure_scope_locked(skey)
@@ -7407,7 +7949,7 @@ def _run_fast_group_reply(
             f"{ro_prefix}"
             f"{boundary_prefix}"
             f"[ACB_FAST_GROUP_CHAT bot=@{my_handle}]\n"
-            f"你当前正在后台串行执行耗时任务（{busy_desc or '进行中'}），现在通过【只读快答旁路】响应群内的一条简短提问/点名。\n"
+            f"你当前正在后台执行耗时任务（{safe_busy_desc}），现在通过【只读快答旁路】响应群内的一条简短提问/点名。\n"
             f"- 严禁修改任何工作区文件或执行写入/提交/部署命令（当前为只读安全模式）。\n"
             f"- 请用 1~4 句自然、清晰的中文直接回答或同步当前进度；若需要改动代码或重任务，请说明会在后台任务结束后立即处理。\n\n"
             f"{history_section}"
@@ -7415,6 +7957,7 @@ def _run_fast_group_reply(
         )
         cmd = [
             AGY_BIN,
+            "--mode", "plan",
             "--input-format", "text",
             "--output-format", "json",
             "--disable-slash-commands",
@@ -7427,6 +7970,19 @@ def _run_fast_group_reply(
         if project:
             cmd += ["--project", project]
         cmd += ["-p", fast_prompt]
+        fast_sec_ctx = agent_driver.build_session_security_context(
+            "safe",
+            scope_key=skey,
+            readonly=True,
+            untrusted=fast_untrusted,
+            bus_role="worker",
+            bus_enable=False,
+            trust_level=eff_fast_trust,
+            agent_origin=eff_fast_origin,
+            max_runtime_mode="safe",
+            host=sys.modules[__name__],
+        )
+        cmd = agent_driver.enforce_readonly_cli_args(cmd, fast_sec_ctx)
 
         env = dict(os.environ)
         _apply_exec_env(env, exec_plan)
@@ -7460,19 +8016,15 @@ def _run_fast_group_reply(
             shell=False,
         )
         reply_text = ""
+        fast_cid = None
+        fast_status = ""
+        fast_err = ""
+        fast_denied = []
         raw_out = (raw_out or "").strip()
         if raw_out:
-            try:
-                parsed = json.loads(raw_out)
-            except Exception:
-                brace = raw_out.find("{")
-                try:
-                    parsed = json.loads(raw_out[brace:]) if brace >= 0 else None
-                except Exception:
-                    parsed = None
+            parsed = _parse_fast_reply_json_payload(raw_out)
             if isinstance(parsed, dict):
-                reply_text = (parsed.get("response") or "").strip()
-                fast_cid = parsed.get("conversation_id")
+                reply_text, fast_cid, fast_status, fast_err, fast_denied = _extract_fast_reply_fields(parsed)
                 if fast_cid:
                     bot_profiles.register_cid_owner(str(fast_cid), my_handle, bus_dir=_effective_bus_dir())
                     _record_session_origin_safe(
@@ -7492,12 +8044,30 @@ def _run_fast_group_reply(
                     )
             else:
                 reply_text = raw_out
+        if not reply_text and fast_cid:
+            try:
+                rec_text = _recover_turn_reply_from_transcript(fast_cid, start_line=0)
+                if rec_text:
+                    reply_text = rec_text.strip()
+            except Exception as rec_err:
+                log("fast_group_reply transcript recovery error: %r" % rec_err)
         reply_text = _strip_send_file_markers(reply_text).strip()
         if not reply_text:
-            reply_text = (
-                f"⏳ 我这边正在处理 {busy_desc or '后台任务'}（刚才快答通道未返回完整文本，stderr rc={rc}），"
-                f"如需代码修改或详细排查可以再告诉我，我完成后马上跟进。"
+            err_snip = stream_redaction.redact_secrets_only((raw_err or "")[:200]).replace("\n", " ").strip()
+            log(
+                "fast_group_reply empty response: rc=%s status=%s err=%s denied=%d stderr=%s"
+                % (rc, fast_status or "NONE", (fast_err or "")[:120], len(fast_denied), err_snip)
             )
+            if fast_status == "WAITING" or fast_denied:
+                reply_text = (
+                    f"⏳ 我这边正在处理 {safe_busy_desc}，刚才快答触发了只读权限限制暂未给出正文回复；"
+                    f"如需代码修改或详细排查可以再告诉我，我完成后马上跟进。"
+                )
+            else:
+                reply_text = (
+                    f"⏳ 我这边正在处理 {safe_busy_desc}，刚才快答通道暂未返回完整回复；"
+                    f"如需代码修改或详细排查可以再告诉我，我完成后马上跟进。"
+                )
         sent_mid, _ = send_rich(
             chat_id,
             reply_text,
@@ -7516,7 +8086,7 @@ def _run_fast_group_reply(
     except Exception as e:
         log("fast_group_reply error: %r" % e)
         fb_text = (
-            f"⏳ 我手头正在跑 {busy_desc or '后台任务'}，刚才快答遇到小波动（{type(e).__name__}），请稍候或再 @ 我一次。"
+            f"⏳ 我手头正在跑 {safe_busy_desc}，刚才快答遇到小波动（{type(e).__name__}），请稍候或再 @ 我一次。"
         )
         fb_mid = _extract_sent_mid(
             send(
@@ -7648,7 +8218,7 @@ def _align_dm_scope_after_web_turn(uid, res_cid):
 
     stale_warm = None
     with session_lock:
-        dm_is_running = bool(turn_running and turn_running_scope == dm_skey)
+        dm_is_running = _is_scope_active_locked(dm_skey)
         if not dm_is_running:
             existing_warm = _session_pool.get(dm_skey)
             if existing_warm is not None and getattr(existing_warm, "cid", None) != res_cid:
@@ -7683,9 +8253,6 @@ def run_agy(
     untrusted=False,
     agent_origin=None,
 ):
-    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_web_id, turn_running_cid, turn_running_worktree_id, turn_running_qid
-    global turn_gen, turn_waiting_bg, turn_waiting_bg_since, turn_preempted_gen, cancel_requested
-
     is_web_turn = event_sink is not None
     sync_tg_enabled = bool(is_web_turn and sync_tg is True)
     tg_turn_id = None
@@ -7715,9 +8282,9 @@ def run_agy(
     if claimed_turn_gen is not None:
         early_abort = None
         with session_lock:
-            if turn_preempted_gen == claimed_turn_gen:
+            if _is_slot_preempted_locked(claimed_turn_gen):
                 early_abort = "preempted"
-            elif cancel_requested:
+            elif _is_slot_cancelled_locked(claimed_turn_gen):
                 early_abort = "cancelled"
             elif shutting_down:
                 early_abort = "shutdown"
@@ -8040,73 +8607,61 @@ def run_agy(
     )
     started = time.time()
 
+    turn_outbox_dir = _outbox_dir_for_scope(exec_skey)
+    claimed_conv_mutex = None
     conv_lease = None
-    if conv:
-        conv_lease = studio_ipc.ConversationLease.try_acquire(_effective_bus_dir(), conv)
-        if conv_lease is None:
-            if is_web_turn:
-                _emit_web("error", {
-                    "code": "session_busy",
-                    "error": "会话正被其他进程占用（session_busy）",
-                    "conversation_id": conv,
-                    "status": "ERROR",
-                })
-                return
-            log("Conversation lease busy for conv=%s; proceeding on TG path after warning" % (conv[:8],))
-
     pre_start_aborted = None
     with session_lock:
-        if claimed_turn_gen is not None:
-            my_turn_gen = claimed_turn_gen
-            turn_running = True
-            turn_running_scope = exec_skey
-            turn_running_chat = chat_id
-            turn_running_web_id = web_turn_id
-            turn_running_cid = conv
-            turn_running_worktree_id = active_wt_id
-            if claimed_qid is not None:
-                turn_running_qid = claimed_qid
-            # Do NOT clear cancel_requested or turn_preempted_gen for a pre-claimed turn!
-            if turn_preempted_gen == my_turn_gen:
-                pre_start_aborted = "preempted"
-            elif cancel_requested:
-                pre_start_aborted = "cancelled"
-            elif shutting_down:
-                pre_start_aborted = "shutdown"
+        my_slot = _claim_turn_slot_locked(
+            scope_key=exec_skey,
+            chat_id=chat_id,
+            thread_id=norm_tid,
+            cid=conv,
+            web_id=web_turn_id,
+            worktree_id=active_wt_id,
+            qid=claimed_qid,
+            outbox_dir=turn_outbox_dir,
+            claimed_turn_gen=claimed_turn_gen,
+        )
+        my_turn_gen = my_slot.gen
+        # Do NOT clear cancel_ev or preempted for a pre-claimed turn!
+        if my_slot.preempted:
+            pre_start_aborted = "preempted"
+        elif my_slot.cancel_ev.is_set():
+            pre_start_aborted = "cancelled"
+        elif shutting_down:
+            pre_start_aborted = "shutdown"
+        elif conv and not _try_claim_cid_locked(conv, my_turn_gen):
+            pre_start_aborted = "cid_busy"
+        elif conv:
+            claimed_conv_mutex = conv
+
+    if pre_start_aborted == "cid_busy":
+        with session_lock:
+            _release_turn_slot_locked(my_turn_gen, record_interval=False)
+        if is_web_turn:
+            _emit_web("error", {
+                "code": "session_busy",
+                "error": "会话正被其他任务占用（session_busy）",
+                "conversation_id": conv,
+                "status": "ERROR",
+            })
         else:
-            turn_gen += 1
-            my_turn_gen = turn_gen
-            turn_running = True
-            turn_running_priority = None
-            turn_running_scope = exec_skey
-            turn_running_chat = chat_id
-            turn_running_web_id = web_turn_id
-            turn_running_cid = conv
-            turn_running_worktree_id = active_wt_id
-            turn_running_qid = claimed_qid
-            turn_waiting_bg = False
-            turn_waiting_bg_since = None
-            turn_preempted_gen = None
-            cancel_requested = False
+            log("Conversation mutex busy for conv=%s (scope=%s); fail-closed without concurrent agy" % (conv[:8], exec_skey))
+            send(
+                chat_id,
+                "⏳ 当前会话正由另一任务独占处理，请稍候完成后再试（已拦截并发写入）。",
+                thread_id=norm_tid,
+            )
+        return
 
     if pre_start_aborted is not None:
-        if conv_lease is not None:
-            conv_lease.release()
+        if claimed_conv_mutex:
+            with session_lock:
+                _release_cid_locked(claimed_conv_mutex, my_turn_gen)
+            job_q.unregister_active_cid(claimed_conv_mutex)
         with session_lock:
-            if turn_gen == my_turn_gen:
-                turn_running = False
-                turn_running_priority = None
-                turn_running_scope = None
-                turn_running_chat = None
-                turn_running_web_id = None
-                turn_running_cid = None
-                turn_running_worktree_id = None
-                turn_running_qid = None
-                turn_waiting_bg = False
-                turn_waiting_bg_since = None
-                if turn_preempted_gen == my_turn_gen:
-                    turn_preempted_gen = None
-                cancel_requested = False
+            _release_turn_slot_locked(my_turn_gen, record_interval=False)
         if is_web_turn:
             _emit_web("aborted", {
                 "conversation_id": conv,
@@ -8115,9 +8670,45 @@ def run_agy(
             })
         return
 
+    if claimed_conv_mutex:
+        job_q.register_active_cid(claimed_conv_mutex)
+
+    if conv:
+        conv_lease = studio_ipc.ConversationLease.try_acquire(_effective_bus_dir(), conv)
+        if conv_lease is None:
+            with session_lock:
+                if claimed_conv_mutex:
+                    _release_cid_locked(claimed_conv_mutex, my_turn_gen)
+                _release_turn_slot_locked(my_turn_gen, record_interval=False)
+            if claimed_conv_mutex:
+                job_q.unregister_active_cid(claimed_conv_mutex)
+            if is_web_turn:
+                _emit_web("error", {
+                    "code": "session_busy",
+                    "error": "会话正被其他进程占用（session_busy）",
+                    "conversation_id": conv,
+                    "status": "ERROR",
+                })
+            else:
+                log("Conversation lease busy for conv=%s (scope=%s); fail-closed on TG path" % (conv[:8], exec_skey))
+                send(
+                    chat_id,
+                    "⏳ 当前会话正被另一进程占用（session_busy），已安全中止以避免并发写入冲突，请稍后重试。",
+                    thread_id=norm_tid,
+                )
+            return
+
     def _is_my_turn_preempted():
         with session_lock:
-            return turn_preempted_gen == my_turn_gen
+            return _is_slot_preempted_locked(my_turn_gen)
+
+    def _is_my_turn_cancelled():
+        if my_slot.cancel_ev.is_set():
+            return True
+        if cancel_requested:
+            with session_lock:
+                return len(_active_turns) <= 1 and bool(cancel_requested)
+        return False
 
     update_scope_state(
         exec_skey,
@@ -8261,7 +8852,7 @@ def run_agy(
             pre_compact_ok, _pre_compact_eng = _check_compact_support(exec_skey, conv=conv)
             if pre_compact_ok:
                 pre_need, pre_stats = should_auto_compact(conv, scope_key=skey)
-                if pre_need and not cancel_requested and not shutting_down and not _is_my_turn_preempted():
+                if pre_need and not _is_my_turn_cancelled() and not shutting_down and not _is_my_turn_preempted():
                     pre_k = format_tokens_k(pre_stats["raw_ctx_tokens"])
                     log("Pre-turn auto-compact triggered for %s (%s)" % (conv[:8], pre_k))
                     streamer.set_status_override(
@@ -8284,7 +8875,7 @@ def run_agy(
         watchdog_elapsed_s = 0.0
         empty_pretool_alert_sent = False
         while True:
-            if cancel_requested or shutting_down or _is_my_turn_preempted():
+            if _is_my_turn_cancelled() or shutting_down or _is_my_turn_preempted():
                 break
             attempt_tools = 0
             if active_model not in attempted_models:
@@ -8308,7 +8899,7 @@ def run_agy(
                     exec_skey, conv, mode, active_model, effort, project, workdir,
                     **acq_kw,
                 )
-            if cancel_requested or shutting_down or _is_my_turn_preempted():
+            if _is_my_turn_cancelled() or shutting_down or _is_my_turn_preempted():
                 with session_lock:
                     if _session_pool.get(exec_skey) is sess:
                         _session_pool.pop(exec_skey, None)
@@ -8358,13 +8949,13 @@ def run_agy(
                 if _prof_block and not _should_inject_profile:
                     effective_prompt = _prof_block + "\n\n" + effective_prompt
                     profile_injected_rev = _cur_prof_rev
-            if cancel_requested or shutting_down or _is_my_turn_preempted():
+            if _is_my_turn_cancelled() or shutting_down or _is_my_turn_preempted():
                 break
             try:
                 with team_mirror_runtime.effect(_BRIDGE_HOST):
                     sess.send_user_prompt(effective_prompt)
             except Exception as e:
-                if cancel_requested or shutting_down or _is_my_turn_preempted():
+                if _is_my_turn_cancelled() or shutting_down or _is_my_turn_preempted():
                     log(
                         "send_user_prompt interrupted by cancel/preempt/shutdown (reused_warm=%s, model=%s): %s"
                         % (reused_warm, active_model or "default", e)
@@ -8375,7 +8966,7 @@ def run_agy(
                     reused_warm
                     and same_model_retries == 0
                     and candidate_idx == 0
-                    and not cancel_requested
+                    and not _is_my_turn_cancelled()
                     and not shutting_down
                     and not _is_my_turn_preempted()
                 ):
@@ -8399,11 +8990,9 @@ def run_agy(
                 else None
             )
             with session_lock:
-                if turn_gen == my_turn_gen:
-                    turn_waiting_bg = False
-                    turn_waiting_bg_since = None
+                _set_slot_waiting_bg_locked(my_turn_gen, False)
 
-            while not cancel_requested and not shutting_down and not _is_my_turn_preempted():
+            while not _is_my_turn_cancelled() and not shutting_down and not _is_my_turn_preempted():
                 ev = sess.next_event(timeout=0.25)
                 if not is_web_turn and (time.time() - last_live_img_scan) >= 2.0:
                     last_live_img_scan = time.time()
@@ -8413,6 +9002,8 @@ def run_agy(
                         thread_id=norm_tid, workdir=workdir,
                         allow_brain_access=sess_supports_transcript,
                         turn_sent_md_rps=turn_sent_md_rps,
+                        outbox_dir=turn_outbox_dir,
+                        turn_gen=my_turn_gen,
                     )
                 if ev is None:
                     if _is_my_turn_preempted():
@@ -8545,7 +9136,12 @@ def run_agy(
                             else:
                                 disk_liveness.sync_baseline(now=ev_ts)
                         with session_lock:
-                            turn_running_cid = cid
+                            my_slot.cid = cid
+                            if claimed_conv_mutex != cid and _try_claim_cid_locked(cid, my_turn_gen):
+                                claimed_conv_mutex = cid
+                            _sync_legacy_turn_mirrors_locked()
+                        if claimed_conv_mutex == cid:
+                            job_q.register_active_cid(cid)
                         if conv_lease is None and studio_ipc.is_valid_cid(cid):
                             conv_lease = studio_ipc.ConversationLease.try_acquire(_effective_bus_dir(), cid)
                         bot_profiles.register_cid_owner(
@@ -8594,9 +9190,7 @@ def run_agy(
                     if waiting_bg_since is not None:
                         waiting_bg_since = None
                         with session_lock:
-                            if turn_gen == my_turn_gen:
-                                turn_waiting_bg = False
-                                turn_waiting_bg_since = None
+                            _set_slot_waiting_bg_locked(my_turn_gen, False)
                     if streamer.status_override:
                         streamer.set_status_override(None)
                     su = ev.get("step_update") or {}
@@ -8717,9 +9311,7 @@ def run_agy(
                                 last_stdout_activity_at = bg_ts
                                 last_activity_at = bg_ts
                                 with session_lock:
-                                    if turn_gen == my_turn_gen and turn_preempted_gen != my_turn_gen:
-                                        turn_waiting_bg = True
-                                        turn_waiting_bg_since = bg_ts
+                                    _set_slot_waiting_bg_locked(my_turn_gen, True, bg_ts)
                                 continue
 
                             cur_cid = conv or get_scope_value(exec_skey, "conversation_id")
@@ -8808,6 +9400,8 @@ def run_agy(
                                     allow_send_file_markers=allow_send_file_markers,
                                     send_file_markers=step_send_file_markers,
                                     turn_sent_md_rps=turn_sent_md_rps,
+                                    outbox_dir=turn_outbox_dir,
+                                    turn_gen=my_turn_gen,
                                 )
                                 break
                             else:
@@ -8841,6 +9435,8 @@ def run_agy(
                                     allow_send_file_markers=allow_send_file_markers,
                                     send_file_markers=step_send_file_markers,
                                     turn_sent_md_rps=turn_sent_md_rps,
+                                    outbox_dir=turn_outbox_dir,
+                                    turn_gen=my_turn_gen,
                                 )
                                 if imm_res is not None:
                                     # Non-SUCCESS terminal result (e.g. WAITING / ERROR)
@@ -8852,9 +9448,7 @@ def run_agy(
                                 last_stdout_activity_at = bg_ts
                                 last_activity_at = bg_ts
                                 with session_lock:
-                                    if turn_gen == my_turn_gen and turn_preempted_gen != my_turn_gen:
-                                        turn_waiting_bg = True
-                                        turn_waiting_bg_since = bg_ts
+                                    _set_slot_waiting_bg_locked(my_turn_gen, True, bg_ts)
 
                 elif kind == "result":
                     ev_ts = time.time()
@@ -8865,9 +9459,7 @@ def run_agy(
                     if waiting_bg_since is not None:
                         waiting_bg_since = None
                         with session_lock:
-                            if turn_gen == my_turn_gen:
-                                turn_waiting_bg = False
-                                turn_waiting_bg_since = None
+                            _set_slot_waiting_bg_locked(my_turn_gen, False)
                     empty_deny = _detect_empty_pretool_hook_denial(ev)
                     if empty_deny is not None and not empty_pretool_alert_sent:
                         empty_pretool_alert_sent = True
@@ -8894,7 +9486,7 @@ def run_agy(
                     break
 
             preempted_now = _is_my_turn_preempted()
-            if cancel_requested or shutting_down or preempted_now or watchdog_timeout_reason:
+            if _is_my_turn_cancelled() or shutting_down or preempted_now or watchdog_timeout_reason:
                 break
             if result is not None and result.get("status") == "ERROR":
                 chk_cid = result.get("conversation_id") or conv or get_scope_value(exec_skey, "conversation_id")
@@ -9114,17 +9706,17 @@ def run_agy(
             with state_lock:
                 sc_w = _ensure_scope_locked(exec_skey)
                 if isinstance(sc_w.get("last_turn"), dict):
-                    sc_w["last_turn"]["status"] = "CANCELLED" if cancel_requested else "ERROR"
+                    sc_w["last_turn"]["status"] = "CANCELLED" if _is_my_turn_cancelled() else "ERROR"
                 if delivered_steps == 0 and pre_turn_conv is None and turn_allocated_new_cid:
                     rollback_cleared = _rollback_failed_new_conv_locked(sc_w, turn_allocated_new_cid)
             if rollback_cleared:
                 save_state()
             if is_web_turn:
-                if cancel_requested or (sess and agent_driver.session_was_terminated_by_signal(sess)):
+                if _is_my_turn_cancelled() or (sess and agent_driver.session_was_terminated_by_signal(sess)):
                     _emit_web("aborted", {
                         "conversation_id": conv,
                         "partial_text": partial,
-                        "reason": "cancelled" if cancel_requested else "interrupted",
+                        "reason": "cancelled" if _is_my_turn_cancelled() else "interrupted",
                     })
                     if sync_tg_enabled:
                         _mirror_web_result_to_tg(user_id, "aborted", partial, cid=conv)
@@ -9143,7 +9735,7 @@ def run_agy(
                     if sync_tg_enabled:
                         _mirror_web_result_to_tg(user_id, "error", msg_err.strip(), status="ERROR", cid=conv)
                 return
-            if cancel_requested:
+            if _is_my_turn_cancelled():
                 _emit_web("aborted", {
                     "conversation_id": conv,
                     "partial_text": partial,
@@ -9320,12 +9912,14 @@ def run_agy(
                 allow_send_file_markers=allow_send_file_markers,
                 send_file_markers=[],
                 turn_sent_md_rps=turn_sent_md_rps,
+                outbox_dir=turn_outbox_dir,
+                turn_gen=my_turn_gen,
             )
             if not session_readonly and sess_supports_transcript:
                 _maybe_post_turn_auto_compact(
                     chat_id, conv, mode, active_model, effort,
                     project=project, workdir=workdir, thread_id=norm_tid, scope_key=exec_skey,
-                    is_worktree=bool(active_wt_id),
+                    is_worktree=bool(active_wt_id), my_turn_gen=my_turn_gen,
                 )
             return
 
@@ -9380,7 +9974,7 @@ def run_agy(
             else:
                 # 3) At most 1 automatic continuation follow-up on the same session
                 attempted_cont = False
-                if not cancel_requested and not shutting_down and not _is_my_turn_preempted():
+                if not _is_my_turn_cancelled() and not shutting_down and not _is_my_turn_preempted():
                     attempted_cont = True
                     log("Empty SUCCESS response with 0 delivered steps; attempting 1 continuation retry (conv=%s)" % ((conv or "none")[:8],))
                     cont_resp, cont_res = _attempt_empty_reply_continuation(
@@ -9450,7 +10044,7 @@ def run_agy(
                     if conv:
                         _align_dm_scope_after_web_turn(user_id, conv)
                     _mirror_web_result_to_tg(user_id, "done", resp, status=status, cid=conv)
-            elif finished_reason == "interrupted" or cancel_requested:
+            elif finished_reason == "interrupted" or _is_my_turn_cancelled():
                 _emit_web("aborted", {
                     "conversation_id": conv,
                     "partial_text": resp,
@@ -9492,6 +10086,8 @@ def run_agy(
             allow_send_file_markers=allow_send_file_markers,
             send_file_markers=resp_send_file_markers,
             turn_sent_md_rps=turn_sent_md_rps,
+            outbox_dir=turn_outbox_dir,
+            turn_gen=my_turn_gen,
         )
 
         if status == "SUCCESS":
@@ -9556,7 +10152,7 @@ def run_agy(
                 _maybe_post_turn_auto_compact(
                     chat_id, conv, mode, active_model, effort,
                     project=project, workdir=workdir, thread_id=norm_tid, scope_key=exec_skey,
-                    is_worktree=bool(active_wt_id),
+                    is_worktree=bool(active_wt_id), my_turn_gen=my_turn_gen,
                 )
 
         elif status == "WAITING":
@@ -9574,8 +10170,8 @@ def run_agy(
                     chat_id, w_mid, norm_tid, w_text, relay_mentions=False, source_hop=mention_hop,
                 )
         else:
-            if finished_reason == "interrupted" or cancel_requested:
-                if not cancel_requested:
+            if finished_reason == "interrupted" or _is_my_turn_cancelled():
+                if not _is_my_turn_cancelled():
                     int_text = "🛑 Task cancelled."
                     i_mid = _extract_sent_mid(
                         send(
@@ -9621,11 +10217,11 @@ def run_agy(
                 "duration_seconds": dur_sec_tg,
             })
             pending_chat_sync_status = "done"
-        elif finished_reason == "interrupted" or cancel_requested:
+        elif finished_reason == "interrupted" or _is_my_turn_cancelled():
             _emit_web("aborted", {
                 "conversation_id": conv,
                 "partial_text": resp,
-                "reason": "cancelled" if cancel_requested else "interrupted",
+                "reason": "cancelled" if _is_my_turn_cancelled() else "interrupted",
             })
             pending_chat_sync_status = "aborted"
         else:
@@ -9642,7 +10238,7 @@ def run_agy(
         if tg_turn_id is not None and not stream_terminal_emitted:
             info_tg = _studio_ipc_buffer.get_turn_info(tg_turn_id)
             if info_tg is not None and not info_tg.get("finished"):
-                if cancel_requested:
+                if _is_my_turn_cancelled():
                     _emit_web("aborted", {
                         "conversation_id": conv,
                         "partial_text": "",
@@ -9663,25 +10259,16 @@ def run_agy(
                 log("finalize_turn_undo error: %r" % ue)
         recycle = None
         was_cancelled_finally = False
+        released_cids = []
         with session_lock:
-            was_cancelled_finally = bool(cancel_requested)
-            if turn_gen == my_turn_gen:
-                turn_running = False
-                turn_running_priority = None
-                turn_running_scope = None
-                turn_running_chat = None
-                turn_running_web_id = None
-                turn_running_cid = None
-                turn_running_worktree_id = None
-                turn_running_qid = None
-                turn_waiting_bg = False
-                turn_waiting_bg_since = None
-                if turn_preempted_gen == my_turn_gen:
-                    turn_preempted_gen = None
-                cancel_requested = False
+            was_cancelled_finally = my_slot.cancel_ev.is_set() or (len(_active_turns) <= 1 and bool(cancel_requested))
+            released_cids.extend(_release_all_cids_for_gen_locked(my_turn_gen))
+            _release_turn_slot_locked(my_turn_gen)
             if exec_skey in session_dirty_scopes and exec_skey in _session_pool:
                 recycle = _session_pool.pop(exec_skey, None)
                 session_dirty_scopes.discard(exec_skey)
+        for rc_cid in released_cids:
+            job_q.unregister_active_cid(rc_cid)
         if conv_lease is not None:
             conv_lease.release()
         final_sync_cid = conv or chat_sync_running_cid
@@ -9963,10 +10550,80 @@ def _perform_lkg_rollback(crumb, reason):
     os.execv(sys.executable, [sys.executable] + argv_clean)
 
 
-def perform_hot_reload(notify_chat_id=None, notify_thread_id=None):
+def _wait_for_all_slots_drained(timeout_sec=75.0):
+    """Enter global draining mode and wait until ALL active turn slots and dispatched jobs reach 0."""
+    global _draining
+    with session_lock:
+        _draining = True
+    try:
+        job_q.set_draining(True)
+    except Exception:
+        pass
+    deadline = time.time() + max(0.0, float(timeout_sec))
+    while True:
+        with session_lock:
+            active_cnt = _active_count_locked()
+        dispatched_cnt = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
+        if active_cnt == 0 and dispatched_cnt == 0:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _request_hot_reload(notify_chat_id=None, notify_thread_id=None, *, reason="reload"):
+    """Coordinate single-shot global draining & `execv` hot reload across all concurrent workers."""
+    global _draining, _reload_pending_notify
+    with session_lock:
+        _draining = True
+        if _reload_pending_notify == (None, None) and (notify_chat_id or notify_thread_id):
+            _reload_pending_notify = (notify_chat_id, notify_thread_id)
+        if _reload_in_progress:
+            return False
+    try:
+        job_q.set_draining(True)
+    except Exception:
+        pass
+    with session_lock:
+        active_cnt = _active_count_locked()
+    if active_cnt == 0 and job_q.is_idle():
+        return perform_hot_reload(notify_chat_id=notify_chat_id, notify_thread_id=notify_thread_id)
+    log("Entering draining mode for %s (active=%d, qsize=%d)..." % (reason, active_cnt, job_q.qsize()))
+    with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
+        job_q.put((notify_chat_id or 0, notify_thread_id, PRIMARY_SCOPE_KEY, "__RELOAD__"))
+    return True
+
+
+def perform_hot_reload(notify_chat_id=None, notify_thread_id=None, *, wait_drain=True, drain_timeout_sec=75.0):
+    global _draining, _reload_in_progress, _reload_pending_notify
+    with session_lock:
+        if _reload_in_progress:
+            return False
+        _reload_in_progress = True
+        _draining = True
+        if not notify_chat_id and _reload_pending_notify[0]:
+            notify_chat_id, notify_thread_id = _reload_pending_notify
+    try:
+        job_q.set_draining(True)
+    except Exception:
+        pass
+
+    if wait_drain:
+        drained = _wait_for_all_slots_drained(timeout_sec=drain_timeout_sec)
+        if not drained:
+            log("Hot reload drain timed out after %.1fs; proceeding cautiously" % drain_timeout_sec)
+
     ok, detail = _pre_reload_self_check()
     if not ok:
         log("Hot reload aborted by pre-exec self-check: %s" % detail)
+        with session_lock:
+            _reload_in_progress = False
+            _draining = False
+            _reload_pending_notify = (None, None)
+        try:
+            job_q.set_draining(False)
+        except Exception:
+            pass
         if os.path.exists(RELOAD_TRIGGER):
             try:
                 os.remove(RELOAD_TRIGGER)
@@ -10420,7 +11077,8 @@ def execute_scheduled_task(task):
             _apply_agy_auto_update_env(env)
             env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
             env.setdefault("HOME", HOME)
-            env["AGY_OUTBOX_DIR"] = BOT_OUTBOX_DIR
+            sched_outbox_dir = _outbox_dir_for_scope(f"sched:{tid}")
+            env["AGY_OUTBOX_DIR"] = sched_outbox_dir
             _sched_group_cid = _group_chat_id_from_scope(task_scope)
             if _sched_group_cid is None and type(target_chat) is int and target_chat < 0:
                 _sched_group_cid = target_chat
@@ -10489,9 +11147,9 @@ def execute_scheduled_task(task):
             )
             profile_hint = f" ({AGY_BROWSER_PROFILE_LABEL})" if AGY_BROWSER_PROFILE_LABEL else ""
             media_instruction = (
-                f"\n- 当前为浏览器定时任务：涉及 Google 相关站点时必须严格遵循 `google-profile`{profile_hint} (持久化目录 + flock 锁 + 主机直连)；如需向 Telegram 发送截图或二维码，请将图片写入 `{BOT_OUTBOX_DIR}/`。"
+                f"\n- 当前为浏览器定时任务：涉及 Google 相关站点时必须严格遵循 `google-profile`{profile_hint} (持久化目录 + flock 锁 + 主机直连)；如需向 Telegram 发送截图或二维码，请将图片写入 `{sched_outbox_dir}/`。"
                 if ttype == "browser"
-                else f"\n- 如需向 Telegram 附带推送图片/截图，请写入 `{BOT_OUTBOX_DIR}/`。"
+                else f"\n- 如需向 Telegram 附带推送图片/截图，请写入 `{sched_outbox_dir}/`。"
             )
             full_prompt = (
                 f"[ACB_SCHEDULED_TASK id={tid} type={ttype}]\n"
@@ -10626,6 +11284,7 @@ def execute_scheduled_task(task):
                     thread_id=target_thread,
                     workdir=exec_workdir,
                     allow_md_send=not is_silent,
+                    outbox_dir=sched_outbox_dir,
                 )
         else:
             raise ValueError(f"Unknown task type: {ttype}")
@@ -10999,12 +11658,13 @@ def _acquire_browser_slot_for_job(job_id, job, my_handle):
 
 
 def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
-    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_qid, cancel_requested, _active_bus_job_id
     my_handle = _current_bot_handle()
     job = bot_bus.claim_job(job_id, my_handle, os.getpid())
     if not job:
         return
 
+    bus_scope_key = f"bus:{job_id}"
+    job_outbox_dir = _outbox_dir_for_scope(bus_scope_key)
     browser_lease_id = None
     browser_slot_err = None
     lease_stop_event = None
@@ -11018,7 +11678,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             if (
                 attempt < max_attempts
                 and not shutting_down
-                and not cancel_requested
+                and not _is_turn_gen_cancelled(claimed_turn_gen)
                 and not bot_bus.is_job_cancelled(job_id)
             ):
                 next_attempt = attempt + 1
@@ -11275,11 +11935,11 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                 return
 
         before_files = snapshot_workspace_files(workdir=exec_workdir)
-        before_outbox = snapshot_workspace_files(workdir=BOT_OUTBOX_DIR) if os.path.isdir(BOT_OUTBOX_DIR) else {}
+        before_outbox = snapshot_workspace_files(workdir=job_outbox_dir) if os.path.isdir(job_outbox_dir) else {}
         raw_job_envelope = bot_bus.format_worker_envelope(
             job,
             exec_workdir,
-            BOT_OUTBOX_DIR,
+            job_outbox_dir,
             worker_specialty=cfg.get("specialty") or "",
             worktree_info=wt_info,
         )
@@ -11397,22 +12057,23 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             eff_thread_id = None
 
         with session_lock:
-            turn_running = True
-            turn_running_scope = f"bus:{job_id}"
-            turn_running_chat = mirror_chat or (PRIMARY_CHAT_ID or 0)
-            if claimed_qid is not None:
-                turn_running_qid = claimed_qid
-            # Preserve any /cancel signal received after worker() Step W1 pre-claimed this turn.
-            if claimed_turn_gen is None:
-                cancel_requested = False
-            _active_bus_job_id = job_id
+            my_slot = _claim_turn_slot_locked(
+                scope_key=bus_scope_key,
+                chat_id=mirror_chat or (PRIMARY_CHAT_ID or 0),
+                thread_id=mirror_thread,
+                qid=claimed_qid,
+                bus_job_id=job_id,
+                outbox_dir=job_outbox_dir,
+                claimed_turn_gen=claimed_turn_gen,
+            )
+            my_bus_gen = my_slot.gen
 
         _publish_bot_heartbeat()
-        if shutting_down or cancel_requested or bot_bus.is_job_cancelled(job_id):
+        if shutting_down or my_slot.cancel_ev.is_set() or bot_bus.is_job_cancelled(job_id):
             aborted_reason = (
                 "shutdown"
                 if shutting_down
-                else ("cancelled_local" if cancel_requested else "cancelled_by_coordinator")
+                else ("cancelled_local" if my_slot.cancel_ev.is_set() else "cancelled_by_coordinator")
             )
             log("Bus job %s cancelled before Popen (reason=%s)" % (job_id, aborted_reason))
             final_status = "cancelled"
@@ -11435,7 +12096,7 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
         def _bus_cancel_check():
             if shutting_down:
                 return "shutdown"
-            if cancel_requested:
+            if my_slot.cancel_ev.is_set():
                 return "cancelled_local"
             if bot_bus.is_job_cancelled(job_id):
                 return "cancelled_by_coordinator"
@@ -11647,8 +12308,8 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                 continue
             if fp not in before_files or mt > before_files.get(fp, 0):
                 artifacts.append(fp)
-        if os.path.isdir(BOT_OUTBOX_DIR):
-            cur_out = snapshot_workspace_files(workdir=BOT_OUTBOX_DIR)
+        if os.path.isdir(job_outbox_dir):
+            cur_out = snapshot_workspace_files(workdir=job_outbox_dir)
             for fp, mt in cur_out.items():
                 if os.path.islink(fp) or os.path.splitext(fp)[1].lower() in _MD_EXTS:
                     continue
@@ -11667,6 +12328,8 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             workdir=exec_workdir,
             allow_brain_access=bus_allow_brain,
             claim=False,
+            outbox_dir=job_outbox_dir,
+            turn_gen=my_bus_gen,
         )
         for md_rp, _md_mt in md_artifacts:
             if md_rp not in artifacts:
@@ -11722,14 +12385,9 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             except Exception as b_rel_err:
                 log("Bus job %s browser slot lease release error: %r" % (job_id, b_rel_err))
         with session_lock:
-            if claimed_turn_gen is None or turn_gen == claimed_turn_gen:
-                turn_running = False
-                turn_running_priority = None
-                turn_running_scope = None
-                turn_running_chat = None
-                turn_running_qid = None
-                cancel_requested = False
-            _active_bus_job_id = None
+            rel_gen = my_bus_gen if "my_bus_gen" in locals() else claimed_turn_gen
+            if rel_gen is not None:
+                _release_turn_slot_locked(rel_gen)
 
         if final_status == "error":
             err_msg = _format_exec_error_with_model(
@@ -11867,9 +12525,11 @@ def _publish_bot_heartbeat():
         dm_raw = _resolve_dm_raw_model() or ""
         dm_eff = _resolve_dm_effective_model() or ""
         with session_lock:
-            busy = turn_running
-            cur_job = _active_bus_job_id
-            run_prio = turn_running_priority if busy else None
+            slots = _iter_active_slots_locked()
+            busy = bool(slots)
+            bus_slot = next((s for s in slots if s.bus_job_id), None)
+            cur_job = bus_slot.bus_job_id if bus_slot is not None else None
+            run_prio = slots[0].priority if slots else None
         bot_bus.heartbeat_bot({
             "handle": _current_bot_handle(),
             "display_name": BOT_META.get("first_name") or _current_bot_handle(),
@@ -12314,9 +12974,11 @@ def _handle_live_browser_takeover_event(pkt):
     dm_skey = scope_key_for(owner_uid, None)
 
     with session_lock:
-        is_busy = bool(turn_running)
-        dm_running = bool(turn_running and turn_running_scope == dm_skey)
-        dm_lb_kind = turn_running_lb_kind if dm_running else None
+        active_cnt = _active_count_locked()
+        dm_running = _is_scope_active_locked(dm_skey)
+        dm_slot = _active_turns.get(dm_skey)
+        dm_lb_kind = dm_slot.lb_kind if dm_slot is not None else (turn_running_lb_kind if dm_running else None)
+    is_busy = bool(dm_running or active_cnt >= _effective_max_concurrent_scopes())
 
     # 7. Dispatch according to active / wait_human_active / busy rules
     if active:
@@ -12832,6 +13494,11 @@ def _bot_bus_loop():
 
         my_handle = _current_bot_handle()
         packets = []
+        with session_lock:
+            is_draining_now = bool(_draining)
+        if is_draining_now or os.path.exists(RELOAD_TRIGGER):
+            time.sleep(0.35)
+            continue
         try:
             packets = bot_bus.pop_inbox_packets(my_handle)
             for pkt in packets:
@@ -12839,11 +13506,12 @@ def _bot_bus_loop():
         except Exception as e:
             log("bot_bus_loop error: %r" % e)
 
+        # Also check that `perform_hot_reload` is triggered once draining finishes if triggered via _bot_bus_loop
+        with session_lock:
+            is_busy_replay = _active_count_locked() > 0
         if my_handle and not packets:
             try:
-                with session_lock:
-                    is_busy = turn_running
-                if not is_busy and job_q.is_idle():
+                if not is_busy_replay and job_q.is_idle():
                     if not startup_replay_checked:
                         with _pending_batch_wakeup_lock:
                             pending_gids = tuple(_pending_batch_wakeup_acks.keys())
@@ -12958,11 +13626,13 @@ def _infer_worker_item_priority(item):
 
 
 def worker():
-    global turn_running, turn_running_priority, turn_running_scope, turn_running_chat, turn_running_web_id, turn_running_cid, turn_running_worktree_id, turn_running_qid, turn_running_lb_kind
-    global turn_gen, turn_waiting_bg, turn_waiting_bg_since, turn_preempted_gen, cancel_requested
-
+    global _draining
     while True:
-        qid, item = job_q.get_entry()
+        _get_entry_fn = job_q.get_entry
+        if getattr(_get_entry_fn, "__func__", None) is job_queue._JobQueue.get_entry:
+            qid, item = _get_entry_fn(scope_serial=True)
+        else:
+            qid, item = _get_entry_fn()
         item_priority = job_q.get_dispatched_priority(qid)
         if item_priority is None:
             item_priority = _infer_worker_item_priority(item)
@@ -12975,6 +13645,12 @@ def worker():
 
         if prompt == "__RELOAD__":
             job_q.task_done(qid)
+            with session_lock:
+                _draining = True
+            try:
+                job_q.set_draining(True)
+            except Exception:
+                pass
             if perform_hot_reload(notify_chat_id=chat_id, notify_thread_id=thread_id):
                 return
             continue
@@ -12990,6 +13666,7 @@ def worker():
         claim_web_id = None
         claim_wt_id = None
         claim_lb_kind = None
+        claim_bus_jid = None
         if is_chat_item and isinstance(prompt[1], dict):
             meta_pre = prompt[1]
             claim_lb_kind = meta_pre.get("lb_takeover_kind")
@@ -13002,27 +13679,26 @@ def worker():
             if isinstance(_wt_pre, dict) and _wt_pre.get("active") and _wt_pre.get("worktree_id"):
                 claim_wt_id = str(_wt_pre["worktree_id"])
         elif is_bus_item:
-            claim_scope = f"bus:{prompt[1]}"
+            claim_bus_jid = str(prompt[1])
+            claim_scope = f"bus:{claim_bus_jid}"
 
-        # Step W1 (session_lock ONLY): immediately claim turn_running & turn_gen BEFORE checking
+        # Step W1 (session_lock ONLY): immediately claim an isolated ActiveTurnSlot BEFORE checking
         # dispatched cancel flags so concurrent /cancel or /urgent is 100% caught on either side.
         claimed_turn_gen = None
         with session_lock:
-            turn_gen += 1
-            claimed_turn_gen = turn_gen
-            turn_running = True
-            turn_running_priority = item_priority
-            turn_running_scope = claim_scope
-            turn_running_chat = chat_id
-            turn_running_web_id = claim_web_id
-            turn_running_cid = None
-            turn_running_worktree_id = claim_wt_id
-            turn_running_qid = qid
-            turn_running_lb_kind = claim_lb_kind
-            turn_waiting_bg = False
-            turn_waiting_bg_since = None
-            turn_preempted_gen = None
-            cancel_requested = False
+            slot = _claim_turn_slot_locked(
+                scope_key=claim_scope,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                web_id=claim_web_id,
+                worktree_id=claim_wt_id,
+                qid=qid,
+                priority=item_priority,
+                lb_kind=claim_lb_kind,
+                bus_job_id=claim_bus_jid,
+                outbox_dir=_outbox_dir_for_scope(claim_scope),
+            )
+            claimed_turn_gen = slot.gen
 
         try:
             # Step W2 (job_q._cond ONLY): check whether /cancel or /urgent arrived during the
@@ -13168,29 +13844,25 @@ def worker():
                     )
         finally:
             with session_lock:
-                if claimed_turn_gen is not None and turn_gen == claimed_turn_gen:
-                    turn_running = False
-                    turn_running_priority = None
-                    turn_running_scope = None
-                    turn_running_chat = None
-                    turn_running_web_id = None
-                    turn_running_cid = None
-                    turn_running_worktree_id = None
-                    turn_running_qid = None
-                    turn_running_lb_kind = None
-                    turn_waiting_bg = False
-                    turn_waiting_bg_since = None
-                    if turn_preempted_gen == claimed_turn_gen:
-                        turn_preempted_gen = None
-                    cancel_requested = False
+                if claimed_turn_gen is not None:
+                    _release_turn_slot_locked(claimed_turn_gen)
+                still_active = _active_count_locked()
             job_q.task_done(qid)
             if os.path.exists(RELOAD_TRIGGER):
+                with session_lock:
+                    _draining = True
                 try:
-                    os.remove(RELOAD_TRIGGER)
+                    job_q.set_draining(True)
                 except Exception:
                     pass
-                log("Detected %s after job, reloading via execv..." % RELOAD_TRIGGER)
-                perform_hot_reload()
+                dispatched_left = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
+                if still_active == 0 and dispatched_left == 0:
+                    try:
+                        os.remove(RELOAD_TRIGGER)
+                    except Exception:
+                        pass
+                    log("Detected %s after all workers drained, reloading via execv..." % RELOAD_TRIGGER)
+                    perform_hot_reload()
 
 
 # ---------------------------------------------------------------- helpers
@@ -14130,7 +14802,6 @@ def safe_workspace_path(name, scope_key=None):
 
 
 def cancel_current_task(chat_id, clear_all=False, from_native_stop=False, thread_id=None, scope_key=None):
-    global cancel_requested, turn_waiting_bg, turn_waiting_bg_since
     norm_tid = _normalize_thread_id(thread_id)
     skey = scope_key or scope_key_for(chat_id, norm_tid)
 
@@ -14141,28 +14812,38 @@ def cancel_current_task(chat_id, clear_all=False, from_native_stop=False, thread
         cleared, marked_dispatched = job_q.clear_all_and_mark_dispatched()
     else:
         cleared, marked_dispatched = job_q.cancel_scope_and_mark_dispatched(skey)
-    queued_in_scope_before = cleared
 
     # Step 2 (under session_lock ONLY — never nested with job_q._cond):
+    # Strictly isolate cancellation to the target `skey` (and its `:ro:<uid>` children)
+    # unless the caller explicitly passed `clear_all=True`.
     cancelled_active = False
-    to_kill = None
-    active_was_other_scope = False
+    to_kill_list = []
     with session_lock:
-        if turn_running:
-            is_same_scope = _is_same_scope_or_readonly_child(turn_running_scope, skey)
-            # Cancel active turn if triggered in same scope, clear_all, native Stop, or nothing else in this scope was queued
-            if is_same_scope or clear_all or from_native_stop or queued_in_scope_before == 0:
+        slots = _iter_active_slots_locked()
+        target_slots = []
+        for slot in slots:
+            if clear_all or _is_same_scope_or_readonly_child(slot.scope_key, skey):
+                target_slots.append(slot)
+        for slot in target_slots:
+            if slot.scope_key in _active_turns:
+                slot.cancel_ev.set()
+                slot.waiting_bg = False
+                slot.waiting_bg_since = None
+            else:
+                # Legacy direct-attribute compatibility path
+                global cancel_requested, turn_waiting_bg, turn_waiting_bg_since
                 cancel_requested = True
                 turn_waiting_bg = False
                 turn_waiting_bg_since = None
-                target_sk = turn_running_scope or skey
-                to_kill = _session_pool.pop(target_sk, None)
-                cancelled_active = True
-                active_was_other_scope = not is_same_scope
-            else:
-                active_was_other_scope = True
+            target_sk = slot.scope_key or skey
+            sess_popped = _session_pool.pop(target_sk, None)
+            if sess_popped is not None:
+                to_kill_list.append(sess_popped)
+            cancelled_active = True
+        if target_slots and _active_turns:
+            _sync_legacy_turn_mirrors_locked()
 
-    if to_kill is not None:
+    for to_kill in to_kill_list:
         try:
             close_session_async(to_kill, force=True)
         except Exception as e:
@@ -14171,12 +14852,11 @@ def cancel_current_task(chat_id, clear_all=False, from_native_stop=False, thread
 
     cancelled = cancelled_active or (marked_dispatched > 0)
     if cancelled:
-        scope_note = "（跨会话中断正在运行的任务）" if active_was_other_scope else ""
         rem_q = job_q.qsize()
         extra = f" (已清空 {cleared} 个排队任务)" if cleared else (
             f" (队列中仍有 {rem_q} 个其它会话任务)" if rem_q else ""
         )
-        send(chat_id, f"🛑 已终止当前任务{scope_note}{extra}", thread_id=norm_tid)
+        send(chat_id, f"🛑 已终止当前任务{extra}", thread_id=norm_tid)
     elif cleared:
         send(chat_id, f"🗑 已取消本会话排队中的 {cleared} 个任务。", thread_id=norm_tid)
     elif not from_native_stop:
@@ -14189,32 +14869,44 @@ def _preempt_active_turn_for_scope(skey, *, exclude_qid=None):
     Strictly isolates other scopes (other groups, topics, `bus:*`, `web:*`) and never
     interrupts the job identified by `exclude_qid`.
 
-    Returns `(preempted_active, other_scope_busy, to_kill, preempted_gen_val)`.
+    Returns `(preempted_active, other_scope_busy, to_kill_list, preempted_gen_val)`.
     """
     global turn_preempted_gen, turn_waiting_bg, turn_waiting_bg_since
     preempted_active = False
     other_scope_busy = False
-    to_kill = None
+    to_kill_list = []
     preempted_gen_val = None
     with session_lock:
-        if turn_running:
-            if exclude_qid is not None and turn_running_qid == exclude_qid:
-                pass
-            elif _is_same_scope_or_readonly_child(turn_running_scope, skey):
-                if turn_preempted_gen != turn_gen and not cancel_requested:
-                    turn_preempted_gen = turn_gen
-                    turn_waiting_bg = False
-                    turn_waiting_bg_since = None
-                    target_sk = turn_running_scope or skey
-                    to_kill = _session_pool.pop(target_sk, None)
-                    preempted_gen_val = turn_gen
+        for slot in _iter_active_slots_locked():
+            if exclude_qid is not None and slot.qid == exclude_qid:
+                continue
+            if _is_same_scope_or_readonly_child(slot.scope_key, skey):
+                if slot.scope_key in _active_turns:
+                    if not slot.preempted and not slot.cancel_ev.is_set():
+                        slot.preempted = True
+                        slot.waiting_bg = False
+                        slot.waiting_bg_since = None
+                        target_sk = slot.scope_key or skey
+                        popped = _session_pool.pop(target_sk, None)
+                        if popped is not None:
+                            to_kill_list.append(popped)
+                    preempted_gen_val = slot.gen
                     preempted_active = True
+                    _sync_legacy_turn_mirrors_locked()
                 else:
+                    if turn_preempted_gen != turn_gen and not cancel_requested:
+                        turn_preempted_gen = turn_gen
+                        turn_waiting_bg = False
+                        turn_waiting_bg_since = None
+                        target_sk = slot.scope_key or skey
+                        popped = _session_pool.pop(target_sk, None)
+                        if popped is not None:
+                            to_kill_list.append(popped)
                     preempted_gen_val = turn_gen
                     preempted_active = True
             else:
                 other_scope_busy = True
-    return preempted_active, other_scope_busy, to_kill, preempted_gen_val
+    return preempted_active, other_scope_busy, to_kill_list, preempted_gen_val
 
 
 def _handle_preempt_callback(cb_id, chat_id, thread_id, skey, msg_id, target_qid):
@@ -14252,11 +14944,11 @@ def _handle_preempt_callback(cb_id, chat_id, thread_id, skey, msg_id, target_qid
                 )
         return
 
-    preempted_active, other_scope_busy, to_kill, preempted_gen_val = _preempt_active_turn_for_scope(
+    preempted_active, other_scope_busy, to_kill_list, preempted_gen_val = _preempt_active_turn_for_scope(
         skey,
         exclude_qid=clean_qid,
     )
-    if to_kill is not None:
+    for to_kill in to_kill_list:
         close_session_async(to_kill, force=True)
 
     if msg_id and not in_flood:
@@ -15322,10 +16014,9 @@ def enqueue_compact(chat_id, instruction="", thread_id=None, scope_key=None):
     if not conv:
         send(chat_id, "ℹ️ 当前还没有活跃会话，无需压缩上下文。", thread_id=norm_tid)
         return
-    pending = job_q.qsize()
-    with session_lock:
-        busy = turn_running
-    if pending or busy:
+    pending_here = job_q.count_scope(skey)
+    busy = _is_busy_for_scope(skey)
+    if pending_here or busy:
         send(chat_id, "📋 已加入压缩队列（排在当前任务之后立即执行）", thread_id=norm_tid)
     with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
         job_q.put((chat_id, norm_tid, skey, ("__COMPACT__", instruction)))
@@ -16420,7 +17111,7 @@ def cmd_undo(chat_id, raw_rest="", thread_id=None, scope_key=None):
     norm_tid = _normalize_thread_id(thread_id)
     skey = scope_key or scope_key_for(chat_id, norm_tid)
     with session_lock:
-        busy_here = turn_running and (turn_running_scope == skey)
+        busy_here = _is_scope_active_locked(skey)
     if busy_here:
         send(chat_id, "⏳ 当前会话仍有任务正在运行，请先 <code>/cancel</code> 后再执行 <code>/undo</code>。",
              parse_mode="HTML", thread_id=norm_tid)
@@ -16512,7 +17203,7 @@ def cmd_redo(chat_id, thread_id=None, scope_key=None):
     norm_tid = _normalize_thread_id(thread_id)
     skey = scope_key or scope_key_for(chat_id, norm_tid)
     with session_lock:
-        busy_here = turn_running and (turn_running_scope == skey)
+        busy_here = _is_scope_active_locked(skey)
     if busy_here:
         send(chat_id, "⏳ 当前会话仍有任务正在运行，请稍后再试。", thread_id=norm_tid)
         return
@@ -18248,13 +18939,19 @@ def cmd_status(chat_id, thread_id=None, scope_key=None):
     undo_cnt = len(sc.get("undo_stack") or [])
     has_retry = bool((sc.get("last_turn") or {}).get("prompt"))
 
+    max_conc = _effective_max_concurrent_scopes()
     with session_lock:
-        is_running_here = turn_running and (turn_running_scope == skey)
-        is_running_any = turn_running
-        active_scope = turn_running_scope
-        active_chat = turn_running_chat
-        active_waiting_bg = bool(turn_waiting_bg)
-        active_waiting_bg_since = turn_waiting_bg_since
+        slots = _iter_active_slots_locked()
+        active_cnt = len(slots)
+        here_slot = next((s for s in slots if _is_same_scope_or_readonly_child(s.scope_key, skey)), None)
+        is_running_here = here_slot is not None
+        is_running_any = bool(slots)
+        primary_other = here_slot if here_slot is not None else (slots[0] if slots else None)
+        active_scope = primary_other.scope_key if primary_other is not None else None
+        active_chat = primary_other.chat_id if primary_other is not None else None
+        active_bus_jid = primary_other.bus_job_id if primary_other is not None else None
+        active_waiting_bg = bool(primary_other.waiting_bg) if primary_other is not None else False
+        active_waiting_bg_since = primary_other.waiting_bg_since if primary_other is not None else None
         warm_sess = _session_pool.get(skey)
         is_warm = warm_sess is not None and warm_sess.is_alive()
         warm_total = sum(1 for s in _session_pool.values() if s.is_alive())
@@ -18273,9 +18970,9 @@ def cmd_status(chat_id, thread_id=None, scope_key=None):
     is_group_view = bool(chat_id is not None and int(chat_id) < 0)
     if is_running_here:
         if active_waiting_bg:
-            run_str = f"yes (⏳ waiting_bg {bg_wait_sec}s · 可直接发消息打断或 /cancel)"
+            run_str = f"yes (⏳ waiting_bg {bg_wait_sec}s · 可直接发消息打断或 /cancel · pool {active_cnt}/{max_conc})"
         else:
-            run_str = "yes (native draft streaming ⚡)"
+            run_str = f"yes (native draft streaming ⚡ · pool {active_cnt}/{max_conc})"
     elif is_running_any:
         active_is_private = False
         if active_scope:
@@ -18283,7 +18980,7 @@ def cmd_status(chat_id, thread_id=None, scope_key=None):
             if sc_str.startswith(("web:", "room:", "team_mirror:")):
                 active_is_private = True
             elif sc_str.startswith("bus:"):
-                job_id_hint = _active_bus_job_id or sc_str[4:]
+                job_id_hint = active_bus_jid or sc_str[4:]
                 job_obj = bot_bus.get_job(job_id_hint) if job_id_hint else None
                 origin_cid = int((job_obj or {}).get("origin_chat_id") or 0)
                 if not origin_cid and (job_obj or {}).get("origin_scope_key"):
@@ -18298,13 +18995,13 @@ def cmd_status(chat_id, thread_id=None, scope_key=None):
         if active_chat is not None and int(active_chat) > 0:
             active_is_private = True
         if is_group_view and active_is_private:
-            run_str = f"idle here (busy in 其他私聊任务（已隔离上下文）{bg_suffix})"
+            run_str = f"idle here (pool {active_cnt}/{max_conc} · busy in 其他私聊任务（已隔离上下文）{bg_suffix})"
         else:
-            run_str = f"idle here (busy in <code>{html_mod.escape(str(active_scope or 'active'))}</code>{bg_suffix})"
+            run_str = f"idle here (pool {active_cnt}/{max_conc} · busy in 其他会话的后台任务（已隔离上下文）{bg_suffix})"
     elif is_warm:
-        run_str = f"idle (warm ⚡ · pool {warm_total}/{MAX_WARM_SESSIONS})"
+        run_str = f"idle (warm ⚡ · pool {warm_total}/{MAX_WARM_SESSIONS} · max_conc {max_conc})"
     else:
-        run_str = f"idle (pool {warm_total}/{MAX_WARM_SESSIONS})"
+        run_str = f"idle (pool {warm_total}/{MAX_WARM_SESSIONS} · max_conc {max_conc})"
 
     scope_label = _format_scope_badge(chat_id, norm_tid)
     q_here = job_q.count_scope(skey)
@@ -19647,13 +20344,10 @@ def _handle_callback_resolved(cb):
     elif data == "action:reload":
         tg("answerCallbackQuery", callback_query_id=cb_id, text="Reloading bridge...")
         with session_lock:
-            busy = turn_running
+            busy = _active_count_locked() > 0
         if busy:
-            send(chat_id, "⏳ 当前有任务正在运行，将在任务完成后自动热重载...", thread_id=thread_id)
-            with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
-                job_q.put((chat_id, thread_id, skey, "__RELOAD__"))
-        else:
-            perform_hot_reload(notify_chat_id=chat_id, notify_thread_id=thread_id)
+            send(chat_id, "⏳ 当前有任务正在运行，已进入排空模式，全部完成后将自动热重载...", thread_id=thread_id)
+        _request_hot_reload(notify_chat_id=chat_id, notify_thread_id=thread_id, reason="action:reload")
 
     elif data == "action:team":
         tg("answerCallbackQuery", callback_query_id=cb_id)
@@ -20644,13 +21338,10 @@ def handle_message(msg):
                 send(chat_id, "usage: /mode auto | /mode safe", thread_id=thread_id)
         elif cmd == "/reload":
             with session_lock:
-                busy = turn_running
+                busy = _active_count_locked() > 0
             if busy:
-                send(chat_id, "⏳ 当前有任务正在运行，将在任务完成后自动热重载...", thread_id=thread_id)
-                with job_queue.enqueue_priority(job_queue.PRIORITY_P0):
-                    job_q.put((chat_id, thread_id, skey, "__RELOAD__"))
-            else:
-                perform_hot_reload(notify_chat_id=chat_id, notify_thread_id=thread_id)
+                send(chat_id, "⏳ 当前有任务正在运行，已进入排空模式，全部完成后将自动热重载...", thread_id=thread_id)
+            _request_hot_reload(notify_chat_id=chat_id, notify_thread_id=thread_id, reason="/reload")
         elif cmd == "/urgent":
             if role != "admin":
                 send(
@@ -20851,12 +21542,12 @@ def enqueue_urgent(
             skey,
         )
 
-    preempted_active, other_scope_busy, to_kill, preempted_gen_val = _preempt_active_turn_for_scope(
+    preempted_active, other_scope_busy, to_kill_list, preempted_gen_val = _preempt_active_turn_for_scope(
         skey,
         exclude_qid=urgent_qid,
     )
 
-    if to_kill is not None:
+    for to_kill in to_kill_list:
         close_session_async(to_kill, force=True)
 
     if preempted_active or marked_dispatched > 0:
@@ -20921,31 +21612,53 @@ def enqueue(
     norm_tid = _normalize_thread_id(thread_id)
     skey = scope_key or scope_key_for(chat_id, norm_tid)
 
-    # C5/C6: Atomic same-scope admin preemption ONLY while the current turn is waiting_bg past grace window.
+    # C5/C6: Atomic same-scope admin preemption ONLY while THIS scope's turn is waiting_bg past grace window.
     preempted = False
     preempt_kill_sess = None
     preempt_wait_sec = 0.0
     preempted_gen_val = None
     now_enq = time.time()
     with session_lock:
-        if (
-            PREEMPT_WAITING_BG
-            and allow_preempt
-            and user_role == "admin"
-            and turn_running
-            and turn_running_scope == skey
-            and turn_waiting_bg
-            and turn_waiting_bg_since is not None
-            and turn_preempted_gen != turn_gen
-            and (now_enq - turn_waiting_bg_since) >= PREEMPT_BG_GRACE_SEC
-        ):
-            preempted = True
-            preempt_wait_sec = max(0.0, now_enq - turn_waiting_bg_since)
-            preempted_gen_val = turn_gen
-            turn_preempted_gen = turn_gen
-            turn_waiting_bg = False
-            turn_waiting_bg_since = None
-            preempt_kill_sess = _session_pool.pop(skey, None)
+        if PREEMPT_WAITING_BG and allow_preempt and user_role == "admin":
+            same_slot = _active_turns.get(skey)
+            if same_slot is not None:
+                # Legacy compatibility: single-slot tests may backdate `bridge.turn_waiting_bg_since` directly.
+                eff_waiting_since = same_slot.waiting_bg_since
+                if len(_active_turns) == 1 and turn_waiting_bg_since is not None:
+                    eff_waiting_since = (
+                        min(eff_waiting_since, turn_waiting_bg_since)
+                        if eff_waiting_since is not None
+                        else turn_waiting_bg_since
+                    )
+                if (
+                    same_slot.waiting_bg
+                    and eff_waiting_since is not None
+                    and not same_slot.preempted
+                    and (now_enq - eff_waiting_since) >= PREEMPT_BG_GRACE_SEC
+                ):
+                    preempted = True
+                    preempt_wait_sec = max(0.0, now_enq - eff_waiting_since)
+                    preempted_gen_val = same_slot.gen
+                    same_slot.preempted = True
+                    same_slot.waiting_bg = False
+                    same_slot.waiting_bg_since = None
+                    preempt_kill_sess = _session_pool.pop(skey, None)
+                    _sync_legacy_turn_mirrors_locked()
+            elif (
+                turn_running
+                and turn_running_scope == skey
+                and turn_waiting_bg
+                and turn_waiting_bg_since is not None
+                and turn_preempted_gen != turn_gen
+                and (now_enq - turn_waiting_bg_since) >= PREEMPT_BG_GRACE_SEC
+            ):
+                preempted = True
+                preempt_wait_sec = max(0.0, now_enq - turn_waiting_bg_since)
+                preempted_gen_val = turn_gen
+                turn_preempted_gen = turn_gen
+                turn_waiting_bg = False
+                turn_waiting_bg_since = None
+                preempt_kill_sess = _session_pool.pop(skey, None)
 
     if preempted:
         log(
@@ -21006,7 +21719,9 @@ def enqueue(
         )
         return
     else:
-        busy, busy_desc, pending = _describe_active_busy_task()
+        busy, busy_desc, pending = _describe_active_busy_task(for_scope=skey)
+        pending_for_scope = job_q.count_scope(skey)
+        show_queued_notice = bool(busy or pending_for_scope > 0)
 
         if (
             busy
@@ -21083,7 +21798,8 @@ def enqueue(
         with job_queue.enqueue_priority(enq_prio):
             qid = job_q.put((chat_id, norm_tid, skey, item_payload))
 
-        if pending or busy:
+        if show_queued_notice:
+            pos_display = (pending_for_scope + 1) if pending_for_scope > 0 else (pending + 1)
             queue_kb = None
             if user_role == "admin":
                 rows = []
@@ -21095,11 +21811,11 @@ def enqueue(
             if (chat_id and int(chat_id) < 0) or BUS_CHAT_MODE == "conversational":
                 if busy_desc:
                     q_text = (
-                        f"⏳ 我手头正在跑 {busy_desc}，这条需求我已接下排队（第 {pending + 1} 位），完成后马上处理。"
+                        f"⏳ 我手头正在跑 {busy_desc}，这条需求我已接下排队（第 {pos_display} 位），完成后马上处理。"
                     )
                 else:
                     q_text = (
-                        f"⏳ 我手头正在处理上一条任务，这条需求我已接下排队（第 {pending + 1} 位），完成后马上处理。"
+                        f"⏳ 我手头正在处理上一条任务，这条需求我已接下排队（第 {pos_display} 位），完成后马上处理。"
                     )
                 send(
                     chat_id,
@@ -21110,9 +21826,9 @@ def enqueue(
                 )
             else:
                 q_hint = (
-                    "📋 Queued (position %d) — starts right after current turn (/urgent or /cancel to interrupt)" % (pending + 1)
+                    "📋 Queued (position %d) — starts right after current turn (/urgent or /cancel to interrupt)" % pos_display
                     if user_role == "admin"
-                    else "📋 Queued (position %d) — starts right after current turn" % (pending + 1)
+                    else "📋 Queued (position %d) — starts right after current turn" % pos_display
                 )
                 send(
                     chat_id,
@@ -21334,6 +22050,7 @@ def _token_keepalive_loop() -> None:
 
 
 def main():
+    global _draining
     _acquire_instance_lock()
     signal.signal(signal.SIGTERM, sig_handler)
     signal.signal(signal.SIGINT, sig_handler)
@@ -21365,7 +22082,9 @@ def main():
         recovered_sigs = check_and_recover_in_flight()
         restore_persisted_queue(recovered_in_flight=recovered_sigs, notify=True)
 
-        threading.Thread(target=worker, daemon=True).start()
+        n_workers = _effective_max_concurrent_scopes()
+        for w_idx in range(n_workers):
+            threading.Thread(target=worker, name=f"agy-worker-{w_idx}", daemon=True).start()
         threading.Thread(target=idle_session_reaper, daemon=True).start()
         threading.Thread(target=scheduler_loop, daemon=True).start()
         threading.Thread(target=_bot_bus_loop, daemon=True).start()
@@ -21388,29 +22107,40 @@ def main():
     while not shutting_down:
         if os.path.exists(RELOAD_TRIGGER):
             with session_lock:
-                busy = turn_running
-            if not busy and job_q.empty():
+                _draining = True
+                active_cnt = _active_count_locked()
+            try:
+                job_q.set_draining(True)
+            except Exception:
+                pass
+            dispatched_left = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
+            if active_cnt == 0 and dispatched_left == 0:
                 try:
                     os.remove(RELOAD_TRIGGER)
                 except Exception:
                     pass
-                log("Detected %s while idle, reloading via execv..." % RELOAD_TRIGGER)
+                log("Detected %s while all workers drained, reloading via execv..." % RELOAD_TRIGGER)
                 perform_hot_reload()
 
         offset, first_poll, poll_err_streak = _run_poll_iteration(offset, first_poll, poll_err_streak)
 
     _cancel_all_album_timers()
     log("Polling loop exited. Waiting for in-flight tasks to complete before shutdown...")
+    try:
+        job_q.set_draining(True)
+    except Exception:
+        pass
     deadline = time.time() + 75
     while True:
         with session_lock:
-            busy = turn_running
-        if (not busy and job_q.empty()) or time.time() >= deadline:
+            active_cnt = _active_count_locked()
+        dispatched_left = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
+        if (active_cnt == 0 and dispatched_left == 0) or time.time() >= deadline:
             break
         time.sleep(0.5)
 
     with session_lock:
-        still_busy = turn_running
+        still_busy = _active_count_locked() > 0
     if still_busy:
         log("Task exceeded graceful shutdown timeout, terminating active session...")
         invalidate_session("shutdown_timeout", force=True)

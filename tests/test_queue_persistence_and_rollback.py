@@ -679,8 +679,14 @@ class TestHotReloadSelfCheckAndAutoRollback(unittest.TestCase):
                     second_done.set()
 
             def _fake_reload(**kw):
-                # First call fails pre-exec self-check (returns False); second exits test worker cleanly
-                return len(consumed_prompts) > 0
+                # First call simulates pre-exec self-check failure (real perform_hot_reload
+                # clears _draining and job_q._draining on failure); second exits test worker cleanly.
+                if len(consumed_prompts) > 0:
+                    return True
+                with bridge.session_lock:
+                    bridge._draining = False
+                bridge.job_q.set_draining(False)
+                return False
 
             with (
                 mock.patch.object(bridge, "perform_hot_reload", side_effect=_fake_reload),
