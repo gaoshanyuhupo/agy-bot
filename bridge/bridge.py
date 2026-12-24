@@ -4573,10 +4573,10 @@ _NON_DIRECT_PROMPT_PREFIXES = (
     "[REMOTE_AGENT_UNTRUSTED",
 )
 _REPLY_CONTEXT_PREFIX_RE = re.compile(
-    r"^(?:\[BRIDGE_NOTICE\][^\n]*\r?\n\r?\n)?"
+    r"^(?:\[BRIDGE_NOTICE\][^\r\n]*\r?\n[ \t]*\r?\n)?"
     r"(?:"
-    r"\[(?:引用)?回复[^\n]*\]:?[ \t]*\r?\n(?:>[ \t]?[^\n]*(?:\r?\n|$))+(?:[ \t]*\r?\n)*"
-    r"|\[(?:引用)?回复[^\n]*\]:?[^\n]*\r?\n[ \t]*\r?\n+"
+    r"\[(?:外部引用(?:回复)?|(?:引用)?回复)[^\r\n]*\]:?[ \t]*\r?\n(?:>[^\r\n]*(?:\r?\n|$))+(?:[ \t]*\r?\n)*"
+    r"|\[(?:外部引用(?:回复)?|(?:引用)?回复)[^\r\n\]]*\][^\r\n]*(?:\r?\n(?:[ \t]*\r?\n)+|$)"
     r")+"
 )
 _EXPLICIT_FILE_SEND_INTENT_RE = re.compile(
@@ -20659,88 +20659,476 @@ _handle_browser_callback = browser_panel._handle_browser_callback
 
 
 # ---------------------------------------------------------------- reply quote & album helpers
-def _extract_reply_context(msg):
-    """Extract quoted message text, highlight quote (Bot API 7.0+), author, and optional media."""
-    rep = msg.get("reply_to_message")
+MAX_TG_FILE_BYTES = 20 * 1024 * 1024
+_REPLY_THUMB_MAX_BYTES = 2 * 1024 * 1024
+_REPLY_HEADER_CTRL_RE = re.compile(r"[\r\n\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_REPLY_BIDI_CTRL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
+_REPLY_LINE_SEP_RE = re.compile(r"\r\n|\r|\u2028|\u2029|\x85")
+_REPLY_SUBSTANTIVE_MEDIA_KEYS = (
+    "photo",
+    "document",
+    "voice",
+    "audio",
+    "video",
+    "animation",
+    "video_note",
+    "sticker",
+)
+
+
+def _reply_text_str(val):
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _truncate_utf8_bytes(text, max_bytes):
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _parse_positive_int(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv > 0 else None
+
+
+def _parse_nonneg_int(val):
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return iv if iv >= 0 else 0
+
+
+def _sanitize_reply_header_part(value, *, max_len=80):
+    if value is None:
+        return ""
+    s = _REPLY_BIDI_CTRL_RE.sub("", str(value))
+    s = _REPLY_HEADER_CTRL_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[:max_len].rstrip()
+    return s
+
+
+def _sanitize_reply_filename(raw_name, *, fallback="file.bin", max_len=120, max_bytes=180):
+    s = str(raw_name or "")
+    s = s.replace("\\", "/")
+    s = s.rsplit("/", 1)[-1]
+    s = _REPLY_BIDI_CTRL_RE.sub("", s)
+    s = _REPLY_HEADER_CTRL_RE.sub("", s).strip()
+    if s in ("", ".", ".."):
+        return fallback
+    while ".." in s:
+        s = s.replace("..", "_")
+    s = s.replace("/", "_").replace("\\", "_")
+    s = re.sub(r'[:*?"<>|]+', "_", s)
+    s = s.strip().lstrip(". ").rstrip(". ")
+    if not s or not s.strip("._ "):
+        return fallback
+    if len(s) > max_len or len(s.encode("utf-8")) > max_bytes:
+        stem, ext = os.path.splitext(s)
+        ext = _truncate_utf8_bytes(ext[:24], min(32, max(0, max_bytes - 4))).rstrip(". ")
+        keep_chars = max(1, max_len - len(ext))
+        keep_bytes = max(1, max_bytes - len(ext.encode("utf-8")))
+        safe_stem = _truncate_utf8_bytes(stem[:keep_chars], keep_bytes).rstrip(". ")
+        if not safe_stem:
+            safe_stem = _truncate_utf8_bytes("file", keep_bytes) or "f"
+        s = f"{safe_stem}{ext}"
+    if not s or not s.strip("._ "):
+        return fallback
+    return s
+
+
+def _sanitize_reply_uid(raw_uid, *, max_len=32):
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(raw_uid or ""))[:max_len]
+    return cleaned or "media"
+
+
+def _safe_reply_cache_path(reply_cache_dir, filename):
+    safe_entry = _sanitize_reply_filename(filename, fallback="")
+    if not safe_entry:
+        return None
+    cache_real = os.path.realpath(reply_cache_dir)
+    dest = os.path.join(reply_cache_dir, safe_entry)
+    dest_real = os.path.realpath(dest)
+    try:
+        if os.path.commonpath([cache_real, dest_real]) != cache_real or dest_real == cache_real:
+            return None
+    except ValueError:
+        return None
+    if os.path.islink(dest):
+        return None
+    return dest
+
+
+def _reply_has_substantive_content(rep):
     if not isinstance(rep, dict):
+        return False
+    if _reply_text_str(rep.get("text")) or _reply_text_str(rep.get("caption")):
+        return True
+    for key in _REPLY_SUBSTANTIVE_MEDIA_KEYS:
+        val = rep.get(key)
+        if key == "photo":
+            if isinstance(val, list) and any(isinstance(item, dict) and item.get("file_id") for item in val):
+                return True
+        elif isinstance(val, dict) and val:
+            return True
+    return False
+
+
+def _format_reply_actor(user_obj=None, *, chat_obj=None, fallback="用户"):
+    if isinstance(chat_obj, dict) and chat_obj:
+        title = _sanitize_reply_header_part(chat_obj.get("title") or "")
+        c_uname = _sanitize_reply_header_part(chat_obj.get("username") or "").lstrip("@").strip()
+        if title and c_uname:
+            return f"{title}(@{c_uname})"
+        if title:
+            return title
+        if c_uname:
+            return f"@{c_uname}"
+    if isinstance(user_obj, dict) and user_obj:
+        uname = _sanitize_reply_header_part(user_obj.get("username") or "").lstrip("@").strip()
+        if user_obj.get("is_bot"):
+            return f"Bot(@{uname})" if uname else "Bot"
+        first = _sanitize_reply_header_part(user_obj.get("first_name") or "")
+        last = _sanitize_reply_header_part(user_obj.get("last_name") or "")
+        name = first or last
+        if name and uname:
+            return f"{name}(@{uname})"
+        if uname:
+            return f"@{uname}"
+        if name:
+            return name
+    return _sanitize_reply_header_part(fallback) or "用户"
+
+
+def _format_reply_time(raw_ts):
+    if not raw_ts or isinstance(raw_ts, bool):
         return ""
-    raw_tid = msg.get("message_thread_id")
-    quote_obj = msg.get("quote") if isinstance(msg.get("quote"), dict) else None
-    highlighted = (quote_obj.get("text") or "").strip() if quote_obj else ""
-    # Telegram Forum Topics attach a synthetic `reply_to_message` for `forum_topic_created` / root thread id
-    if rep.get("forum_topic_created") or (raw_tid is not None and rep.get("message_id") == raw_tid and not highlighted):
+    try:
+        tz, _ = _get_cost_tz()
+        return " " + datetime.datetime.fromtimestamp(int(raw_ts), tz=tz).strftime("%H:%M")
+    except Exception:
         return ""
 
-    rep_from = rep.get("from") or {}
-    if rep_from.get("is_bot"):
-        author = "Bot"
+
+def _extract_external_reply_meta(ext_rep):
+    origin = ext_rep.get("origin") if isinstance(ext_rep.get("origin"), dict) else {}
+    ext_chat = ext_rep.get("chat") if isinstance(ext_rep.get("chat"), dict) else None
+    otype = str(origin.get("type") or "").strip().lower()
+
+    author = ""
+    if otype == "user" or (not otype and isinstance(origin.get("sender_user"), dict)):
+        author = _format_reply_actor(origin.get("sender_user"), fallback="用户")
+    elif otype == "hidden_user" or (not otype and origin.get("sender_user_name")):
+        raw_hidden = origin.get("sender_user_name")
+        author = (_sanitize_reply_header_part(raw_hidden) if isinstance(raw_hidden, str) else "") or "匿名用户"
+    elif otype == "chat" or (not otype and isinstance(origin.get("sender_chat"), dict)):
+        author = _format_reply_actor(None, chat_obj=origin.get("sender_chat"), fallback="群聊")
+        raw_sig = origin.get("author_signature")
+        sig = _sanitize_reply_header_part(raw_sig) if isinstance(raw_sig, str) else ""
+        if sig:
+            author = f"{author} / {sig}"
+    elif otype == "channel" or (not otype and isinstance(origin.get("chat"), dict)):
+        author = _format_reply_actor(None, chat_obj=origin.get("chat"), fallback="频道")
+        raw_sig = origin.get("author_signature")
+        sig = _sanitize_reply_header_part(raw_sig) if isinstance(raw_sig, str) else ""
+        if sig:
+            author = f"{author} / {sig}"
+
+    chat_label = _format_reply_actor(None, chat_obj=ext_chat, fallback="") if ext_chat else ""
+    if author and chat_label and chat_label != author and not author.startswith(chat_label + " / "):
+        source_label = f"{author} @ {chat_label}"
     else:
-        author = rep_from.get("first_name") or rep_from.get("username") or "用户"
+        source_label = author or chat_label or "未知来源"
 
-    time_str = ""
-    rep_ts = rep.get("date")
-    if rep_ts:
-        try:
-            tz, _ = _get_cost_tz()
-            time_str = " " + datetime.datetime.fromtimestamp(int(rep_ts), tz=tz).strftime("%H:%M")
-        except Exception:
-            pass
+    source_label = _sanitize_reply_header_part(source_label, max_len=140) or "未知来源"
+    src_msg_id = _parse_positive_int(ext_rep.get("message_id")) or _parse_positive_int(origin.get("message_id"))
+    time_str = _format_reply_time(origin.get("date") or ext_rep.get("date"))
+    return source_label, src_msg_id, time_str
 
-    body = (rep.get("text") or rep.get("caption") or "").strip()
-    if len(body) > 1500:
-        body = body[:1500] + "..."
 
+def _download_reply_cache_file(file_id, reply_cache_dir, dest, *, log_label):
+    if not file_id or not dest:
+        return False
+    if os.path.islink(dest):
+        return False
+    if os.path.isfile(dest):
+        return True
+    try:
+        os.makedirs(reply_cache_dir, exist_ok=True)
+        if os.path.islink(dest):
+            return False
+        tg_download(file_id, dest)
+    except Exception as e:
+        log("reply %s download failed: %r" % (log_label, e))
+        return False
+    return os.path.isfile(dest) and not os.path.islink(dest)
+
+
+def _try_cache_reply_thumb(media_obj, kind, reply_cache_dir, *, allow_media_download):
+    if not allow_media_download or not isinstance(media_obj, dict):
+        return None
+    thumb = media_obj.get("thumbnail")
+    if not isinstance(thumb, dict) or not thumb.get("file_id"):
+        thumb = media_obj.get("thumb")
+    if not isinstance(thumb, dict) or not thumb.get("file_id"):
+        return None
+    if _parse_nonneg_int(thumb.get("file_size")) > _REPLY_THUMB_MAX_BYTES:
+        return None
+    uid = _sanitize_reply_uid(thumb.get("file_unique_id") or thumb.get("file_id"), max_len=24)
+    dest = _safe_reply_cache_path(reply_cache_dir, f"reply_{kind}_thumb_{uid}.jpg")
+    if _download_reply_cache_file(thumb.get("file_id"), reply_cache_dir, dest, log_label=f"{kind} thumb"):
+        return dest
+    return None
+
+
+def _extract_reply_media(source_msg, *, allow_media_download=True):
+    """Extract media metadata and optionally cache photo/document/thumbnail into `reply_cache`."""
     saved_media = None
     media_note = None
+    saved_thumb = None
     reply_cache_dir = os.path.join(UPLOADDIR, "reply_cache")
-    if rep.get("photo"):
-        ph = rep["photo"][-1]
-        uid = re.sub(r"[^A-Za-z0-9_-]", "", ph.get("file_unique_id") or ph["file_id"])[:32]
-        dest = os.path.join(reply_cache_dir, f"reply_{uid}.jpg")
-        if not os.path.isfile(dest):
-            try:
-                tg_download(ph["file_id"], dest)
-            except Exception as e:
-                log("reply photo download failed: %r" % e)
-        if os.path.isfile(dest):
-            saved_media = dest
-    elif rep.get("document"):
-        doc = rep["document"]
-        sz = doc.get("file_size") or 0
-        raw_name = os.path.basename(doc.get("file_name") or "file.bin")
-        if sz <= 20 * 1024 * 1024:
-            uid = re.sub(r"[^A-Za-z0-9_-]", "", doc.get("file_unique_id") or doc["file_id"])[:24]
-            dest = os.path.join(reply_cache_dir, f"{uid}_{raw_name}")
-            if not os.path.isfile(dest):
-                try:
-                    tg_download(doc["file_id"], dest)
-                except Exception as e:
-                    log("reply doc download failed: %r" % e)
-            if os.path.isfile(dest):
-                saved_media = dest
+
+    photos = source_msg.get("photo")
+    valid_photos = [p for p in photos if isinstance(p, dict) and p.get("file_id")] if isinstance(photos, list) else []
+    if valid_photos:
+        ph = valid_photos[-1]
+        if not allow_media_download:
+            media_note = "图片（只读模式未下载到本地）"
         else:
-            media_note = f"附件文档 {raw_name} (>{sz // (1024 * 1024)}MB 未下载)"
-    elif rep.get("voice") or rep.get("audio"):
-        media_note = "一条语音/音频消息"
+            uid = _sanitize_reply_uid(ph.get("file_unique_id") or ph.get("file_id"), max_len=32)
+            dest = _safe_reply_cache_path(reply_cache_dir, f"reply_{uid}.jpg")
+            if _download_reply_cache_file(ph.get("file_id"), reply_cache_dir, dest, log_label="photo"):
+                saved_media = dest
+            else:
+                media_note = "图片（下载失败，未缓存到本地）"
+        return saved_media, media_note, saved_thumb
+
+    # Check `animation` BEFORE `document` because Telegram populates both on GIF messages.
+    if isinstance(source_msg.get("animation"), dict) and source_msg["animation"]:
+        anim = source_msg["animation"]
+        parts = []
+        if anim.get("duration") is not None:
+            parts.append(f"{_parse_nonneg_int(anim.get('duration'))}s")
+        if anim.get("width") and anim.get("height"):
+            parts.append(f"{_parse_nonneg_int(anim.get('width'))}x{_parse_nonneg_int(anim.get('height'))}")
+        if anim.get("file_name"):
+            safe_fn = _sanitize_reply_filename(anim.get("file_name"), fallback="")
+            if safe_fn:
+                parts.append(safe_fn)
+        media_note = _sanitize_reply_header_part(
+            f"动图/GIF ({', '.join(parts)})" if parts else "动图/GIF", max_len=200
+        )
+        saved_thumb = _try_cache_reply_thumb(
+            anim, "animation", reply_cache_dir, allow_media_download=allow_media_download
+        )
+        return saved_media, media_note, saved_thumb
+
+    if isinstance(source_msg.get("video"), dict) and source_msg["video"]:
+        vid = source_msg["video"]
+        parts = []
+        if vid.get("duration") is not None:
+            parts.append(f"{_parse_nonneg_int(vid.get('duration'))}s")
+        if vid.get("width") and vid.get("height"):
+            parts.append(f"{_parse_nonneg_int(vid.get('width'))}x{_parse_nonneg_int(vid.get('height'))}")
+        if vid.get("file_name"):
+            safe_fn = _sanitize_reply_filename(vid.get("file_name"), fallback="")
+            if safe_fn:
+                parts.append(safe_fn)
+        media_note = _sanitize_reply_header_part(
+            f"视频 ({', '.join(parts)})" if parts else "视频", max_len=200
+        )
+        saved_thumb = _try_cache_reply_thumb(
+            vid, "video", reply_cache_dir, allow_media_download=allow_media_download
+        )
+        return saved_media, media_note, saved_thumb
+
+    if isinstance(source_msg.get("video_note"), dict) and source_msg["video_note"]:
+        vn = source_msg["video_note"]
+        parts = []
+        if vn.get("duration") is not None:
+            parts.append(f"{_parse_nonneg_int(vn.get('duration'))}s")
+        if vn.get("length"):
+            side = _parse_nonneg_int(vn.get("length"))
+            if side > 0:
+                parts.append(f"{side}x{side}")
+        media_note = _sanitize_reply_header_part(
+            f"圆视频 ({', '.join(parts)})" if parts else "圆视频", max_len=200
+        )
+        saved_thumb = _try_cache_reply_thumb(
+            vn, "video_note", reply_cache_dir, allow_media_download=allow_media_download
+        )
+        return saved_media, media_note, saved_thumb
+
+    if isinstance(source_msg.get("sticker"), dict) and source_msg["sticker"]:
+        st = source_msg["sticker"]
+        fmt = "video .webm" if st.get("is_video") else ("animated .tgs" if st.get("is_animated") else "static .webp")
+        parts = [fmt]
+        emoji = _sanitize_reply_header_part(st.get("emoji") or "", max_len=16)
+        if emoji:
+            parts.append(f"emoji={emoji}")
+        set_name = _sanitize_reply_header_part(st.get("set_name") or "", max_len=64)
+        if set_name:
+            parts.append(f"set={set_name}")
+        media_note = _sanitize_reply_header_part(f"贴纸 ({', '.join(parts)})", max_len=200)
+        saved_thumb = _try_cache_reply_thumb(
+            st, "sticker", reply_cache_dir, allow_media_download=allow_media_download
+        )
+        return saved_media, media_note, saved_thumb
+
+    if isinstance(source_msg.get("document"), dict) and source_msg["document"]:
+        doc = source_msg["document"]
+        sz = _parse_nonneg_int(doc.get("file_size"))
+        safe_name = _sanitize_reply_filename(doc.get("file_name"), fallback="file.bin")
+        if not allow_media_download:
+            sz_hint = f" ({sz // (1024 * 1024)}MB)" if sz >= 1024 * 1024 else ""
+            media_note = f"文档 {safe_name}{sz_hint}（只读模式未下载到本地）"
+        elif sz > MAX_TG_FILE_BYTES:
+            media_note = f"附件文档 {safe_name} (>{sz // (1024 * 1024)}MB 未下载)"
+        elif doc.get("file_id"):
+            uid = _sanitize_reply_uid(doc.get("file_unique_id") or doc.get("file_id"), max_len=24)
+            dest = _safe_reply_cache_path(reply_cache_dir, f"{uid}_{safe_name}")
+            if _download_reply_cache_file(doc.get("file_id"), reply_cache_dir, dest, log_label="doc"):
+                saved_media = dest
+            else:
+                media_note = f"文档 {safe_name}（下载失败，未缓存到本地）"
+        else:
+            media_note = f"文档 {safe_name}（下载失败，未缓存到本地）"
+        return saved_media, media_note, saved_thumb
+
+    voice = source_msg.get("voice") if isinstance(source_msg.get("voice"), dict) else None
+    audio = source_msg.get("audio") if isinstance(source_msg.get("audio"), dict) else None
+    if voice:
+        dur = _parse_nonneg_int(voice.get("duration"))
+        media_note = f"语音消息 ({dur}s)" if dur > 0 else "一条语音/音频消息"
+    elif audio:
+        parts = []
+        title = _sanitize_reply_header_part(audio.get("title") or "", max_len=64)
+        if title:
+            parts.append(title)
+        elif audio.get("file_name"):
+            safe_fn = _sanitize_reply_filename(audio.get("file_name"), fallback="")
+            if safe_fn:
+                parts.append(safe_fn)
+        dur = _parse_nonneg_int(audio.get("duration"))
+        if dur > 0:
+            parts.append(f"{dur}s")
+        media_note = f"音频消息 ({', '.join(parts)})" if parts else "一条语音/音频消息"
+
+    return saved_media, media_note, saved_thumb
+
+
+def _format_quote_block_lines(prefix, text):
+    norm = _REPLY_LINE_SEP_RE.sub("\n", text if isinstance(text, str) else str(text or ""))
+    return f"> {prefix}: " + norm.replace("\n", "\n> ")
+
+
+def _extract_reply_context(msg, *, allow_media_download=True):
+    """Extract quoted message text, highlight quote (Bot API 7.0+), external_reply, author, and optional media."""
+    if not isinstance(msg, dict):
+        return ""
+
+    quote_obj = msg.get("quote") if isinstance(msg.get("quote"), dict) else None
+    highlighted = _reply_text_str(quote_obj.get("text")) if quote_obj else ""
+
+    rep = msg.get("reply_to_message") if isinstance(msg.get("reply_to_message"), dict) else None
+    if rep is not None:
+        raw_tid = msg.get("message_thread_id")
+        chat_obj = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
+        is_forum_ctx = bool(msg.get("is_topic_message") or chat_obj.get("is_forum"))
+        # Skip Telegram Forum Topic synthetic root replies ONLY when it is `forum_topic_created`
+        # or an empty root placeholder in a real Forum Topic context without highlight quote/content/media.
+        if rep.get("forum_topic_created") or (
+            is_forum_ctx
+            and raw_tid is not None
+            and rep.get("message_id") == raw_tid
+            and not highlighted
+            and not _reply_has_substantive_content(rep)
+        ):
+            rep = None
+
+    ext_rep = msg.get("external_reply") if isinstance(msg.get("external_reply"), dict) else None
+    is_external = False
+
+    if rep is not None:
+        sender_chat = (
+            rep.get("sender_chat")
+            if isinstance(rep.get("sender_chat"), dict) and rep.get("sender_chat")
+            else None
+        )
+        if sender_chat is not None:
+            sc_fallback = "频道" if str(sender_chat.get("type") or "").strip().lower() == "channel" else "群聊"
+            author = _format_reply_actor(None, chat_obj=sender_chat, fallback=sc_fallback)
+            raw_sig = rep.get("author_signature")
+            sig = _sanitize_reply_header_part(raw_sig) if isinstance(raw_sig, str) else ""
+            if sig:
+                author = _sanitize_reply_header_part(f"{author} / {sig}", max_len=140) or author
+        else:
+            author = _format_reply_actor(rep.get("from"), fallback="用户")
+        src_msg_id = _parse_positive_int(rep.get("message_id"))
+        time_str = _format_reply_time(rep.get("date"))
+        id_part = f" #{src_msg_id}" if src_msg_id else ""
+        header = f"[引用回复自 {author}{id_part}{time_str}]:"
+        body = _reply_text_str(rep.get("text")) or _reply_text_str(rep.get("caption"))
+        saved_media, media_note, saved_thumb = _extract_reply_media(
+            rep, allow_media_download=allow_media_download
+        )
+    elif ext_rep is not None:
+        is_external = True
+        source_label, src_msg_id, time_str = _extract_external_reply_meta(ext_rep)
+        id_part = f" #{src_msg_id}" if src_msg_id else ""
+        header = f"[外部引用回复自 {source_label}{id_part}{time_str}]:"
+        body = _reply_text_str(ext_rep.get("text")) or _reply_text_str(ext_rep.get("caption"))
+        saved_media, media_note, saved_thumb = _extract_reply_media(
+            ext_rep, allow_media_download=allow_media_download
+        )
+    elif highlighted:
+        header = "[引用回复自 未知来源]:"
+        body = ""
+        saved_media, media_note, saved_thumb = None, None, None
+    else:
+        return ""
+
+    if len(body) > 1500:
+        body = body[:1500] + "..."
 
     lines = []
     if highlighted:
         h_clip = highlighted if len(highlighted) <= 800 else highlighted[:800] + "..."
-        lines.append("> 高亮引用: " + h_clip.replace("\n", "\n> "))
+        lines.append(_format_quote_block_lines("高亮引用", h_clip))
     if body and body != highlighted:
-        lines.append("> 原文: " + body.replace("\n", "\n> "))
+        lines.append(_format_quote_block_lines("原文", body))
     if saved_media:
         lines.append(f"> 引用媒体文件已保存至: {saved_media}")
-    elif media_note:
-        lines.append(f"> 引用附件: {media_note}")
+    else:
+        if media_note:
+            lines.append(f"> 引用附件: {media_note}")
+        if saved_thumb:
+            lines.append(f"> 引用媒体缩略图已保存至: {saved_thumb}")
+
+    if not lines and is_external and (
+        ext_rep.get("origin") or ext_rep.get("chat") or _parse_positive_int(ext_rep.get("message_id"))
+    ):
+        lines.append("> (跨聊引用消息，Telegram 未附带原文正文)")
 
     if not lines:
         return ""
-    return f"[引用回复自 {author}{time_str}]:\n" + "\n".join(lines)
+    return f"{header}\n" + "\n".join(lines)
 
 
-def _apply_reply_context(user_text, msg):
-    ctx = _extract_reply_context(msg)
+def _apply_reply_context(user_text, msg, *, allow_media_download=True):
+    ctx = _extract_reply_context(msg, allow_media_download=allow_media_download)
     if not ctx:
         return user_text
     return f"{ctx}\n\n{user_text}" if user_text else ctx
@@ -20748,8 +21136,6 @@ def _apply_reply_context(user_text, msg):
 
 _album_lock = threading.Lock()
 _album_buffers = {}  # album_key -> dict
-
-MAX_TG_FILE_BYTES = 20 * 1024 * 1024
 _MEDIA_MIME_EXTS = {
     "video/mp4": ".mp4",
     "video/webm": ".webm",
@@ -21475,7 +21861,10 @@ def handle_message(msg):
         )
         return
 
-    full_prompt = _apply_reply_context(text, msg)
+    if role == "readonly":
+        full_prompt = _apply_reply_context(text, msg, allow_media_download=False)
+    else:
+        full_prompt = _apply_reply_context(text, msg)
     enqueue(
         chat_id,
         full_prompt,
@@ -21872,7 +22261,10 @@ def handle_voice(msg):
         return
     send(chat_id, "🎙 %s" % text, thread_id=thread_id)
     chain_id = _record_human_group_msg(msg, text_override=f"🎙 {text}") or ""
-    full_prompt = _apply_reply_context(text, msg)
+    if role == "readonly":
+        full_prompt = _apply_reply_context(text, msg, allow_media_download=False)
+    else:
+        full_prompt = _apply_reply_context(text, msg)
     enqueue(
         chat_id,
         full_prompt,
