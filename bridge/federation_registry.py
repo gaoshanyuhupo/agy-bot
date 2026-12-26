@@ -71,6 +71,7 @@ VALID_AGENT_KINDS = frozenset(
     {
         "agy_local",
         "pi_local",
+        "codex_local",
         "hermes_local",
         "hermes_remote",
         "muse_cli",
@@ -93,6 +94,8 @@ VALID_DRIVERS = frozenset(
         "agy",
         "pi",
         "pi_local",
+        "codex",
+        "codex_local",
         "hermes_local",
         "hermes_remote",
         "muse_cli",
@@ -1143,6 +1146,7 @@ def _default_driver_and_transport(kind: str) -> Tuple[str, str]:
     mapping = {
         "agy_local": ("agy", "local_cli"),
         "pi_local": ("pi", "local_cli"),
+        "codex_local": ("codex_local", "local_cli"),
         "hermes_local": ("hermes_local", "local_cli"),
         "hermes_remote": ("hermes_remote", "hermes_api"),
         "muse_cli": ("muse_cli", "local_cli"),
@@ -1173,6 +1177,12 @@ def _validate_agent_record(rec: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(
                 "muse_cli requires kind='muse_cli', driver='muse_cli', and transport='local_cli'"
             )
+    if kind == "codex_local" or driver in ("codex", "codex_local"):
+        if kind != "codex_local" or driver not in ("codex", "codex_local") or transport != "local_cli":
+            raise ValueError(
+                "codex_local requires kind='codex_local', driver in ('codex', 'codex_local'), and transport='local_cli'"
+            )
+    rec["secret_ref"] = validate_secret_ref(rec.get("secret_ref"))
     reject_plaintext_secrets(rec.get("metadata") or {}, path="metadata")
     reject_plaintext_secrets(rec.get("display_name") or "", path="display_name")
     return rec
@@ -1234,6 +1244,11 @@ def register_agent(
         if norm_kind != "muse_cli" or norm_driver != "muse_cli" or norm_transport != "local_cli":
             raise ValueError(
                 "muse_cli requires kind='muse_cli', driver='muse_cli', and transport='local_cli'"
+            )
+    if norm_kind == "codex_local" or norm_driver in ("codex", "codex_local"):
+        if norm_kind != "codex_local" or norm_driver not in ("codex", "codex_local") or norm_transport != "local_cli":
+            raise ValueError(
+                "codex_local requires kind='codex_local', driver in ('codex', 'codex_local'), and transport='local_cli'"
             )
     clean_url = validate_endpoint_url_format(endpoint_url)
     clean_secret_ref = validate_secret_ref(secret_ref)

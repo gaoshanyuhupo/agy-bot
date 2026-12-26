@@ -836,7 +836,7 @@ def _effective_dispatch_identity(auth: Dict[str, Any]) -> Tuple[str, str]:
     caller_trust = bot_bus._normalize_trust_level(agent.get("trust_level"), default="remote_untrusted")
     eff_origin = (
         "local_bus"
-        if agent.get("kind") in ("agy_local", "hermes_local")
+        if agent.get("kind") in ("agy_local", "hermes_local", "codex_local")
         else f"remote_{agent.get('kind') or 'hub'}"
     )
     return eff_origin, caller_trust
@@ -2237,6 +2237,8 @@ class ExternalWorkerDispatcher:
                 "trust_level": eff_trust,
                 "agent_origin": str(job.get("agent_origin") or "local_bus"),
             }
+            eff_model = str(job.get("model") or "").strip() or None
+            eff_effort = str(job.get("effort") or "").strip() or None
             if driver_name == "hermes_local":
                 spawn_kw["profile"] = str(agent.get("profile") or "default")
                 spawn_kw["team_id"] = str(job.get("team_id") or "")
@@ -2244,6 +2246,28 @@ class ExternalWorkerDispatcher:
                 max_rt = float(job.get("max_runtime_sec") or 0.0)
                 if max_rt > 0:
                     spawn_kw["timeout_sec"] = max_rt
+            elif driver_name in ("codex", "codex_local"):
+                ag_meta = agent.get("metadata") if isinstance(agent.get("metadata"), dict) else {}
+                spawn_kw["profile"] = str(agent.get("profile") or "")
+                spawn_kw["secret_ref"] = str(agent.get("secret_ref") or "")
+                spawn_kw["team_id"] = str(job.get("team_id") or "")
+                spawn_kw["max_runtime_mode"] = max_mode or None
+                max_rt = float(job.get("max_runtime_sec") or 0.0)
+                if max_rt > 0:
+                    spawn_kw["timeout_sec"] = max_rt
+                env_key_val = str(ag_meta.get("env_key") or "").strip()
+                if env_key_val:
+                    spawn_kw["env_key"] = env_key_val
+                codex_home_val = str(ag_meta.get("codex_home") or "").strip()
+                if codex_home_val:
+                    spawn_kw["codex_home"] = codex_home_val
+                sandbox_val = str(ag_meta.get("sandbox") or "").strip()
+                if sandbox_val:
+                    spawn_kw["sandbox"] = "read-only" if (eff_readonly or eff_untrusted or eff_mode == "safe") else sandbox_val
+                if not eff_model:
+                    eff_model = str(ag_meta.get("default_model") or ag_meta.get("model") or "").strip() or None
+                if not eff_effort:
+                    eff_effort = str(ag_meta.get("default_effort") or ag_meta.get("effort") or "").strip() or None
             elif driver_name == "muse_cli":
                 raw_profile = str(agent.get("profile") or "")
                 if not raw_profile.strip():
@@ -2277,10 +2301,11 @@ class ExternalWorkerDispatcher:
             if callable(self.driver_kwargs_factory):
                 extra_kw = self.driver_kwargs_factory(agent, job)
                 if isinstance(extra_kw, dict):
-                    # Never allow factory override to turn on allow_yolo when restricted
+                    # Never allow factory override to turn on allow_yolo or weaken sandbox when restricted
                     if eff_readonly or eff_untrusted or eff_mode == "safe":
                         extra_kw = dict(extra_kw)
                         extra_kw.pop("allow_yolo", None)
+                        extra_kw.pop("sandbox", None)
                     if driver_name == "muse_cli":
                         extra_kw = dict(extra_kw)
                         extra_kw.pop("download_root", None)
@@ -2296,8 +2321,8 @@ class ExternalWorkerDispatcher:
             sess = drv.spawn_session(
                 str(job.get("resume_cid") or "") or None,
                 eff_mode,
-                str(job.get("model") or "") or None,
-                str(job.get("effort") or "") or None,
+                eff_model,
+                eff_effort,
                 **spawn_kw,
             )
             sess.send_user_prompt(str(job.get("prompt") or ""))
@@ -2352,12 +2377,17 @@ class ExternalWorkerDispatcher:
                                 result_error = muse_cli_common.scrub_muse_secrets(str(art_exc))
                     else:
                         validated_artifacts = []
+                    if driver_name in ("codex", "codex_local", "pi", "pi_local"):
+                        break
                 elif ev_type == "__eof__":
                     break
         except Exception as exc:
             validated_artifacts = []
             result_status = "ERROR"
-            result_error = muse_cli_common.scrub_muse_secrets(federation_registry.redact_secrets(str(exc)))
+            raw_exc = str(exc)
+            if sess is not None and hasattr(sess, "scrub_text"):
+                raw_exc = sess.scrub_text(raw_exc)
+            result_error = muse_cli_common.scrub_muse_secrets(federation_registry.redact_secrets(raw_exc))
         finally:
             if sess is not None:
                 try:
@@ -2379,8 +2409,14 @@ class ExternalWorkerDispatcher:
                     )
                 elif result_status == "SUCCESS":
                     final_text = result_text or "".join(collected_chunks)
+                    if sess is not None and hasattr(sess, "scrub_text"):
+                        final_text = sess.scrub_text(final_text)
                     if driver_name == "muse_cli":
                         final_text = muse_cli_common.scrub_muse_secrets(final_text)
+                    elif driver_name in ("codex", "codex_local"):
+                        final_text = stream_redaction.redact_secrets_only(
+                            federation_registry.redact_secrets(final_text)
+                        )
                     bot_bus.finish_job(
                         jid,
                         status="done",
@@ -2392,11 +2428,19 @@ class ExternalWorkerDispatcher:
                 else:
                     final_text = result_text or "".join(collected_chunks)
                     final_err = result_error or "external agent execution failed"
+                    if sess is not None and hasattr(sess, "scrub_text"):
+                        final_text = sess.scrub_text(final_text)
+                        final_err = sess.scrub_text(final_err)
                     if driver_name == "muse_cli":
                         final_text = muse_cli_common.scrub_muse_secrets(final_text)
                         final_err = muse_cli_common.scrub_muse_secrets(final_err)
                     else:
-                        final_err = stream_redaction.redact_secrets_only(final_err)
+                        final_text = stream_redaction.redact_secrets_only(
+                            federation_registry.redact_secrets(final_text)
+                        )
+                        final_err = stream_redaction.redact_secrets_only(
+                            federation_registry.redact_secrets(final_err)
+                        )
                     eff_m = str(job.get("model") or "").strip() or "default"
                     if not final_err.startswith(f"[model={eff_m}"):
                         drv_tag = f" [driver={driver_name}]" if driver_name else ""

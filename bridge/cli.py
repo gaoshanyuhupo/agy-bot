@@ -34,6 +34,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "team_panel.py",
     "agent_driver.py",
     "pi_driver.py",
+    "codex_driver.py",
     "external_drivers.py",
     "muse_cli_common.py",
     "muse_cli_runtime.py",
@@ -75,7 +76,7 @@ RUNTIME_BRIDGE_FILES: Tuple[str, ...] = (
     "gateway_adapter.py",
 )
 
-VALID_AGENT_DRIVERS: Tuple[str, ...] = ("agy", "pi")
+VALID_AGENT_DRIVERS: Tuple[str, ...] = ("agy", "pi", "codex")
 VALID_GOOGLE_POLICIES: Tuple[str, ...] = ("dedicated_only", "persistent_open", "all_open")
 VALID_STUDIO_AUTH_MODES: Tuple[str, ...] = ("password", "legacy")
 SUPPORTED_CHANNEL_TYPES: Tuple[str, ...] = (
@@ -640,6 +641,88 @@ def _check_pi_cli(cfg: Dict[str, str]) -> CheckResult:
         "FAIL",
         "`pi` CLI not found in $PATH or standard locations (required for AGY_AGENT_DRIVER=pi)",
         "Install Pi CLI (`pi`) or set AGY_PI_BIN in your .env file.",
+    )
+
+
+def _check_codex_cli(cfg: Dict[str, str]) -> CheckResult:
+    if __package__:
+        from . import codex_driver as _codex_driver  # type: ignore
+    else:
+        import codex_driver as _codex_driver  # type: ignore
+
+    raw_home = (cfg.get("CODEX_HOME") or os.environ.get("CODEX_HOME") or "").strip()
+    home_note = ""
+    if raw_home:
+        try:
+            validated_home = _codex_driver.validate_codex_home(raw_home, label="CODEX_HOME")
+        except ValueError as exc:
+            return CheckResult(
+                "codex_cli",
+                "FAIL",
+                f"Configured CODEX_HOME rejected by security policy: {exc}",
+                "Set CODEX_HOME to an absolute, non-symlink directory path without '..' or symlink ancestors.",
+            )
+        home_note = f", CODEX_HOME={validated_home}"
+
+    check_env = dict(os.environ)
+    for k in (
+        "AGY_CODEX_ALLOWED_BINS",
+        "AGY_TRUST_LEVEL",
+        "AGY_RBAC_ROLE",
+        "AGY_UNTRUSTED_SESSION",
+        "AGY_MEMORY_READONLY",
+    ):
+        v = cfg.get(k)
+        if v is not None and str(v).strip() != "":
+            check_env[k] = str(v).strip()
+
+    raw_bin = (cfg.get("AGY_CODEX_BIN") or os.environ.get("AGY_CODEX_BIN") or "").strip()
+    if raw_bin:
+        try:
+            resolved_bin = _codex_driver.validate_codex_binary(raw_bin, env=check_env)
+        except ValueError as exc:
+            return CheckResult(
+                "codex_cli",
+                "FAIL",
+                f"Configured AGY_CODEX_BIN rejected by security policy: {exc}",
+                "Use a whitelisted absolute Codex CLI binary path (e.g. ~/.local/bin/codex, /usr/local/bin/codex, /usr/bin/codex) or configure AGY_CODEX_ALLOWED_BINS in a clean local_admin environment.",
+            )
+        return CheckResult("codex_cli", "PASS", f"Found configured AGY_CODEX_BIN: {resolved_bin}{home_note}")
+
+    path_err: Optional[str] = None
+    found_path = shutil.which("codex")
+    if found_path:
+        try:
+            resolved_found = _codex_driver.validate_codex_binary(found_path, env=check_env)
+            return CheckResult("codex_cli", "PASS", f"Found `codex` CLI in $PATH: {resolved_found}{home_note}")
+        except ValueError as exc:
+            path_err = str(exc)
+
+    standard_paths = (
+        Path.home() / ".local" / "bin" / "codex",
+        Path("/usr/local/bin/codex"),
+        Path("/usr/bin/codex"),
+    )
+    for std_bin in standard_paths:
+        if std_bin.is_file() and os.access(std_bin, os.X_OK):
+            try:
+                resolved_std = _codex_driver.validate_codex_binary(str(std_bin), env=check_env)
+                return CheckResult("codex_cli", "PASS", f"Found `codex` CLI at standard path: {resolved_std}{home_note}")
+            except ValueError as exc:
+                path_err = path_err or str(exc)
+
+    if path_err:
+        return CheckResult(
+            "codex_cli",
+            "FAIL",
+            f"Discovered `codex` CLI rejected by security policy: {path_err}",
+            "Install Codex CLI into a whitelisted path (~/.local/bin/codex, /usr/local/bin/codex, /usr/bin/codex) or set AGY_CODEX_BIN.",
+        )
+    return CheckResult(
+        "codex_cli",
+        "FAIL",
+        "`codex` CLI not found in $PATH or standard locations (required for AGY_AGENT_DRIVER=codex)",
+        "Install Codex CLI (`codex`) or set AGY_CODEX_BIN in your .env file.",
     )
 
 
@@ -1278,6 +1361,8 @@ def run_doctor(
     if active_driver == "pi":
         checks.append(_check_pi_cli(cfg))
         checks.append(_check_pi_models(cfg))
+    elif active_driver == "codex":
+        checks.append(_check_codex_cli(cfg))
     elif active_driver == "agy":
         checks.append(_check_agy_cli(cfg))
 
@@ -1915,7 +2000,7 @@ def build_parser() -> argparse.ArgumentParser:
     set_p.add_argument(
         "--driver",
         default=None,
-        help="Agent backend driver: agy (default) or pi",
+        help="Agent backend driver: agy (default), pi, or codex",
     )
     set_p.add_argument(
         "--pi-model",

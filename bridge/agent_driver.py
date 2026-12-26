@@ -1301,8 +1301,13 @@ def _run_driver_one_shot_session(
                 **_filter_supported_kwargs(resolve_exec, {"driver": driver_name}),
             )
         else:
+            _norm_drv = (
+                "pi"
+                if driver_name in ("pi", "pi_local")
+                else ("codex" if driver_name in ("codex", "codex_local") else driver_name)
+            )
             exec_plan = {
-                "kind": "pi" if driver_name in ("pi", "pi_local") else driver_name,
+                "kind": _norm_drv,
                 "cli_model": model,
                 "cli_effort": effort,
                 "env_set": {},
@@ -1310,7 +1315,7 @@ def _run_driver_one_shot_session(
                 "upstream_model": model,
                 "effort": effort,
                 "signature": (
-                    "pi" if driver_name in ("pi", "pi_local") else driver_name,
+                    _norm_drv,
                     model or "",
                     effort or "",
                 ),
@@ -2536,6 +2541,7 @@ class DriverRegistry:
             self._drivers["agy"] = AgyDriver()
             self._register_builtin_external_drivers()
             self._register_builtin_pi_driver()
+            self._register_builtin_codex_driver()
 
     def _register_builtin_external_drivers(self) -> None:
         """Lazily register built-in external agent drivers (`hermes_local`, `hermes_remote`, `http_external` + aliases)."""
@@ -2562,6 +2568,20 @@ class DriverRegistry:
             return
         try:
             _pi_drv.register_pi_driver(self)
+        except Exception:
+            pass
+
+    def _register_builtin_codex_driver(self) -> None:
+        """Lazily register built-in native Codex CLI app-server driver (`codex` and alias `codex_local`)."""
+        try:
+            if __package__:
+                from . import codex_driver as _codex_drv  # type: ignore
+            else:
+                import codex_driver as _codex_drv  # type: ignore
+        except ImportError:
+            return
+        try:
+            _codex_drv.register_codex_driver(self)
         except Exception:
             pass
 

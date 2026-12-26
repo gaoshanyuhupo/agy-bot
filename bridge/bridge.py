@@ -160,6 +160,14 @@ except ImportError:
         pi_driver = None
 
 try:
+    import codex_driver
+except ImportError:
+    try:
+        from bridge import codex_driver
+    except ImportError:
+        codex_driver = None
+
+try:
     import live_streamer
 except ImportError:
     from bridge import live_streamer
@@ -2793,7 +2801,7 @@ def _model_listing_metadata(slug):
     for entry in snap.get("models", []) if snap else []:
         if entry.get("id") == slug:
             return {key: entry[key] for key in ("provenance", "alias_of", "selectable", "disabled", "entitlement") if key in entry}
-    if _is_pi_driver_active():
+    if _is_pi_driver_active() or _is_codex_driver_active():
         return {"provenance": "static", "entitlement": "unknown"}
     # Gateway inventory is separately configured; inspect existing cache/static
     # configuration only (metadata reads must not add provider probes).
@@ -2842,6 +2850,11 @@ def _active_driver_name(driver=None) -> str:
 def _is_pi_driver_active(driver=None) -> bool:
     """Return True when the active (or explicit) agent driver is native Pi (`pi` / `pi_local`)."""
     return _active_driver_name(driver) in ("pi", "pi_local")
+
+
+def _is_codex_driver_active(driver=None) -> bool:
+    """Return True when the active (or explicit) agent driver is native Codex (`codex` / `codex_local`)."""
+    return _active_driver_name(driver) in ("codex", "codex_local")
 
 
 def _available_native_models(native_models=None):
@@ -2964,8 +2977,13 @@ def _describe_model_provider(model, driver=None):
         model = _resolve_dm_effective_model()
     driver_name = _active_driver_name(driver)
     if driver_name != "agy":
+        norm_kind = (
+            "pi"
+            if driver_name in ("pi", "pi_local")
+            else ("codex" if driver_name in ("codex", "codex_local") else driver_name)
+        )
         return gateway_adapter.ModelResolution(
-            kind="pi" if driver_name in ("pi", "pi_local") else driver_name,
+            kind=norm_kind,
             raw_model=model,
             gateway_id=None,
             upstream_model=model,
@@ -2986,7 +3004,11 @@ def _compute_exec_signature(model, effort, driver=None):
     driver_name = _active_driver_name(driver)
     if driver_name != "agy":
         cli_m, cli_e = _resolve_native_model_and_effort(model, effort, driver=driver_name)
-        kind = "pi" if driver_name in ("pi", "pi_local") else driver_name
+        kind = (
+            "pi"
+            if driver_name in ("pi", "pi_local")
+            else ("codex" if driver_name in ("codex", "codex_local") else driver_name)
+        )
         return (kind, cli_m or "", cli_e or "")
     res = _describe_model_provider(model, driver=driver)
     if res.is_gateway:
@@ -3005,7 +3027,11 @@ def _resolve_exec_target(model, effort, driver=None):
     driver_name = _active_driver_name(driver)
     if driver_name != "agy":
         cli_m, cli_e = _resolve_native_model_and_effort(model, effort, driver=driver_name)
-        kind = "pi" if driver_name in ("pi", "pi_local") else driver_name
+        kind = (
+            "pi"
+            if driver_name in ("pi", "pi_local")
+            else ("codex" if driver_name in ("codex", "codex_local") else driver_name)
+        )
         return {
             "kind": kind,
             "cli_model": cli_m,
@@ -4484,6 +4510,7 @@ _MD_EXCLUDED_DIR_NAMES = frozenset({
     "bots",
     ".config",
     ".pi",
+    ".codex",
     "agy-tg-bridge",
     ".system_generated",
     "node_modules",
@@ -5041,9 +5068,20 @@ def _is_md_path_blacklisted_or_restricted(p, rp, *, upload_rp):
         upload_rp,
         os.path.realpath(os.path.join(HOME, ".config")),
         os.path.realpath(os.path.join(HOME, ".pi")),
+        os.path.realpath(os.path.join(HOME, ".codex")),
         os.path.realpath(os.path.join(HOME, "agy-tg-bridge")),
         os.path.realpath(os.path.join(HOME, ".gemini", "config")),
     ]
+    raw_codex_home = str(os.environ.get("CODEX_HOME") or "").strip()
+    if raw_codex_home and codex_driver is not None:
+        try:
+            clean_codex_home = codex_driver.validate_codex_home(raw_codex_home, label="CODEX_HOME")
+            if clean_codex_home:
+                codex_rp = os.path.realpath(clean_codex_home)
+                if codex_rp and codex_rp != os.sep:
+                    restricted_roots.append(codex_rp)
+        except Exception:
+            pass
     try:
         prof_dir = bot_profiles.resolve_profiles_dir()
         if prof_dir:
@@ -14022,8 +14060,12 @@ def _collect_native_models(owner, mgr):
 
 
 def _normalize_cb_driver(driver=None):
-    """Return canonical driver bucket (`pi` or `agy`) for callback token isolation."""
-    return "pi" if _is_pi_driver_active(driver) else "agy"
+    """Return canonical driver bucket (`pi`, `codex`, or `agy`) for callback token isolation."""
+    if _is_pi_driver_active(driver):
+        return "pi"
+    if _is_codex_driver_active(driver):
+        return "codex"
+    return "agy"
 
 
 def _model_cb_digest(model_id, driver=None):
@@ -14061,7 +14103,7 @@ def _resolve_model_cb_token(tok, driver=None):
         except Exception as e:
             log("_resolve_model_cb_token provider refresh failed: %s" % type(e).__name__)
         resolved = _MODEL_CB_MAP.get(map_key)
-    if resolved is None and drv != "pi" and not _is_pi_driver_active():
+    if resolved is None and drv not in ("pi", "codex") and not _is_pi_driver_active() and not _is_codex_driver_active():
         try:
             for slug, _desc in (agy_models() or ()):
                 _model_callback_data(slug, driver=drv)
@@ -14176,6 +14218,8 @@ def _get_agy_providers_catalog(force_refresh=False):
 
 def _get_model_providers_catalog(driver=None, force_refresh=False):
     """Return unified two-level provider catalog strictly isolated by driver (`pi` vs `agy`)."""
+    if _is_codex_driver_active(driver):
+        return []
     if _is_pi_driver_active(driver):
         if force_refresh and pi_driver is not None:
             cache = getattr(pi_driver, "_PI_CATALOG_CACHE", None)
@@ -14255,6 +14299,8 @@ def _resolve_team_bot_token(tok):
 
 def agy_models(include_gateways=True, force_refresh=False):
     """Return combined `(model_id, display_desc)` list across Google native and enabled gateways (or Pi catalog)."""
+    if _is_codex_driver_active():
+        return []
     if _is_pi_driver_active():
         if pi_driver is None:
             return []
@@ -14303,6 +14349,9 @@ def agy_models(include_gateways=True, force_refresh=False):
 def _warmup_models_cache():
     """Pre-warm native and gateway model catalogs (or Pi catalog) in a daemon thread after startup."""
     try:
+        if _is_codex_driver_active():
+            log("Codex driver active; skipping native/gateway model catalog pre-warm")
+            return
         if _is_pi_driver_active():
             provs = _get_pi_providers_catalog()
             models = agy_models(include_gateways=False, force_refresh=False)
@@ -14320,7 +14369,7 @@ def _resolve_model_slug_input(cand_raw, models=None, driver=None):
     raw = (cand_raw or "").strip()
     if not raw:
         return ""
-    if _is_pi_driver_active(driver):
+    if _is_pi_driver_active(driver) or _is_codex_driver_active(driver):
         return raw
     if raw.lower().startswith("native/"):
         gws = _get_gateways_map()
@@ -14988,7 +15037,7 @@ def _is_active_model_entry(slug, cur_model, driver=None):
         return False
     if slug == cur_model:
         return True
-    if _is_pi_driver_active(driver):
+    if _is_pi_driver_active(driver) or _is_codex_driver_active(driver):
         return False
     res_slug = _describe_model_provider(slug, driver=driver)
     res_cur = _describe_model_provider(cur_model, driver=driver)
@@ -15160,9 +15209,10 @@ def _make_model_mode_footer_rows(cur_model, include_follow=False):
 
 def _append_model_footer_lines(lines, m_mode, eff_model, fb_desc, *, is_group=False, driver=None):
     is_pi = _is_pi_driver_active(driver)
-    default_lbl = "(pi default)" if is_pi else "(agy default)"
+    is_codex = _is_codex_driver_active(driver)
+    default_lbl = "(pi default)" if is_pi else ("(codex default)" if is_codex else "(agy default)")
     eff_label = html_mod.escape(eff_model or default_lbl)
-    if not is_pi and eff_model:
+    if not is_pi and not is_codex and eff_model:
         eff_res = _describe_model_provider(eff_model, driver=driver)
         if eff_res and eff_res.is_gateway:
             eff_label += f" <code>[gw:{html_mod.escape(eff_res.gateway_id)}]</code>"
@@ -15564,7 +15614,21 @@ def cmd_model(chat_id, arg, thread_id=None, scope_key=None):
             text, kb = _render_provider_models_panel(skey, matched_pid, page=0, providers=provs)
             send(chat_id, text, parse_mode="HTML", reply_markup=kb, thread_id=thread_id)
             return
-        if _is_pi_driver_active():
+        if _is_codex_driver_active():
+            try:
+                if codex_driver is None:
+                    raise ValueError("codex_driver unavailable")
+                new_val = codex_driver.validate_codex_model(raw_arg)
+            except ValueError:
+                send(
+                    chat_id,
+                    f"❌ 无效的 Codex 模型名：<code>{html_mod.escape(raw_arg)}</code>\n"
+                    "请使用 <code>/model &lt;model_id&gt;</code> 或 <code>/model default</code>。",
+                    parse_mode="HTML",
+                    thread_id=thread_id,
+                )
+                return
+        elif _is_pi_driver_active():
             try:
                 if pi_driver is None:
                     raise ValueError("pi_driver unavailable")
@@ -15581,6 +15645,20 @@ def cmd_model(chat_id, arg, thread_id=None, scope_key=None):
                 return
         else:
             new_val = _resolve_model_slug_input(parts[0])
+    elif _is_codex_driver_active():
+        try:
+            if codex_driver is None:
+                raise ValueError("codex_driver unavailable")
+            new_val = codex_driver.validate_codex_model(raw_arg)
+        except ValueError:
+            send(
+                chat_id,
+                f"❌ 无效的 Codex 模型名：<code>{html_mod.escape(raw_arg)}</code>\n"
+                "请使用 <code>/model &lt;model_id&gt;</code> 或 <code>/model default</code>。",
+                parse_mode="HTML",
+                thread_id=thread_id,
+            )
+            return
     elif _is_pi_driver_active():
         try:
             if pi_driver is None:
@@ -15602,7 +15680,11 @@ def cmd_model(chat_id, arg, thread_id=None, scope_key=None):
     _apply_scope_model_change(skey, new_val, reason="model_change")
     if new_val == MODEL_FOLLOW_DM:
         eff = _resolve_effective_model(skey)
-        def_lbl = "(pi default)" if _is_pi_driver_active() else "(agy default)"
+        def_lbl = (
+            "(pi default)"
+            if _is_pi_driver_active()
+            else ("(codex default)" if _is_codex_driver_active() else "(agy default)")
+        )
         send(
             chat_id,
             f"model → 🔗 跟随私聊 (当前生效: {eff or def_lbl}，将随私聊切换自动同步)",
@@ -17325,15 +17407,16 @@ def _build_team_model_panel(target_handle, page=0, page_size=10, models=None, pr
         }
     target_driver = _resolve_target_bot_driver(norm_h, bview=bview)
     target_is_pi = _is_pi_driver_active(target_driver)
+    target_is_codex = _is_codex_driver_active(target_driver)
     m_mode = bview.get("model_mode") or bot_bus.MODEL_MODE_DEFAULT
     configured_model = bview.get("configured_model") or ""
     eff_model = bview.get("effective_model") or bview.get("default_model") or ""
-    eff_txt = eff_model or ("(pi default)" if target_is_pi else "(agy default)")
+    eff_txt = eff_model or ("(pi default)" if target_is_pi else ("(codex default)" if target_is_codex else "(agy default)"))
     active_custom = configured_model if m_mode == bot_bus.MODEL_MODE_CUSTOM else None
 
     if models is None:
         provs = _get_model_providers_catalog(driver=target_driver) if providers is None else list(providers)
-        driver_badge = "Pi" if target_is_pi else "AGY"
+        driver_badge = "Pi" if target_is_pi else ("Codex" if target_is_codex else "AGY")
 
         def _append_mode_header(target_lines):
             if m_mode == bot_bus.MODEL_MODE_FOLLOW:
@@ -17712,6 +17795,8 @@ def _resolve_agent_driver_spec(driver_token):
         "agy": ("agy_local", "agy", "local_cli"),
         "pi_local": ("pi_local", "pi", "local_cli"),
         "pi": ("pi_local", "pi", "local_cli"),
+        "codex_local": ("codex_local", "codex_local", "local_cli"),
+        "codex": ("codex_local", "codex_local", "local_cli"),
         "mcp_inbound_only": ("mcp_inbound_only", "mcp_inbound_only", "mcp_inbound"),
     }
     if tok not in mapping:
