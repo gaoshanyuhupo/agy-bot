@@ -261,6 +261,11 @@ _HOT_RELOAD_ENV_WHITELIST = frozenset({
     "AGY_STUDIO_TITLE_CACHE_FILE",
     "AGY_STUDIO_WORKBENCH_STATE_FILE",
     "AGY_TG_MAX_CONCURRENT_SCOPES",
+    "AGY_BG_WAIT_TIMEOUT",
+    "AGY_TURN_SILENCE_TIMEOUT",
+    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT",
+    "AGY_TURN_DISK_LIVENESS_INTERVAL",
+    "AGY_TG_PRINT_TIMEOUT",
 })
 _HOT_RELOAD_ENV_MAX_BYTES = 262144
 
@@ -368,7 +373,29 @@ UPLOADDIR = os.path.join(WORKDIR, "uploads")
 BRAIN_ROOT = os.path.join(HOME, ".gemini/antigravity-cli/brain")
 PROJECTS_DIR = os.path.join(HOME, ".gemini/config/projects")
 AGY_BIN = os.environ.get("AGY_TG_AGY_BIN", os.path.join(HOME, ".local/bin/agy"))
-PRINT_TIMEOUT = os.environ.get("AGY_TG_PRINT_TIMEOUT", "30m")
+_PRINT_TIMEOUT_RE = re.compile(r"^(\d+)([smh])$")
+DEFAULT_PRINT_TIMEOUT = "30m"
+
+
+def _parse_print_timeout_env(raw=None, default=DEFAULT_PRINT_TIMEOUT):
+    """Validate `AGY_TG_PRINT_TIMEOUT` (`^\\d+[smh]$` with integer value > 0); warn and fall back on invalid values."""
+    if raw is None:
+        raw = os.environ.get("AGY_TG_PRINT_TIMEOUT")
+    if raw is None:
+        return default
+    s = str(raw).strip()
+    m = _PRINT_TIMEOUT_RE.fullmatch(s)
+    if not m or int(m.group(1)) <= 0:
+        print(
+            f"[WARN] Invalid AGY_TG_PRINT_TIMEOUT={raw!r}; expected positive duration matching ^\\d+[smh]$; falling back to {default!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return default
+    return s
+
+
+PRINT_TIMEOUT = _parse_print_timeout_env(default=DEFAULT_PRINT_TIMEOUT)
 STATE_FILE = os.environ.get("AGY_TG_STATE_FILE", os.path.join(HOME, ".agy-tg-bridge-state.json"))
 QUEUE_FILE = os.environ.get("AGY_TG_QUEUE_FILE") or (STATE_FILE + ".queue.json")
 QUEUE_TTL_SEC = int(os.environ.get("AGY_TG_QUEUE_TTL_SEC", "3600") or "3600")
@@ -3345,6 +3372,7 @@ def get_transcript_line_count(cid):
 
 
 _TASK_LOG_NAME_RE = re.compile(r"^task-[A-Za-z0-9_-]{1,64}\.log$")
+_TASK_LOG_NUMERIC_RE = re.compile(r"^task-(\d{1,64})\.log$")
 _TASK_ID_FIELD_RE = re.compile(r"task\s+id\s*:\s*([^\s\"',;)\]}]+)", re.IGNORECASE)
 _TASK_LOG_TOKEN_RE = re.compile(r"([^\s\"'(=,;)\]}]*task-[A-Za-z0-9_-]{1,64}\.log)")
 _BG_TASK_HANDOFF_RE = re.compile(
@@ -3362,9 +3390,18 @@ _MANAGE_TASK_KILL_ERR_RE = re.compile(
     re.IGNORECASE,
 )
 _SUBAGENT_CID_RE = re.compile(r'"(?:conversationId|conversation_id)"\s*:\s*"([^"\r\n]{1,128})"')
+_SEND_MESSAGE_RECIPIENT_RE = re.compile(
+    r'^Message sent to\s+"([^"\r\n]{1,128})"\.?\s*$',
+    re.IGNORECASE,
+)
+_SEND_MESSAGE_ERR_RE = re.compile(
+    r"^\s*(?:error\b|failed\b|tool call failed\b|invalid\b|not found\b|unknown\b|cannot\b|unable\b|denied\b)",
+    re.IGNORECASE,
+)
 _DISK_LIVENESS_MAX_TAIL_BYTES = 262144   # 256 KiB read cap per probe
 _DISK_LIVENESS_MAX_OFFSET_SCAN_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for line-offset scan
 _DISK_LIVENESS_MAX_TASK_LOGS = 16
+_DISK_LIVENESS_MAX_SUBAGENT_TASK_SCAN = 512
 _DISK_LIVENESS_MAX_SUBAGENTS = 8
 _DISK_LIVENESS_LOG_COOLDOWN = 60.0
 
@@ -3754,6 +3791,155 @@ def _extract_manage_task_kill_target(tool_args: dict, content: str, cid: str) ->
     return _normalize_task_log_candidate(raw_tid, cid) if raw_tid else ""
 
 
+def _task_log_candidate_sort_key(name: str) -> tuple:
+    """Sort key placing numeric `task-<digits>.log` ahead of non-numeric `task-*.log` by integer ID."""
+    m = _TASK_LOG_NUMERIC_RE.fullmatch(name)
+    if m:
+        return (1, int(m.group(1)), name)
+    return (0, -1, name)
+
+
+def _safe_list_task_logs_under_brain_dir(
+    brain_root: str,
+    cid: str,
+    max_items: int = _DISK_LIVENESS_MAX_TASK_LOGS,
+) -> list:
+    """Safely list up to `max_items` newest regular `task-*.log` files under `<BRAIN_ROOT>/<cid>/.system_generated/tasks/`.
+
+    Fail-closed anti-symlink check on every path segment and directory entry (`lstat` + `O_NOFOLLOW` +
+    `realpath` containment). Filters strictly to `task-*.log` filenames before sorting descending by
+    numeric task ID so non-log distractors never crowd out active logs past the scan cap.
+    Returns `(fname, lstat_result)` pairs sorted newest-first by `st_mtime_ns`.
+    """
+    if not cid or not studio_ipc.is_valid_cid(cid) or not brain_root:
+        return []
+    limit = max(0, int(max_items or 0))
+    if limit <= 0:
+        return []
+    try:
+        brain_real = os.path.realpath(brain_root)
+        if not brain_real or not os.path.isdir(brain_real):
+            return []
+    except OSError:
+        return []
+
+    cur = brain_real
+    dir_st = None
+    for part in (cid, ".system_generated", "tasks"):
+        cur = os.path.join(cur, part)
+        try:
+            dir_st = os.lstat(cur)
+        except OSError:
+            return []
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            return []
+
+    try:
+        conv_root_expected = os.path.join(brain_real, cid)
+        conv_root_real = os.path.realpath(conv_root_expected)
+        if conv_root_real != conv_root_expected or not conv_root_real.startswith(brain_real + os.sep):
+            return []
+        tasks_real = os.path.realpath(cur)
+        if not tasks_real.startswith(conv_root_real + os.sep):
+            return []
+    except OSError:
+        return []
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = -1
+    entries = []
+    try:
+        dir_fd = os.open(tasks_real, dir_flags)
+        fst = os.fstat(dir_fd)
+        if (
+            not stat.S_ISDIR(fst.st_mode)
+            or fst.st_dev != dir_st.st_dev
+            or fst.st_ino != dir_st.st_ino
+        ):
+            return []
+        names = os.listdir(dir_fd)
+        candidates = [
+            name for name in names
+            if isinstance(name, str) and _TASK_LOG_NAME_RE.fullmatch(name)
+        ]
+        if not candidates:
+            return []
+        candidates.sort(key=_task_log_candidate_sort_key, reverse=True)
+        for name in candidates[:_DISK_LIVENESS_MAX_SUBAGENT_TASK_SCAN]:
+            try:
+                est = os.lstat(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+                continue
+            mtime_ns = int(getattr(est, "st_mtime_ns", int(est.st_mtime * 1e9)))
+            entries.append((mtime_ns, name, est))
+    except OSError:
+        return []
+    finally:
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+    if not entries:
+        return []
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(name, est) for _mtime, name, est in entries[:limit]]
+
+
+def _extract_send_message_header_info(content: str) -> tuple:
+    """Inspect the anchored leading header lines of a tool receipt.
+
+    Returns `(confirmed_recipient_cid, is_error_header)`.
+    Only checks up to 5 non-empty lines within the first 1024 chars (skipping
+    `Created At:` / `Completed At:`) so quoted body text cannot inject IDs or errors.
+    """
+    if not isinstance(content, str) or not content.strip():
+        return "", False
+    header = content[:1024]
+    non_empty_checked = 0
+    for raw_line in header.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        non_empty_checked += 1
+        if non_empty_checked > 5:
+            break
+        if line.startswith("Created At:") or line.startswith("Completed At:"):
+            continue
+        if _SEND_MESSAGE_ERR_RE.match(line):
+            return "", True
+        m = _SEND_MESSAGE_RECIPIENT_RE.match(line)
+        if m:
+            return m.group(1).strip(), False
+        # Any other leading line stops header parsing (body text may mention arbitrary UUIDs).
+        break
+    return "", False
+
+
+def _extract_send_message_recipient_cids(tool_args: dict, content: str) -> list:
+    """Extract recipient CID from a successful `send_message` GENERIC DONE step.
+
+    Prefers the anchored leading confirmation header (`Message sent to "<cid>".`)
+    so parallel out-of-order completions stay accurate and quoted message bodies
+    cannot inject arbitrary UUIDs; falls back to `tool_args["Recipient"|"recipient"]`
+    when `content` contains no error prefix.
+    """
+    confirmed_cid, is_err = _extract_send_message_header_info(content)
+    if is_err:
+        return []
+    if confirmed_cid:
+        return [confirmed_cid]
+    if isinstance(tool_args, dict):
+        for k in ("Recipient", "recipient"):
+            v = tool_args.get(k)
+            if isinstance(v, str) and v.strip():
+                return [v.strip()]
+    return []
+
+
 def _extract_valid_task_log_names(obj: dict, cid: str) -> list:
     """Extract strictly validated `task-*.log` filenames from a transcript `GENERIC` RUNNING step dict."""
     found = []
@@ -3791,8 +3977,10 @@ class _TurnDiskLivenessMonitor:
     1. `<BRAIN_ROOT>/<cid>/.system_generated/logs/transcript.jsonl`
     2. Current-turn (`>= turn_start_line`) active background task logs
        (`<BRAIN_ROOT>/<cid>/.system_generated/tasks/task-*.log`)
-    3. Current-turn (`>= turn_start_line`) `invoke_subagent`-spawned subagent transcripts
-       (`<BRAIN_ROOT>/<sub_cid>/.system_generated/logs/transcript.jsonl`)
+    3. Current-turn (`>= turn_start_line`) `invoke_subagent`-spawned or `send_message`-resumed
+       subagent transcripts (`<BRAIN_ROOT>/<sub_cid>/.system_generated/logs/transcript.jsonl`)
+       and their bounded regular background task logs
+       (`<BRAIN_ROOT>/<sub_cid>/.system_generated/tasks/task-*.log`)
     """
 
     def __init__(self, cid, turn_start_line: int, *, now: float, probe_interval: float | None = None):
@@ -3821,8 +4009,21 @@ class _TurnDiskLivenessMonitor:
         if cid:
             self.bind_cid(cid, turn_start_line=self.turn_start_line, now=now)
 
-    def _attribute_generic_step(self, obj: dict, norm_sidx) -> tuple:
-        """Attribute a `GENERIC` step to `(tool_name, tool_args)` via ID -> step_index cache -> explicit -> FIFO."""
+    def _pop_pending_send_message_for_recipient(self, confirmed_cid: str):
+        """Find and pop the pending `send_message` call matching `confirmed_cid` (if present)."""
+        if not confirmed_cid or not self._pending_generic_calls:
+            return None
+        for idx, (p_name, p_args) in enumerate(self._pending_generic_calls):
+            if p_name != "send_message" or not isinstance(p_args, dict):
+                continue
+            for k in ("Recipient", "recipient"):
+                val = p_args.get(k)
+                if isinstance(val, str) and val.strip() == confirmed_cid:
+                    return self._pending_generic_calls.pop(idx)
+        return None
+
+    def _attribute_generic_step(self, obj: dict, norm_sidx, *, content: str = "", estatus: str = "") -> tuple:
+        """Attribute a `GENERIC` step to `(tool_name, tool_args)` via ID -> step_index cache -> explicit -> send_message recipient match -> FIFO."""
         step_tc_id = _extract_liveness_tool_call_id(obj)
         if step_tc_id and step_tc_id in self._call_by_id:
             res = self._call_by_id[step_tc_id]
@@ -3833,9 +4034,24 @@ class _TurnDiskLivenessMonitor:
         if norm_sidx is not None and norm_sidx in self._step_tool_by_index:
             return self._step_tool_by_index[norm_sidx]
 
+        confirmed_cid = ""
+        if estatus == "DONE" and not obj.get("error") and content:
+            confirmed_cid, is_err_hdr = _extract_send_message_header_info(content)
+            if is_err_hdr:
+                confirmed_cid = ""
+
         explicit_name, explicit_args = _extract_liveness_tool_call(obj, allow_name_key=False)
         if explicit_name:
-            if self._pending_generic_calls and self._pending_generic_calls[0][0] == explicit_name:
+            matched_pend = (
+                self._pop_pending_send_message_for_recipient(confirmed_cid)
+                if (explicit_name == "send_message" and confirmed_cid)
+                else None
+            )
+            if matched_pend is not None:
+                _, pend_args = matched_pend
+                if not explicit_args and pend_args:
+                    explicit_args = pend_args
+            elif self._pending_generic_calls and self._pending_generic_calls[0][0] == explicit_name:
                 _, pend_args = self._pending_generic_calls.pop(0)
                 if not explicit_args and pend_args:
                     explicit_args = pend_args
@@ -3843,6 +4059,13 @@ class _TurnDiskLivenessMonitor:
             if norm_sidx is not None:
                 self._step_tool_by_index[norm_sidx] = res
             return res
+
+        if confirmed_cid:
+            matched_pend = self._pop_pending_send_message_for_recipient(confirmed_cid)
+            if matched_pend is not None:
+                if norm_sidx is not None:
+                    self._step_tool_by_index[norm_sidx] = matched_pend
+                return matched_pend
 
         if self._pending_generic_calls:
             res = self._pending_generic_calls.pop(0)
@@ -3927,8 +4150,10 @@ class _TurnDiskLivenessMonitor:
                 continue
 
             if etype == "GENERIC":
-                tool_name, tool_args = self._attribute_generic_step(obj, norm_sidx)
                 content = obj.get("content") if isinstance(obj.get("content"), str) else ""
+                tool_name, tool_args = self._attribute_generic_step(
+                    obj, norm_sidx, content=content, estatus=estatus
+                )
                 bg_handoff_tasks = (
                     _extract_bg_handoff_task_logs(content, self.cid)
                     if (estatus == "DONE" and tool_name == "run_command")
@@ -3958,17 +4183,27 @@ class _TurnDiskLivenessMonitor:
                             self.active_tasks.pop(killed_fn, None)
                             self.finished_tasks.add(killed_fn)
 
-                # Subagent CID extraction: ONLY for `invoke_subagent` or explicit trusted `subagent_cid`.
+                # Subagent CID extraction: ONLY for non-error `invoke_subagent`,
+                # successful `send_message`, or explicit trusted `subagent_cid`.
+                _, is_err_content = _extract_send_message_header_info(content)
+                step_is_error = (
+                    (isinstance(estatus, str) and estatus.strip().upper() == "ERROR")
+                    or bool(obj.get("error"))
+                    or is_err_content
+                )
                 cands = []
-                if tool_name == "invoke_subagent":
-                    for key in ("subagent_cid", "conversationId", "conversation_id"):
-                        v = obj.get(key)
-                        if isinstance(v, str):
-                            cands.append(v)
-                    if content:
-                        cands.extend(_SUBAGENT_CID_RE.findall(content))
-                elif isinstance(obj.get("subagent_cid"), str):
-                    cands.append(obj.get("subagent_cid"))
+                if not step_is_error:
+                    if tool_name == "invoke_subagent":
+                        for key in ("subagent_cid", "conversationId", "conversation_id"):
+                            v = obj.get(key)
+                            if isinstance(v, str):
+                                cands.append(v)
+                        if content:
+                            cands.extend(_SUBAGENT_CID_RE.findall(content))
+                    elif tool_name == "send_message" and estatus == "DONE":
+                        cands.extend(_extract_send_message_recipient_cids(tool_args, content))
+                    elif isinstance(obj.get("subagent_cid"), str):
+                        cands.append(obj.get("subagent_cid"))
 
                 for sub_cid in cands:
                     if (
@@ -4017,16 +4252,26 @@ class _TurnDiskLivenessMonitor:
 
         for sub_cid in self.active_subagents[:_DISK_LIVENESS_MAX_SUBAGENTS]:
             key = f"sub:{sub_cid}"
-            if (not update_existing) and (key in self.baseline_sizes):
-                continue
-            _sp, s_st = _safe_stat_under_brain_dir(
-                BRAIN_ROOT, sub_cid, (".system_generated", "logs", "transcript.jsonl")
-            )
-            sz = s_st.st_size if s_st is not None else 0
-            if update_existing:
-                self.baseline_sizes[key] = max(self.baseline_sizes.get(key, 0), sz)
-            else:
-                self.baseline_sizes[key] = sz
+            if update_existing or (key not in self.baseline_sizes):
+                _sp, s_st = _safe_stat_under_brain_dir(
+                    BRAIN_ROOT, sub_cid, (".system_generated", "logs", "transcript.jsonl")
+                )
+                sz = s_st.st_size if s_st is not None else 0
+                if update_existing:
+                    self.baseline_sizes[key] = max(self.baseline_sizes.get(key, 0), sz)
+                else:
+                    self.baseline_sizes[key] = sz
+
+            for fname, st_st in _safe_list_task_logs_under_brain_dir(
+                BRAIN_ROOT, sub_cid, max_items=_DISK_LIVENESS_MAX_TASK_LOGS
+            ):
+                st_key = f"subtask:{sub_cid}:{fname}"
+                if (not update_existing) and (st_key in self.baseline_sizes):
+                    continue
+                if update_existing:
+                    self.baseline_sizes[st_key] = max(self.baseline_sizes.get(st_key, 0), st_st.st_size)
+                else:
+                    self.baseline_sizes[st_key] = st_st.st_size
 
     def bind_cid(self, cid, *, turn_start_line: int | None = None, now: float | None = None) -> bool:
         """Bind/rebind monitor to `cid` and establish baseline byte sizes without reporting growth."""
@@ -4127,14 +4372,27 @@ class _TurnDiskLivenessMonitor:
             _sp, s_st = _safe_stat_under_brain_dir(
                 BRAIN_ROOT, sub_cid, (".system_generated", "logs", "transcript.jsonl")
             )
-            if s_st is None:
-                continue
-            key = f"sub:{sub_cid}"
-            prev = self.baseline_sizes.get(key, 0)
-            if s_st.st_size > prev:
-                self.baseline_sizes[key] = s_st.st_size
-                grew = True
-                sources.append("subagent")
+            if s_st is not None:
+                key = f"sub:{sub_cid}"
+                prev = self.baseline_sizes.get(key, 0)
+                if s_st.st_size > prev:
+                    self.baseline_sizes[key] = s_st.st_size
+                    grew = True
+                    sources.append("subagent")
+
+            for fname, st_st in _safe_list_task_logs_under_brain_dir(
+                BRAIN_ROOT, sub_cid, max_items=_DISK_LIVENESS_MAX_TASK_LOGS
+            ):
+                st_key = f"subtask:{sub_cid}:{fname}"
+                if st_key not in self.baseline_sizes:
+                    # First sight of a subagent task log: record baseline without false growth.
+                    self.baseline_sizes[st_key] = st_st.st_size
+                    continue
+                prev_st = self.baseline_sizes[st_key]
+                if st_st.st_size > prev_st:
+                    self.baseline_sizes[st_key] = st_st.st_size
+                    grew = True
+                    sources.append("subagent_task_log")
 
         return grew, "+".join(dict.fromkeys(sources))
 

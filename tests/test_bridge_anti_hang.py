@@ -4650,6 +4650,707 @@ class TestDiskLivenessAndHeadOfLineWatchdog(unittest.TestCase):
                     self.assertEqual((True, "task_log"), mon.probe(1024.0))
                     self.assertLessEqual(bytes_read_this_probe[0], 262144)
 
+    def test_c1_send_message_subagent_tracking_and_spoof_rejection(self):
+        """C1: send_message tracks legitimate target subagent CIDs (content header + tool_args fallback) while rejecting errors, self, invalid CIDs, non-send_message tools, and random UUIDs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "-".join(("aaaa0001", "b1b1", "4c1c", "8d1d", "eeeeffff01a1"))
+                sub_a = "-".join(("bbbb0001", "b2b2", "4c2c", "8d2d", "eeeeffff02b2"))
+                sub_b = "-".join(("bbbb0002", "b3b3", "4c3c", "8d3d", "eeeeffff03c3"))
+                sub_fb = "-".join(("bbbb0003", "b4b4", "4c4c", "8d4d", "eeeeffff04d4"))
+                spoof_cid = "-".join(("cccc0001", "b5b5", "4c5c", "8d5d", "eeeeffff05e5"))
+                err_cid = "-".join(("dddd0001", "b6b6", "4c6c", "8d6d", "eeeeffff06f6"))
+                tp, _ = self._make_conv_tree(brain, cid)
+                sub_a_tp, _ = self._make_conv_tree(brain, sub_a)
+                sub_b_tp, _ = self._make_conv_tree(brain, sub_b)
+                sub_fb_tp, _ = self._make_conv_tree(brain, sub_fb)
+                spoof_tp, _ = self._make_conv_tree(brain, spoof_cid)
+                err_tp, _ = self._make_conv_tree(brain, err_cid)
+                for p in (tp, sub_a_tp, sub_b_tp, sub_fb_tp, spoof_tp, err_tp):
+                    p.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+
+                # Mixed tool_calls matching real coordinator transcript (update_steps + send_message x2)
+                # Plus out-of-order recipient test (tool_args says sub_a, confirmed content says sub_b)
+                # Plus fallback tool_args-only test, error test, self/invalid tests, and spoofed tools
+                self._append_jsonl(tp, {
+                    "step_index": 100,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "update_steps", "args": {"steps": "[]"}},
+                        {"name": "send_message", "args": {"Message": "\"go A\"", "Recipient": f"\"{sub_a}\""}},
+                        {"name": "send_message", "args": {"Message": "\"go B\"", "Recipient": f"\"{sub_a}\""}},
+                        {"name": "send_message", "args": {"Message": "\"fallback\"", "Recipient": f"\"{sub_fb}\""}},
+                        {"name": "send_message", "args": {"Message": "\"err1\"", "Recipient": f"\"{err_cid}\""}},
+                        {"name": "send_message", "args": {"Message": "\"err2\"", "Recipient": f"\"{err_cid}\""}},
+                        {"name": "send_message", "args": {"Message": "\"self\"", "Recipient": f"\"{cid}\""}},
+                        {"name": "send_message", "args": {"Message": "\"bad\"", "Recipient": "\"../escape\""}},
+                        {"name": "read_file", "args": {"Path": "\"/tmp/note.txt\""}},
+                        {"name": "run_command", "args": {"CommandLine": "\"cat note\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {"step_index": 101, "type": "GENERIC", "status": "DONE", "content": "OK"})
+                self._append_jsonl(tp, {
+                    "step_index": 102,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": (
+                        "Created At: 2026-12-26T13:11:51Z\n"
+                        "Completed At: 2026-12-26T13:12:10Z\n"
+                        f'Message sent to "{sub_a}".\n'
+                        f'Quoted body mentioning "{spoof_cid}".'
+                    ),
+                })
+                # Out-of-order confirmed header: content says sub_b even though tool_args says sub_a
+                self._append_jsonl(tp, {
+                    "step_index": 103,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": (
+                        "Created At: 2026-12-26T13:12:10Z\n"
+                        "Completed At: 2026-12-26T13:12:10Z\n"
+                        f'Message sent to "{sub_b}".'
+                    ),
+                })
+                # Minimal fixture fallback via tool_args["Recipient"] (no error prefix)
+                self._append_jsonl(tp, {"step_index": 104, "type": "GENERIC", "status": "DONE", "content": ""})
+                # Failed send_message calls (status=ERROR and Error: content prefix)
+                self._append_jsonl(tp, {
+                    "step_index": 105,
+                    "type": "GENERIC",
+                    "status": "ERROR",
+                    "content": f'Message sent to "{err_cid}".',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 106,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Created At: 2026-12-26T13:12:11Z\nError: recipient not found\nMessage sent to "{err_cid}".',
+                })
+                # Self & invalid CID
+                self._append_jsonl(tp, {
+                    "step_index": 107,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Message sent to "{cid}".',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 108,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": 'Message sent to "../escape".',
+                })
+                # Non-send_message tools containing anchored-looking text or random UUIDs
+                self._append_jsonl(tp, {
+                    "step_index": 109,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Message sent to "{spoof_cid}".',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 110,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Command output:\nMessage sent to "{spoof_cid}".\nUUID {spoof_cid}',
+                })
+                # Unattributed GENERIC after FIFO drained
+                self._append_jsonl(tp, {
+                    "step_index": 111,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Message sent to "{spoof_cid}".',
+                })
+
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertEqual([sub_a, sub_b, sub_fb], mon.active_subagents)
+                self.assertNotIn(spoof_cid, mon.active_subagents)
+                self.assertNotIn(err_cid, mon.active_subagents)
+                self.assertNotIn(cid, mon.active_subagents)
+
+                # Growing spoofed/error sessions must NOT refresh liveness
+                self._append_jsonl(spoof_tp, {"type": "PLANNER_RESPONSE", "content": "spoof"})
+                self._append_jsonl(err_tp, {"type": "PLANNER_RESPONSE", "content": "err"})
+                self.assertEqual((False, ""), mon.probe(1012.0))
+
+                # Real send_message subagents DO refresh liveness
+                self._append_jsonl(sub_b_tp, {"type": "PLANNER_RESPONSE", "content": "resumed"})
+                self.assertEqual((True, "subagent"), mon.probe(1018.0))
+                self._append_jsonl(sub_fb_tp, {"type": "PLANNER_RESPONSE", "content": "fallback resumed"})
+                self.assertEqual((True, "subagent"), mon.probe(1024.0))
+
+                # Cap enforcement (_DISK_LIVENESS_MAX_SUBAGENTS)
+                extra_calls = []
+                for idx in range(10):
+                    ecid = f"sub-cap-{idx:04d}-abcd"
+                    extra_calls.append({"name": "send_message", "args": {"Recipient": f"\"{ecid}\""}})
+                self._append_jsonl(tp, {
+                    "step_index": 200,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": extra_calls,
+                })
+                for idx in range(10):
+                    ecid = f"sub-cap-{idx:04d}-abcd"
+                    self._append_jsonl(tp, {
+                        "step_index": 201 + idx,
+                        "type": "GENERIC",
+                        "status": "DONE",
+                        "content": f'Message sent to "{ecid}".',
+                    })
+                self.assertEqual((True, "transcript"), mon.probe(1030.0))
+                self.assertEqual(bridge._DISK_LIVENESS_MAX_SUBAGENTS, len(mon.active_subagents))
+                self.assertEqual("sub-cap-0009-abcd", mon.active_subagents[-1])
+
+    def test_c2_subagent_task_logs_baseline_growth_newest_first_and_anti_symlink(self):
+        """C2: Subagent tasks/task-*.log baselines static old logs, detects genuine new growth as subagent_task_log, prioritizes newest mtime over >16 old logs, and blocks symlinks/bad names."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            outside = Path(tmp) / "outside_task.log"
+            outside.write_text("outside seed\n", encoding="utf-8")
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-c2-coord0001"
+                sub_cid = "sub-c2-worker0001"
+                sym_sub_cid = "sub-c2-symlnk0001"
+                sym_tasks_cid = "sub-c2-symdir0001"
+                tp, _ = self._make_conv_tree(brain, cid)
+                sub_tp, sub_tasks = self._make_conv_tree(brain, sub_cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sub_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+
+                # Populate 20 static historical task logs (> _DISK_LIVENESS_MAX_TASK_LOGS=16)
+                base_ns = 1_700_000_000_000_000_000
+                for idx in range(20):
+                    p = sub_tasks / f"task-{idx + 1}.log"
+                    p.write_text(f"old static {idx}\n", encoding="utf-8")
+                    os.utime(p, ns=(base_ns + idx * 1_000_000_000, base_ns + idx * 1_000_000_000))
+
+                # Symlinked task log & non-matching filename inside subagent tasks/
+                os.symlink(outside, sub_tasks / "task-sym.log")
+                bad_name = sub_tasks / "not-a-task.log"
+                bad_name.write_text("seed\n", encoding="utf-8")
+
+                # Symlinked tasks/ directory and symlinked subagent directory
+                real_outside_dir = Path(tmp) / "outside_tasks_dir"
+                real_outside_dir.mkdir()
+                out_dir_log = real_outside_dir / "task-999.log"
+                out_dir_log.write_text("dir seed\n", encoding="utf-8")
+                sym_tasks_root = brain / sym_tasks_cid / ".system_generated"
+                sym_tasks_root.mkdir(parents=True)
+                os.symlink(real_outside_dir, sym_tasks_root / "tasks")
+
+                real_outside_sub = Path(tmp) / "outside_sub_dir"
+                (real_outside_sub / ".system_generated" / "tasks").mkdir(parents=True)
+                out_sub_log = real_outside_sub / ".system_generated" / "tasks" / "task-888.log"
+                out_sub_log.write_text("sub seed\n", encoding="utf-8")
+                os.symlink(real_outside_sub, brain / sym_sub_cid)
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+                self._append_jsonl(tp, {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "send_message", "args": {"Recipient": f"\"{sub_cid}\""}},
+                        {"name": "send_message", "args": {"Recipient": f"\"{sym_sub_cid}\""}},
+                        {"name": "send_message", "args": {"Recipient": f"\"{sym_tasks_cid}\""}},
+                    ],
+                })
+                for idx, target in enumerate((sub_cid, sym_sub_cid, sym_tasks_cid), start=2):
+                    self._append_jsonl(tp, {
+                        "step_index": idx,
+                        "type": "GENERIC",
+                        "status": "DONE",
+                        "content": f'Message sent to "{target}".',
+                    })
+
+                # Discovery probe records baselines for existing static task logs without fake growth
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertEqual((False, ""), mon.probe(1012.0))
+
+                # Growing symlinked files/dirs and non-matching files must NEVER refresh liveness
+                with open(outside, "a", encoding="utf-8") as fh:
+                    fh.write("symlink target grew\n")
+                with open(bad_name, "a", encoding="utf-8") as fh:
+                    fh.write("non-matching grew\n")
+                with open(out_dir_log, "a", encoding="utf-8") as fh:
+                    fh.write("symlink tasks dir grew\n")
+                with open(out_sub_log, "a", encoding="utf-8") as fh:
+                    fh.write("symlink sub dir grew\n")
+                self.assertEqual((False, ""), mon.probe(1018.0))
+
+                # Newly created task-226.log (newer mtime than 20 old logs):
+                # first sight records baseline (NO false growth), second sight with more bytes returns subagent_task_log!
+                t226 = sub_tasks / "task-226.log"
+                t226.write_text("started\n", encoding="utf-8")
+                newest_ns = base_ns + 100 * 1_000_000_000
+                os.utime(t226, ns=(newest_ns, newest_ns))
+                self.assertEqual((False, ""), mon.probe(1024.0))
+
+                with open(t226, "a", encoding="utf-8") as fh:
+                    fh.write("progress chunk 1\n")
+                self.assertEqual((True, "subagent_task_log"), mon.probe(1030.0))
+
+                # Once task-226.log stops growing, probes return False
+                self.assertEqual((False, ""), mon.probe(1036.0))
+
+    def test_c1_c2_c3_e2e_send_message_subagent_task_log_prevents_bg_wait_miskill_and_respects_hard_cap(self):
+        """C1+C2+C3: End-to-end run_agy survives bg_wait_timeout when ONLY send_message subagent task-*.log grows, preserves global waiting_bg preemption flag, and enforces TURN_ACTIVE_BG_MAX_TIMEOUT hard cap."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={
+                    "AGY_BG_WAIT_TIMEOUT": "10",
+                    "AGY_TURN_SILENCE_TIMEOUT": "15",
+                    "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT": "35",
+                    "AGY_TURN_DISK_LIVENESS_INTERVAL": "5",
+                },
+            )
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                # Scenario A: survives past BG_WAIT_TIMEOUT=10s to t=24s and finishes SUCCESS
+                cid = "-".join(("aaaa0011", "a1a1", "4e1e", "8f1f", "eeeeffff11a1"))
+                sub_cid = "-".join(("bbbb0012", "a2a2", "4e2e", "8f2f", "eeeeffff12b2"))
+                tp, _ = self._make_conv_tree(brain, cid)
+                sub_tp, sub_tasks = self._make_conv_tree(brain, sub_cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sub_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                old_log = sub_tasks / "task-219.log"
+                old_log.write_text("old finished\n", encoding="utf-8")
+                bg_log = sub_tasks / "task-226.log"
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid)
+
+                clock = [30000.0]
+                evs = collections.deque([
+                    {"event": "init", "conversation_id": cid},
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "state": "ACTIVE",
+                            "step_index": 1,
+                            "text_delta": "已唤醒子 Agent 执行，完成后汇总。",
+                        },
+                    },
+                    {
+                        "event": "step_update",
+                        "step_update": {
+                            "step_type": "agent_response",
+                            "state": "DONE",
+                            "step_index": 1,
+                        },
+                    },
+                ])
+                seen_waiting_bg_during_ext = []
+                done_sent = [False]
+
+                def next_e2e_ok(timeout=0.25):
+                    if evs:
+                        return evs.popleft()
+                    clock[0] += 1.0
+                    el = clock[0] - 30000.0
+                    if el == 2.0:
+                        self._append_jsonl(tp, {
+                            "step_index": 2,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [{"name": "send_message", "args": {"Recipient": f"\"{sub_cid}\""}}],
+                        })
+                        self._append_jsonl(tp, {
+                            "step_index": 3,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": f'Created At: 2026-12-26T13:12:10Z\nCompleted At: 2026-12-26T13:12:10Z\nMessage sent to "{sub_cid}".',
+                        })
+                        bg_log.write_text("task-226 start\n", encoding="utf-8")
+                    elif el in (8.0, 14.0, 20.0):
+                        # Only subagent task-226.log grows; parent & subagent transcripts stay frozen!
+                        with open(bg_log, "a", encoding="utf-8") as fh:
+                            fh.write(f"render progress {el}\n")
+                        seen_waiting_bg_during_ext.append(
+                            (bridge.turn_waiting_bg, bridge.turn_waiting_bg_since)
+                        )
+                    elif el == 24.0 and not done_sent[0]:
+                        done_sent[0] = True
+                        evs.append({
+                            "event": "result",
+                            "result": {"status": "SUCCESS", "conversation_id": cid, "response": "Coordinator done"},
+                        })
+                        return evs.popleft()
+                    return None
+
+                sess_ok = _FakeAgySession([], cid=cid, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess_ok.next_event = next_e2e_ok
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_ok, False)),
+                    mock.patch.object(bridge, "send", return_value=980),
+                    mock.patch.object(bridge, "send_rich", return_value=(981, "ok")),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                    mock.patch.object(bridge, "_maybe_post_turn_auto_compact", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "coordinator wait test", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([], sess_ok.close_calls, "send_message subagent task-*.log growth must prevent bg_wait_timeout mis-kill")
+                self.assertEqual("SUCCESS", (bridge.get_scope_state(str(ADMIN_UID)).get("last_turn") or {}).get("status"))
+                self.assertTrue(seen_waiting_bg_during_ext)
+                # Global turn_waiting_bg_since stays anchored to the initial bg_ts (never pushed forward by disk liveness)
+                self.assertTrue(all(flag for flag, _ts in seen_waiting_bg_during_ext))
+                first_bg_ts = seen_waiting_bg_during_ext[0][1]
+                self.assertIsNotNone(first_bg_ts)
+                self.assertEqual(
+                    [first_bg_ts] * len(seen_waiting_bg_during_ext),
+                    [ts for _flag, ts in seen_waiting_bg_during_ext],
+                )
+
+                # Scenario B: hard ceiling TURN_ACTIVE_BG_MAX_TIMEOUT=35s still terminates even with continuous subtask growth
+                cid2 = "-".join(("aaaa0021", "a3a3", "4e3e", "8f3f", "eeeeffff21a1"))
+                sub_cid2 = "-".join(("bbbb0022", "a4a4", "4e4e", "8f4f", "eeeeffff22b2"))
+                tp2, _ = self._make_conv_tree(brain, cid2)
+                sub_tp2, sub_tasks2 = self._make_conv_tree(brain, sub_cid2)
+                tp2.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sub_tp2.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                bg_log2 = sub_tasks2 / "task-300.log"
+                bridge.update_scope_state(str(ADMIN_UID), conversation_id=cid2)
+
+                clock2 = [40000.0]
+                evs2 = collections.deque([{"event": "init", "conversation_id": cid2}])
+
+                def next_e2e_cap(timeout=0.25):
+                    if evs2:
+                        return evs2.popleft()
+                    clock2[0] += 1.0
+                    el = clock2[0] - 40000.0
+                    if el == 2.0:
+                        self._append_jsonl(tp2, {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "status": "DONE",
+                            "tool_calls": [{"name": "send_message", "args": {"Recipient": f"\"{sub_cid2}\""}}],
+                        })
+                        self._append_jsonl(tp2, {
+                            "step_index": 2,
+                            "type": "GENERIC",
+                            "status": "DONE",
+                            "content": f'Message sent to "{sub_cid2}".',
+                        })
+                        bg_log2.write_text("seed\n", encoding="utf-8")
+                    else:
+                        with open(bg_log2, "a", encoding="utf-8") as fh:
+                            fh.write(f"endless progress {el}\n")
+                    return None
+
+                sess_cap = _FakeAgySession([], cid=cid2, capabilities=bridge.agent_driver.AGY_CAPABILITIES)
+                sess_cap.next_event = next_e2e_cap
+                sent_cap = []
+                with (
+                    mock.patch.object(bridge.time, "time", side_effect=lambda: clock2[0]),
+                    mock.patch.object(bridge, "_acquire_session", return_value=(sess_cap, False)),
+                    mock.patch.object(bridge, "send", side_effect=lambda *a, **kw: sent_cap.append((a, kw)) or 982),
+                    mock.patch.object(bridge, "push_step_images", return_value=None),
+                    mock.patch.object(bridge, "tg", return_value=None),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value=None),
+                ):
+                    bridge.run_agy(ADMIN_UID, "hard cap test", user_role="admin", user_id=ADMIN_UID)
+
+                self.assertEqual([True], sess_cap.close_calls)
+                self.assertEqual(40035.0, clock2[0], "Hard ceiling must terminate right at TURN_ACTIVE_BG_MAX_TIMEOUT=35s")
+                self.assertTrue(any("后台任务持续运行超时" in str(a[1]) for a, _kw in sent_cap))
+
+    def test_c4_timeout_keys_in_hot_reload_env_whitelist_and_anti_symlink(self):
+        """C4: Non-sensitive timeout env keys are whitelisted for safe execv hot reload and ignore symlinks/secrets."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp)
+            expected_keys = {
+                "AGY_BG_WAIT_TIMEOUT",
+                "AGY_TURN_SILENCE_TIMEOUT",
+                "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT",
+                "AGY_TURN_DISK_LIVENESS_INTERVAL",
+                "AGY_TG_PRINT_TIMEOUT",
+            }
+            self.assertTrue(expected_keys.issubset(bridge._HOT_RELOAD_ENV_WHITELIST))
+
+            env_file = Path(tmp) / "test.env"
+            env_file.write_text(
+                "AGY_BG_WAIT_TIMEOUT=900\n"
+                "AGY_TURN_ACTIVE_BG_MAX_TIMEOUT=3600\n"
+                "AGY_TURN_SILENCE_TIMEOUT=600\n"
+                "AGY_TG_PRINT_TIMEOUT=60m\n"
+                "AGY_TURN_DISK_LIVENESS_INTERVAL=5\n"
+                "AGY_TG_BOT_TOKEN=SHOULD_NOT_RELOAD\n",
+                encoding="utf-8",
+            )
+            reloaded = bridge._build_hot_reload_env(
+                base_env={"AGY_TG_BOT_TOKEN": "KEEP_EXISTING"},
+                env_path=str(env_file),
+            )
+            self.assertEqual("900", reloaded["AGY_BG_WAIT_TIMEOUT"])
+            self.assertEqual("3600", reloaded["AGY_TURN_ACTIVE_BG_MAX_TIMEOUT"])
+            self.assertEqual("600", reloaded["AGY_TURN_SILENCE_TIMEOUT"])
+            self.assertEqual("60m", reloaded["AGY_TG_PRINT_TIMEOUT"])
+            self.assertEqual("5", reloaded["AGY_TURN_DISK_LIVENESS_INTERVAL"])
+            self.assertEqual("KEEP_EXISTING", reloaded["AGY_TG_BOT_TOKEN"])
+
+            # Symlink env file must be refused
+            sym_env = Path(tmp) / "sym.env"
+            os.symlink(env_file, sym_env)
+            self.assertEqual({}, bridge._read_whitelisted_env_updates(env_path=str(sym_env)))
+
+    def test_c1_p1_01_send_message_out_of_order_no_call_id_and_error_subagent_cid_rejection(self):
+        """P1-01 (C1): No-call-id parallel out-of-order send_message matches recipient header before FIFO fallback, and ERROR/error-field/error-header reject explicit subagent_cid."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "-".join(("aaaa1001", "a1a1", "4b1b", "8c1c", "dddd000010a1"))
+                sub_a = "-".join(("bbbb1002", "a2a2", "4b2b", "8c2c", "dddd000010b2"))
+                sub_b = "-".join(("bbbb1003", "a3a3", "4b3b", "8c3c", "dddd000010c3"))
+                sub_c = "-".join(("bbbb1004", "a4a4", "4b4b", "8c4c", "dddd000010d4"))
+                sub_d = "-".join(("bbbb1005", "a5a5", "4b5b", "8c5c", "dddd000010e5"))
+                err_status_cid = "-".join(("eeee1006", "a6a6", "4b6b", "8c6c", "dddd000010f6"))
+                err_field_cid = "-".join(("eeee1007", "a7a7", "4b7b", "8c7c", "dddd000011a7"))
+                err_hdr_cid = "-".join(("eeee1008", "a8a8", "4b8b", "8c8c", "dddd000011b8"))
+
+                tp, _ = self._make_conv_tree(brain, cid)
+                sub_a_tp, _ = self._make_conv_tree(brain, sub_a)
+                sub_b_tp, _ = self._make_conv_tree(brain, sub_b)
+                sub_c_tp, _ = self._make_conv_tree(brain, sub_c)
+                sub_d_tp, _ = self._make_conv_tree(brain, sub_d)
+                es_tp, _ = self._make_conv_tree(brain, err_status_cid)
+                ef_tp, _ = self._make_conv_tree(brain, err_field_cid)
+                eh_tp, _ = self._make_conv_tree(brain, err_hdr_cid)
+                for p in (tp, sub_a_tp, sub_b_tp, sub_c_tp, sub_d_tp, es_tp, ef_tp, eh_tp):
+                    p.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+
+                # Batch 1: Two send_message calls with NO tool_call_id, different recipients A & B,
+                # completing in reverse order (B returns confirmation header first; A returns short "OK" -> fallback to Recipient arg).
+                self._append_jsonl(tp, {
+                    "step_index": 10,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "send_message", "args": {"Message": "\"go A\"", "Recipient": f"\"{sub_a}\""}},
+                        {"name": "send_message", "args": {"Message": "\"go B\"", "Recipient": f"\"{sub_b}\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 11,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": (
+                        "Created At: 2026-12-26T14:00:00Z\n"
+                        "Completed At: 2026-12-26T14:00:02Z\n"
+                        f'Message sent to "{sub_b}".'
+                    ),
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 12,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "OK",
+                })
+
+                # Batch 2: Mixed lowercase `recipient` arg fallback + explicit `tool_name` out-of-order completion
+                self._append_jsonl(tp, {
+                    "step_index": 20,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "send_message", "args": {"message": "\"go C\"", "recipient": f"\"{sub_c}\""}},
+                        {"name": "send_message", "args": {"message": "\"go D\"", "recipient": f"\"{sub_d}\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 21,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "tool_name": "send_message",
+                    "content": f'Message sent to "{sub_d}".',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 22,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "OK",
+                })
+
+                # Batch 3: Unified error rejection even when explicit `subagent_cid` is attached
+                self._append_jsonl(tp, {
+                    "step_index": 30,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [
+                        {"name": "send_message", "args": {"Recipient": f"\"{err_status_cid}\""}},
+                        {"name": "send_message", "args": {"Recipient": f"\"{err_field_cid}\""}},
+                        {"name": "send_message", "args": {"Recipient": f"\"{err_hdr_cid}\""}},
+                    ],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 31,
+                    "type": "GENERIC",
+                    "status": "ERROR",
+                    "subagent_cid": err_status_cid,
+                    "content": f'Message sent to "{err_status_cid}".',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 32,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "error": "transport failure",
+                    "subagent_cid": err_field_cid,
+                    "content": f'Message sent to "{err_field_cid}".',
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 33,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "subagent_cid": err_hdr_cid,
+                    "content": f'Created At: 2026-12-26T14:00:05Z\nError: recipient offline\nMessage sent to "{err_hdr_cid}".',
+                })
+
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertEqual([sub_b, sub_a, sub_d, sub_c], mon.active_subagents)
+                for bad in (err_status_cid, err_field_cid, err_hdr_cid):
+                    self.assertNotIn(bad, mon.active_subagents)
+
+                # Growing rejected error sessions must NOT refresh liveness
+                for bp in (es_tp, ef_tp, eh_tp):
+                    self._append_jsonl(bp, {"type": "PLANNER_RESPONSE", "content": "should ignore"})
+                self.assertEqual((False, ""), mon.probe(1012.0))
+
+                # Both A (fallback after B's out-of-order completion) and B refresh liveness
+                self._append_jsonl(sub_a_tp, {"type": "PLANNER_RESPONSE", "content": "A alive"})
+                self.assertEqual((True, "subagent"), mon.probe(1018.0))
+                self._append_jsonl(sub_b_tp, {"type": "PLANNER_RESPONSE", "content": "B alive"})
+                self.assertEqual((True, "subagent"), mon.probe(1024.0))
+                self._append_jsonl(sub_c_tp, {"type": "PLANNER_RESPONSE", "content": "C alive"})
+                self.assertEqual((True, "subagent"), mon.probe(1030.0))
+
+    def test_c2_p1_02_large_dir_over_512_task_logs_and_non_log_noise(self):
+        """P1-02 (C2): >512 task-*.log entries mixed with non-log noise still prioritizes task-530.log for baseline and growth detection."""
+        with tempfile.TemporaryDirectory() as tmp:
+            brain = Path(tmp) / "brain"
+            brain.mkdir()
+            bridge = _load_isolated_bridge(tmp)
+            with mock.patch.object(bridge, "BRAIN_ROOT", str(brain)):
+                cid = "conv-p102-coord01"
+                sub_cid = "sub-p102-work01"
+                tp, _ = self._make_conv_tree(brain, cid)
+                sub_tp, sub_tasks = self._make_conv_tree(brain, sub_cid)
+                tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+                sub_tp.write_text('{"type":"USER_INPUT"}\n', encoding="utf-8")
+
+                # 600 non-log distractor files sorting alphabetically ahead of task-*.log
+                for i in range(600):
+                    (sub_tasks / f"aaa-noise-{i:04d}.txt").write_text("x", encoding="utf-8")
+
+                # Non-numeric task-*.log entry (must rank below numeric task-<digits>.log)
+                (sub_tasks / "task-zzz.log").write_text("non-numeric\n", encoding="utf-8")
+
+                # 530 numeric task logs (> _DISK_LIVENESS_MAX_SUBAGENT_TASK_SCAN=512);
+                # task-530.log gets the oldest mtime initially so discovery strictly tests numeric-ID pre-sort!
+                base_ns = 1_700_000_000_000_000_000
+                for idx in range(1, 531):
+                    p = sub_tasks / f"task-{idx}.log"
+                    p.write_text(f"log {idx}\n", encoding="utf-8")
+                    if idx == 530:
+                        os.utime(p, ns=(base_ns, base_ns))
+                    else:
+                        ts = base_ns + idx * 1_000_000
+                        os.utime(p, ns=(ts, ts))
+
+                # Make task-530.log newest after verifying direct helper coverage
+                t530 = sub_tasks / "task-530.log"
+                newest_ns = base_ns + 999 * 1_000_000_000
+                os.utime(t530, ns=(newest_ns, newest_ns))
+
+                mon = bridge._TurnDiskLivenessMonitor(cid, 1, now=1000.0)
+                self._append_jsonl(tp, {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "tool_calls": [{"name": "send_message", "args": {"Recipient": f"\"{sub_cid}\""}}],
+                })
+                self._append_jsonl(tp, {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": f'Message sent to "{sub_cid}".',
+                })
+
+                # Discovery baselines task-530.log (no false growth on idle follow-up probe)
+                self.assertEqual((True, "transcript"), mon.probe(1006.0))
+                self.assertIn(f"subtask:{sub_cid}:task-530.log", mon.baseline_sizes)
+                self.assertEqual((False, ""), mon.probe(1012.0))
+
+                # Growth in task-530.log MUST trigger (True, "subagent_task_log")
+                with open(t530, "a", encoding="utf-8") as fh:
+                    fh.write("active render progress\n")
+                self.assertEqual((True, "subagent_task_log"), mon.probe(1018.0))
+                self.assertEqual((False, ""), mon.probe(1024.0))
+
+                # Verify helper bounds lstat calls to _DISK_LIVENESS_MAX_SUBAGENT_TASK_SCAN (512)
+                orig_lstat = os.lstat
+                dir_fd_lstats = [0]
+
+                def spy_lstat(path, *args, **kwargs):
+                    if kwargs.get("dir_fd") is not None:
+                        dir_fd_lstats[0] += 1
+                    return orig_lstat(path, *args, **kwargs)
+
+                with mock.patch.object(os, "lstat", side_effect=spy_lstat):
+                    listed = bridge._safe_list_task_logs_under_brain_dir(str(brain), sub_cid, max_items=16)
+                self.assertEqual(bridge._DISK_LIVENESS_MAX_SUBAGENT_TASK_SCAN, dir_fd_lstats[0])
+                self.assertEqual("task-530.log", listed[0][0])
+
+    def test_c4_f1_print_timeout_validation_and_warning_fallback(self):
+        """F1 (C4): AGY_TG_PRINT_TIMEOUT accepts positive ^\\d+[smh]$ durations and falls back to '30m' with warning otherwise."""
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp)
+
+            for good in ("30m", "60m", "1800s", "2h", "1s"):
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", buf):
+                    self.assertEqual(good, bridge._parse_print_timeout_env(good))
+                self.assertEqual("", buf.getvalue())
+
+            # Unset env -> silent default
+            buf_unset = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(sys, "stderr", buf_unset):
+                os.environ.pop("AGY_TG_PRINT_TIMEOUT", None)
+                self.assertEqual("30m", bridge._parse_print_timeout_env())
+            self.assertEqual("", buf_unset.getvalue())
+
+            for bad in ("", "   ", "0s", "0m", "0h", "-10m", "30", "30d", "30M", "1.5h", "30m;id", "invalid"):
+                buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", buf):
+                    self.assertEqual("30m", bridge._parse_print_timeout_env(bad), f"Expected fallback for {bad!r}")
+                self.assertIn("WARN", buf.getvalue(), f"Expected warning for {bad!r}")
+                self.assertIn("AGY_TG_PRINT_TIMEOUT", buf.getvalue())
+
+            # End-to-end module reload with valid & invalid env values
+            b_ok = _load_isolated_bridge(tmp, extra_env={"AGY_TG_PRINT_TIMEOUT": "60m"})
+            self.assertEqual("60m", b_ok.PRINT_TIMEOUT)
+            buf_reload = io.StringIO()
+            with mock.patch.object(sys, "stderr", buf_reload):
+                b_bad = _load_isolated_bridge(tmp, extra_env={"AGY_TG_PRINT_TIMEOUT": "-5m"})
+            self.assertEqual("30m", b_bad.PRINT_TIMEOUT)
+            self.assertIn("WARN", buf_reload.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
