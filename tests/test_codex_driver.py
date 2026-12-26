@@ -5,6 +5,8 @@ and ACB Federation / Bridge / CLI / Studio integration (CX1–CX8).
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -17,16 +19,68 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+BRIDGE_DIR = REPO_ROOT / "bridge"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from bridge import agent_driver
-from bridge import bot_bus
-from bridge import bridge as bridge_mod
-from bridge import cli as cli_mod
-from bridge import codex_driver
-from bridge import federation_hub
-from bridge import federation_registry
+
+def _load_bridge_submodule(name: str):
+    """Load `bridge/<name>.py` whether `sys.modules['bridge']` is a package, flat `bridge.py`, or absent."""
+    pkg_key = f"bridge.{name}"
+    existing = sys.modules.get(pkg_key) or sys.modules.get(name)
+    if existing is not None:
+        sys.modules.setdefault(name, existing)
+        sys.modules.setdefault(pkg_key, existing)
+        return existing
+    orig_path = list(sys.path)
+    try:
+        if str(BRIDGE_DIR) not in sys.path:
+            sys.path.append(str(BRIDGE_DIR))
+        mod = importlib.import_module(name)
+        sys.modules.setdefault(pkg_key, mod)
+        return mod
+    finally:
+        sys.path[:] = orig_path
+
+
+def _load_bridge_module():
+    """Load `bridge/bridge.py` compatibly across standalone and single-process `unittest discover` runs."""
+    existing = sys.modules.get("bridge")
+    if existing is not None and hasattr(existing, "_resolve_agent_driver_spec"):
+        return existing
+    existing_pkg_mod = sys.modules.get("bridge.bridge")
+    if existing_pkg_mod is not None and hasattr(existing_pkg_mod, "_resolve_agent_driver_spec"):
+        return existing_pkg_mod
+    if existing is not None and hasattr(existing, "__path__"):
+        return importlib.import_module("bridge.bridge")
+    cached = sys.modules.get("_codex_test_bridge_mod")
+    if cached is not None and hasattr(cached, "_resolve_agent_driver_spec"):
+        return cached
+    orig_path = list(sys.path)
+    try:
+        if str(BRIDGE_DIR) not in sys.path:
+            sys.path.insert(0, str(BRIDGE_DIR))
+        spec = importlib.util.spec_from_file_location("_codex_test_bridge_mod", str(BRIDGE_DIR / "bridge.py"))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load bridge module from {BRIDGE_DIR / 'bridge.py'}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_codex_test_bridge_mod"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("_codex_test_bridge_mod", None)
+            raise
+        return mod
+    finally:
+        sys.path[:] = orig_path
+
+
+agent_driver = _load_bridge_submodule("agent_driver")
+bot_bus = _load_bridge_submodule("bot_bus")
+cli_mod = _load_bridge_submodule("cli")
+codex_driver = _load_bridge_submodule("codex_driver")
+federation_hub = _load_bridge_submodule("federation_hub")
+federation_registry = _load_bridge_submodule("federation_registry")
 try:
     from scripts import export_public
 except ImportError:  # Private-repo-only module (absent in public agy-bot repo)
@@ -36,7 +90,12 @@ try:
 except ImportError:  # Private-repo-only module (absent in public agy-bot repo)
     sync_live = None  # type: ignore[assignment]
 from scripts import verify_gate
-from studio import federation_service
+
+_pre_studio_sys_path = list(sys.path)
+try:
+    from studio import federation_service
+finally:
+    sys.path[:] = _pre_studio_sys_path
 
 
 def _vault_ref(*parts: str) -> str:
@@ -1315,10 +1374,26 @@ class TestCX8BridgeAlignmentAndDesensitization(unittest.TestCase):
         self.assertIsInstance(reg.get_driver("codex"), codex_driver.CodexDriver)
         self.assertIsInstance(reg.get_driver("codex_local"), codex_driver.CodexDriver)
 
-        # CLI manifest & doctor check
+        # CLI manifest & doctor check (isolate ambient readonly/tainted/override env vars)
         self.assertIn("codex_driver.py", cli_mod.RUNTIME_BRIDGE_FILES)
         self.assertIn("codex", cli_mod.VALID_AGENT_DRIVERS)
-        with tempfile.TemporaryDirectory() as td:
+        clean_doctor_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "AGY_MEMORY_READONLY",
+                "AGY_TAINTED",
+                "AGY_UNTRUSTED_INPUT",
+                "AGY_UNTRUSTED_SESSION",
+                "AGY_RBAC_ROLE",
+                "AGY_TRUST_LEVEL",
+                "AGY_CODEX_BIN",
+                "AGY_CODEX_ALLOWED_BINS",
+                "CODEX_HOME",
+            }
+        }
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, clean_doctor_env, clear=True):
             fake_bin = _write_executable(Path(td) / "codex", "#!/bin/sh\nexit 0\n")
             good_home = Path(td) / "codex_home"
             good_home.mkdir()
@@ -1367,6 +1442,8 @@ class TestCX8BridgeAlignmentAndDesensitization(unittest.TestCase):
                 }
             )
             self.assertEqual(res_rel_home.status, "FAIL")
+
+        bridge_mod = _load_bridge_module()
 
         # Bridge `.md` blacklist blocks `.codex` segment and configured `CODEX_HOME`
         with tempfile.TemporaryDirectory() as td:
