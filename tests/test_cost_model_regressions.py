@@ -186,5 +186,156 @@ class TestC5ActivityCacheOwnership(unittest.TestCase):
             self.assertIsNone(bridge_cost.load_cached_plan_quota(str(link), owner=self.OWNER_A, now=1100))
 
 
+class TestAc7Ac8HeliumAndUnknownFallbackConsistency(unittest.TestCase):
+    """AC7 & AC8: Dual-ledger consistency for `gemini-helium` and unknown/third-party fallback."""
+
+    def test_ac7_gemini_helium_dual_ledger_consistency(self):
+        aliases = (
+            "gemini-helium",
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+            "Gemini Helium (High)",
+            "  GEMINI-HELIUM-XHIGH  ",
+        )
+        for raw in aliases:
+            with self.subTest(raw=raw):
+                self.assertEqual("gemini-helium", bridge_cost.canonical_model_family(raw))
+                self.assertEqual("gemini-helium", cycle.canonical_model_family(raw))
+
+        self.assertEqual("Gemini Helium", bridge_cost.MODEL_FAMILY_LABELS["gemini-helium"])
+        self.assertEqual("Gemini Helium", bridge_cost.format_model_family_label("gemini-helium"))
+        self.assertEqual("Gemini Helium", cycle._MODEL_LABELS["gemini-helium"])
+        self.assertEqual("Gemini Helium", cycle.format_model_label("gemini-helium"))
+
+        for date in ("2026-11-30", "2026-12-01", "2027-01-01"):
+            with self.subTest(date=date):
+                b_rates = bridge_cost.google_model_rates_per_m("gemini-helium", date)
+                c_rates = cycle.get_model_rates("gemini-helium", date)
+                self.assertEqual(b_rates, c_rates)
+                self.assertEqual((1.50, 0.075, 7.50), b_rates)
+                self.assertTrue(all(r > 0 for r in b_rates))
+
+        steps = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-helium-high",
+                "step_index": 1,
+                "created_at": "2026-12-01T01:00:00Z",
+                "input_tokens": 1000,
+                "cache_read_tokens": 4000,
+                "output_tokens": 500,
+            },
+            {
+                "type": "CHECKPOINT",
+                "model": "Gemini Helium (XHigh)",
+                "step_index": 2,
+                "created_at": "2026-12-01T02:00:00Z",
+                "input_tokens": 2000,
+                "cache_read_tokens": 8000,
+                "output_tokens": 1000,
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="cost_helium_") as td:
+            transcript = Path(td) / "conv" / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+            _, bridge_steps, _ = bridge_cost.parse_transcript_cost_steps(str(transcript))
+            totals, models = cycle.collect_token_stats(td)
+        self.assertEqual(2, totals["calls"])
+        self.assertEqual({"gemini-helium"}, set(models))
+        self.assertEqual(["gemini-helium", "gemini-helium"], [s[1] for s in bridge_steps])
+        bridge_total = sum(s[5] for s in bridge_steps)
+        expected = ((1000 + 2000) * 1.50 + (4000 + 8000) * 0.075 + (500 + 1000) * 7.50) / 1_000_000.0
+        self.assertAlmostEqual(expected, bridge_total)
+        self.assertAlmostEqual(expected, models["gemini-helium"]["cost"])
+        self.assertAlmostEqual(bridge_total, models["gemini-helium"]["cost"])
+
+    def test_ac8_unknown_and_third_party_fallback_consistency_and_labels(self):
+        unknown_inputs = (
+            "gw:relay/gpt-6.3-astra",
+            "xingchi/gpt-6.3-astra",
+            "deepseek-v3",
+            "unknown-future-model",
+            "gw:relay/gemini-helium-high",
+        )
+        for raw in unknown_inputs:
+            with self.subTest(raw=raw):
+                b_fam = bridge_cost.canonical_model_family(raw)
+                c_fam = cycle.canonical_model_family(raw)
+                self.assertEqual(b_fam, c_fam)
+                self.assertTrue(b_fam.startswith("gateway:"), f"expected gateway:* for {raw!r}, got {b_fam!r}")
+                for date in ("2026-11-30", "2026-12-01", "2027-01-01"):
+                    self.assertEqual((0.0, 0.0, 0.0), bridge_cost.google_model_rates_per_m(b_fam, date))
+                    self.assertEqual((0.0, 0.0, 0.0), cycle.get_model_rates(c_fam, date))
+                self.assertEqual(bridge_cost.format_model_family_label(b_fam), cycle.format_model_label(c_fam))
+                self.assertTrue(cycle.format_model_label(c_fam).startswith("🌐 "))
+
+        # Empty / None / "none" keep backward-compatible mapping to gemini-3.8-flash
+        for empty_raw in ("", None, "none", "  NONE  "):
+            with self.subTest(empty_raw=empty_raw):
+                self.assertEqual("gemini-3.8-flash", bridge_cost.canonical_model_family(empty_raw))
+                self.assertEqual("gemini-3.8-flash", cycle.canonical_model_family(empty_raw))
+
+        # Transcript with third-party models must cost 0.0 in both ledgers and never fold into gemini-3.8-flash
+        steps = [
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gw:relay/gpt-6.3-astra",
+                "step_index": 1,
+                "created_at": "2026-12-01T01:00:00Z",
+                "input_tokens": 5000,
+                "cache_read_tokens": 10000,
+                "output_tokens": 2000,
+            },
+            {
+                "type": "CHECKPOINT",
+                "model": "deepseek-v3",
+                "step_index": 2,
+                "created_at": "2026-12-01T02:00:00Z",
+                "input_tokens": 3000,
+                "cache_read_tokens": 0,
+                "output_tokens": 1000,
+            },
+        ]
+        with tempfile.TemporaryDirectory(prefix="cost_unknown_") as td:
+            transcript = Path(td) / "conv" / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+            _, bridge_steps, _ = bridge_cost.parse_transcript_cost_steps(str(transcript))
+            totals, models = cycle.collect_token_stats(td)
+            self.assertEqual(2, totals["calls"])
+            self.assertEqual(0.0, totals["cost"])
+            self.assertNotIn("gemini-3.8-flash", models)
+            self.assertEqual(0.0, sum(s[5] for s in bridge_steps))
+            self.assertEqual(set(models.keys()), {s[1] for s in bridge_steps})
+
+            # Verify JSON & terminal CLI output labels for gateway:* models
+            import io
+            from unittest import mock
+
+            buf_json = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["calc_cycle_cost.py", "--brain-dir", td, "--all-time", "--json"]),
+                mock.patch.object(sys, "stdout", buf_json),
+            ):
+                cycle.main()
+            payload = json.loads(buf_json.getvalue())
+            self.assertEqual(0.0, payload["financial_usd"]["actual_cost"])
+            for fam, info in payload["models"].items():
+                self.assertTrue(fam.startswith("gateway:"))
+                self.assertTrue(info["label"].startswith("🌐 "))
+
+            buf_txt = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", ["calc_cycle_cost.py", "--brain-dir", td, "--all-time"]),
+                mock.patch.object(sys, "stdout", buf_txt),
+            ):
+                cycle.main()
+            txt_out = buf_txt.getvalue()
+            self.assertIn("🌐 deepseek-v3", txt_out)
+
+
 if __name__ == "__main__":
     unittest.main()

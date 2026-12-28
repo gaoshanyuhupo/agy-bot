@@ -420,5 +420,47 @@ class TestC6AccountBoundNativeCatalog(unittest.TestCase):
         self.assertEqual("unknown", self.bridge._native_model_catalog_status()["outcome"])
 
 
+class TestAc6GeminiHeliumNativeEfforts(unittest.TestCase):
+    """AC6: Cold-cache native effort resolution for `gemini-helium` and gateway passthrough."""
+
+    def test_ac6_gemini_helium_builtin_efforts_and_cold_cache_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, {"AGY_AGENT_DRIVER": "agy"})
+            self.assertEqual(
+                frozenset(("low", "medium", "high", "xhigh")),
+                bridge._BUILTIN_NATIVE_EFFORTS.get("gemini-helium"),
+            )
+            for eff in ("low", "medium", "high", "xhigh"):
+                with self.subTest(model="gemini-helium", effort=eff):
+                    self.assertEqual(
+                        ("gemini-helium", eff),
+                        bridge._resolve_native_model_and_effort("gemini-helium", eff, native_models=[], driver="agy"),
+                    )
+                with self.subTest(model="gemini-helium-low", effort=eff):
+                    self.assertEqual(
+                        ("gemini-helium", eff),
+                        bridge._resolve_native_model_and_effort("gemini-helium-low", eff, native_models=[], driver="agy"),
+                    )
+            self.assertEqual(
+                ("gemini-helium", None),
+                bridge._resolve_native_model_and_effort("gemini-helium", "max", native_models=[], driver="agy"),
+            )
+            self.assertEqual(
+                ("gemini-helium-low", None),
+                bridge._resolve_native_model_and_effort("gemini-helium-low", "max", native_models=[], driver="agy"),
+            )
+            self.assertEqual(
+                ("gemini-helium-high", None),
+                bridge._resolve_native_model_and_effort("gemini-helium-high", "max", native_models=[], driver="agy"),
+            )
+            # Gateway slug must pass through untouched
+            self.assertEqual(
+                ("gw:relay/gemini-helium-high", "xhigh"),
+                bridge._resolve_native_model_and_effort(
+                    "gw:relay/gemini-helium-high", "xhigh", native_models=[], driver="agy"
+                ),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -470,12 +470,129 @@ if TURN_DISK_LIVENESS_INTERVAL <= 0:
 PREEMPT_WAITING_BG = access_control.parse_bool_flag(os.environ.get("AGY_PREEMPT_WAITING_BG", "1"), default=True)
 PREEMPT_BG_GRACE_SEC = _parse_nonneg_float_env("AGY_PREEMPT_BG_GRACE_SEC", 5.0)
 ALBUM_DEBOUNCE_SECONDS = float(os.environ.get("AGY_TG_ALBUM_DEBOUNCE", "1.25"))
-DEFAULT_AUTO_COMPACT_TOKENS = int(os.environ.get("AGY_TG_AUTO_COMPACT_TOKENS", "140000"))
+AUTO_COMPACT_MIN_TOKENS = agent_driver.AUTO_COMPACT_MIN_TOKENS
+AUTO_COMPACT_MAX_TOKENS = agent_driver.AUTO_COMPACT_MAX_TOKENS
+AGY_HARD_COMPACT_CEILING = 254000
+AGY_STANDARD_CONTEXT_WINDOW = 254000
+AGY_STANDARD_DEFAULT_AUTO_COMPACT_TOKENS = 140000
+AGY_512K_CONTEXT_WINDOW = 512000
+AGY_512K_HARD_COMPACT_CEILING = 500000
+AGY_512K_DEFAULT_AUTO_COMPACT_TOKENS = 380000
+_LEGACY_DEFAULT_AUTO_COMPACT_TOKENS = frozenset((140000, 180000))
+
+ENV_AUTO_COMPACT_TOKENS_OVERRIDE = agent_driver.parse_auto_compact_override_env(
+    os.environ.get("AGY_TG_AUTO_COMPACT_TOKENS")
+)
+ENV_CLI_AUTO_COMPACT_OVERRIDE = agent_driver.parse_auto_compact_override_env(
+    os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+)
+DEFAULT_AUTO_COMPACT_TOKENS = (
+    ENV_AUTO_COMPACT_TOKENS_OVERRIDE
+    if ENV_AUTO_COMPACT_TOKENS_OVERRIDE is not None
+    else AGY_STANDARD_DEFAULT_AUTO_COMPACT_TOKENS
+)
 PROVIDER_REPLY_POLICY = provider_reply_gate.parse_policy(
     os.environ.get("AGY_TG_PROVIDER_MAX_REPLIES", ""),
     os.environ.get("AGY_TG_NATIVE_MODEL_PROVIDERS", ""),
 )
-AGY_HARD_COMPACT_CEILING = 254000
+
+
+_512K_DISPLAY_BASE_NAMES = frozenset((
+    "gemini 4 neon",
+    "gemini helium",
+    "orchestrator (neon)",
+))
+_512K_DISPLAY_EFFORTS = frozenset(("low", "medium", "high", "xhigh"))
+
+
+def _is_512k_native_model(model) -> bool:
+    """Return True iff `model` is a native Google 512K-context model (never gateway/third-party)."""
+    if not isinstance(model, str):
+        return False
+    s = model.strip().lower()
+    if not s or s.startswith("gw:") or "/" in s:
+        return False
+    if s == "gemini-4-neon" or s.startswith("gemini-4-neon-"):
+        return True
+    if s == "gemini-helium" or s.startswith("gemini-helium-"):
+        return True
+    if s == "gemini-pro-orchestrator-neon" or s.startswith("gemini-pro-orchestrator-neon-"):
+        return True
+    if s in _512K_DISPLAY_BASE_NAMES:
+        return True
+    for base in _512K_DISPLAY_BASE_NAMES:
+        prefix = f"{base} ("
+        if s.startswith(prefix) and s.endswith(")"):
+            inner = s[len(prefix):-1].strip()
+            if inner in _512K_DISPLAY_EFFORTS:
+                return True
+    return False
+
+
+def _resolve_model_context_profile(model=None):
+    """Return `(context_window, compact_ceiling, default_auto_compact_tokens)` for `model`."""
+    if _is_512k_native_model(model):
+        return (
+            AGY_512K_CONTEXT_WINDOW,
+            AGY_512K_HARD_COMPACT_CEILING,
+            AGY_512K_DEFAULT_AUTO_COMPACT_TOKENS,
+        )
+    return (
+        AGY_STANDARD_CONTEXT_WINDOW,
+        AGY_HARD_COMPACT_CEILING,
+        AGY_STANDARD_DEFAULT_AUTO_COMPACT_TOKENS,
+    )
+
+
+def _normalize_stored_auto_compact_tokens(val):
+    """Return validated explicit scope threshold int in [50000, 480000], or None if unset/invalid."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if AUTO_COMPACT_MIN_TOKENS <= val <= AUTO_COMPACT_MAX_TOKENS else None
+    if isinstance(val, str):
+        return agent_driver.parse_auto_compact_override_env(val)
+    return None
+
+
+def _migrate_scope_auto_compact_v3(sc, raw_src=None, *, parent_v3_migrated=False):
+    """Idempotently migrate legacy baked-in default thresholds (140000/180000) to dynamic `None`."""
+    src = raw_src if isinstance(raw_src, dict) else {}
+    already_v3 = bool(src.get("auto_compact_v3_migrated") or parent_v3_migrated)
+    norm = _normalize_stored_auto_compact_tokens(sc.get("auto_compact_tokens"))
+    if not already_v3 and norm in _LEGACY_DEFAULT_AUTO_COMPACT_TOKENS:
+        sc["auto_compact_tokens"] = None
+    else:
+        sc["auto_compact_tokens"] = norm
+    sc["auto_compact_v2_migrated"] = True
+    sc["auto_compact_v3_migrated"] = True
+
+
+def _resolve_scope_auto_compact_settings(scope_key=None, model=None):
+    """Resolve effective model-aware auto-compact window, ceiling, threshold, and source."""
+    sc = get_scope_state(scope_key)
+    active_model = model if model is not None else _resolve_effective_model(scope_key)
+    window, ceiling, model_default = _resolve_model_context_profile(active_model)
+    explicit = _normalize_stored_auto_compact_tokens(sc.get("auto_compact_tokens"))
+    if explicit is not None:
+        eff_thresh = explicit
+        source = "custom"
+    elif ENV_AUTO_COMPACT_TOKENS_OVERRIDE is not None:
+        eff_thresh = ENV_AUTO_COMPACT_TOKENS_OVERRIDE
+        source = "env"
+    else:
+        eff_thresh = model_default
+        source = "model_default"
+    return {
+        "threshold": eff_thresh,
+        "source": source,
+        "explicit_tokens": explicit,
+        "window": window,
+        "ceiling": ceiling,
+        "default_threshold": model_default,
+        "is_512k": window >= AGY_512K_CONTEXT_WINDOW,
+        "model": active_model,
+    }
 META_FILE = os.path.join(HOME, ".gemini/antigravity-cli/cache/conversation_metadata.json")
 SUMMARIES_DB = os.path.join(HOME, ".gemini/antigravity-cli/conversation_summaries.db")
 COST_LEDGER_FILE = os.path.join(HOME, ".gemini/antigravity-cli/cache/cost_ledger_v2.json")
@@ -1427,8 +1544,9 @@ def _default_scope_state(prefs_source=None):
         "effort": src.get("effort"),
         "thinking": bool(src.get("thinking", True)),
         "auto_compact": bool(src.get("auto_compact", True)),
-        "auto_compact_tokens": int(src.get("auto_compact_tokens") or DEFAULT_AUTO_COMPACT_TOKENS),
+        "auto_compact_tokens": _normalize_stored_auto_compact_tokens(src.get("auto_compact_tokens")),
         "auto_compact_v2_migrated": True,
+        "auto_compact_v3_migrated": True,
         "provider_reply_gate": None,
         "in_flight": None,
         "last_turn": None,
@@ -1448,8 +1566,9 @@ state = {
     "effort": None,
     "thinking": True,
     "auto_compact": True,
-    "auto_compact_tokens": DEFAULT_AUTO_COMPACT_TOKENS,
+    "auto_compact_tokens": None,
     "auto_compact_v2_migrated": True,
+    "auto_compact_v3_migrated": True,
     "in_flight": None,
     "last_turn_finished_ts": 0.0,
     "groups_enabled": None,
@@ -2235,6 +2354,7 @@ try:
         if "provider_reply_gate_by_cid" in loaded:
             # Preserve invalid stored evidence too: the opt-in gate fails closed.
             state["provider_reply_gate_by_cid"] = loaded["provider_reply_gate_by_cid"]
+        parent_v3_migrated = bool(loaded.get("auto_compact_v3_migrated"))
         if isinstance(loaded.get("scopes"), dict) and loaded["scopes"]:
             migrated_scopes = {}
             for sk, sdata in loaded["scopes"].items():
@@ -2244,6 +2364,7 @@ try:
                         if k in sdata:
                             sc[k] = sdata[k]
                     sc["project_conversations"] = _sanitize_project_conversations(sdata.get("project_conversations"))
+                    _migrate_scope_auto_compact_v3(sc, raw_src=sdata, parent_v3_migrated=parent_v3_migrated)
                     migrated_scopes[str(sk)] = sc
             if migrated_scopes:
                 state["scopes"] = migrated_scopes
@@ -2256,11 +2377,10 @@ try:
                 if k in loaded:
                     sc[k] = loaded[k]
             sc["project_conversations"] = _sanitize_project_conversations(loaded.get("project_conversations"))
-            if not loaded.get("auto_compact_v2_migrated"):
-                if sc.get("auto_compact_tokens") == 180000:
-                    sc["auto_compact_tokens"] = DEFAULT_AUTO_COMPACT_TOKENS
-                sc["auto_compact_v2_migrated"] = True
+            _migrate_scope_auto_compact_v3(sc, raw_src=loaded, parent_v3_migrated=parent_v3_migrated)
             state["scopes"] = {PRIMARY_SCOPE_KEY: sc}
+        state["auto_compact_v2_migrated"] = True
+        state["auto_compact_v3_migrated"] = True
         by_cid = state.get("provider_reply_gate_by_cid")
         if isinstance(by_cid, dict):
             legacy_receipts = {}
@@ -2860,6 +2980,7 @@ def _cached_gateway_catalogs(gateways):
 # Built-in baseline effort map for cold-cache resolution before `agy models` populates `_native_models_cache`.
 _BUILTIN_NATIVE_EFFORTS = {
     "gemini-4-neon": frozenset(("low", "medium", "high", "xhigh")),
+    "gemini-helium": frozenset(("low", "medium", "high", "xhigh")),
     "gemini-4-hydrogen": frozenset(("low", "medium", "high", "xhigh")),
     "gemini-4-carbon": frozenset(("low", "medium", "high")),
     "gemini-4-argon": frozenset(("low", "medium", "high")),
@@ -3103,14 +3224,46 @@ def _resolve_exec_target(model, effort, driver=None):
     }
 
 
+_PROTECTED_CHILD_ENV_KEYS = frozenset((
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+))
+
+
+def _is_protected_child_env_key(key) -> bool:
+    return str(key).strip().upper() in _PROTECTED_CHILD_ENV_KEYS
+
+
+def _pop_env_key_variants(env, canonical_key: str, *, keep_canonical: bool = False):
+    """Remove any case/whitespace variant keys matching `canonical_key` from `env`."""
+    target = canonical_key.strip().upper()
+    for k in list(env.keys()):
+        if keep_canonical and k == canonical_key:
+            continue
+        if str(k).strip().upper() == target:
+            env.pop(k, None)
+
+
 def _apply_exec_env(env, exec_plan):
     _strip_gateway_env(env)
+    _pop_env_key_variants(env, "AGY_CLI_DISABLE_AUTO_UPDATE", keep_canonical=True)
+    _pop_env_key_variants(env, "AGY_CLI_AUTO_COMPACT_OVERRIDE", keep_canonical=True)
     env_set = (exec_plan or {}).get("env_set") or {}
-    if env_set:
+    if isinstance(env_set, dict):
         for k, v in env_set.items():
-            if k == "AGY_CLI_DISABLE_AUTO_UPDATE":
+            if _is_protected_child_env_key(k):
                 continue
             env[k] = v
+    return env
+
+
+def _apply_agy_auto_compact_env(env):
+    """Validate `AGY_CLI_AUTO_COMPACT_OVERRIDE` on child `agy` env (fail-closed pop on invalid)."""
+    raw = env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+    _pop_env_key_variants(env, "AGY_CLI_AUTO_COMPACT_OVERRIDE")
+    parsed = agent_driver.parse_auto_compact_override_env(raw)
+    if parsed is not None:
+        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(parsed)
     return env
 
 
@@ -3122,14 +3275,13 @@ def _apply_agy_auto_update_env(env):
     - Explicit falsy (`0`/`false`/`no`/`off`, case/whitespace-insensitive) -> pop key completely.
     """
     raw = env.get("AGY_CLI_DISABLE_AUTO_UPDATE")
+    _pop_env_key_variants(env, "AGY_CLI_DISABLE_AUTO_UPDATE")
     if raw is None or not str(raw).strip():
         disabled = DISABLE_AGY_AUTO_UPDATE
     else:
         disabled = access_control.parse_bool_flag(raw, default=DISABLE_AGY_AUTO_UPDATE)
     if disabled:
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
-    else:
-        env.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)
     return env
 
 
@@ -3319,11 +3471,11 @@ def get_context_stats(cid):
     return info
 
 
-def should_auto_compact(cid, scope_key=None):
+def should_auto_compact(cid, scope_key=None, model=None):
     """Return (should_run: bool, stats: dict) based on scope settings and active uncompacted tokens."""
     sc = get_scope_state(scope_key)
     enabled = bool(sc.get("auto_compact", True))
-    thresh = int(sc.get("auto_compact_tokens") or DEFAULT_AUTO_COMPACT_TOKENS)
+    thresh = _resolve_scope_auto_compact_settings(scope_key, model=model)["threshold"]
     stats = get_context_stats(cid)
     if not enabled or not cid or not stats["exists"]:
         return False, stats
@@ -6827,6 +6979,7 @@ def _get_agy_cli_version_cached():
     try:
         env = dict(os.environ)
         _apply_agy_auto_update_env(env)
+        _apply_agy_auto_compact_env(env)
         proc = subprocess.run(
             [AGY_BIN, "--version"],
             capture_output=True,
@@ -7415,7 +7568,7 @@ def _guard_provider_reply_task(sess, *, conv, scope_key, model, readonly=False,
         auto_enabled = bool(get_scope_value(scope_key, "auto_compact", True))
         token_trigger = False
         if not reply_trigger and not readonly_session and auto_enabled and getattr(caps, "supports_compact", None) is True:
-            token_trigger, _token_stats = should_auto_compact(conv, scope_key=scope_key)
+            token_trigger, _token_stats = should_auto_compact(conv, scope_key=scope_key, model=model)
         if not reply_trigger and not token_trigger:
             return sess, False, None
         if readonly_session:
@@ -7738,12 +7891,12 @@ def _maybe_post_turn_auto_compact(
     if not compact_ok:
         log("Post-turn auto-compact skipped: driver %s does not support /compact" % compact_eng)
         return
-    need_compact, before_stats = should_auto_compact(conv, scope_key=scope_key)
+    need_compact, before_stats = should_auto_compact(conv, scope_key=scope_key, model=model)
     if not need_compact:
         return
 
-    sc = get_scope_state(scope_key)
-    thresh = int(sc.get("auto_compact_tokens") or DEFAULT_AUTO_COMPACT_TOKENS)
+    ac_cfg = _resolve_scope_auto_compact_settings(scope_key, model=model)
+    thresh = ac_cfg["threshold"]
     before_k = format_tokens_k(before_stats["raw_ctx_tokens"])
     thresh_k = format_tokens_k(thresh)
     log("Post-turn auto-compact triggered for %s (%s >= %s)" % (conv[:8], before_k, thresh_k))
@@ -7782,7 +7935,7 @@ def _maybe_post_turn_auto_compact(
     else:
         streak = _record_auto_compact_failure(conv)
         raw_ctx = before_stats.get("raw_ctx_tokens") or 0
-        danger_floor = AGY_HARD_COMPACT_CEILING - _AUTO_COMPACT_DANGER_BUFFER
+        danger_floor = ac_cfg["ceiling"] - _AUTO_COMPACT_DANGER_BUFFER
         log(
             "Post-turn auto-compact failed for %s (streak=%d, ctx=%s, err=%s)"
             % (conv[:8], streak, before_k, err_str[:200])
@@ -8283,6 +8436,7 @@ def _run_fast_group_reply(
         env = dict(os.environ)
         _apply_exec_env(env, exec_plan)
         _apply_agy_auto_update_env(env)
+        _apply_agy_auto_compact_env(env)
         env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
         env.setdefault("HOME", HOME)
         fast_group_cid = (
@@ -9147,7 +9301,7 @@ def run_agy(
                 and not _reply_gate_manages_model(active_model)):
             pre_compact_ok, _pre_compact_eng = _check_compact_support(exec_skey, conv=conv)
             if pre_compact_ok:
-                pre_need, pre_stats = should_auto_compact(conv, scope_key=skey)
+                pre_need, pre_stats = should_auto_compact(conv, scope_key=skey, model=active_model)
                 if pre_need and not _is_my_turn_cancelled() and not shutting_down and not _is_my_turn_preempted():
                     pre_k = format_tokens_k(pre_stats["raw_ctx_tokens"])
                     log("Pre-turn auto-compact triggered for %s (%s)" % (conv[:8], pre_k))
@@ -11371,6 +11525,7 @@ def execute_scheduled_task(task):
             env = dict(os.environ)
             _apply_exec_env(env, exec_plan)
             _apply_agy_auto_update_env(env)
+            _apply_agy_auto_compact_env(env)
             env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
             env.setdefault("HOME", HOME)
             sched_outbox_dir = _outbox_dir_for_scope(f"sched:{tid}")
@@ -14288,6 +14443,7 @@ def _collect_native_models(owner, mgr):
     env = dict(os.environ)
     _strip_gateway_env(env)
     _apply_agy_auto_update_env(env)
+    _apply_agy_auto_compact_env(env)
     _inject_bot_isolation_env(env)
     env["PATH"] = os.path.join(HOME, ".local/bin") + ":" + env.get("PATH", "")
     outcome = "transient_error"
@@ -16326,13 +16482,20 @@ def cmd_get(chat_id, arg, thread_id=None, scope_key=None):
 
 
 def _parse_token_threshold(raw):
-    s = (raw or "").strip().lower().replace(",", "").replace("_", "")
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower().replace(",", "").replace("_", "")
     if not s:
         return None
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*([km]?)$", s)
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([km]?)$", s)
     if not m:
         return None
-    val = float(m.group(1))
+    try:
+        val = float(m.group(1))
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(val) or math.isinf(val):
+        return None
     unit = m.group(2)
     if unit == "k":
         val *= 1000
@@ -16341,8 +16504,13 @@ def _parse_token_threshold(raw):
     elif val < 1000:
         # e.g. user typed `180` meaning `180k`
         val *= 1000
-    n = int(round(val))
-    if 50000 <= n <= 245000:
+    if not math.isfinite(val) or val < AUTO_COMPACT_MIN_TOKENS - 1 or val > AUTO_COMPACT_MAX_TOKENS + 1:
+        return None
+    try:
+        n = int(round(val))
+    except (OverflowError, ValueError):
+        return None
+    if AUTO_COMPACT_MIN_TOKENS <= n <= AUTO_COMPACT_MAX_TOKENS:
         return n
     return None
 
@@ -16366,36 +16534,58 @@ def build_context_panel(scope_key=None):
     sc = get_scope_state(scope_key)
     conv = sc.get("conversation_id")
     ac_on = bool(sc.get("auto_compact", True))
-    thresh = int(sc.get("auto_compact_tokens") or DEFAULT_AUTO_COMPACT_TOKENS)
+    ac_cfg = _resolve_scope_auto_compact_settings(scope_key)
+    thresh = ac_cfg["threshold"]
+    window = ac_cfg["window"]
+    ceiling = ac_cfg["ceiling"]
+    source = ac_cfg["source"]
+    is_512k = ac_cfg["is_512k"]
     stats = get_context_stats(conv)
     ctx_tok = stats["ctx_tokens"]
     pct_auto = min(100, int(round(ctx_tok * 100.0 / max(1, thresh)))) if conv else 0
-    pct_hard = min(100, int(round(ctx_tok * 100.0 / AGY_HARD_COMPACT_CEILING))) if conv else 0
+    pct_hard = min(100, int(round(ctx_tok * 100.0 / max(1, ceiling)))) if conv else 0
     filled = min(10, max(0, int(round(pct_auto / 10.0))))
     bar = "▓" * filled + "░" * (10 - filled)
 
     state_note = " (刚完成压缩)" if stats["just_compacted"] else ""
+    source_label = {
+        "custom": "自定义",
+        "env": "环境默认",
+        "model_default": "模型默认",
+    }.get(source, "模型默认")
+    window_k = format_tokens_k(window)
+    ceiling_k = format_tokens_k(ceiling)
+    model_note = html_mod.escape(str(ac_cfg["model"] or "default"))
+    sample_cmd = "380k" if is_512k else "160k"
     text = (
         f"<b>📊 会话上下文与自动压缩面板</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"• <b>当前会话：</b><code>{(conv or '(none)')[:8]}</code>\n"
+        f"• <b>当前模型：</b><code>{model_note}</code> (窗口 <code>{window_k}</code>)\n"
         f"• <b>活跃上下文：</b><code>{format_tokens_k(ctx_tok)}</code>{state_note}\n"
         f"• <b>自动压缩阈值：</b><code>{format_tokens_k(thresh)}</code> "
-        f"(<code>{'开启' if ac_on else '关闭'}</code>)\n"
-        f"• <b>距离自动压缩：</b><code>[{bar}] {pct_auto}%</code> (系统上限 ~254k 占 {pct_hard}%)\n"
+        f"(<code>{'开启' if ac_on else '关闭'}</code> · {source_label})\n"
+        f"• <b>距离自动压缩：</b><code>[{bar}] {pct_auto}%</code> (系统上限 ~{ceiling_k} 占 {pct_hard}%)\n"
         f"• <b>距上次压缩：</b><code>{stats['steps_since_ckpt']}</code> 步 / <code>{stats['turns_since_ckpt']}</code> 轮\n"
         f"• <b>累计已压缩：</b><code>{stats['checkpoints']}</code> 次\n\n"
         f"<i>用法：<code>/compact</code> 立即压缩 · <code>/compact 保留xxx</code> 定向压缩 · "
-        f"<code>/compact auto 160k</code> 设阈值 · <code>/compact on|off</code></i>"
+        f"<code>/compact auto {sample_cmd}</code> 设阈值 · <code>/compact auto default</code> 恢复默认 · "
+        f"<code>/compact on|off</code></i>"
     )
     ac_btn = f"⚡ 自动压缩: {'开启 ✓' if ac_on else '已关闭'}"
+    presets = (240000, 380000, 450000) if is_512k else (100000, 140000, 180000)
     preset_row = []
-    for preset in (100000, 140000, 180000):
-        mark = "✓ " if (ac_on and abs(thresh - preset) < 2000) else ""
+    for preset in presets:
+        mark = "✓ " if (ac_on and source == "custom" and abs(thresh - preset) < 2000) else ""
         preset_row.append({
             "text": f"{mark}{int(preset // 1000)}k",
             "callback_data": f"compact:thresh:{preset}",
         })
+    default_mark = "✓ " if (ac_on and source != "custom") else ""
+    preset_row.append({
+        "text": f"{default_mark}默认",
+        "callback_data": "compact:thresh:default",
+    })
     kb = {"inline_keyboard": [
         [{"text": "🧹 立即压缩 (/compact)", "callback_data": "action:compact"},
          {"text": ac_btn, "callback_data": "compact:toggle"}],
@@ -17372,7 +17562,7 @@ def cmd_compact(chat_id, raw_rest, thread_id=None, scope_key=None):
 
     if sub in ("on", "enable", "true"):
         update_scope_state(skey, auto_compact=True)
-        thresh = int(get_scope_value(skey, "auto_compact_tokens") or DEFAULT_AUTO_COMPACT_TOKENS)
+        thresh = _resolve_scope_auto_compact_settings(skey)["threshold"]
         save_state()
         send(chat_id, f"✅ 已开启自动上下文压缩（阈值：<code>{format_tokens_k(thresh)}</code>）",
              parse_mode="HTML", thread_id=norm_tid)
@@ -17389,10 +17579,26 @@ def cmd_compact(chat_id, raw_rest, thread_id=None, scope_key=None):
         if len(parts) < 2:
             cmd_context(chat_id, thread_id=norm_tid, scope_key=skey)
             return
+        sub_arg = parts[1].strip().lower()
+        if sub_arg in ("default", "reset"):
+            update_scope_state(skey, auto_compact=True, auto_compact_tokens=None)
+            save_state()
+            ac_cfg = _resolve_scope_auto_compact_settings(skey)
+            send(
+                chat_id,
+                f"✅ 已恢复按模型动态默认自动压缩阈值（当前生效：<code>{format_tokens_k(ac_cfg['threshold'])}</code> tokens · 窗口 <code>{format_tokens_k(ac_cfg['window'])}</code>）",
+                parse_mode="HTML",
+                thread_id=norm_tid,
+            )
+            return
         parsed = _parse_token_threshold(parts[1])
         if parsed is None:
-            send(chat_id, "用法：<code>/compact auto 160k</code>（范围支持 50k ~ 245k）",
-                 parse_mode="HTML", thread_id=norm_tid)
+            send(
+                chat_id,
+                "用法：<code>/compact auto 380k</code> 或 <code>/compact auto default</code>（范围支持 50k ~ 480k）",
+                parse_mode="HTML",
+                thread_id=norm_tid,
+            )
             return
         update_scope_state(skey, auto_compact=True, auto_compact_tokens=parsed)
         save_state()
@@ -19278,7 +19484,8 @@ def cmd_status(chat_id, thread_id=None, scope_key=None):
     effort = sc.get("effort") or ENV_BOT_EFFORT
     th_on = sc.get("thinking", True)
     ac_on = bool(sc.get("auto_compact", True))
-    thresh = int(sc.get("auto_compact_tokens") or DEFAULT_AUTO_COMPACT_TOKENS)
+    ac_cfg = _resolve_scope_auto_compact_settings(skey, model=model)
+    thresh = ac_cfg["threshold"]
     undo_cnt = len(sc.get("undo_stack") or [])
     has_retry = bool((sc.get("last_turn") or {}).get("prompt"))
 
@@ -19304,8 +19511,8 @@ def cmd_status(chat_id, thread_id=None, scope_key=None):
     stats = get_context_stats(conv)
     ctx_str = (
         f"<code>{format_tokens_k(stats['ctx_tokens'])}</code> / <code>{format_tokens_k(thresh)}</code> "
-        f"({'auto ON' if ac_on else 'auto OFF'} · {stats['checkpoints']} ckpts)"
-    ) if conv else "<code>0k</code>"
+        f"(窗口 {format_tokens_k(ac_cfg['window'])} · {'auto ON' if ac_on else 'auto OFF'} · {stats['checkpoints']} ckpts)"
+    ) if conv else f"<code>0k</code> (窗口 {format_tokens_k(ac_cfg['window'])} · 阈值 {format_tokens_k(thresh)})"
     proj_label = current_project(skey) or "default-cli-project"
     wdir_short = current_workdir(skey).replace(HOME, "~")
     bg_wait_sec = int(max(0.0, time.time() - active_waiting_bg_since)) if (active_waiting_bg and active_waiting_bg_since) else 0
@@ -19745,6 +19952,7 @@ def _run_guard_check_probe(timeout_s=None):
 
     env = dict(os.environ)
     _apply_agy_auto_update_env(env)
+    _apply_agy_auto_compact_env(env)
     env["AGY_INTERNAL_OBSERVER"] = "1"
     env.pop("AGY_VERIFY_GATE_NESTED", None)
     cmd = [
@@ -20642,18 +20850,33 @@ def _handle_callback_resolved(cb):
                text=panel_text, parse_mode="HTML", reply_markup=panel_kb)
 
     elif data.startswith("compact:thresh:"):
-        try:
-            preset_val = int(data.split(":")[2])
-        except Exception:
-            preset_val = DEFAULT_AUTO_COMPACT_TOKENS
-        update_scope_state(skey, auto_compact=True, auto_compact_tokens=preset_val)
-        save_state()
-        tg("answerCallbackQuery", callback_query_id=cb_id,
-           text=f"自动压缩阈值已设为 {format_tokens_k(preset_val)}")
-        if msg_id:
-            panel_text, panel_kb = build_context_panel(scope_key=skey)
-            tg("editMessageText", chat_id=chat_id, message_id=msg_id,
-               text=panel_text, parse_mode="HTML", reply_markup=panel_kb)
+        parts_cb = data.split(":")
+        raw_val = parts_cb[2].strip().lower() if len(parts_cb) == 3 else ""
+        if raw_val in ("default", "reset"):
+            update_scope_state(skey, auto_compact=True, auto_compact_tokens=None)
+            save_state()
+            ac_cfg = _resolve_scope_auto_compact_settings(skey)
+            tg("answerCallbackQuery", callback_query_id=cb_id,
+               text=f"已恢复按模型默认阈值 ({format_tokens_k(ac_cfg['threshold'])})")
+            if msg_id:
+                panel_text, panel_kb = build_context_panel(scope_key=skey)
+                tg("editMessageText", chat_id=chat_id, message_id=msg_id,
+                   text=panel_text, parse_mode="HTML", reply_markup=panel_kb)
+        else:
+            preset_val = agent_driver.parse_auto_compact_override_env(raw_val)
+            if preset_val is None:
+                tg("answerCallbackQuery", callback_query_id=cb_id,
+                   text="❌ 无效的自动压缩阈值（允许 50k ~ 480k 或 default）",
+                   show_alert=True)
+            else:
+                update_scope_state(skey, auto_compact=True, auto_compact_tokens=preset_val)
+                save_state()
+                tg("answerCallbackQuery", callback_query_id=cb_id,
+                   text=f"自动压缩阈值已设为 {format_tokens_k(preset_val)}")
+                if msg_id:
+                    panel_text, panel_kb = build_context_panel(scope_key=skey)
+                    tg("editMessageText", chat_id=chat_id, message_id=msg_id,
+                       text=panel_text, parse_mode="HTML", reply_markup=panel_kb)
 
     elif data == "action:model":
         tg("answerCallbackQuery", callback_query_id=cb_id)

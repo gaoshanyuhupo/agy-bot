@@ -3425,5 +3425,641 @@ class TestTelegram429FloodWaitCircuitBreaker(unittest.TestCase):
             self.assertTrue(compact_calls[0].get("untrusted"))
 
 
+class TestModelAwareContextWindowAndCompact(unittest.TestCase):
+    """AC1-AC5: 512K model-aware context windows, compact commands/callbacks, env fail-closed, and v3 migration."""
+
+    @staticmethod
+    def _load_clean_bridge(tmp: str, extra_env: dict[str, str | None] | None = None):
+        env_patch: dict[str, str] = {
+            "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
+            "AGY_BOT_PROFILES_DIR": os.path.join(tmp, "bot_profiles"),
+            "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+            "AGY_TG_WORKDIR": os.path.join(tmp, "workdir"),
+            "AGY_TG_LOCK_DIR": os.path.join(tmp, "locks"),
+            "AGY_TG_ALLOWED_CHATS": "123456789,-1001234567890",
+            "AGY_TG_ALLOWED_USERS": "123456789",
+            "AGY_TG_ADMIN_USERS": "123456789",
+            "AGY_TG_BOT_TOKEN": "123456789:EXAMPLE_COMPACT_TEST_TOKEN_01",
+            "AGY_TG_ENV_FILE": os.path.join(tmp, "nonexistent.env"),
+            "AGY_BOT_CHAIN": "",
+            "AGY_BOT_ORIGIN_MSG_ID": "0",
+            "AGY_BOT_MENTION_HOP": "0",
+        }
+        unset_keys = [
+            "AGY_TG_AUTO_COMPACT_TOKENS",
+            "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+            "AGY_TG_BOT_MODEL",
+            "AGY_TG_BOT_EFFORT",
+        ]
+        if extra_env:
+            for k, v in extra_env.items():
+                if v is None:
+                    if k not in unset_keys:
+                        unset_keys.append(k)
+                    env_patch.pop(k, None)
+                else:
+                    env_patch[k] = v
+                    if k in unset_keys:
+                        unset_keys.remove(k)
+        with mock.patch.dict(os.environ, env_patch, clear=False):
+            for k in unset_keys:
+                os.environ.pop(k, None)
+            import bot_bus  # noqa: E402
+            import bridge  # noqa: E402
+
+            importlib.reload(bot_bus)
+            importlib.reload(bridge)
+            os.makedirs(bridge.WORKDIR, exist_ok=True)
+            os.makedirs(bridge.UPLOADDIR, exist_ok=True)
+            return bridge
+
+    def test_ac1_model_aware_context_window_and_dynamic_default_follow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self._load_clean_bridge(tmp)
+            self.assertEqual(254000, bridge.AGY_HARD_COMPACT_CEILING)
+
+            models_512k = (
+                "gemini-4-neon",
+                "gemini-4-neon-low",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-high",
+                "GEMINI-4-NEON-XHIGH",
+                "gemini-helium",
+                "gemini-helium-low",
+                "gemini-helium-medium",
+                "gemini-helium-high",
+                "GEMINI-HELIUM-XHIGH",
+                "gemini-pro-orchestrator-neon",
+                "gemini-pro-orchestrator-neon-high",
+                "GEMINI-PRO-ORCHESTRATOR-NEON",
+                "Gemini 4 Neon",
+                "Gemini 4 Neon (Low)",
+                "Gemini 4 Neon (High)",
+                "Gemini Helium",
+                "Gemini Helium (Medium)",
+                "Gemini Helium (XHigh)",
+                "Orchestrator (Neon)",
+                "Orchestrator (Neon) (High)",
+            )
+            for m in models_512k:
+                with self.subTest(model_512k=m):
+                    self.assertEqual((512000, 500000, 380000), bridge._resolve_model_context_profile(m))
+
+            models_std = (
+                "gemini-4-hydrogen",
+                "gemini-4-hydrogen-high",
+                "gemini-4-carbon",
+                "gemini-4-carbon-high",
+                "gemini-pro-orchestrator-carbon",
+                "gemini-pro-orchestrator",
+                "gw:relay/gemini-4-neon",
+                "gw:relay/gemini-helium-high",
+                "vendor/gemini-4-neon",
+                "gemini 4 neon-fake",
+                "gemini helium fake",
+                "orchestrator (neon) fake",
+                "Gemini 4 Neon ()",
+                "Gemini 4 Neon (fake)",
+                "Gemini 4 Neon (High) fake",
+                "Gemini Helium (XHigh) extra",
+                None,
+                "",
+                "m",
+            )
+            for m in models_std:
+                with self.subTest(model_std=m):
+                    self.assertEqual((254000, 254000, 140000), bridge._resolve_model_context_profile(m))
+
+            # Uncustomized scope dynamically tracks active model switch
+            skey = bridge.scope_key_for(123456789, None)
+            self.assertIsNone(bridge.get_scope_value(skey, "auto_compact_tokens"))
+            bridge.update_scope_state(skey, model="gemini-4-hydrogen-high")
+            self.assertEqual(140000, bridge._resolve_scope_auto_compact_settings(skey)["threshold"])
+            bridge.update_scope_state(skey, model="gemini-4-neon-high")
+            self.assertEqual(380000, bridge._resolve_scope_auto_compact_settings(skey)["threshold"])
+            bridge.update_scope_state(skey, model="gemini-helium-xhigh")
+            self.assertEqual(380000, bridge._resolve_scope_auto_compact_settings(skey)["threshold"])
+            bridge.update_scope_state(skey, model="gw:relay/gemini-4-neon")
+            self.assertEqual(140000, bridge._resolve_scope_auto_compact_settings(skey)["threshold"])
+
+    def test_ac2_parse_token_threshold_and_cmd_compact_auto_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self._load_clean_bridge(tmp)
+            self.assertEqual(480000, bridge._parse_token_threshold("480k"))
+            self.assertEqual(50000, bridge._parse_token_threshold("50k"))
+            self.assertEqual(380000, bridge._parse_token_threshold("380k"))
+            for bad in (
+                "481k",
+                "49k",
+                "-100k",
+                "-1",
+                "0",
+                "NaN",
+                "inf",
+                "abc",
+                "",
+                "480001",
+                "49999",
+                "9" * 308 + "k",
+                "9" * 308 + "m",
+                "9" * 400,
+                "9" * 400 + "k",
+            ):
+                with self.subTest(bad=bad):
+                    self.assertIsNone(bridge._parse_token_threshold(bad))
+
+            chat_id = 123456789
+            skey = bridge.scope_key_for(chat_id, None)
+            bridge.update_scope_state(skey, model="gemini-4-neon-high", auto_compact_tokens=200000)
+
+            sent: list[str] = []
+            with (
+                mock.patch.object(bridge, "send", side_effect=lambda _c, txt, **_kw: sent.append(txt)),
+                mock.patch.object(bridge, "save_state") as m_save,
+            ):
+                for bad_arg in ("481k", "49k", "-100k", "0", "NaN"):
+                    bridge.cmd_compact(chat_id, f"auto {bad_arg}", scope_key=skey)
+                    self.assertEqual(200000, bridge.get_scope_value(skey, "auto_compact_tokens"))
+                    self.assertIn("480k", sent[-1])
+                m_save.assert_not_called()
+
+                # Valid `auto 480k` and shorthand `380k`
+                bridge.cmd_compact(chat_id, "auto 480k", scope_key=skey)
+                self.assertEqual(480000, bridge.get_scope_value(skey, "auto_compact_tokens"))
+                bridge.cmd_compact(chat_id, "380k", scope_key=skey)
+                self.assertEqual(380000, bridge.get_scope_value(skey, "auto_compact_tokens"))
+                self.assertEqual(2, m_save.call_count)
+
+                # `/compact auto default` clears explicit override & restores dynamic tracking
+                bridge.cmd_compact(chat_id, "auto default", scope_key=skey)
+                self.assertIsNone(bridge.get_scope_value(skey, "auto_compact_tokens"))
+                self.assertEqual(3, m_save.call_count)
+                self.assertEqual(380000, bridge._resolve_scope_auto_compact_settings(skey)["threshold"])
+                bridge.update_scope_state(skey, model="gemini-4-hydrogen-high")
+                self.assertEqual(140000, bridge._resolve_scope_auto_compact_settings(skey)["threshold"])
+
+                # `/compact auto reset` alias also clears explicit override
+                bridge.cmd_compact(chat_id, "auto 300k", scope_key=skey)
+                self.assertEqual(300000, bridge.get_scope_value(skey, "auto_compact_tokens"))
+                bridge.cmd_compact(chat_id, "auto reset", scope_key=skey)
+                self.assertIsNone(bridge.get_scope_value(skey, "auto_compact_tokens"))
+
+    def test_ac3_compact_thresh_callback_and_env_fail_closed_and_gateway_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self._load_clean_bridge(tmp)
+            chat_id = 123456789
+            skey = bridge.scope_key_for(chat_id, None)
+            bridge.update_scope_state(skey, model="gemini-4-neon-high", auto_compact_tokens=200000)
+
+            tg_calls: list[tuple] = []
+            with (
+                mock.patch.object(bridge, "tg", side_effect=lambda *a, **kw: tg_calls.append((a, kw))),
+                mock.patch.object(bridge, "save_state") as m_save,
+            ):
+                for forged in (
+                    "compact:thresh:-1",
+                    "compact:thresh:0",
+                    "compact:thresh:1000",
+                    "compact:thresh:9999999",
+                    "compact:thresh:abc",
+                    "compact:thresh:100000:extra",
+                ):
+                    with self.subTest(forged=forged):
+                        tg_calls.clear()
+                        cb = {
+                            "id": "cb-forged",
+                            "from": {"id": chat_id, "username": "admin"},
+                            "message": {"message_id": 10, "chat": {"id": chat_id, "type": "private"}},
+                            "data": forged,
+                        }
+                        bridge.handle_callback(cb)
+                        self.assertEqual(200000, bridge.get_scope_value(skey, "auto_compact_tokens"))
+                        m_save.assert_not_called()
+                        self.assertTrue(
+                            any(a and a[0] == "answerCallbackQuery" and kw.get("show_alert") for a, kw in tg_calls),
+                            f"Expected alert rejection for {forged}",
+                        )
+
+                # Valid numeric callback & default callback persist cleanly
+                cb_ok = {
+                    "id": "cb-ok",
+                    "from": {"id": chat_id, "username": "admin"},
+                    "message": {"message_id": 10, "chat": {"id": chat_id, "type": "private"}},
+                    "data": "compact:thresh:380000",
+                }
+                bridge.handle_callback(cb_ok)
+                self.assertEqual(380000, bridge.get_scope_value(skey, "auto_compact_tokens"))
+                self.assertEqual(1, m_save.call_count)
+
+                cb_def = {
+                    "id": "cb-def",
+                    "from": {"id": chat_id, "username": "admin"},
+                    "message": {"message_id": 10, "chat": {"id": chat_id, "type": "private"}},
+                    "data": "compact:thresh:default",
+                }
+                bridge.handle_callback(cb_def)
+                self.assertIsNone(bridge.get_scope_value(skey, "auto_compact_tokens"))
+                self.assertEqual(2, m_save.call_count)
+
+        # Env fail-closed on reload for AGY_TG_AUTO_COMPACT_TOKENS and AGY_CLI_AUTO_COMPACT_OVERRIDE
+        for raw_bad in ("", "abc", "-50", "1000", "9999999"):
+            with tempfile.TemporaryDirectory() as tmp_env, self.subTest(raw_bad=raw_bad):
+                br = self._load_clean_bridge(
+                    tmp_env,
+                    {
+                        "AGY_TG_AUTO_COMPACT_TOKENS": raw_bad,
+                        "AGY_CLI_AUTO_COMPACT_OVERRIDE": raw_bad,
+                    },
+                )
+                self.assertIsNone(br.ENV_AUTO_COMPACT_TOKENS_OVERRIDE)
+                self.assertIsNone(br.ENV_CLI_AUTO_COMPACT_OVERRIDE)
+                self.assertEqual(140000, br.DEFAULT_AUTO_COMPACT_TOKENS)
+                sk = br.scope_key_for(123456789, None)
+                br.update_scope_state(sk, model="gemini-4-neon-high")
+                self.assertEqual(380000, br._resolve_scope_auto_compact_settings(sk)["threshold"])
+
+        with tempfile.TemporaryDirectory() as tmp_valid:
+            br_ok = self._load_clean_bridge(
+                tmp_valid,
+                {
+                    "AGY_TG_AUTO_COMPACT_TOKENS": "380000",
+                    "AGY_CLI_AUTO_COMPACT_OVERRIDE": "380000",
+                },
+            )
+            self.assertEqual(380000, br_ok.ENV_AUTO_COMPACT_TOKENS_OVERRIDE)
+            self.assertEqual(380000, br_ok.ENV_CLI_AUTO_COMPACT_OVERRIDE)
+            self.assertEqual(380000, br_ok.DEFAULT_AUTO_COMPACT_TOKENS)
+
+            # build_base_session_env drops invalid override and blocks gateway env_set injection
+            import agent_driver  # noqa: E402
+
+            sec_ctx = agent_driver.build_session_security_context("auto", scope_key="123456789", host=br_ok)
+            for bad_env in ("", "abc", "-50", "1000", "9999999"):
+                env_out = agent_driver.build_base_session_env(
+                    sec_ctx,
+                    scope_key="123456789",
+                    base_env={"AGY_CLI_AUTO_COMPACT_OVERRIDE": bad_env},
+                    exec_plan={"kind": "gateway", "env_set": {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "380000"}},
+                    apply_agy_auto_update=True,
+                    host=br_ok,
+                )
+                self.assertNotIn("AGY_CLI_AUTO_COMPACT_OVERRIDE", env_out)
+
+            # Valid override passes through and cannot be overwritten by gateway env_set
+            for host_arg in (br_ok, None):
+                env_valid = agent_driver.build_base_session_env(
+                    sec_ctx,
+                    scope_key="123456789",
+                    base_env={"AGY_CLI_AUTO_COMPACT_OVERRIDE": "380000"},
+                    exec_plan={"kind": "gateway", "env_set": {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "120000"}},
+                    apply_agy_auto_update=True,
+                    host=host_arg,
+                )
+                self.assertEqual("380000", env_valid.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+
+                env_injected = agent_driver.build_base_session_env(
+                    sec_ctx,
+                    scope_key="123456789",
+                    base_env={},
+                    exec_plan={"kind": "gateway", "env_set": {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "380000"}},
+                    apply_agy_auto_update=True,
+                    host=host_arg,
+                )
+                self.assertNotIn("AGY_CLI_AUTO_COMPACT_OVERRIDE", env_injected)
+
+                # Case / whitespace variant keys must be blocked from exec_plan and purged from base_env
+                variant_compact_keys = (
+                    "agy_cli_auto_compact_override",
+                    "Agy_Cli_Auto_Compact_Override",
+                    " AGY_CLI_AUTO_COMPACT_OVERRIDE",
+                    "AGY_CLI_AUTO_COMPACT_OVERRIDE ",
+                )
+                variant_update_keys = (
+                    "agy_cli_disable_auto_update",
+                    "Agy_Cli_Disable_Auto_Update",
+                    " AGY_CLI_DISABLE_AUTO_UPDATE",
+                )
+                for vkey in variant_compact_keys:
+                    with self.subTest(host=bool(host_arg), variant_compact_key=vkey):
+                        # Direct _apply_exec_env blocks injection and clears residual non-canonical keys
+                        direct_env = {vkey: "180000", "AGY_CLI_AUTO_COMPACT_OVERRIDE": "380000"}
+                        br_ok._apply_exec_env(direct_env, {"env_set": {vkey: "120000"}})
+                        self.assertNotIn(vkey, direct_env)
+                        self.assertEqual("380000", direct_env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+
+                        # build_base_session_env blocks injection and strips base_env variant
+                        env_var_clean = agent_driver.build_base_session_env(
+                            sec_ctx,
+                            scope_key="123456789",
+                            base_env={vkey: "380000"},
+                            exec_plan={"kind": "gateway", "env_set": {vkey: "120000"}},
+                            apply_agy_auto_update=True,
+                            host=host_arg,
+                        )
+                        self.assertFalse(
+                            any(k.strip().upper() == "AGY_CLI_AUTO_COMPACT_OVERRIDE" for k in env_var_clean),
+                            f"Residual compact variant leaked: {list(env_var_clean.keys())}",
+                        )
+
+                        # Valid canonical override survives while variants are purged
+                        env_var_keep = agent_driver.build_base_session_env(
+                            sec_ctx,
+                            scope_key="123456789",
+                            base_env={"AGY_CLI_AUTO_COMPACT_OVERRIDE": "380000", vkey: "120000"},
+                            exec_plan={"kind": "gateway", "env_set": {vkey: "100000"}},
+                            apply_agy_auto_update=True,
+                            host=host_arg,
+                        )
+                        self.assertEqual("380000", env_var_keep.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"))
+                        self.assertNotIn(vkey, env_var_keep)
+
+                for vkey in variant_update_keys:
+                    with self.subTest(host=bool(host_arg), variant_update_key=vkey):
+                        direct_env = {vkey: "0"}
+                        br_ok._apply_exec_env(direct_env, {"env_set": {vkey: "0"}})
+                        self.assertNotIn(vkey, direct_env)
+
+                        env_upd = agent_driver.build_base_session_env(
+                            sec_ctx,
+                            scope_key="123456789",
+                            base_env={vkey: "0"},
+                            exec_plan={"kind": "gateway", "env_set": {vkey: "0"}},
+                            apply_agy_auto_update=True,
+                            host=host_arg,
+                        )
+                        self.assertNotIn(vkey, env_upd)
+                        if host_arg is not None:
+                            self.assertEqual("1", env_upd.get("AGY_CLI_DISABLE_AUTO_UPDATE"))
+
+    def test_ac4_state_migration_v3_idempotency_and_env_templates(self):
+        # 1) Legacy flat states (180000 / 140000 / string variants -> dynamic None; custom 160000 preserved)
+        for raw_val, expected in (
+            (180000, None),
+            (140000, None),
+            ("180000", None),
+            ("140000", None),
+            (" 180000 ", None),
+            ("160000", 160000),
+            (160000, 160000),
+        ):
+            with tempfile.TemporaryDirectory() as tmp_flat, self.subTest(flat_val=raw_val):
+                st_path = Path(tmp_flat) / "state.json"
+                st_path.write_text(
+                    json.dumps({"auto_compact": True, "auto_compact_tokens": raw_val}),
+                    encoding="utf-8",
+                )
+                br = self._load_clean_bridge(tmp_flat)
+                prim_sc = br.get_scope_state(br.PRIMARY_SCOPE_KEY)
+                self.assertEqual(expected, prim_sc.get("auto_compact_tokens"))
+                self.assertTrue(prim_sc.get("auto_compact_v3_migrated"))
+
+        # 2) Multi-scope migration + idempotent reload after explicit re-set to 180000/140000
+        with tempfile.TemporaryDirectory() as tmp_multi:
+            st_path = Path(tmp_multi) / "state.json"
+            st_path.write_text(
+                json.dumps({
+                    "primary_scope": "scope_a",
+                    "scopes": {
+                        "scope_a": {"auto_compact": True, "auto_compact_tokens": 180000, "model": "gemini-4-neon-high"},
+                        "scope_b": {"auto_compact": True, "auto_compact_tokens": 140000, "model": "gemini-helium-high"},
+                        "scope_c": {"auto_compact": True, "auto_compact_tokens": 160000, "model": "gemini-4-neon-high"},
+                        "scope_d": {"auto_compact": True, "auto_compact_tokens": 220000, "model": "gemini-4-hydrogen-high"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            br = self._load_clean_bridge(tmp_multi)
+            self.assertIsNone(br.get_scope_value("scope_a", "auto_compact_tokens"))
+            self.assertIsNone(br.get_scope_value("scope_b", "auto_compact_tokens"))
+            self.assertEqual(160000, br.get_scope_value("scope_c", "auto_compact_tokens"))
+            self.assertEqual(220000, br.get_scope_value("scope_d", "auto_compact_tokens"))
+            self.assertEqual(380000, br._resolve_scope_auto_compact_settings("scope_a")["threshold"])
+            self.assertEqual(380000, br._resolve_scope_auto_compact_settings("scope_b")["threshold"])
+
+            # User explicitly sets scope_a back to 180000 and scope_b to 140000 after v3 migration
+            br.update_scope_state("scope_a", auto_compact_tokens=180000)
+            br.update_scope_state("scope_b", auto_compact_tokens=140000)
+            br.save_state()
+
+            # Second restart reload must NOT wipe user's explicit 180000 / 140000
+            br2 = self._load_clean_bridge(tmp_multi)
+            self.assertEqual(180000, br2.get_scope_value("scope_a", "auto_compact_tokens"))
+            self.assertEqual(140000, br2.get_scope_value("scope_b", "auto_compact_tokens"))
+            self.assertEqual(160000, br2.get_scope_value("scope_c", "auto_compact_tokens"))
+            self.assertEqual(220000, br2.get_scope_value("scope_d", "auto_compact_tokens"))
+
+        # 3) Templates must NOT contain uncommented AGY_TG_AUTO_COMPACT_TOKENS=180000
+        env_example = (REPO_ROOT / "bridge" / ".env.example").read_text(encoding="utf-8")
+        uncommented_example = [
+            ln.strip() for ln in env_example.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        self.assertFalse(
+            any(ln.startswith("AGY_TG_AUTO_COMPACT_TOKENS=") for ln in uncommented_example),
+            "bridge/.env.example must keep AGY_TG_AUTO_COMPACT_TOKENS commented",
+        )
+        import cli as bridge_cli  # noqa: E402
+
+        uncommented_fallback = [
+            ln.strip() for ln in bridge_cli._FALLBACK_ENV_TEMPLATE.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        self.assertFalse(
+            any(ln.startswith("AGY_TG_AUTO_COMPACT_TOKENS=") for ln in uncommented_fallback),
+            "bridge/cli.py _FALLBACK_ENV_TEMPLATE must keep AGY_TG_AUTO_COMPACT_TOKENS commented",
+        )
+
+    def test_ac5_context_panel_status_and_dynamic_danger_floor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self._load_clean_bridge(tmp)
+            import agent_driver  # noqa: E402
+
+            chat_id = 123456789
+            skey = bridge.scope_key_for(chat_id, None)
+            bridge.update_scope_state(skey, conversation_id="conv-ctx-512k", model="gemini-4-neon-high")
+            fake_stats = {
+                "exists": True,
+                "ctx_tokens": 200000,
+                "raw_ctx_tokens": 200000,
+                "just_compacted": False,
+                "steps_since_ckpt": 12,
+                "turns_since_ckpt": 4,
+                "checkpoints": 1,
+                "total_lines": 50,
+            }
+            with mock.patch.object(bridge, "get_context_stats", return_value=fake_stats):
+                text_512k, kb_512k = bridge.build_context_panel(scope_key=skey)
+            self.assertNotIn("~254k", text_512k)
+            self.assertIn("512k", text_512k)
+            self.assertIn("380k", text_512k)
+            self.assertIn("模型默认", text_512k)
+            cb_datas_512k = [btn["callback_data"] for row in kb_512k["inline_keyboard"] for btn in row]
+            self.assertIn("compact:thresh:default", cb_datas_512k)
+            for cbd in cb_datas_512k:
+                if cbd.startswith("compact:thresh:") and cbd != "compact:thresh:default":
+                    self.assertIsNotNone(agent_driver.parse_auto_compact_override_env(cbd.split(":")[2]))
+
+            # Standard model panel & /status
+            bridge.update_scope_state(skey, model="gemini-4-neon-high")
+            status_msgs: list[str] = []
+            with (
+                mock.patch.object(bridge, "get_context_stats", return_value=fake_stats),
+                mock.patch.object(bridge, "send", side_effect=lambda _c, txt, **_kw: status_msgs.append(txt)),
+                mock.patch.object(bridge, "make_status_keyboard", return_value={"inline_keyboard": []}),
+            ):
+                bridge.cmd_status(chat_id, scope_key=skey)
+            self.assertIn("380k", status_msgs[-1])
+            self.assertIn("512k", status_msgs[-1])
+
+            bridge.update_scope_state(skey, model="gemini-4-hydrogen-high")
+            with mock.patch.object(bridge, "get_context_stats", return_value=fake_stats):
+                text_std, kb_std = bridge.build_context_panel(scope_key=skey)
+            self.assertIn("254k", text_std)
+            self.assertIn("140k", text_std)
+            self.assertIn("模型默认", text_std)
+            with (
+                mock.patch.object(bridge, "get_context_stats", return_value=fake_stats),
+                mock.patch.object(bridge, "send", side_effect=lambda _c, txt, **_kw: status_msgs.append(txt)),
+                mock.patch.object(bridge, "make_status_keyboard", return_value={"inline_keyboard": []}),
+            ):
+                bridge.cmd_status(chat_id, scope_key=skey)
+            self.assertIn("140k", status_msgs[-1])
+            self.assertIn("254k", status_msgs[-1])
+            cb_datas_std = [btn["callback_data"] for row in kb_std["inline_keyboard"] for btn in row]
+            self.assertIn("compact:thresh:default", cb_datas_std)
+            for cbd in cb_datas_std:
+                if cbd.startswith("compact:thresh:") and cbd != "compact:thresh:default":
+                    self.assertIsNotNone(agent_driver.parse_auto_compact_override_env(cbd.split(":")[2]))
+
+            # 512K model dynamic danger_floor in _maybe_post_turn_auto_compact
+            conv = "conv-512k-danger-001"
+            sent_calls: list[tuple] = []
+
+            class _DummyStreamer:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def set_status_override(self, _text):
+                    pass
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            stats_240k = {"exists": True, "raw_ctx_tokens": 240000, "total_lines": 120}
+            stats_495k = {"exists": True, "raw_ctx_tokens": 495000, "total_lines": 120}
+            with (
+                mock.patch.object(bridge, "LiveDraftStreamer", _DummyStreamer),
+                mock.patch.object(bridge, "tg_send_in_route", side_effect=lambda *a, **kw: sent_calls.append((a, kw))),
+                mock.patch.object(bridge, "_execute_compact_on_session", return_value=(False, 1.0, "502")),
+            ):
+                with mock.patch.object(bridge, "should_auto_compact", return_value=(True, stats_240k)):
+                    for _ in range(3):
+                        bridge._maybe_post_turn_auto_compact(
+                            chat_id, conv, "auto", "gemini-4-neon-high", "high", scope_key=skey
+                        )
+                self.assertEqual([], sent_calls)
+                self.assertEqual(3, bridge._auto_compact_fail_streak.get(conv))
+
+                with mock.patch.object(bridge, "should_auto_compact", return_value=(True, stats_495k)):
+                    bridge._maybe_post_turn_auto_compact(
+                        chat_id, conv, "auto", "gemini-4-neon-high", "high", scope_key=skey
+                    )
+                self.assertEqual(1, len(sent_calls))
+                warn_text = sent_calls[-1][1]["text"]
+                self.assertNotIn("⚠️", warn_text)
+                self.assertIn("/new", warn_text)
+                self.assertIn("/compact", warn_text)
+
+    def test_ac1_ac5_should_auto_compact_active_model_override_and_failover(self):
+        """Bidirectional regression: should_auto_compact & callers follow active/override/failover model."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = self._load_clean_bridge(tmp)
+            chat_id = 123456789
+            skey = bridge.scope_key_for(chat_id, None)
+            conv = "conv-model-aware-compact-01"
+            stats_200k = {
+                "exists": True,
+                "ctx_tokens": 200000,
+                "raw_ctx_tokens": 200000,
+                "just_compacted": False,
+                "steps_since_ckpt": 12,
+                "turns_since_ckpt": 4,
+                "checkpoints": 1,
+                "total_lines": 50,
+            }
+
+            class _DummyStreamer:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def set_status_override(self, _text):
+                    pass
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            # Case A: scope saved gemini-4-hydrogen-high (140k), override_model=gemini-4-neon-high (380k)
+            # At 200k tokens, must NOT false-trigger auto-compact when active model is 512K.
+            bridge.update_scope_state(skey, model="gemini-4-hydrogen-high", auto_compact=True, auto_compact_tokens=None)
+            with mock.patch.object(bridge, "get_context_stats", return_value=stats_200k):
+                need_scope_default, _ = bridge.should_auto_compact(conv, scope_key=skey)
+                self.assertTrue(need_scope_default)
+                need_override_512k, _ = bridge.should_auto_compact(conv, scope_key=skey, model="gemini-4-neon-high")
+                self.assertFalse(need_override_512k)
+
+                with (
+                    mock.patch.object(bridge, "LiveDraftStreamer", _DummyStreamer),
+                    mock.patch.object(bridge, "_execute_compact_on_session") as m_exec,
+                ):
+                    bridge._maybe_post_turn_auto_compact(
+                        chat_id, conv, "auto", "gemini-4-neon-high", "high", scope_key=skey
+                    )
+                    m_exec.assert_not_called()
+
+            # Case B: scope saved gemini-4-neon-high (380k), failover to active_model=gemini-4-hydrogen-high (140k)
+            # At 200k tokens, MUST trigger auto-compact when failover model is 254K.
+            bridge.update_scope_state(skey, model="gemini-4-neon-high", auto_compact=True, auto_compact_tokens=None)
+            with mock.patch.object(bridge, "get_context_stats", return_value=stats_200k):
+                need_scope_512k, _ = bridge.should_auto_compact(conv, scope_key=skey)
+                self.assertFalse(need_scope_512k)
+                need_failover_std, _ = bridge.should_auto_compact(conv, scope_key=skey, model="gemini-4-hydrogen-high")
+                self.assertTrue(need_failover_std)
+
+                with (
+                    mock.patch.object(bridge, "LiveDraftStreamer", _DummyStreamer),
+                    mock.patch.object(bridge, "tg_send_in_route"),
+                    mock.patch.object(bridge, "_execute_compact_on_session", return_value=(True, 1.0, "")) as m_exec,
+                ):
+                    bridge._maybe_post_turn_auto_compact(
+                        chat_id, conv, "auto", "gemini-4-hydrogen-high", "high", scope_key=skey
+                    )
+                    m_exec.assert_called_once()
+
+            # Case C: provider reply gate forwards `model` into should_auto_compact
+            bridge.update_scope_state(skey, model="gemini-4-hydrogen-high", auto_compact=True, auto_compact_tokens=None)
+            fake_caps = mock.MagicMock(supports_transcript_liveness=True, supports_compact=True)
+            fake_sess = mock.MagicMock(cid=conv, capabilities=fake_caps, readonly=False, trust_level="owner")
+            fake_before = mock.MagicMock(replies=1, lines=50, checkpoint_line=10, last_error_line=0)
+            with (
+                mock.patch.object(bridge, "_reply_gate_limit", return_value=80),
+                mock.patch.object(bridge, "_reply_gate_shared_history", return_value=(fake_before, [])),
+                mock.patch.object(bridge, "_reply_gate_remember"),
+                mock.patch.object(bridge, "get_context_stats", return_value=stats_200k),
+                mock.patch.object(bridge, "should_auto_compact", wraps=bridge.should_auto_compact) as spy_should,
+            ):
+                _s, compacted, err = bridge._guard_provider_reply_task(
+                    fake_sess, conv=conv, scope_key=skey, model="gemini-4-neon-high"
+                )
+                self.assertFalse(compacted)
+                self.assertIsNone(err)
+                spy_should.assert_called_once_with(conv, scope_key=skey, model="gemini-4-neon-high")
+
+
 if __name__ == "__main__":
     unittest.main()

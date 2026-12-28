@@ -798,6 +798,46 @@ def enforce_readonly_cli_args(cmd: Sequence[str], sec_ctx: SessionSecurityContex
     return args
 
 
+AUTO_COMPACT_MIN_TOKENS = 50000
+AUTO_COMPACT_MAX_TOKENS = 480000
+_STRICT_UINT_RE = re.compile(r"^[0-9]+$")
+
+
+def parse_auto_compact_override_env(raw: Any) -> Optional[int]:
+    """Strictly parse an auto-compact token threshold from an env/callback value (fail-closed)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s or not _STRICT_UINT_RE.match(s):
+        return None
+    try:
+        val = int(s, 10)
+    except (TypeError, ValueError):
+        return None
+    if AUTO_COMPACT_MIN_TOKENS <= val <= AUTO_COMPACT_MAX_TOKENS:
+        return val
+    return None
+
+
+_PROTECTED_CHILD_ENV_KEYS = frozenset((
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+))
+
+
+def _is_protected_child_env_key(key: Any) -> bool:
+    return str(key).strip().upper() in _PROTECTED_CHILD_ENV_KEYS
+
+
+def _pop_env_key_variants(env: Dict[str, str], canonical_key: str, *, keep_canonical: bool = False) -> None:
+    target = canonical_key.strip().upper()
+    for k in list(env.keys()):
+        if keep_canonical and k == canonical_key:
+            continue
+        if str(k).strip().upper() == target:
+            env.pop(k, None)
+
+
 def build_base_session_env(
     sec_ctx: SessionSecurityContext,
     *,
@@ -816,12 +856,16 @@ def build_base_session_env(
 ) -> Dict[str, str]:
     """Build hardened child-process environment shared by all Agent Drivers.
 
-    Security-critical variables (`AGY_CLI_DISABLE_AUTO_UPDATE`, bot isolation env,
-    `AGY_BOT_BUS_ENABLE`, `AGY_RBAC_ROLE`, `AGY_TRUST_LEVEL`, `AGY_BOT_TEAM_ID`,
-    `AGY_AGENT_ORIGIN`, and untrusted readonly-memory flags) are applied AFTER
-    `exec_plan` so gateway/model overrides can never weaken isolation.
+    Security-critical variables (`AGY_CLI_DISABLE_AUTO_UPDATE`,
+    `AGY_CLI_AUTO_COMPACT_OVERRIDE`, bot isolation env, `AGY_BOT_BUS_ENABLE`,
+    `AGY_RBAC_ROLE`, `AGY_TRUST_LEVEL`, `AGY_BOT_TEAM_ID`, `AGY_AGENT_ORIGIN`,
+    and untrusted readonly-memory flags) are applied AFTER `exec_plan` so
+    gateway/model overrides can never weaken isolation.
     """
     env = dict(os.environ if base_env is None else base_env)
+    base_compact_override = env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+    _pop_env_key_variants(env, "AGY_CLI_AUTO_COMPACT_OVERRIDE")
+    _pop_env_key_variants(env, "AGY_CLI_DISABLE_AUTO_UPDATE", keep_canonical=True)
 
     if exec_plan is not None:
         apply_exec = _host_attr("_apply_exec_env", None, host=host)
@@ -833,19 +877,25 @@ def build_base_session_env(
             env_set = (exec_plan or {}).get("env_set") or {}
             if isinstance(env_set, dict):
                 for k, v in env_set.items():
-                    if k == "AGY_CLI_DISABLE_AUTO_UPDATE":
+                    if _is_protected_child_env_key(k):
                         continue
                     env[str(k)] = str(v)
         if (not apply_agy_auto_update) or (exec_plan or {}).get("kind") != "gateway":
             for k in [key for key in list(env.keys()) if key.startswith("AGY_LLM_GATEWAY_")]:
                 env.pop(k, None)
 
+    _pop_env_key_variants(env, "AGY_CLI_AUTO_COMPACT_OVERRIDE")
+    valid_compact_override = parse_auto_compact_override_env(base_compact_override)
+    if valid_compact_override is not None:
+        env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(valid_compact_override)
+
     if apply_agy_auto_update:
+        _pop_env_key_variants(env, "AGY_CLI_DISABLE_AUTO_UPDATE", keep_canonical=True)
         apply_upd = _host_attr("_apply_agy_auto_update_env", None, host=host)
         if callable(apply_upd):
             apply_upd(env)
     else:
-        env.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)
+        _pop_env_key_variants(env, "AGY_CLI_DISABLE_AUTO_UPDATE")
 
     home = _host_attr("HOME", os.path.expanduser("~"), host=host)
     env["PATH"] = os.path.join(home, ".local/bin") + ":" + env.get("PATH", "")

@@ -30,6 +30,7 @@ _MODEL_SETTINGS_RE = re.compile(r"Model Selection` from .+? to (.+?)\. No need")
 _MODEL_LABELS = {
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-helium": "Gemini Helium",
     "gemini-4-neon": "Gemini 4 Neon",
     "gemini-4-carbon": "Gemini 4 Carbon",
     "gemini-4-argon": "Gemini 4 Argon",
@@ -40,10 +41,21 @@ _MODEL_LABELS = {
     "gpt-oss-120b": "GPT-OSS 120B",
 }
 
+
+def format_model_label(family: str) -> str:
+    """返回可读的模型显示标签（支持原生与第三方 gateway:* 模型）"""
+    if family in _MODEL_LABELS:
+        return _MODEL_LABELS[family]
+    if isinstance(family, str) and family.startswith("gateway:"):
+        return f"🌐 {family[len('gateway:'):]}"
+    return str(family)
+
+
 # 官方定价表（美元 / 100万 Tokens）：(未缓存输入单价, 缓存读取单价, 输出单价)
 _MODEL_RATES = {
     "gemini-3.8-flash": (0.75, 0.075, 3.75),        # 90% 缓存折扣
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),       # 95% 缓存折扣
+    "gemini-helium": (1.50, 0.075, 7.50),           # 95% 缓存折扣
     "gemini-4-neon": (2.00, 0.10, 10.00),          # 历史价（2026-11-30 及以前）
     "gemini-4-carbon": (2.00, 0.10, 10.00),         # 95% 缓存折扣
     "gemini-4-argon": (2.00, 0.10, 10.00),          # 95% 缓存折扣
@@ -60,14 +72,23 @@ _DEFAULT_WEEKLY_RESET_UTC = (4, 23, 0)
 
 
 def canonical_model_family(raw_model: str) -> str:
-    """标准化模型名称归类到指定模型池"""
-    s = (raw_model or "").strip().lower()
+    """标准化模型名称归类到指定模型池（与 bridge/cost_usage.py 保持一致）"""
+    raw = (raw_model or "").strip()
+    s = raw.lower()
     if not s or s == "none":
         return "gemini-3.8-flash"
-    if "3.8" in s or "flash" in s:
+    if s.startswith("gw:"):
+        parts = raw.split(":", 2)
+        upstream = (parts[2] if len(parts) == 3 else raw).strip().lower()
+        return f"gateway:{upstream}" if upstream else "gateway:unknown"
+    if "/" in s:
+        return f"gateway:{s}"
+    if "gemini-3.8" in s or ("3.8" in s and "flash" in s) or ("gemini" in s and "flash" in s) or s.startswith("flash"):
         return "gemini-3.8-flash"
     if "hydrogen" in s:
         return "gemini-4-hydrogen"
+    if "helium" in s:
+        return "gemini-helium"
     if "orchestrator" in s:
         return "gemini-pro-orchestrator"
     if "argon" in s:
@@ -76,22 +97,24 @@ def canonical_model_family(raw_model: str) -> str:
         return "gemini-4-carbon"
     if "gemini-4-neon" in s or "gemini 4 neon" in s:
         return "gemini-4-neon"
-    if "opus" in s:
+    if ("claude" in s and "opus" in s and ("5-5" in s or "5.5" in s)) or s.startswith("claude-opus-5-5"):
         return "claude-opus-5-5"
-    if "sonnet" in s:
+    if ("claude" in s and "sonnet" in s and ("5-5" in s or "5.5" in s)) or s.startswith("claude-sonnet-5-5"):
         return "claude-sonnet-5-5"
     if "gpt-oss" in s or "120b" in s:
         return "gpt-oss-120b"
-    if "pro" in s:
+    if "gemini" in s and "pro" in s:
         return "gemini-3.1-pro"
-    return "gemini-3.8-flash"
+    return f"gateway:{s}"
 
 
 def get_model_rates(family: str, ymd_utc: str = "") -> tuple:
-    """获取指定模型单价 (入, 缓存读, 出) / 1M Tokens"""
+    """获取指定模型单价 (入, 缓存读, 出) / 1M Tokens；未知及第三方网关模型回退为 0.0"""
+    if isinstance(family, str) and family.startswith("gateway:"):
+        return (0.0, 0.0, 0.0)
     if family == "gemini-4-neon" and ymd_utc > "2026-11-30":
         return (4.00, 0.20, 20.00)
-    return _MODEL_RATES.get(family, (2.00, 0.10, 10.00))
+    return _MODEL_RATES.get(family, (0.0, 0.0, 0.0))
 
 
 def load_weekly_reset_anchor(config_path: str = DEFAULT_CONFIG_FILE) -> tuple:
@@ -317,7 +340,7 @@ def main():
             m_in = m["inp"] + m["ca"]
             m_cr = (m["ca"] * 100.0 / m_in) if m_in > 0 else 0.0
             result["models"][fam] = {
-                "label": _MODEL_LABELS.get(fam, fam),
+                "label": format_model_label(fam),
                 "tokens": m["inp"] + m["ca"] + m["out"],
                 "input_new": m["inp"],
                 "cache_read": m["ca"],
@@ -355,7 +378,7 @@ def main():
             mtot = m["inp"] + m["ca"] + m["out"]
             min_tot = m["inp"] + m["ca"]
             mcr = (m["ca"] * 100.0 / min_tot) if min_tot > 0 else 0.0
-            lbl = _MODEL_LABELS.get(fam, fam)
+            lbl = format_model_label(fam)
             cost_pct = (m["cost"] * 100.0 / totals["cost"]) if totals["cost"] > 0 else 0.0
             print(f"  • {lbl:<22} : {format_tokens(mtot):>9} | 缓 {mcr:4.1f}% | {format_usd(m['cost']):>8} ({cost_pct:4.1f}%)")
         print("=" * 64)

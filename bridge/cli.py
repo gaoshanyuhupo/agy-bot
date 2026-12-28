@@ -150,7 +150,8 @@ AGY_TG_STATE_FILE=$HOME/.agy-tg-bridge-state.json
 AGY_TG_RELOAD_FILE=/tmp/agy_bridge_reload
 AGY_TG_PRINT_TIMEOUT=30m
 AGY_TG_IDLE_TTL=2700
-AGY_TG_AUTO_COMPACT_TOKENS=180000
+# Optional fixed auto-compact threshold override (50000..480000); leave commented for model-aware defaults.
+# AGY_TG_AUTO_COMPACT_TOKENS=380000
 """
 
 _PI_MODELS_SKELETON: Dict[str, Any] = {

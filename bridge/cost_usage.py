@@ -25,6 +25,7 @@ DEFAULT_WEEKLY_RESET_UTC = (4, 23, 0)  # Friday 23:00 UTC
 MODEL_FAMILY_LABELS = {
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-helium": "Gemini Helium",
     "gemini-4-carbon": "Gemini 4 Carbon",
     "gemini-4-argon": "Gemini 4 Argon",
     "gemini-4-neon": "Gemini 4 Neon",
@@ -86,6 +87,8 @@ def canonical_model_family(raw_model):
         return "gemini-3.8-flash"
     if "hydrogen" in s:
         return "gemini-4-hydrogen"
+    if "helium" in s:
+        return "gemini-helium"
     if "orchestrator" in s:
         return "gemini-pro-orchestrator"
     if "argon" in s:
@@ -111,7 +114,7 @@ def google_model_rates_per_m(family, ymd_utc, prompt_tokens=0):
         return (0.0, 0.0, 0.0)
     if family == "gemini-3.8-flash":
         return (0.75, 0.075, 3.75) if ymd_utc <= "2026-12-31" else (1.50, 0.15, 7.50)
-    if family == "gemini-4-hydrogen":
+    if family in ("gemini-4-hydrogen", "gemini-helium"):
         return (1.50, 0.075, 7.50)
     if family in ("gemini-4-carbon", "gemini-4-argon", "gemini-4-neon", "gemini-pro-orchestrator"):
         return (2.00, 0.10, 10.00) if ymd_utc <= "2026-11-30" else (4.00, 0.20, 20.00)
