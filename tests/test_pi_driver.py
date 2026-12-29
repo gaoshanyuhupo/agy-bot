@@ -3686,5 +3686,340 @@ class TestPiDriverOneShotBP1ToBP6(unittest.TestCase):
             self.assertAlmostEqual(0.012, res["result_ev"]["usage"]["cost"]["total"], places=6)
 
 
+class TestPiThinkingProtocolPT1PT2PT7(unittest.TestCase):
+    """PT1, PT2, PT7: Pi thinking streaming, non-streaming fallback, redaction, caps, retry reset, and block boundaries."""
+
+    def test_pt1_streaming_dedup_non_streaming_fallback_redaction_and_caps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ghp = "ghp_" + ("A1b2C3d4" * 3)
+            fake_sk = "sk-" + ("Z9y8X7w6" * 3)
+            fake_pi = _write_fake_pi_script(
+                tmp,
+                "fake_pi_pt1",
+                f"""
+import json, sys
+out = sys.stdout.buffer
+inp = sys.stdin.buffer
+def send(obj):
+    out.write((json.dumps(obj, ensure_ascii=False) + "\\n").encode("utf-8"))
+    out.flush()
+
+while True:
+    raw = inp.readline()
+    if not raw:
+        break
+    cmd = json.loads(raw.decode("utf-8"))
+    ctype = cmd.get("type")
+    if ctype == "get_state":
+        send({{"id": cmd["id"], "type": "response", "command": "get_state", "success": True, "data": {{"sessionId": "pi-pt1-sess"}}}})
+    elif ctype == "prompt":
+        rid = cmd["id"]
+        msg = cmd.get("message", "")
+        send({{"id": rid, "type": "response", "command": "prompt", "success": True, "data": {{"disposition": "started"}}}})
+        if msg == "stream_dedup":
+            send({{"type": "message_start", "message": {{"role": "assistant", "content": []}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_start", "contentIndex": 0}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": 0, "delta": "A\\u2028"}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": 0, "delta": "B\\u2029"}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_end", "contentIndex": 0, "content": "A\\u2028B\\u2029"}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "contentIndex": 1, "delta": "OK"}}}})
+            send({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "thinking", "thinking": "A\\u2028B\\u2029"}}, {{"type": "text", "text": "OK"}}], "stopReason": "stop"}}}})
+            send({{"type": "agent_end", "messages": [], "willRetry": False}})
+            send({{"type": "agent_settled", "aborted": False}})
+        elif msg == "msg_end_fallback_redact":
+            send({{"type": "message_start", "message": {{"role": "assistant", "content": []}}}})
+            send({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "thinking", "thinking": "leak {fake_ghp} and {fake_sk}"}}, {{"type": "text", "text": "done"}}], "stopReason": "stop"}}}})
+            send({{"type": "agent_end", "messages": [], "willRetry": False}})
+            send({{"type": "agent_settled", "aborted": False}})
+        elif msg == "thinking_end_fallback_redact":
+            send({{"type": "message_start", "message": {{"role": "assistant", "content": []}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_start", "contentIndex": 0}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_end", "contentIndex": 0, "content": "end-only {fake_sk}"}}}})
+            send({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "thinking", "thinking": "end-only {fake_sk}"}}, {{"type": "text", "text": "done2"}}], "stopReason": "stop"}}}})
+            send({{"type": "agent_end", "messages": [], "willRetry": False}})
+            send({{"type": "agent_settled", "aborted": False}})
+        elif msg == "bounded_flood":
+            send({{"type": "message_start", "message": {{"role": "assistant", "content": []}}}})
+            for i in range(90):
+                send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_start", "contentIndex": i}}}})
+                send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": i, "delta": "X" * 2000}}}})
+            send({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "capped"}}], "stopReason": "stop"}}}})
+            send({{"type": "agent_end", "messages": [], "willRetry": False}})
+            send({{"type": "agent_settled", "aborted": False}})
+""",
+            )
+            sess = pi_driver.PiSession(
+                None, "auto", None, None, workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi]
+            )
+            try:
+                _collect_until(sess, lambda evs: any(e.get("event") == "init" for e in evs))
+
+                # 1. Streaming path: exact deltas, zero duplicate from thinking_end / message_end, U+2028/U+2029 preserved
+                sess.send_user_prompt("stream_dedup")
+                evs1 = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                th1 = [
+                    e["step_update"]["thinking_delta"]
+                    for e in evs1
+                    if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+                ]
+                self.assertEqual(th1, ["A\u2028", "B\u2029"])
+                self.assertEqual("".join(th1), "A\u2028B\u2029")
+
+                # 2. Non-streaming message_end fallback + secret redaction
+                sess.send_user_prompt("msg_end_fallback_redact")
+                evs2 = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                th2 = [
+                    e["step_update"]["thinking_delta"]
+                    for e in evs2
+                    if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+                ]
+                self.assertEqual(len(th2), 1)
+                self.assertNotIn(fake_ghp, th2[0])
+                self.assertNotIn(fake_sk, th2[0])
+                self.assertGreaterEqual(th2[0].count("[REDACTED]"), 2)
+
+                # 3. Non-streaming thinking_end fallback + no duplicate on message_end
+                sess.send_user_prompt("thinking_end_fallback_redact")
+                evs3 = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                th3 = [
+                    e["step_update"]["thinking_delta"]
+                    for e in evs3
+                    if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+                ]
+                self.assertEqual(len(th3), 1)
+                self.assertNotIn(fake_sk, th3[0])
+                self.assertIn("[REDACTED]", th3[0])
+
+                # 4. Memory/char hard upper bounds
+                sess.send_user_prompt("bounded_flood")
+                evs4 = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                th4 = [
+                    e["step_update"]["thinking_delta"]
+                    for e in evs4
+                    if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+                ]
+                self.assertLessEqual(sum(len(x) for x in th4), pi_driver._PI_MAX_THINKING_CHARS_PER_TURN)
+                self.assertLessEqual(len(th4), pi_driver._PI_MAX_THINKING_BLOCKS_PER_TURN)
+            finally:
+                sess.close(force=True)
+
+    def test_pt2_pt7_retry_resets_thinking_and_multi_block_emits_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pi = _write_fake_pi_script(
+                tmp,
+                "fake_pi_pt2_pt7",
+                r"""
+import json, sys
+out = sys.stdout.buffer
+inp = sys.stdin.buffer
+def send(obj):
+    out.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+    out.flush()
+
+while True:
+    raw = inp.readline()
+    if not raw:
+        break
+    cmd = json.loads(raw.decode("utf-8"))
+    ctype = cmd.get("type")
+    if ctype == "get_state":
+        send({"id": cmd["id"], "type": "response", "command": "get_state", "success": True, "data": {"sessionId": "pi-pt2-sess"}})
+    elif ctype == "prompt":
+        rid = cmd["id"]
+        msg = cmd.get("message", "")
+        send({"id": rid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+        if msg == "retry_flow":
+            # Attempt 1 fails after streaming thinking
+            send({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "stale-fail-thought"}})
+            send({"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "529 overloaded"}})
+            send({"type": "agent_end", "messages": [], "willRetry": True})
+            send({"type": "auto_retry_start", "attempt": 1})
+            send({"type": "auto_retry_end", "success": True, "attempt": 2})
+            # Attempt 2 succeeds with clean thinking on contentIndex 0 again
+            send({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "fresh-ok-thought"}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "contentIndex": 0, "content": "fresh-ok-thought"}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "ok"}})
+            send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "fresh-ok-thought"}, {"type": "text", "text": "ok"}], "stopReason": "stop"}})
+            send({"type": "agent_end", "messages": [], "willRetry": False})
+            send({"type": "agent_settled", "aborted": False})
+        elif msg == "multi_block":
+            send({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "思考1"}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "contentIndex": 0, "content": "思考1"}})
+            send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "思考1"}], "stopReason": "toolUse"}})
+            send({"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "read", "args": {"path": "a.py"}})
+            send({"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "read", "result": "ok", "isError": False, "durationMs": 20})
+            send({"type": "message_start", "message": {"role": "assistant", "content": []}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "思考2"}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "contentIndex": 0, "content": "思考2"}})
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "final"}})
+            send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "思考2"}, {"type": "text", "text": "final"}], "stopReason": "stop"}})
+            send({"type": "agent_end", "messages": [], "willRetry": False})
+            send({"type": "agent_settled", "aborted": False})
+""",
+            )
+            sess = pi_driver.PiSession(
+                None, "auto", None, None, workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi]
+            )
+            try:
+                _collect_until(sess, lambda evs: any(e.get("event") == "init" for e in evs))
+
+                # PT2: retry emits thinking_reset=True and fresh thought has no stale boundary
+                sess.send_user_prompt("retry_flow")
+                evs_retry = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                sus = [e["step_update"] for e in evs_retry if e.get("event") == "step_update"]
+                reset_indices = [i for i, su in enumerate(sus) if su.get("thinking_reset")]
+                self.assertEqual(len(reset_indices), 1)
+                after_reset_th = [
+                    su for su in sus[reset_indices[0] + 1:] if su.get("thinking_delta")
+                ]
+                self.assertEqual([su["thinking_delta"] for su in after_reset_th], ["fresh-ok-thought"])
+                self.assertFalse(after_reset_th[0].get("thinking_boundary", False))
+
+                # PT7: multi-block emits thinking_boundary=True on second block only
+                sess.send_user_prompt("multi_block")
+                evs_multi = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                th_sus = [
+                    e["step_update"]
+                    for e in evs_multi
+                    if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+                ]
+                self.assertEqual([su["thinking_delta"] for su in th_sus], ["思考1", "思考2"])
+                self.assertFalse(th_sus[0].get("thinking_boundary", False))
+                self.assertTrue(th_sus[1].get("thinking_boundary", False))
+            finally:
+                sess.close(force=True)
+
+    def test_b1_cross_chunk_split_secrets_redacted_in_pi_thinking_and_flushed_on_boundaries(self):
+        """B1 (P0): Cross-chunk split secrets (ghp_/sk-/AIza/Bearer/xoxb/api_key/PEM) must never leak
+        in emitted thinking_delta events or final result text, while preserving U+2028/U+2029 streaming."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ghp = "ghp_" + ("A1b2C3d4" * 3)
+            fake_ghp2 = "gho_" + ("Q9w8E7r6" * 3)
+            fake_sk = "sk-" + ("Z9y8X7w6" * 3)
+            fake_aiza = "AIza" + ("Sy9876543210abcd" * 2)
+            fake_bearer = "Bearer " + ("TokSecretVal" * 2)
+            fake_xoxb = "xoxb-" + ("1234567890-abcdef123456")
+            fake_pem_body = "MIIE_FAKE_PRIVATE_KEY_BODY_001"
+            fake_pi = _write_fake_pi_script(
+                tmp,
+                "fake_pi_b1_split",
+                f"""
+import json, sys
+out = sys.stdout.buffer
+inp = sys.stdin.buffer
+def send(obj):
+    out.write((json.dumps(obj, ensure_ascii=False) + "\\n").encode("utf-8"))
+    out.flush()
+
+FAKE_GHP = {fake_ghp!r}
+FAKE_GHP2 = {fake_ghp2!r}
+FAKE_SK = {fake_sk!r}
+FAKE_AIZA = {fake_aiza!r}
+FAKE_BEARER = {fake_bearer!r}
+FAKE_XOXB = {fake_xoxb!r}
+FAKE_PEM_BODY = {fake_pem_body!r}
+
+while True:
+    raw = inp.readline()
+    if not raw:
+        break
+    cmd = json.loads(raw.decode("utf-8"))
+    ctype = cmd.get("type")
+    if ctype == "get_state":
+        send({{"id": cmd["id"], "type": "response", "command": "get_state", "success": True, "data": {{"sessionId": "pi-b1-sess"}}}})
+    elif ctype == "prompt":
+        rid = cmd["id"]
+        msg = cmd.get("message", "")
+        send({{"id": rid, "type": "response", "command": "prompt", "success": True, "data": {{"disposition": "started"}}}})
+        if msg == "split_all":
+            send({{"type": "message_start", "message": {{"role": "assistant", "content": []}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_start", "contentIndex": 0}}}})
+            # Split inside prefix & across body for multiple secret families
+            chunks = [
+                "check gh",
+                "p_" + FAKE_GHP[4:10],
+                FAKE_GHP[10:] + " and s",
+                "k-" + FAKE_SK[3:10],
+                FAKE_SK[10:] + " AI",
+                "za" + FAKE_AIZA[4:14],
+                FAKE_AIZA[14:] + " Authorization: Bear",
+                "er " + FAKE_BEARER[7:15],
+                FAKE_BEARER[15:] + "\\nnext xox",
+                "b-" + FAKE_XOXB[5:12],
+                FAKE_XOXB[12:] + " ---",
+                "--BEGIN RSA PRIVATE KEY-----\\n" + FAKE_PEM_BODY,
+                "\\n-----END RSA PRIVATE KEY-----\\nafter-pem\\u2028",
+                "tail\\u2029",
+            ]
+            for ch in chunks:
+                send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": 0, "delta": ch}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_end", "contentIndex": 0, "content": "".join(chunks)}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "contentIndex": 1, "delta": "done"}}}})
+            send({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "thinking", "thinking": "".join(chunks)}}, {{"type": "text", "text": "result " + FAKE_GHP}}], "stopReason": "stop"}}}})
+            send({{"type": "agent_end", "messages": [], "willRetry": False}})
+            send({{"type": "agent_settled", "aborted": False}})
+        elif msg == "flush_on_tool_and_text":
+            # No thinking_end before tool_execution_start and before text_delta
+            send({{"type": "message_start", "message": {{"role": "assistant", "content": []}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": 0, "delta": "tok " + FAKE_GHP2[:8]}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": 0, "delta": FAKE_GHP2[8:]}}}})
+            send({{"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "read", "args": {{"path": "a.py"}}}})
+            send({{"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "read", "result": "ok", "isError": False, "durationMs": 5}})
+            send({{"type": "message_start", "message": {{"role": "assistant", "content": []}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": 0, "delta": "key " + FAKE_SK[:8]}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta", "contentIndex": 0, "delta": FAKE_SK[8:]}}}})
+            send({{"type": "message_update", "assistantMessageEvent": {{"type": "text_delta", "contentIndex": 1, "delta": "final"}}}})
+            send({{"type": "message_end", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "final"}}], "stopReason": "stop"}}}})
+            send({{"type": "agent_end", "messages": [], "willRetry": False}})
+            send({{"type": "agent_settled", "aborted": False}})
+""",
+            )
+            sess = pi_driver.PiSession(
+                None, "auto", None, None, workdir=tmp, pi_bin=fake_pi, allowed_bins=[fake_pi]
+            )
+            try:
+                _collect_until(sess, lambda evs: any(e.get("event") == "init" for e in evs))
+
+                sess.send_user_prompt("split_all")
+                evs1 = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                th_deltas = [
+                    e["step_update"]["thinking_delta"]
+                    for e in evs1
+                    if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+                ]
+                joined = "".join(th_deltas)
+                res1 = next(e["result"] for e in evs1 if e.get("event") == "result")
+                for secret in (fake_ghp, fake_sk, fake_aiza, fake_bearer[7:], fake_xoxb, fake_pem_body):
+                    self.assertNotIn(secret, joined)
+                    for d in th_deltas:
+                        self.assertNotIn(secret, d)
+                self.assertNotIn(fake_ghp, res1["response"])
+                self.assertIn("[REDACTED]", joined)
+                self.assertIn("after-pem\u2028", joined)
+                self.assertIn("tail\u2029", joined)
+
+                sess.send_user_prompt("flush_on_tool_and_text")
+                evs2 = _collect_until(sess, lambda evs: any(e.get("event") == "result" for e in evs))
+                th2 = [
+                    e["step_update"]
+                    for e in evs2
+                    if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+                ]
+                joined2 = "".join(su["thinking_delta"] for su in th2)
+                self.assertNotIn(fake_ghp2, joined2)
+                self.assertNotIn(fake_sk, joined2)
+                self.assertGreaterEqual(joined2.count("[REDACTED]"), 2)
+                self.assertTrue(any(su.get("thinking_boundary") for su in th2[1:]))
+            finally:
+                sess.close(force=True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9220,18 +9220,49 @@ def run_agy(
     )
 
     if is_web_turn:
-        streamer = _NoOpStreamer(cid=conv, start_line=segment_start_line)
+        streamer = _NoOpStreamer(cid=conv, start_line=segment_start_line, show_thinking=bool(show_thinking))
     else:
         streamer = LiveDraftStreamer(
             chat_id, started, cid=conv, start_line=segment_start_line,
             enabled=(mode == "auto"), thread_id=norm_tid,
             enable_transcript_probe=turn_supports_transcript,
+            show_thinking=bool(show_thinking),
         )
 
     sent_images = {}  # realpath -> last_sent_mtime
     turn_sent_md_rps = set()  # per-turn dedup & global cap tracking for `.md` sends
     turn_start_line = segment_start_line
     turn_tool_texts = []
+    # Streaming thinking & tool-call collectors for non-transcript drivers (Pi, Codex, MuseCli, etc.)
+    _seg_max_thinking_blocks = 32
+    _seg_max_thinking_chars = 16000
+    _seg_max_tool_calls = 64
+    segment_thinkings = []
+    segment_thinking_chars = 0
+    segment_tool_calls = []
+    web_thinking_emitted = False
+    web_thinking_ended_newline = False
+    thinking_boundary_after_tool = False
+
+    def _reset_segment_stream_details(*, reset_web_sep=False):
+        nonlocal segment_thinking_chars, thinking_boundary_after_tool
+        segment_thinkings.clear()
+        segment_thinking_chars = 0
+        segment_tool_calls.clear()
+        # Preserve `web_thinking_emitted` / `web_thinking_ended_newline` on retry/failover/reset so
+        # Web Studio (which concatenates SSE thinking deltas) receives a "\n\n" boundary before the
+        # next attempt's thinking instead of gluing attempts together.
+        thinking_boundary_after_tool = bool(web_thinking_emitted) if reset_web_sep else False
+
+    def _reset_streamer_thinking():
+        reset_fn = getattr(streamer, "reset_thinking", None)
+        if callable(reset_fn):
+            reset_fn()
+
+    def _mark_streamer_thinking_boundary():
+        mark_fn = getattr(streamer, "mark_thinking_boundary", None)
+        if callable(mark_fn):
+            mark_fn()
     last_live_img_scan = time.time()
     delivered_steps = 0
     delivered_marker_only_step = False
@@ -9654,15 +9685,46 @@ def run_agy(
                         if was_extended or st != "agent_response" or state_kind == "DONE":
                             disk_liveness.sync_baseline(now=ev_ts)
 
+                    if su.get("thinking_reset"):
+                        _reset_segment_stream_details(reset_web_sep=True)
+                        _reset_streamer_thinking()
+
                     th_delta = su.get("thinking_delta") or su.get("thinking")
                     if th_delta:
-                        streamer.on_thinking(th_delta)
-                        _emit_web("thinking", {"delta": str(th_delta), "step_index": step_idx})
+                        th_str = str(th_delta)
+                        is_th_boundary = bool(su.get("thinking_boundary") or thinking_boundary_after_tool)
+                        thinking_boundary_after_tool = False
+                        if is_th_boundary:
+                            _mark_streamer_thinking_boundary()
+                        streamer.on_thinking(th_str)
+                        if not sess_supports_transcript and segment_thinking_chars < _seg_max_thinking_chars:
+                            rem_th = _seg_max_thinking_chars - segment_thinking_chars
+                            add_th = th_str[:rem_th]
+                            if add_th:
+                                if not segment_thinkings or (is_th_boundary and segment_thinkings[-1].strip()):
+                                    if len(segment_thinkings) < _seg_max_thinking_blocks:
+                                        segment_thinkings.append(add_th)
+                                        segment_thinking_chars += len(add_th)
+                                else:
+                                    segment_thinkings[-1] += add_th
+                                    segment_thinking_chars += len(add_th)
+                        web_th_delta = th_str
+                        if (
+                            is_th_boundary
+                            and web_thinking_emitted
+                            and not web_thinking_ended_newline
+                            and not web_th_delta.startswith("\n")
+                        ):
+                            web_th_delta = "\n\n" + web_th_delta
+                        _emit_web("thinking", {"delta": web_th_delta, "step_index": step_idx})
+                        web_thinking_emitted = True
+                        web_thinking_ended_newline = web_th_delta.endswith("\n")
 
                     if st == "tool":
                         tinfo = su.get("tool_info")
                         tname = su.get("tool_name") or ""
                         if state_kind == "ACTIVE":
+                            thinking_boundary_after_tool = True
                             if tname or tinfo:
                                 try:
                                     turn_tool_texts.append(
@@ -9670,6 +9732,15 @@ def run_agy(
                                     )
                                 except Exception:
                                     pass
+                            if not sess_supports_transcript and len(segment_tool_calls) < _seg_max_tool_calls:
+                                tc_args = {}
+                                if isinstance(tinfo, dict):
+                                    tc_args = (
+                                        tinfo.get("parameters")
+                                        if isinstance(tinfo.get("parameters"), dict)
+                                        else tinfo
+                                    )
+                                segment_tool_calls.append({"name": tname or "tool", "args": tc_args})
                             attempt_tools += 1
                             streamer.on_tool_start(tname, tinfo)
                             _emit_web("tool_use", {
@@ -9721,6 +9792,8 @@ def run_agy(
                     elif st == "agent_response":
                         delta = su.get("text_delta") or ""
                         if delta:
+                            if delta.strip():
+                                thinking_boundary_after_tool = True
                             step_buffers[step_idx] = step_buffers.get(step_idx, "") + delta
                             _emit_web("text_delta", {"delta": delta, "step_index": step_idx})
                         cur_text = step_buffers.get(step_idx, "")
@@ -9769,8 +9842,9 @@ def run_agy(
                                 th_list, tc_list, new_end_line = get_turn_details(cur_cid, segment_start_line)
                                 segment_start_line = new_end_line
                             else:
-                                th_list, tc_list = [], []
-                            header_html = build_thinking_header(th_list, tc_list) if show_thinking else None
+                                th_list = [t for t in segment_thinkings if t and t.strip()]
+                                tc_list = list(segment_tool_calls)
+                            header_html = (build_thinking_header(th_list, tc_list) or None) if show_thinking else None
 
                             # Peek up to 65ms: if `result` is right behind DONE, coalesce into ONE single sendMessage!
                             imm_res, _ = sess.peek_immediate_result(timeout=0.065)
@@ -9893,6 +9967,7 @@ def run_agy(
                                     result = imm_res
                                     break
                                 streamer.start_next_segment(segment_start_line)
+                                _reset_segment_stream_details(reset_web_sep=False)
                                 bg_ts = time.time()
                                 waiting_bg_since = bg_ts
                                 last_stdout_activity_at = bg_ts
@@ -9965,6 +10040,8 @@ def run_agy(
             if result is None and reused_warm and not got_turn_event and same_model_retries == 0 and candidate_idx == 0:
                 log("Warm AgySession hit EOF before turn started; respawning fresh session...")
                 invalidate_session("warm_eof", force=True, scope_key=exec_skey)
+                _reset_segment_stream_details(reset_web_sep=True)
+                _reset_streamer_thinking()
                 same_model_retries += 1
                 continue
 
@@ -10005,6 +10082,8 @@ def run_agy(
                     streamer.set_status_override(None)
                     step_buffers.clear()
                     turn_tool_texts.clear()
+                    _reset_segment_stream_details(reset_web_sep=True)
+                    _reset_streamer_thinking()
                     active_step_idx = None
                     conv = pre_turn_conv
                     segment_start_line = (
@@ -10031,6 +10110,8 @@ def run_agy(
                     )
                     step_buffers.clear()
                     turn_tool_texts.clear()
+                    _reset_segment_stream_details(reset_web_sep=True)
+                    _reset_streamer_thinking()
                     active_step_idx = None
                     conv = pre_turn_conv
                     segment_start_line = (
@@ -10574,9 +10655,13 @@ def run_agy(
                 pass
             else:
                 header_html = None
-                if show_thinking and sess_supports_transcript:
-                    th_list, tc_list, _ = get_turn_details(conv, segment_start_line)
-                    header_html = build_thinking_header(th_list, tc_list)
+                if show_thinking:
+                    if sess_supports_transcript:
+                        th_list, tc_list, _ = get_turn_details(conv, segment_start_line)
+                    else:
+                        th_list = [t for t in segment_thinkings if t and t.strip()]
+                        tc_list = list(segment_tool_calls)
+                    header_html = build_thinking_header(th_list, tc_list) or None
                 out = resp or _build_empty_success_fallback_summary(
                     conv,
                     turn_start_line,

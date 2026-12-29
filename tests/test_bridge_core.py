@@ -4061,5 +4061,411 @@ class TestModelAwareContextWindowAndCompact(unittest.TestCase):
                 spy_should.assert_called_once_with(conv, scope_key=skey, model="gemini-4-neon-high")
 
 
+class TestNonTranscriptThinkingHeadersAndLifecyclePT5PT7(unittest.TestCase):
+    """PT2, PT3.5, PT5, PT6, PT7: End-to-end run_agy thinking header, show_thinking toggle,
+    segment/retry/failover isolation, Web SSE dedup/separation, and 1-arg mock streamer compat."""
+
+    def _make_scripted_session(self, events, *, supports_transcript=False, cid="pi-e2e-cid"):
+        class _ScriptedSession:
+            capabilities = type("Caps", (), {"supports_transcript_liveness": supports_transcript})()
+
+            def __init__(self):
+                self.cid = cid
+                self.last_used = 0.0
+                self._events = list(events)
+                self._idx = 0
+
+            def send_user_prompt(self, _prompt):
+                pass
+
+            def next_event(self, timeout=0.25):
+                if self._idx < len(self._events):
+                    ev = self._events[self._idx]
+                    self._idx += 1
+                    return ev
+                return {"event": "__eof__"}
+
+            def peek_immediate_result(self, timeout=0.065):
+                if self._idx < len(self._events) and self._events[self._idx].get("event") == "result":
+                    ev = self._events[self._idx]
+                    self._idx += 1
+                    return ev.get("result") or ev, []
+                return None, []
+
+            def is_alive(self):
+                return True
+
+            def close(self, force=False):
+                pass
+
+            def get_stderr_text(self):
+                return ""
+
+        return _ScriptedSession()
+
+    def test_pt5_pt7_pi_path_b_thinking_header_toggle_and_web_sse_separation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"HOME": tmp})
+            chat_id = 123456
+            skey = bridge.scope_key_for(chat_id, None)
+
+            pi_events = [
+                {"event": "init", "conversation_id": "pi-pt5-cid"},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "先查"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "日志"}},
+                {"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "step_index": 2, "tool_name": "read", "tool_info": {"path": "app.log"}}},
+                {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "step_index": 2, "tool_name": "read", "tool_info": {"is_error": False}, "duration_seconds": 0.1}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 3, "text_delta": "", "thinking_delta": "再看配置", "thinking_boundary": True}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 3, "text_delta": "最终结论"}},
+                {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-pt5-cid", "response": "最终结论", "usage": {}}},
+            ]
+
+            # 1) TG path with show_thinking=True: send_rich gets <blockquote expandable> with both blocks & tool
+            bridge.update_scope_state(skey, thinking=True)
+            sent_rich_on = []
+            created_streamers = []
+
+            class _SpyStreamer(bridge.LiveDraftStreamer):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.enabled = False
+                    created_streamers.append(self)
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(pi_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "LiveDraftStreamer", _SpyStreamer),
+                mock.patch.object(bridge, "send_rich", side_effect=lambda _c, txt, **kw: sent_rich_on.append((txt, kw)) or (201, "<p>ok</p>")),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+            ):
+                bridge.run_agy(chat_id, "check logs", user_id=chat_id, scope_key=skey)
+
+            self.assertEqual(len(sent_rich_on), 1)
+            hdr_on = sent_rich_on[0][1].get("header_html")
+            self.assertIsNotNone(hdr_on)
+            self.assertIn("<blockquote expandable>", hdr_on)
+            self.assertIn("先查日志", hdr_on)
+            self.assertIn("再看配置", hdr_on)
+            self.assertIn("read", hdr_on)
+            self.assertTrue(created_streamers[-1].show_thinking)
+            self.assertIn("先查日志\n再看配置", created_streamers[-1].latest_thought)
+
+            # 1b) Web Studio path (event_sink): thinking deltas join cleanly to "先查日志\n\n再看配置" without duplication
+            web_thinking_deltas = []
+
+            def _spy_sink(etype, payload):
+                if etype == "thinking":
+                    web_thinking_deltas.append(payload.get("delta", ""))
+
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(pi_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "push_step_images"),
+            ):
+                bridge.run_agy(chat_id, "check logs", user_id=chat_id, scope_key=skey, event_sink=_spy_sink)
+
+            self.assertEqual("".join(web_thinking_deltas), "先查日志\n\n再看配置")
+
+            # 2) show_thinking=False: send_rich gets header_html=None and streamer renders zero thinking
+            bridge.update_scope_state(skey, thinking=False)
+            sent_rich_off = []
+            created_streamers.clear()
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(pi_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "LiveDraftStreamer", _SpyStreamer),
+                mock.patch.object(bridge, "send_rich", side_effect=lambda _c, txt, **kw: sent_rich_off.append((txt, kw)) or (202, "<p>ok</p>")),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+            ):
+                bridge.run_agy(chat_id, "check logs", user_id=chat_id, scope_key=skey)
+
+            self.assertEqual(len(sent_rich_off), 1)
+            self.assertIsNone(sent_rich_off[0][1].get("header_html"))
+            self.assertFalse(created_streamers[-1].show_thinking)
+            self.assertEqual(created_streamers[-1].latest_thought, "")
+
+    def test_pt5_pt2_path_a_segment_reset_auto_retry_failover_and_agy_regression(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"HOME": tmp})
+            chat_id = 123456
+            skey = bridge.scope_key_for(chat_id, None)
+            bridge.update_scope_state(skey, thinking=True)
+
+            # 1) Path A: intermediate segment -> start_next_segment clears prior segment thinking
+            path_a_events = [
+                {"event": "init", "conversation_id": "pi-seg-cid"},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "seg1-thought"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "step_index": 1, "text_delta": "Mid reply"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 2, "text_delta": "", "thinking_delta": "seg2-thought"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "DONE", "step_index": 2, "text_delta": "Final reply"}},
+                {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-seg-cid", "response": "Final reply", "usage": {}}},
+            ]
+            finalized_calls = []
+
+            # Intentionally use 1-arg on_thinking mock (PT3.5 compat verification!)
+            class _LegacyOneArgStreamer:
+                status_override = None
+
+                def __init__(self, *args, **kwargs):
+                    self.start_line = kwargs.get("start_line", 0)
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+                def set_cid(self, _c):
+                    pass
+
+                def set_status_override(self, _v):
+                    pass
+
+                def on_thinking(self, _t):
+                    pass
+
+                def on_text_delta(self, _t):
+                    pass
+
+                def finalize_step(self, text, **kwargs):
+                    finalized_calls.append((text, kwargs))
+                    return (301 + len(finalized_calls), f"<p>{text}</p>")
+
+                def start_next_segment(self, new_start_line):
+                    self.start_line = new_start_line
+
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(path_a_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "LiveDraftStreamer", _LegacyOneArgStreamer),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+            ):
+                bridge.run_agy(chat_id, "multi seg", user_id=chat_id, scope_key=skey)
+
+            self.assertEqual(len(finalized_calls), 2)
+            self.assertIn("seg1-thought", finalized_calls[0][1].get("header_html") or "")
+            self.assertIn("seg2-thought", finalized_calls[1][1].get("header_html") or "")
+            self.assertNotIn("seg1-thought", finalized_calls[1][1].get("header_html") or "")
+
+            # 2) Failover reset: Model A emits modelA-thought + quota error -> Model B emits modelB-thought + SUCCESS
+            sess_a = self._make_scripted_session(
+                [
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "modelA-thought"}},
+                    {"event": "result", "result": {"status": "ERROR", "error": "429 quota exceeded", "response": ""}},
+                ],
+                supports_transcript=False,
+                cid="pi-failover-a",
+            )
+            sess_b = self._make_scripted_session(
+                [
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "modelB-thought"}},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "Recovered from B"}},
+                    {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-failover-b", "response": "Recovered from B", "usage": {}}},
+                ],
+                supports_transcript=False,
+                cid="pi-failover-b",
+            )
+            sent_failover = []
+            acq_seq = iter([(sess_a, False), (sess_b, False)])
+            with (
+                mock.patch.object(bridge.model_failover, "resolve_model_chain", return_value=["model-a", "model-b"]),
+                mock.patch.object(bridge, "_acquire_session", side_effect=lambda *a, **kw: next(acq_seq)),
+                mock.patch.object(bridge, "invalidate_session"),
+                mock.patch.object(bridge, "send_rich", side_effect=lambda _c, txt, **kw: sent_failover.append((txt, kw)) or (401, "<p>ok</p>")),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                mock.patch.object(bridge.LiveDraftStreamer, "start", lambda self: None),
+                mock.patch.object(bridge.LiveDraftStreamer, "stop", lambda self: None),
+            ):
+                bridge.run_agy(chat_id, "failover test", user_id=chat_id, scope_key=skey)
+
+            self.assertEqual(len(sent_failover), 1)
+            hdr_fb = sent_failover[0][1].get("header_html") or ""
+            self.assertIn("modelB-thought", hdr_fb)
+            self.assertNotIn("modelA-thought", hdr_fb)
+
+            # 3) Pi internal auto-retry thinking_reset=True clears stale thought before fresh thought
+            retry_events = [
+                {"event": "init", "conversation_id": "pi-retry-cid"},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "stale-fail-thought"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "", "thinking_reset": True}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 2, "text_delta": "", "thinking_delta": "fresh-ok-thought"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 2, "text_delta": "ok"}},
+                {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-retry-cid", "response": "ok", "usage": {}}},
+            ]
+            sent_retry = []
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(retry_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "send_rich", side_effect=lambda _c, txt, **kw: sent_retry.append((txt, kw)) or (402, "<p>ok</p>")),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                mock.patch.object(bridge.LiveDraftStreamer, "start", lambda self: None),
+                mock.patch.object(bridge.LiveDraftStreamer, "stop", lambda self: None),
+            ):
+                bridge.run_agy(chat_id, "retry test", user_id=chat_id, scope_key=skey)
+
+            self.assertEqual(len(sent_retry), 1)
+            hdr_retry = sent_retry[0][1].get("header_html") or ""
+            self.assertIn("fresh-ok-thought", hdr_retry)
+            self.assertNotIn("stale-fail-thought", hdr_retry)
+
+            # 4) AgyDriver (supports_transcript_liveness=True) still uses get_turn_details
+            agy_events = [
+                {"event": "init", "conversation_id": "agy-cid-1"},
+                {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "agy-cid-1", "response": "Agy answer", "usage": {}}},
+            ]
+            sent_agy = []
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(agy_events, supports_transcript=True, cid="agy-cid-1"), False)),
+                mock.patch.object(bridge, "get_turn_details", return_value=(["transcript-thought"], [], 5)) as m_gtd,
+                mock.patch.object(bridge, "send_rich", side_effect=lambda _c, txt, **kw: sent_agy.append((txt, kw)) or (403, "<p>ok</p>")),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                mock.patch.object(bridge, "_maybe_post_turn_auto_compact"),
+                mock.patch.object(bridge.LiveDraftStreamer, "start", lambda self: None),
+                mock.patch.object(bridge.LiveDraftStreamer, "stop", lambda self: None),
+            ):
+                bridge.run_agy(chat_id, "agy test", user_id=chat_id, scope_key=skey)
+
+            m_gtd.assert_called()
+            self.assertEqual(len(sent_agy), 1)
+            self.assertIn("transcript-thought", sent_agy[0][1].get("header_html") or "")
+
+    def test_b1_b4_redteam_split_secret_e2e_and_web_thinking_reset_failover_separator(self):
+        """B1 (P0) + B4 (P1): End-to-end Telegram header/live-draft secret redaction across split
+        thinking chunks and tool args, plus Web Studio '\\n\\n' separation after thinking_reset/failover."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"HOME": tmp})
+            chat_id = 123456
+            skey = bridge.scope_key_for(chat_id, None)
+            bridge.update_scope_state(skey, thinking=True)
+
+            fake_ghp = "ghp_" + ("Mn12Op34" * 3)
+            fake_sk = "sk-" + ("Qr56St78" * 3)
+
+            # 1) B1 E2E: split secrets in thinking_delta + tool_calls CommandLine must not leak to TG
+            split_events = [
+                {"event": "init", "conversation_id": "pi-b1-e2e"},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "using " + fake_ghp[:8]}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": fake_ghp[8:] + " done"}},
+                {"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "step_index": 2, "tool_name": "run_command", "tool_info": {"CommandLine": f"curl -H 'Authorization: Bearer {fake_sk}' https://example.com"}}},
+                {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE", "step_index": 2, "tool_name": "run_command", "tool_info": {"CommandLine": f"curl -H 'Authorization: Bearer {fake_sk}' https://example.com"}, "duration_seconds": 0.1}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 3, "text_delta": "ok"}},
+                {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-b1-e2e", "response": "ok", "usage": {}}},
+            ]
+            sent_b1 = []
+            created_streamers = []
+            orig_lds = bridge.LiveDraftStreamer
+
+            class _SpyStreamer(orig_lds):
+                def __init__(self, *a, **kw):
+                    kw["enabled"] = False
+                    super().__init__(*a, **kw)
+                    created_streamers.append(self)
+
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(split_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "LiveDraftStreamer", _SpyStreamer),
+                mock.patch.object(bridge, "send_rich", side_effect=lambda _c, txt, **kw: sent_b1.append((txt, kw)) or (501, "<p>ok</p>")),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+            ):
+                bridge.run_agy(chat_id, "secret e2e", user_id=chat_id, scope_key=skey)
+
+            self.assertEqual(len(sent_b1), 1)
+            hdr_b1 = sent_b1[0][1].get("header_html") or ""
+            self.assertNotIn(fake_ghp, hdr_b1)
+            self.assertNotIn(fake_sk, hdr_b1)
+            self.assertIn("[REDACTED]", hdr_b1)
+            _did_s, draft_b1 = created_streamers[-1]._build_status_payload_locked()
+            self.assertNotIn(fake_ghp, draft_b1)
+            self.assertNotIn(fake_sk, draft_b1)
+
+            # 2) B4: thinking_reset separates Web SSE attempts with "\n\n" while TG keeps only fresh attempt
+            retry_events = [
+                {"event": "init", "conversation_id": "pi-b4-retry"},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "stale-fail-thought"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "", "thinking_reset": True}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 2, "text_delta": "", "thinking_delta": "fresh-ok-thought"}},
+                {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 2, "text_delta": "ok"}},
+                {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-b4-retry", "response": "ok", "usage": {}}},
+            ]
+            web_retry_th = []
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(retry_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "push_step_images"),
+            ):
+                bridge.run_agy(
+                    chat_id,
+                    "web retry",
+                    user_id=chat_id,
+                    scope_key=skey,
+                    event_sink=lambda t, p: web_retry_th.append(p.get("delta", "")) if t == "thinking" else None,
+                )
+            self.assertEqual("".join(web_retry_th), "stale-fail-thought\n\nfresh-ok-thought")
+
+            # Verify TG side still clears stale attempt completely on thinking_reset
+            sent_tg_retry = []
+            with (
+                mock.patch.object(bridge, "_acquire_session", return_value=(self._make_scripted_session(retry_events, supports_transcript=False), False)),
+                mock.patch.object(bridge, "LiveDraftStreamer", _SpyStreamer),
+                mock.patch.object(bridge, "send_rich", side_effect=lambda _c, txt, **kw: sent_tg_retry.append((txt, kw)) or (502, "<p>ok</p>")),
+                mock.patch.object(bridge, "push_step_images"),
+                mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+            ):
+                bridge.run_agy(chat_id, "tg retry", user_id=chat_id, scope_key=skey)
+            hdr_tg_retry = sent_tg_retry[0][1].get("header_html") or ""
+            self.assertIn("fresh-ok-thought", hdr_tg_retry)
+            self.assertNotIn("stale-fail-thought", hdr_tg_retry)
+
+            # 3) B4: model failover separates Web SSE attempts with "\n\n" while TG keeps only modelB
+            sess_a_web = self._make_scripted_session(
+                [
+                    {"event": "init", "conversation_id": "pi-b4-fa"},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "modelA-thought"}},
+                    {"event": "result", "result": {"status": "ERROR", "conversation_id": "pi-b4-fa", "error": "429 quota exceeded"}},
+                ],
+                supports_transcript=False,
+                cid="pi-b4-fa",
+            )
+            sess_b_web = self._make_scripted_session(
+                [
+                    {"event": "init", "conversation_id": "pi-b4-fb"},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "", "thinking_delta": "modelB-thought"}},
+                    {"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "step_index": 1, "text_delta": "recovered"}},
+                    {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "pi-b4-fb", "response": "recovered", "usage": {}}},
+                ],
+                supports_transcript=False,
+                cid="pi-b4-fb",
+            )
+            web_fb_th = []
+            acq_web = iter([(sess_a_web, False), (sess_b_web, False)])
+            with (
+                mock.patch.object(bridge.model_failover, "resolve_model_chain", return_value=["model-a", "model-b"]),
+                mock.patch.object(bridge, "_acquire_session", side_effect=lambda *a, **kw: next(acq_web)),
+                mock.patch.object(bridge, "invalidate_session"),
+                mock.patch.object(bridge, "push_step_images"),
+            ):
+                bridge.run_agy(
+                    chat_id,
+                    "web failover",
+                    user_id=chat_id,
+                    scope_key=skey,
+                    event_sink=lambda t, p: web_fb_th.append(p.get("delta", "")) if t == "thinking" else None,
+                )
+            self.assertEqual("".join(web_fb_th), "modelA-thought\n\nmodelB-thought")
+
+
 if __name__ == "__main__":
     unittest.main()

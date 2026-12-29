@@ -56,9 +56,11 @@ import time
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 if __package__:
-    from . import agent_driver  # type: ignore
+    from . import agent_driver, federation_registry, stream_redaction  # type: ignore
 else:
     import agent_driver  # type: ignore
+    import federation_registry  # type: ignore
+    import stream_redaction  # type: ignore
 
 
 PI_CAPABILITIES = agent_driver.DriverCapabilities(
@@ -166,6 +168,10 @@ _PI_READONLY_EXTRA_FORBIDDEN: FrozenSet[str] = frozenset(
 _STDERR_MAX_LINE_BYTES = 1024
 _STDERR_MAX_LINES = 80
 _STDERR_TEXT_MAX_CHARS = 1200
+
+_PI_MAX_THINKING_BLOCKS_PER_TURN = 64
+_PI_MAX_THINKING_TRACKED_INDICES = 64
+_PI_MAX_THINKING_CHARS_PER_TURN = 65536
 
 PI_MODELS_JSON_MAX_BYTES = 5 * 1024 * 1024  # 5 MiB upper bound for models.json
 _PI_PROVIDER_ID_MAX_CHARS = 256
@@ -783,6 +789,350 @@ def _extract_assistant_text(content: Any) -> str:
     return ""
 
 
+def _extract_assistant_thinkings(content: Any) -> List[Tuple[int, str]]:
+    """Extract `(content_index, thinking_text)` pairs from Pi assistant message `content`."""
+    if not isinstance(content, list):
+        return []
+    out: List[Tuple[int, str]] = []
+    for idx, blk in enumerate(content):
+        if not isinstance(blk, dict) or blk.get("type") != "thinking":
+            continue
+        raw = blk.get("thinking")
+        if not isinstance(raw, str) or not raw:
+            raw = blk.get("text")
+        if isinstance(raw, str) and raw:
+            out.append((idx, raw))
+    return out
+
+
+def _normalize_thinking_index(raw_idx: Any) -> Optional[int]:
+    if isinstance(raw_idx, bool):
+        return None
+    if isinstance(raw_idx, int) and raw_idx >= 0:
+        return raw_idx
+    return None
+
+
+def _scrub_thinking_text(text: str) -> str:
+    out = federation_registry.redact_secrets(str(text or ""))
+    out = stream_redaction.redact_secrets_only(out)
+    return out
+
+
+_PI_THINKING_CS_PREFIXES: Tuple[str, ...] = (
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-",
+    "AIza",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "hvs.",
+    "whsec_",
+    "AKIA",
+    "cfut_",
+    "cfsd_",
+    "cfat_",
+    "ibk_",
+    "ibssh_",
+    "alt_",
+    "agy_fed_",
+    "agy_oat_",
+    "agy_ort_",
+    "agy_oac_",
+    "agy_pair_",
+    "eyJ",
+    "lv1/",
+    "lv2/",
+    "kv/data/",
+    "secret/data/",
+)
+_PI_THINKING_CI_KEYWORDS: Tuple[str, ...] = (
+    "bearer",
+    "basic",
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "token",
+    "apikey",
+    "api_key",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "session",
+    "credential",
+    "agy_studio_session",
+    "hatch_sess",
+    "hatch_token",
+    "key",
+    "auth",
+    "sig",
+    "signature",
+)
+_PI_THINKING_CS_PARTIAL_SET: FrozenSet[str] = frozenset(
+    p[:i] for p in _PI_THINKING_CS_PREFIXES for i in range(1, len(p) + 1)
+)
+_PI_THINKING_CI_PARTIAL_SET: FrozenSet[str] = frozenset(
+    k[:i] for k in _PI_THINKING_CI_KEYWORDS for i in range(1, len(k) + 1)
+)
+
+_PI_THINKING_ACTIVE_TOKEN_TAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:gh[pousr]_|github_pat_|sk-|AIza|xox[baprs]-|hvs\.|whsec_|AKIA|"
+    r"cfut_|cfsd_|cfat_|ibk_|ibssh_|alt_|agy_(?:fed|oat|ort|oac|pair)_|eyJ)"
+    r"[A-Za-z0-9_.~+/=-]*$"
+)
+_PI_THINKING_TG_TOKEN_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_.-])\d{4,12}(?::[A-Za-z0-9_-]*)?$")
+_PI_THINKING_VAULT_PATH_TAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:lv[12]|kv/data|secret/data)/[A-Za-z0-9_./*-]*$"
+)
+_PI_THINKING_AUTH_SCHEME_TAIL_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_.-])(?:bearer|basic|token)[ \t]+[^\s,;\"'`)\]}]*$"""
+)
+_PI_THINKING_HEADER_TAIL_RE = re.compile(
+    r"(?i)(?:\b(?:set-)?cookie[ \t]*:|\bauthorization[ \t]*:|\bagy_studio_session[ \t]*=|\b(?:hatch_sess|hatch_token)[ \t]*=)[^\r\n]*$"
+)
+_PI_THINKING_UNQUOTED_CRED_TAIL_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_.-])(?:"|')?[A-Za-z0-9_.-]{0,40}"""
+    r"""(?:token|apikey|api_key|key|secret|password|passwd|pwd|cookie|session|authorization|auth|sig|signature|credential)"""
+    r"""(?:"|')?[ \t]*[:=][ \t]*[^\s,;\"'`&)\]}]*$"""
+)
+_PI_THINKING_CRED_KEY_WAIT_TAIL_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_.-])(?:"|')?[A-Za-z0-9_.-]{0,40}"""
+    r"""(?:token|apikey|api_key|key|secret|password|passwd|pwd|cookie|session|authorization|auth|sig|signature|credential)"""
+    r"""(?:"|')?[ \t]*$"""
+)
+_PI_THINKING_PEM_PARTIAL_TAIL_RE = re.compile(
+    r"-{1,5}(?:B(?:E(?:G(?:I(?:N(?:[ \tA-Z0-9-]{0,48})?)?)?)?)?)?$"
+)
+_PI_THINKING_TRAILING_WORD_RE = re.compile(r"[A-Za-z0-9_./-]{1,64}$")
+
+
+class _ThinkingCrossChunkRedactor:
+    """Low-latency cross-chunk secret redactor for Pi streaming thinking deltas.
+
+    Emits normal short chunks immediately (preserving U+2028/U+2029 and per-chunk
+    streaming latency), while holding back only trailing partial secret prefixes,
+    unclosed credentials/tokens, or PEM blocks until closed or explicitly flushed.
+    """
+
+    def __init__(self, *, max_hold: int = 4096) -> None:
+        self._max_hold = max(256, int(max_hold))
+        self._buf: str = ""
+        self._in_pem: bool = False
+        self._swallow_mode: Optional[str] = None
+        self._swallow_quote: str = ""
+        self._swallow_escape: bool = False
+
+    def reset(self) -> None:
+        self._buf = ""
+        self._in_pem = False
+        self._swallow_mode = None
+        self._swallow_quote = ""
+        self._swallow_escape = False
+
+    def has_buffered(self) -> bool:
+        return bool(self._buf or self._in_pem or self._swallow_mode is not None)
+
+    @staticmethod
+    def _find_hold_index(buf: str) -> Optional[int]:
+        if not buf:
+            return None
+        best: Optional[int] = None
+
+        def _upd(idx: int) -> None:
+            nonlocal best
+            if best is None or idx < best:
+                best = idx
+
+        last_nl = buf.rfind("\n")
+        m_hdr = _PI_THINKING_HEADER_TAIL_RE.search(buf, last_nl + 1)
+        if m_hdr is not None:
+            _upd(m_hdr.start())
+
+        m_q = stream_redaction._UNCLOSED_QUOTED_CRED_RE.search(buf)
+        if m_q is not None:
+            _upd(m_q.start())
+
+        for pat in (
+            _PI_THINKING_ACTIVE_TOKEN_TAIL_RE,
+            _PI_THINKING_TG_TOKEN_TAIL_RE,
+            _PI_THINKING_VAULT_PATH_TAIL_RE,
+            _PI_THINKING_AUTH_SCHEME_TAIL_RE,
+            _PI_THINKING_UNQUOTED_CRED_TAIL_RE,
+            _PI_THINKING_CRED_KEY_WAIT_TAIL_RE,
+            _PI_THINKING_PEM_PARTIAL_TAIL_RE,
+        ):
+            m = pat.search(buf)
+            if m is not None:
+                _upd(m.start())
+
+        m_word = _PI_THINKING_TRAILING_WORD_RE.search(buf)
+        if m_word is not None:
+            w = m_word.group(0)
+            w_start = m_word.start()
+            if w in _PI_THINKING_CS_PARTIAL_SET or w.lower() in _PI_THINKING_CI_PARTIAL_SET:
+                _upd(w_start)
+            else:
+                # Check compound identifier suffix after last `_`, `-`, or `.` (e.g. `MY_API_KE` -> `ke`)
+                for sep in ("_", "-", "."):
+                    pos = w.rfind(sep)
+                    if pos >= 0 and pos + 1 < len(w):
+                        tail = w[pos + 1:]
+                        if tail in _PI_THINKING_CS_PARTIAL_SET or tail.lower() in _PI_THINKING_CI_PARTIAL_SET:
+                            _upd(w_start)
+                            break
+
+        return best
+
+    def _enter_swallow(self, mode: str, quote_char: str = "", tail_buf: str = "") -> None:
+        self._swallow_mode = mode
+        if mode == "quote":
+            self._swallow_quote = quote_char
+            bs = 0
+            for ch in reversed(tail_buf):
+                if ch == "\\":
+                    bs += 1
+                else:
+                    break
+            self._swallow_escape = (bs % 2) == 1
+        else:
+            self._swallow_quote = ""
+            self._swallow_escape = False
+
+    def feed(self, chunk: Any) -> str:
+        if chunk is None:
+            return ""
+        s = str(chunk)
+        if not s:
+            return ""
+        self._buf += s
+        out_parts: List[str] = []
+
+        while self._buf:
+            if self._in_pem:
+                m_end = stream_redaction._PEM_END_RE.search(self._buf)
+                if m_end is not None:
+                    self._buf = self._buf[m_end.end():]
+                    self._in_pem = False
+                    continue
+                if len(self._buf) > 128:
+                    self._buf = self._buf[-128:]
+                break
+
+            if self._swallow_mode is not None:
+                mode = self._swallow_mode
+                if mode == "line":
+                    nl = self._buf.find("\n")
+                    if nl == -1:
+                        self._buf = ""
+                        break
+                    keep = nl - 1 if (nl > 0 and self._buf[nl - 1] == "\r") else nl
+                    self._buf = self._buf[keep:]
+                    self._swallow_mode = None
+                    continue
+                if mode == "quote":
+                    found_close = -1
+                    for idx, ch in enumerate(self._buf):
+                        if self._swallow_escape:
+                            self._swallow_escape = False
+                            continue
+                        if ch == "\\":
+                            self._swallow_escape = True
+                            continue
+                        if ch == self._swallow_quote:
+                            found_close = idx
+                            break
+                    if found_close == -1:
+                        self._buf = ""
+                        break
+                    self._buf = self._buf[found_close + 1:]
+                    self._swallow_mode = None
+                    self._swallow_quote = ""
+                    self._swallow_escape = False
+                    continue
+                m_tb = stream_redaction._TOKEN_BOUNDARY_RE.search(self._buf)
+                if m_tb is None:
+                    self._buf = ""
+                    break
+                self._buf = self._buf[m_tb.start():]
+                self._swallow_mode = None
+                continue
+
+            m_begin = stream_redaction._PEM_BEGIN_RE.search(self._buf)
+            if m_begin is not None:
+                prefix = self._buf[: m_begin.start()]
+                if prefix:
+                    out_parts.append(_scrub_thinking_text(prefix))
+                out_parts.append("[REDACTED]")
+                self._buf = self._buf[m_begin.end():]
+                self._in_pem = True
+                continue
+
+            hold_idx = self._find_hold_index(self._buf)
+            if hold_idx is None:
+                out_parts.append(_scrub_thinking_text(self._buf))
+                self._buf = ""
+                break
+
+            if hold_idx > 0:
+                out_parts.append(_scrub_thinking_text(self._buf[:hold_idx]))
+                self._buf = self._buf[hold_idx:]
+
+            if len(self._buf) < self._max_hold:
+                break
+
+            # Buffer hit max_hold while still inside an unclosed secret/header: redact & swallow tail safely
+            m_q = stream_redaction._UNCLOSED_QUOTED_CRED_RE.search(self._buf)
+            if m_q is not None:
+                q_char = '"' if m_q.group("dq") else "'"
+                out_parts.append("[REDACTED]")
+                self._enter_swallow("quote", q_char, self._buf)
+                self._buf = ""
+                break
+            if _PI_THINKING_HEADER_TAIL_RE.search(self._buf, self._buf.rfind("\n") + 1) is not None:
+                out_parts.append("[REDACTED]")
+                self._enter_swallow("line", "", self._buf)
+                self._buf = ""
+                break
+            out_parts.append("[REDACTED]")
+            self._enter_swallow("token", "", self._buf)
+            self._buf = ""
+            break
+
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        if self._in_pem:
+            self._buf = ""
+            self._in_pem = False
+            return ""
+        if self._swallow_mode is not None:
+            self._buf = ""
+            self._swallow_mode = None
+            self._swallow_quote = ""
+            self._swallow_escape = False
+            return ""
+        if not self._buf:
+            return ""
+        m_unclosed_q = stream_redaction._UNCLOSED_QUOTED_CRED_RE.search(self._buf)
+        if m_unclosed_q is not None:
+            u_start = m_unclosed_q.start()
+            prefix = _scrub_thinking_text(self._buf[:u_start]) if u_start > 0 else ""
+            self._buf = ""
+            return prefix + "[REDACTED]"
+        rem = _scrub_thinking_text(self._buf)
+        self._buf = ""
+        return rem
+
+
 def _safe_finite_float(val: Any) -> Optional[float]:
     """Return a finite float if `val` is a non-bool finite int/float, else None (B4/C1)."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -1024,6 +1374,14 @@ class PiSession(agent_driver.AgentSession):
         self._compaction_step_idx: Optional[int] = None
         self._compaction_started_at: Optional[float] = None
         self._checkpoint_done_emitted = False
+        self._msg_thinking_states: Dict[Any, Dict[str, bool]] = {}
+        self._msg_active_thinking_idx: Optional[int] = None
+        self._msg_unindexed_thinking_streamed = False
+        self._turn_thinking_emitted = False
+        self._turn_thinking_blocks = 0
+        self._turn_thinking_chars = 0
+        self._thinking_redactor = _ThinkingCrossChunkRedactor()
+        self._thinking_redactor_state: Optional[Dict[str, bool]] = None
 
         h = agent_driver._resolve_host(self._host)
         subproc_mod = getattr(h, "subprocess", subprocess) if h is not None else subprocess
@@ -1317,8 +1675,8 @@ class PiSession(agent_driver.AgentSession):
         res_obj: Dict[str, Any] = {
             "status": status,
             "conversation_id": self.cid or "",
-            "response": response,
-            "error": error,
+            "response": _scrub_thinking_text(response) if response else "",
+            "error": _scrub_thinking_text(error) if error else "",
             "usage": dict(usage) if isinstance(usage, dict) else {},
             "finished_reason": finished_reason,
         }
@@ -1333,6 +1691,121 @@ class PiSession(agent_driver.AgentSession):
         if self._turn_completed_usage:
             return dict(self._turn_completed_usage)
         return dict(self._turn_current_usage)
+
+    def _reset_msg_thinking_state_locked(self) -> None:
+        self._msg_thinking_states = {}
+        self._msg_active_thinking_idx = None
+        self._msg_unindexed_thinking_streamed = False
+        self._thinking_redactor.reset()
+        self._thinking_redactor_state = None
+
+    def _reset_turn_thinking_state_locked(self, *, emit_reset: bool = False) -> None:
+        had_thinking = bool(
+            self._turn_thinking_emitted
+            or self._msg_thinking_states
+            or self._thinking_redactor.has_buffered()
+        )
+        self._reset_msg_thinking_state_locked()
+        self._turn_thinking_emitted = False
+        self._turn_thinking_blocks = 0
+        self._turn_thinking_chars = 0
+        if emit_reset and had_thinking:
+            step_idx = self._ensure_text_step_index()
+            self.event_q.put(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_type": "agent_response",
+                        "state": "ACTIVE",
+                        "step_index": step_idx,
+                        "text_delta": "",
+                        "thinking_delta": "",
+                        "thinking_reset": True,
+                    },
+                }
+            )
+
+    def _get_or_create_thinking_state_locked(
+        self, idx_key: Any, *, force_new: bool = False
+    ) -> Optional[Dict[str, bool]]:
+        if not force_new and idx_key in self._msg_thinking_states:
+            return self._msg_thinking_states[idx_key]
+        if idx_key not in self._msg_thinking_states and len(self._msg_thinking_states) >= _PI_MAX_THINKING_TRACKED_INDICES:
+            return None
+        if self._turn_thinking_blocks >= _PI_MAX_THINKING_BLOCKS_PER_TURN:
+            return None
+        self._turn_thinking_blocks += 1
+        st: Dict[str, bool] = {
+            "streamed": False,
+            "ended": False,
+            "boundary_pending": bool(self._turn_thinking_emitted),
+        }
+        self._msg_thinking_states[idx_key] = st
+        return st
+
+    def _emit_scrubbed_thinking_locked(self, scrubbed: str, state: Dict[str, bool]) -> Optional[Dict[str, Any]]:
+        if not scrubbed:
+            return None
+        if self._turn_thinking_chars >= _PI_MAX_THINKING_CHARS_PER_TURN:
+            state["streamed"] = True
+            state["boundary_pending"] = False
+            return None
+        remaining = _PI_MAX_THINKING_CHARS_PER_TURN - self._turn_thinking_chars
+        if len(scrubbed) > remaining:
+            scrubbed = scrubbed[:remaining]
+        if not scrubbed:
+            return None
+        step_idx = self._ensure_text_step_index()
+        su: Dict[str, Any] = {
+            "step_type": "agent_response",
+            "state": "ACTIVE",
+            "step_index": step_idx,
+            "text_delta": "",
+            "thinking_delta": scrubbed,
+        }
+        if state.get("boundary_pending"):
+            su["thinking_boundary"] = True
+            state["boundary_pending"] = False
+        state["streamed"] = True
+        self._turn_thinking_emitted = True
+        self._turn_thinking_chars += len(scrubbed)
+        return {"event": "step_update", "step_update": su}
+
+    def _flush_thinking_redactor_locked(self) -> None:
+        flushed = self._thinking_redactor.flush()
+        st = self._thinking_redactor_state
+        self._thinking_redactor_state = None
+        if flushed and st is not None:
+            ev = self._emit_scrubbed_thinking_locked(flushed, st)
+            if ev is not None:
+                self.event_q.put(ev)
+
+    def _emit_thinking_locked(
+        self,
+        raw_text: str,
+        state: Dict[str, bool],
+        *,
+        streaming: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        if self._turn_thinking_chars >= _PI_MAX_THINKING_CHARS_PER_TURN:
+            state["streamed"] = True
+            state["boundary_pending"] = False
+            if streaming:
+                self._thinking_redactor.reset()
+                self._thinking_redactor_state = None
+            return None
+        if not streaming:
+            self._flush_thinking_redactor_locked()
+            scrubbed = _scrub_thinking_text(raw_text)
+            return self._emit_scrubbed_thinking_locked(scrubbed, state)
+        if self._thinking_redactor_state is not None and self._thinking_redactor_state is not state:
+            self._flush_thinking_redactor_locked()
+        self._thinking_redactor_state = state
+        state["streamed"] = True
+        scrubbed = self._thinking_redactor.feed(raw_text)
+        if not scrubbed:
+            return None
+        return self._emit_scrubbed_thinking_locked(scrubbed, state)
 
     def send_user_prompt(self, prompt: str, raw_slash: bool = False) -> None:
         if not self.is_alive():
@@ -1360,6 +1833,7 @@ class PiSession(agent_driver.AgentSession):
             self._compaction_step_idx = None
             self._compaction_started_at = time.monotonic() if is_compact else None
             self._checkpoint_done_emitted = False
+            self._reset_turn_thinking_state_locked(emit_reset=False)
 
         if is_compact:
             payload: Dict[str, Any] = {"id": req_id, "type": "compact"}
@@ -1568,7 +2042,9 @@ class PiSession(agent_driver.AgentSession):
                 with self._state_lock:
                     if not self._has_open_turn_locked() or self._turn_kind != "prompt":
                         return
+                    self._flush_thinking_redactor_locked()
                     self._active_text_step_idx = self._next_step_index()
+                    self._reset_msg_thinking_state_locked()
             return
 
         if rec_type == "message_update":
@@ -1585,6 +2061,7 @@ class PiSession(agent_driver.AgentSession):
                     if ame_type == "text_delta":
                         delta = ame.get("delta")
                         if isinstance(delta, str) and delta != "":
+                            self._flush_thinking_redactor_locked()
                             step_idx = self._ensure_text_step_index()
                             self._turn_text_parts.append(delta)
                             ev_out = {
@@ -1596,21 +2073,51 @@ class PiSession(agent_driver.AgentSession):
                                     "text_delta": delta,
                                 },
                             }
+                    elif ame_type == "thinking_start":
+                        self._flush_thinking_redactor_locked()
+                        norm_idx = _normalize_thinking_index(ame.get("contentIndex"))
+                        self._msg_active_thinking_idx = norm_idx
+                        self._get_or_create_thinking_state_locked(norm_idx, force_new=True)
                     elif ame_type == "thinking_delta":
                         delta = ame.get("delta")
                         if isinstance(delta, str) and delta != "":
-                            step_idx = self._ensure_text_step_index()
-                            ev_out = {
-                                "event": "step_update",
-                                "step_update": {
-                                    "step_type": "agent_response",
-                                    "state": "ACTIVE",
-                                    "step_index": step_idx,
-                                    "text_delta": "",
-                                    "thinking_delta": delta,
-                                },
-                            }
+                            norm_idx = _normalize_thinking_index(ame.get("contentIndex"))
+                            if norm_idx is None:
+                                norm_idx = self._msg_active_thinking_idx
+                            if norm_idx is None:
+                                self._msg_unindexed_thinking_streamed = True
+                            else:
+                                self._msg_active_thinking_idx = norm_idx
+                            if (
+                                self._thinking_redactor_state is not None
+                                and self._msg_thinking_states.get(norm_idx) is not self._thinking_redactor_state
+                            ):
+                                self._flush_thinking_redactor_locked()
+                            st = self._get_or_create_thinking_state_locked(norm_idx)
+                            if st is not None:
+                                ev_out = self._emit_thinking_locked(delta, st, streaming=True)
+                    elif ame_type == "thinking_end":
+                        self._flush_thinking_redactor_locked()
+                        norm_idx = _normalize_thinking_index(ame.get("contentIndex"))
+                        if norm_idx is None:
+                            norm_idx = self._msg_active_thinking_idx
+                        st = self._msg_thinking_states.get(norm_idx)
+                        if st is None:
+                            st = self._get_or_create_thinking_state_locked(norm_idx)
+                        if st is not None:
+                            st["ended"] = True
+                            if not st.get("streamed"):
+                                raw_end = ame.get("content")
+                                if not isinstance(raw_end, str) or not raw_end.strip():
+                                    raw_end = ame.get("thinking")
+                                if isinstance(raw_end, str) and raw_end.strip():
+                                    if norm_idx is None:
+                                        self._msg_unindexed_thinking_streamed = True
+                                    ev_out = self._emit_thinking_locked(raw_end, st, streaming=False)
+                        if self._msg_active_thinking_idx == norm_idx:
+                            self._msg_active_thinking_idx = None
                     elif ame_type == "text_end":
+                        self._flush_thinking_redactor_locked()
                         content = ame.get("content")
                         if isinstance(content, str) and content:
                             self._turn_last_text_end = content
@@ -1629,6 +2136,7 @@ class PiSession(agent_driver.AgentSession):
             msg = record.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 extracted = _extract_assistant_text(msg.get("content"))
+                extracted_thinkings = _extract_assistant_thinkings(msg.get("content"))
                 stop_reason = str(msg.get("stopReason") or "").strip().lower()
                 err_msg = str(msg.get("errorMessage") or "").strip()
                 msg_usage = msg.get("usage")
@@ -1642,9 +2150,25 @@ class PiSession(agent_driver.AgentSession):
                         self._turn_error = err_msg or stop_reason
                     else:
                         self._turn_error = ""
+                        self._flush_thinking_redactor_locked()
+                        for blk_idx, raw_th in extracted_thinkings:
+                            if not raw_th.strip():
+                                continue
+                            if self._msg_unindexed_thinking_streamed:
+                                break
+                            existing_st = self._msg_thinking_states.get(blk_idx)
+                            if existing_st is not None and existing_st.get("streamed"):
+                                continue
+                            st = self._get_or_create_thinking_state_locked(blk_idx)
+                            if st is None:
+                                break
+                            ev_th = self._emit_thinking_locked(raw_th, st, streaming=False)
+                            if ev_th is not None:
+                                self.event_q.put(ev_th)
                     if extracted:
                         self._turn_last_assistant_text = extracted
                     self._active_text_step_idx = None
+                    self._reset_msg_thinking_state_locked()
             return
 
         # 6. Tool execution lifecycle events (C2, B4, B5)
@@ -1656,6 +2180,8 @@ class PiSession(agent_driver.AgentSession):
             with self._state_lock:
                 if not self._has_open_turn_locked() or self._turn_kind != "prompt":
                     return
+                self._flush_thinking_redactor_locked()
+                self._reset_msg_thinking_state_locked()
                 step_idx = self._next_step_index()
                 if call_id:
                     self._tool_steps[call_id] = (step_idx, time.monotonic())
@@ -1717,6 +2243,7 @@ class PiSession(agent_driver.AgentSession):
                 self._turn_text_parts = []
                 self._turn_last_text_end = ""
                 self._turn_last_assistant_text = ""
+                self._reset_turn_thinking_state_locked(emit_reset=True)
                 self._active_text_step_idx = None
             return
 
@@ -1769,7 +2296,10 @@ class PiSession(agent_driver.AgentSession):
                     self._turn_text_parts = []
                     self._turn_last_text_end = ""
                     self._turn_last_assistant_text = ""
+                    self._reset_turn_thinking_state_locked(emit_reset=True)
                     self._active_text_step_idx = None
+                else:
+                    self._flush_thinking_redactor_locked()
             return
 
         if rec_type == "agent_settled":
@@ -1777,6 +2307,7 @@ class PiSession(agent_driver.AgentSession):
             with self._state_lock:
                 if not self._has_open_turn_locked() or self._turn_kind != "prompt":
                     return
+                self._flush_thinking_redactor_locked()
                 response_text = (
                     self._turn_last_assistant_text
                     or self._turn_last_text_end

@@ -1021,6 +1021,12 @@ class CodexSession(agent_driver.AgentSession):
         self._turn_denied_actions: List[Dict[str, Any]] = []
         self._active_text_step_idx: Optional[int] = None
         self._tool_steps: Dict[str, Tuple[int, float, Optional[int]]] = {}
+        self._reasoning_streamed_ids: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+        self._reasoning_active_id: str = ""
+        self._reasoning_last_emitted_id: str = ""
+        self._reasoning_unindexed_streamed: bool = False
+        self._turn_reasoning_emitted: bool = False
+        self._reasoning_boundary_pending: bool = False
         self._timeout_timer: Optional[threading.Timer] = None
         self._observed_descendants: Dict[int, str] = {}
         self._last_desc_scan: float = 0.0
@@ -1162,6 +1168,17 @@ class CodexSession(agent_driver.AgentSession):
     def _has_open_turn_locked(self) -> bool:
         return bool(self._turn_active and not self._result_emitted_for_turn)
 
+    def _record_reasoning_streamed_id_locked(self, item_id: str) -> None:
+        if not item_id:
+            return
+        if item_id in self._reasoning_streamed_ids:
+            self._reasoning_streamed_ids.move_to_end(item_id)
+        else:
+            if len(self._reasoning_streamed_ids) >= 64:
+                self._reasoning_streamed_ids.popitem(last=False)
+            self._reasoning_streamed_ids[item_id] = None
+        self._reasoning_last_emitted_id = item_id
+
     def _wake_all_pending_rpcs(self, reason: str) -> None:
         with self._rpc_lock:
             pending = list(self._pending_rpcs.items())
@@ -1291,6 +1308,12 @@ class CodexSession(agent_driver.AgentSession):
             self._turn_denied_actions = []
             self._active_text_step_idx = None
             self._tool_steps = {}
+            self._reasoning_streamed_ids = collections.OrderedDict()
+            self._reasoning_active_id = ""
+            self._reasoning_last_emitted_id = ""
+            self._reasoning_unindexed_streamed = False
+            self._turn_reasoning_emitted = False
+            self._reasoning_boundary_pending = False
             self._pending_turn_start_id = None
             self._disarm_timeout_locked()
             if self.timeout_sec is not None:
@@ -1481,22 +1504,37 @@ class CodexSession(agent_driver.AgentSession):
             delta = params.get("delta")
             if isinstance(delta, str) and delta != "":
                 scrubbed_delta = self._scrub_text(delta)
+                raw_item_id = str(params.get("itemId") or "")
                 with self._state_lock:
                     if not self._has_open_turn_locked():
                         return
+                    item_id = raw_item_id or self._reasoning_active_id
                     step_idx = self._ensure_text_step_index()
-                    self.event_q.put(
-                        {
-                            "event": "step_update",
-                            "step_update": {
-                                "step_type": "agent_response",
-                                "state": "ACTIVE",
-                                "step_index": step_idx,
-                                "text_delta": "",
-                                "thinking_delta": scrubbed_delta,
-                            },
-                        }
+                    need_boundary = bool(
+                        self._reasoning_boundary_pending
+                        or (
+                            self._turn_reasoning_emitted
+                            and item_id
+                            and self._reasoning_last_emitted_id
+                            and item_id != self._reasoning_last_emitted_id
+                        )
                     )
+                    self._reasoning_boundary_pending = False
+                    if item_id:
+                        self._record_reasoning_streamed_id_locked(item_id)
+                    else:
+                        self._reasoning_unindexed_streamed = True
+                    self._turn_reasoning_emitted = True
+                    su_th: Dict[str, Any] = {
+                        "step_type": "agent_response",
+                        "state": "ACTIVE",
+                        "step_index": step_idx,
+                        "text_delta": "",
+                        "thinking_delta": scrubbed_delta,
+                    }
+                    if need_boundary:
+                        su_th["thinking_boundary"] = True
+                    self.event_q.put({"event": "step_update", "step_update": su_th})
             return
 
         if method == "item/started":
@@ -1517,6 +1555,9 @@ class CodexSession(agent_driver.AgentSession):
                     return
                 if itype == "reasoning":
                     self._ensure_text_step_index()
+                    self._reasoning_active_id = item_id
+                    if self._turn_reasoning_emitted:
+                        self._reasoning_boundary_pending = True
                     return
                 step_idx = self._next_step_index()
                 if item_id:
@@ -1555,24 +1596,39 @@ class CodexSession(agent_driver.AgentSession):
                     self._active_text_step_idx = None
                     return
                 if itype == "reasoning":
-                    summary = item.get("summary")
-                    if isinstance(summary, list):
-                        stext = "\n".join(str(s) for s in summary if isinstance(s, str) and s.strip()).strip()
+                    already_streamed = bool(
+                        (item_id and item_id in self._reasoning_streamed_ids)
+                        or (item_id and item_id == self._reasoning_last_emitted_id)
+                        or self._reasoning_unindexed_streamed
+                    )
+                    if self._reasoning_active_id == item_id:
+                        self._reasoning_active_id = ""
+                    self._reasoning_unindexed_streamed = False
+                    if not already_streamed:
+                        summary = item.get("summary")
+                        stext = ""
+                        if isinstance(summary, list):
+                            stext = "\n".join(str(s) for s in summary if isinstance(s, str) and s.strip()).strip()
+                        elif isinstance(summary, str) and summary.strip():
+                            stext = summary.strip()
                         if stext:
                             stext = self._scrub_text(stext)
                             step_idx = self._ensure_text_step_index()
-                            self.event_q.put(
-                                {
-                                    "event": "step_update",
-                                    "step_update": {
-                                        "step_type": "agent_response",
-                                        "state": "DONE",
-                                        "step_index": step_idx,
-                                        "text_delta": "",
-                                        "thinking_delta": stext,
-                                    },
-                                }
-                            )
+                            need_boundary = bool(self._reasoning_boundary_pending or self._turn_reasoning_emitted)
+                            self._reasoning_boundary_pending = False
+                            if item_id:
+                                self._record_reasoning_streamed_id_locked(item_id)
+                            self._turn_reasoning_emitted = True
+                            su_th = {
+                                "step_type": "agent_response",
+                                "state": "ACTIVE",
+                                "step_index": step_idx,
+                                "text_delta": "",
+                                "thinking_delta": stext,
+                            }
+                            if need_boundary:
+                                su_th["thinking_boundary"] = True
+                            self.event_q.put({"event": "step_update", "step_update": su_th})
                     return
                 tracked = self._tool_steps.pop(item_id, None) if item_id else None
                 if tracked is not None:

@@ -21,6 +21,34 @@ try:
 except ImportError:
     from bridge import formatting as _default_formatting  # type: ignore[no-redef]
 
+try:
+    if __package__:
+        from . import stream_redaction as _stream_redaction  # type: ignore[no-redef]
+    else:
+        import stream_redaction as _stream_redaction  # type: ignore[no-redef]
+except ImportError:
+    _stream_redaction = None  # type: ignore[assignment]
+
+try:
+    if __package__:
+        from . import federation_registry as _federation_registry  # type: ignore[no-redef]
+    else:
+        import federation_registry as _federation_registry  # type: ignore[no-redef]
+except ImportError:
+    _federation_registry = None  # type: ignore[assignment]
+
+
+def _redact_display_text(text):
+    """Defense-in-depth secret redaction before rendering Telegram live drafts."""
+    if not text:
+        return ""
+    s = str(text)
+    if _stream_redaction is not None:
+        s = _stream_redaction.redact_secrets_only(s)
+    if _federation_registry is not None:
+        s = _federation_registry.redact_secrets(s)
+    return s
+
 _host = None
 
 
@@ -65,6 +93,36 @@ def alloc_draft_pair():
         return d1, d2
 
 
+def _escape_to_fit(raw_text, max_escaped_len, *, keep_tail=False):
+    """HTML-escape `raw_text` so the escaped output is strictly `<= max_escaped_len` without splitting entities."""
+    if max_escaped_len <= 0 or not raw_text:
+        return ""
+    s = str(raw_text)
+    esc = html_mod.escape(s)
+    if len(esc) <= max_escaped_len:
+        return esc
+    use_ellipsis = max_escaped_len >= 2
+    target = max_escaped_len - (1 if use_ellipsis else 0)
+    lo, hi = 0, len(s)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand = s[-mid:] if keep_tail else s[:mid]
+        if len(html_mod.escape(cand)) <= target:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo <= 0:
+        return ""
+    best = s[-lo:] if keep_tail else s[:lo]
+    esc_best = html_mod.escape(best)
+    if keep_tail:
+        return ("…" + esc_best) if use_ellipsis else esc_best
+    return (esc_best + "…") if use_ellipsis else esc_best
+
+
+_THOUGHT_ACCUM_MAX_CHARS = 6000
+
+
 class LiveDraftStreamer:
     """Streams instant native `sendMessageDraft` updates (with automatic fallback to editMessageText).
     - t=0.00s: immediately pops up Telegram native "Thinking…" placeholder + Stop button
@@ -83,6 +141,7 @@ class LiveDraftStreamer:
         *,
         host=None,
         enable_transcript_probe=True,
+        show_thinking=True,
     ):
         self._host = host
         self._team_context = _team_runtime.current()
@@ -106,6 +165,7 @@ class LiveDraftStreamer:
             self.tpath = None
         self.start_line = start_line
         self.enabled = enabled
+        self.show_thinking = bool(show_thinking)
 
         self.use_draft_api = bool(chat_id and int(chat_id) > 0)  # Native draft API works in private chats / DM topics
         self.status_draft_id, self.text_draft_id = alloc_fn()
@@ -127,6 +187,8 @@ class LiveDraftStreamer:
         self.tool_history = []         # [(label, dur_str, out_snippet)]
         self.total_tools = 0
         self.latest_thought = ""
+        self._thought_accum = ""
+        self._thought_boundary_pending = False
         self.stream_text = ""
         self.status_override = None
 
@@ -270,6 +332,8 @@ class LiveDraftStreamer:
             self.start_line = line_cnt
 
     def _refresh_thought_locked(self):
+        if not self.show_thinking:
+            return
         if not self.enable_transcript_probe or not self.tpath or not os.path.exists(self.tpath):
             return
         extract_fn = _host_attr(
@@ -284,7 +348,7 @@ class LiveDraftStreamer:
                 obj = json.loads(line)
                 th = obj.get("thinking")
                 if th:
-                    snip = extract_fn(th)
+                    snip = _redact_display_text(extract_fn(_redact_display_text(th)))
                     if snip and snip != self.latest_thought:
                         self.latest_thought = snip
                     break
@@ -301,6 +365,20 @@ class LiveDraftStreamer:
             self.urgent = True
         self.wakeup.set()
 
+    def reset_thinking(self):
+        """Clear accumulated thinking state (e.g. on retry / model failover)."""
+        with self.lock:
+            self._thought_accum = ""
+            self._thought_boundary_pending = False
+            self.latest_thought = ""
+            self.last_sent_key = None
+
+    def mark_thinking_boundary(self):
+        """Mark that the next incoming thinking chunk begins a new reasoning block."""
+        with self.lock:
+            if self._thought_accum:
+                self._thought_boundary_pending = True
+
     def on_thinking(self, text):
         if not text:
             return
@@ -309,20 +387,40 @@ class LiveDraftStreamer:
             _default_formatting.extract_live_thought_snippet,
             host=self._get_host(),
         )
+        should_wake = False
         with self.lock:
+            if not self.show_thinking:
+                return
             self.waiting_bg = False
-            snip = extract_fn(text)
+            chunk = str(text)
+            if self._thought_boundary_pending and self._thought_accum:
+                if not self._thought_accum.endswith("\n") and not chunk.startswith("\n"):
+                    self._thought_accum += "\n"
+            self._thought_boundary_pending = False
+            self._thought_accum = (self._thought_accum or "") + chunk
+            if len(self._thought_accum) > _THOUGHT_ACCUM_MAX_CHARS:
+                self._thought_accum = self._thought_accum[-_THOUGHT_ACCUM_MAX_CHARS:]
+            redacted_accum = _redact_display_text(self._thought_accum)
+            snip = _redact_display_text(extract_fn(redacted_accum))
             if snip:
                 self.latest_thought = snip
+                if self.phase == "text":
+                    self.phase = "status"
+                    self.paused = False
+                    self.delay_until = 0.0
                 self.urgent = True
-        self.wakeup.set()
+                should_wake = True
+        if should_wake:
+            self.wakeup.set()
 
     def on_tool_start(self, tool_name, tool_info):
         fmt_tool = _host_attr("format_tool_label", lambda n, _i: str(n or "tool"), host=self._get_host())
-        label = fmt_tool(tool_name, tool_info)
+        label = _redact_display_text(fmt_tool(tool_name, tool_info))
         with self.lock:
             # Immediately pull the fresh thinking block that agy flushed right before tool start!
             self._refresh_thought_locked()
+            if self._thought_accum:
+                self._thought_boundary_pending = True
             self.paused = False
             self.waiting_bg = False
             self.delay_until = 0.0
@@ -336,9 +434,9 @@ class LiveDraftStreamer:
         h = self._get_host()
         fmt_tool = _host_attr("format_tool_label", lambda n, _i: str(n or "tool"), host=h)
         sum_out = _host_attr("summarize_tool_output", lambda _i: "", host=h)
-        label = fmt_tool(tool_name, tool_info)
+        label = _redact_display_text(fmt_tool(tool_name, tool_info))
         dur_str = f"{duration_seconds:.1f}s" if duration_seconds is not None else ""
-        out_snip = sum_out(tool_info)
+        out_snip = _redact_display_text(sum_out(tool_info))
         with self.lock:
             self.tool_history.append((label, dur_str, out_snip))
             if len(self.tool_history) > 7:
@@ -353,6 +451,8 @@ class LiveDraftStreamer:
             return
         with self.lock:
             was_status = (self.phase != "text")
+            if self._thought_accum:
+                self._thought_boundary_pending = True
             self.paused = False
             self.waiting_bg = False
             self.delay_until = 0.0
@@ -467,6 +567,8 @@ class LiveDraftStreamer:
             self.tool_history = []
             self.active_tool = None
             self.latest_thought = ""
+            self._thought_accum = ""
+            self._thought_boundary_pending = False
             self.start_line = new_start_line
             self.last_sent_key = None
             self.waiting_bg = True
@@ -494,15 +596,17 @@ class LiveDraftStreamer:
             )
 
     def _build_status_payload_locked(self):
+        max_total = 3950
         elapsed = int(time.time() - self.started)
         self._refresh_thought_locked()
+        show_thought = bool(self.show_thinking and self.latest_thought)
 
         # At t < 2s before any thoughts/tools arrive, empty string triggers Telegram native "Thinking…" shimmer!
         if (
             self.use_draft_api
             and elapsed < 2
             and not self.status_override
-            and not self.latest_thought
+            and not show_thought
             and not self.tool_history
             and not self.active_tool
             and not self.waiting_bg
@@ -510,30 +614,63 @@ class LiveDraftStreamer:
             return self.status_draft_id, ""
 
         if self.status_override:
-            title = self.status_override.replace("{elapsed}", str(elapsed))
-        elif self.waiting_bg and not self.active_tool and not self.latest_thought and not self.tool_history:
+            title = _redact_display_text(str(self.status_override).replace("{elapsed}", str(elapsed)))
+        elif self.waiting_bg and not self.active_tool and not show_thought and not self.tool_history:
             title = f"⏳ <b>等待后台任务响应 ({elapsed}s)...</b>\n<i>可直接发消息打断，或发送 /cancel 终止</i>"
         elif self.total_tools > 0:
             title = f"⚡ <b>思考与执行中 ({elapsed}s · 第 {self.total_tools} 步)...</b>"
         else:
             title = f"🧠 <b>正在深度思考 ({elapsed}s)...</b>"
 
-        lines = [title]
-        if self.latest_thought:
-            lines.append(f"\n<blockquote>💭 <i>{html_mod.escape(self.latest_thought)}</i></blockquote>")
+        max_title_len = min(max_total, 800)
+        if len(title) > max_title_len:
+            plain_title = html_mod.unescape(re.sub(r"<[^>]*>", "", title))
+            title = _escape_to_fit(plain_title, max_title_len)
 
-        tool_lines = []
+        raw_tool_lines = []
         for label, dur, out_snip in self.tool_history[-5:]:
-            tag = f" <code>[{dur}]</code>" if dur else ""
-            extra = f"\n   ↳ <i>{html_mod.escape(out_snip)}</i>" if out_snip else ""
-            tool_lines.append(f"• ✓ <code>{html_mod.escape(label)}</code>{tag}{extra}")
+            esc_label = _escape_to_fit(_redact_display_text(label), 120)
+            tag = f" <code>[{html_mod.escape(str(dur))}]</code>" if dur else ""
+            esc_out = _escape_to_fit(_redact_display_text(out_snip), 120) if out_snip else ""
+            extra = f"\n   ↳ <i>{esc_out}</i>" if esc_out else ""
+            raw_tool_lines.append(f"• ✓ <code>{esc_label}</code>{tag}{extra}")
         if self.active_tool:
-            tool_lines.append(f"• ⚙️ <code>{html_mod.escape(self.active_tool)}</code> <i>(执行中...)</i>")
+            esc_active = _escape_to_fit(_redact_display_text(self.active_tool), 120)
+            raw_tool_lines.append(f"• ⚙️ <code>{esc_active}</code> <i>(执行中...)</i>")
 
-        if tool_lines:
-            lines.append("\n" + "\n".join(tool_lines))
+        # Keep most recent tool lines within budget so tags are never sliced
+        tool_budget = max(0, max_total - len(title) - 2)
+        if show_thought:
+            # Reserve room for thought block when both thoughts and tools exist
+            tool_budget = min(tool_budget, max(400, max_total - len(title) - 1200))
+        kept_tool_lines = []
+        used_tools = 0
+        for tl in reversed(raw_tool_lines):
+            add_len = len(tl) + (1 if kept_tool_lines else 0)
+            if used_tools + add_len > tool_budget:
+                break
+            kept_tool_lines.append(tl)
+            used_tools += add_len
+        kept_tool_lines.reverse()
 
-        return self.status_draft_id, "\n".join(lines)[:3950]
+        tool_section = ("\n" + "\n".join(kept_tool_lines)) if kept_tool_lines else ""
+        tool_cost = (1 + len(tool_section)) if tool_section else 0
+
+        lines = [title]
+        if show_thought:
+            thought_prefix = "\n<blockquote>💭 <i>"
+            thought_suffix = "</i></blockquote>"
+            avail_thought = max_total - len(title) - tool_cost - 1 - len(thought_prefix) - len(thought_suffix)
+            if avail_thought >= 8:
+                redacted_thought = _redact_display_text(self.latest_thought)
+                esc_thought = _escape_to_fit(redacted_thought, avail_thought, keep_tail=True)
+                if esc_thought:
+                    lines.append(f"{thought_prefix}{esc_thought}{thought_suffix}")
+
+        if tool_section:
+            lines.append(tool_section)
+
+        return self.status_draft_id, "\n".join(lines)
 
     def _build_text_payload_locked(self):
         md_html = _host_attr("md_to_html", _default_formatting.md_to_html, host=self._get_host())
@@ -757,7 +894,7 @@ class LiveDraftStreamer:
                 ):
                     continue
                 if self.use_draft_api:
-                    min_gap = 0.20 if self.phase == "text" else (0.12 if self.urgent else 1.1)
+                    min_gap = 0.20 if self.phase == "text" else (0.55 if self.urgent else 1.1)
                 else:
                     min_gap = max(3.2, self._fb_min_gap)
                 since = now - self.last_push_at
@@ -794,10 +931,11 @@ class LiveDraftStreamer:
 class _NoOpStreamer:
     """Zero-Telegram stub streamer used when `run_agy` executes a Web Studio IPC turn."""
 
-    def __init__(self, cid=None, start_line=0):
+    def __init__(self, cid=None, start_line=0, *, show_thinking=True):
         self.cid = cid
         self.start_line = start_line
         self.status_override = None
+        self.show_thinking = bool(show_thinking)
 
     def start(self):
         return
@@ -814,6 +952,12 @@ class _NoOpStreamer:
 
     def set_status_override(self, template_html):
         self.status_override = template_html
+
+    def reset_thinking(self):
+        return
+
+    def mark_thinking_boundary(self):
+        return
 
     def on_thinking(self, text):
         return

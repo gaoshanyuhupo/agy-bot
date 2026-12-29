@@ -1563,6 +1563,143 @@ class TestCX8BridgeAlignmentAndDesensitization(unittest.TestCase):
             self.assertNotIn("model", turn_msg["params"])
             self.assertEqual(turn_msg["params"]["effort"], "xhigh")
 
+    def test_pt6_reasoning_stream_dedup_and_completed_only_fallback(self):
+        """PT6: CodexDriver suppresses duplicate reasoning on item/completed after deltas,
+        while preserving completed-only reasoning fallback when no prior deltas arrived."""
+        with tempfile.TemporaryDirectory() as td:
+            script = """#!/usr/bin/env python3
+import json, sys
+
+def send_obj(obj):
+    sys.stdout.buffer.write((json.dumps(obj, ensure_ascii=False) + "\\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8", errors="replace").strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send_obj({"jsonrpc": "2.0", "id": mid, "result": {"serverInfo": {"name": "fake"}}})
+    elif method == "thread/start":
+        send_obj({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "thr_pt6"}}})
+    elif method == "turn/start":
+        tid = "turn_pt6"
+        send_obj({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": tid}}})
+        send_obj({"jsonrpc": "2.0", "method": "turn/started", "params": {"turn": {"id": tid}}})
+        # Reasoning item r1: streamed deltas + item/completed -> must NOT duplicate
+        send_obj({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {"id": "r1", "type": "reasoning"}}})
+        send_obj({"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"itemId": "r1", "delta": "Part A "}})
+        send_obj({"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"itemId": "r1", "delta": "Part B"}})
+        send_obj({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": "r1", "type": "reasoning", "summary": ["Part A Part B"]}}})
+        # Reasoning item r2: NO deltas, only item/completed -> MUST emit once with thinking_boundary=True
+        send_obj({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {"id": "r2", "type": "reasoning"}}})
+        send_obj({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": "r2", "type": "reasoning", "summary": ["Completed-only reasoning"]}}})
+        send_obj({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "Done"}})
+        send_obj({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "Done"}}})
+        send_obj({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": tid, "status": "completed"}}})
+"""
+            fake_bin = _write_executable(Path(td) / "codex_pt6", script)
+            sess = codex_driver.CodexSession(
+                None,
+                "auto",
+                None,
+                None,
+                workdir=td,
+                trust_level="local_admin",
+                codex_bin=fake_bin,
+                allowed_bins=[fake_bin],
+            )
+            try:
+                sess.send_user_prompt("pt6 test")
+                events = _collect_events_until(sess, stop_on_result=True)
+            finally:
+                sess.close()
+
+            th_sus = [
+                e["step_update"]
+                for e in events
+                if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+            ]
+            self.assertEqual(
+                [su["thinking_delta"] for su in th_sus],
+                ["Part A ", "Part B", "Completed-only reasoning"],
+            )
+            self.assertFalse(th_sus[0].get("thinking_boundary", False))
+            self.assertFalse(th_sus[1].get("thinking_boundary", False))
+            self.assertTrue(th_sus[2].get("thinking_boundary", False))
+            self.assertTrue(all(su.get("state") == "ACTIVE" for su in th_sus))
+
+    def test_b5_codex_reasoning_dedup_over_64_items_zero_duplicates(self):
+        """B5 (P1): Over 64 consecutive reasoning items in one turn must evict oldest FIFO entries
+        and deduplicate item/completed for items 65+ with zero duplicates."""
+        with tempfile.TemporaryDirectory() as td:
+            script = """#!/usr/bin/env python3
+import json, sys
+
+def send_obj(obj):
+    sys.stdout.buffer.write((json.dumps(obj, ensure_ascii=False) + "\\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+for raw in sys.stdin.buffer:
+    line = raw.decode("utf-8", errors="replace").strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send_obj({"jsonrpc": "2.0", "id": mid, "result": {"serverInfo": {"name": "fake"}}})
+    elif method == "thread/start":
+        send_obj({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "thr_b5"}}})
+    elif method == "turn/start":
+        tid = "turn_b5"
+        send_obj({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": tid}}})
+        send_obj({"jsonrpc": "2.0", "method": "turn/started", "params": {"turn": {"id": tid}}})
+        for i in range(1, 67):
+            rid = f"r{i}"
+            txt = f"thought-{i:02d}"
+            send_obj({"jsonrpc": "2.0", "method": "item/started", "params": {"item": {"id": rid, "type": "reasoning"}}})
+            send_obj({"jsonrpc": "2.0", "method": "item/reasoning/summaryTextDelta", "params": {"itemId": rid, "delta": txt}})
+            send_obj({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": rid, "type": "reasoning", "summary": [txt]}}})
+        send_obj({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "Done"}})
+        send_obj({"jsonrpc": "2.0", "method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "Done"}}})
+        send_obj({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": tid, "status": "completed"}}})
+"""
+            fake_bin = _write_executable(Path(td) / "codex_b5", script)
+            sess = codex_driver.CodexSession(
+                None,
+                "auto",
+                None,
+                None,
+                workdir=td,
+                trust_level="local_admin",
+                codex_bin=fake_bin,
+                allowed_bins=[fake_bin],
+            )
+            try:
+                sess.send_user_prompt("b5 test")
+                events = _collect_events_until(sess, stop_on_result=True)
+                tracked_count = len(sess._reasoning_streamed_ids)
+                tracked_keys = list(sess._reasoning_streamed_ids.keys())
+            finally:
+                sess.close()
+
+            deltas = [
+                e["step_update"]["thinking_delta"]
+                for e in events
+                if e.get("event") == "step_update" and e["step_update"].get("thinking_delta")
+            ]
+            expected = [f"thought-{i:02d}" for i in range(1, 67)]
+            self.assertEqual(len(deltas), 66)
+            self.assertEqual(deltas, expected)
+            self.assertEqual(len(deltas) - len(set(deltas)), 0)
+            self.assertEqual(tracked_count, 64)
+            self.assertEqual(tracked_keys[0], "r3")
+            self.assertEqual(tracked_keys[-1], "r66")
+
 
 if __name__ == "__main__":
     unittest.main()

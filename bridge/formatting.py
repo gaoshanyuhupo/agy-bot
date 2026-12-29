@@ -7,6 +7,46 @@ import html as html_mod
 import os
 import re
 
+try:
+    if __package__:
+        from . import stream_redaction as _stream_redaction  # type: ignore[no-redef]
+    else:
+        import stream_redaction as _stream_redaction  # type: ignore[no-redef]
+except ImportError:
+    _stream_redaction = None  # type: ignore[assignment]
+
+try:
+    if __package__:
+        from . import federation_registry as _federation_registry  # type: ignore[no-redef]
+    else:
+        import federation_registry as _federation_registry  # type: ignore[no-redef]
+except ImportError:
+    _federation_registry = None  # type: ignore[assignment]
+
+
+def _redact_display_text(text):
+    """Defense-in-depth secret redaction for Telegram thinking & tool summaries."""
+    if not text:
+        return ""
+    s = str(text)
+    if _stream_redaction is not None:
+        s = _stream_redaction.redact_secrets_only(s)
+    if _federation_registry is not None:
+        s = _federation_registry.redact_secrets(s)
+    return s
+
+
+def _safe_param_str(val):
+    """Coerce any tool parameter value safely to a string without raising AttributeError."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    try:
+        return str(val)
+    except Exception:
+        return ""
+
 
 def format_inline_markdown(text):
     """Format markdown text (outside code blocks) into Telegram HTML."""
@@ -140,45 +180,52 @@ def split_markdown(text, max_len=3200):
 
 
 def format_tool_label(tool_name, tool_info):
-    """Format tool execution into a clear, informative label for live streaming."""
-    if not tool_name:
+    """Format tool execution into a clear, informative, secret-redacted label for live streaming."""
+    tname_str = _safe_param_str(tool_name).strip()
+    if not tname_str:
         return ""
-    params = (tool_info or {}).get("parameters") or {}
-    if tool_name == "run_command":
-        summary = params.get("toolSummary")
-        cmd = params.get("CommandLine", "").strip().split("\n")[0]
+    raw_params = tool_info.get("parameters") if isinstance(tool_info, dict) else None
+    params = raw_params if isinstance(raw_params, dict) else {}
+    if tname_str == "run_command":
+        summary = _redact_display_text(_safe_param_str(params.get("toolSummary")).strip())
+        raw_cmd = _safe_param_str(params.get("CommandLine")).strip()
+        cmd = _redact_display_text(raw_cmd.split("\n")[0] if raw_cmd else "")
         if summary and cmd:
-            return f"sh: {summary[:24]} ({cmd[:28]})"
+            return _redact_display_text(f"sh: {summary[:24]} ({cmd[:28]})")
         elif summary:
-            return f"sh: {summary[:40]}"
-        return f"sh: {cmd[:42]}" if cmd else "sh"
-    elif tool_name in ("read_file", "view_file"):
-        path = params.get("Path") or params.get("AbsolutePath") or ""
-        return f"read: {os.path.basename(path)[:32]}" if path else "read"
-    elif tool_name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
-        path = params.get("Path") or params.get("TargetFile") or ""
-        return f"edit: {os.path.basename(path)[:32]}" if path else "edit"
-    elif tool_name in ("write_file", "write_to_file"):
-        path = params.get("Path") or params.get("TargetFile") or ""
-        return f"write: {os.path.basename(path)[:32]}" if path else "write"
-    elif tool_name == "search_web":
-        q = params.get("query", "")
-        return f"search: {q[:32]}" if q else "search"
-    elif tool_name == "invoke_subagent":
-        role = params.get("Role") or params.get("TypeName") or "agent"
-        return f"agent: {role[:30]}"
-    elif tool_name == "call_mcp_tool":
-        srv = params.get("ServerName", "")
-        tname = params.get("ToolName", "")
-        return f"mcp: {srv}.{tname}"[:36] if srv else f"mcp: {tname[:30]}"
-    elif tool_name == "context_compaction":
+            return _redact_display_text(f"sh: {summary[:40]}")
+        return _redact_display_text(f"sh: {cmd[:42]}") if cmd else "sh"
+    elif tname_str in ("read_file", "view_file"):
+        path = _safe_param_str(params.get("Path")).strip() or _safe_param_str(params.get("AbsolutePath")).strip()
+        path = _redact_display_text(path)
+        return _redact_display_text(f"read: {os.path.basename(path)[:32]}") if path else "read"
+    elif tname_str in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        path = _safe_param_str(params.get("Path")).strip() or _safe_param_str(params.get("TargetFile")).strip()
+        path = _redact_display_text(path)
+        return _redact_display_text(f"edit: {os.path.basename(path)[:32]}") if path else "edit"
+    elif tname_str in ("write_file", "write_to_file"):
+        path = _safe_param_str(params.get("Path")).strip() or _safe_param_str(params.get("TargetFile")).strip()
+        path = _redact_display_text(path)
+        return _redact_display_text(f"write: {os.path.basename(path)[:32]}") if path else "write"
+    elif tname_str == "search_web":
+        q = _redact_display_text(_safe_param_str(params.get("query")).strip())
+        return _redact_display_text(f"search: {q[:32]}") if q else "search"
+    elif tname_str == "invoke_subagent":
+        role = _safe_param_str(params.get("Role")).strip() or _safe_param_str(params.get("TypeName")).strip() or "agent"
+        role = _redact_display_text(role)
+        return _redact_display_text(f"agent: {role[:30]}")
+    elif tname_str == "call_mcp_tool":
+        srv = _redact_display_text(_safe_param_str(params.get("ServerName")).strip())
+        tname = _redact_display_text(_safe_param_str(params.get("ToolName")).strip())
+        return _redact_display_text((f"mcp: {srv}.{tname}"[:36]) if srv else f"mcp: {tname[:30]}")
+    elif tname_str == "context_compaction":
         return "🧹 自动压缩上下文 (Context Compaction)"
-    return tool_name[:30]
+    return _redact_display_text(tname_str)[:30]
 
 
 def summarize_tool_output(tool_info):
-    """Extract a crisp 1-line outcome snippet from completed tool_info if available."""
-    out = (tool_info or {}).get("output")
+    """Extract a crisp 1-line secret-redacted outcome snippet from completed tool_info if available."""
+    out = tool_info.get("output") if isinstance(tool_info, dict) else None
     if not isinstance(out, str) or not out.strip():
         return ""
     idx = out.find("Command output:\n")
@@ -189,7 +236,8 @@ def summarize_tool_output(tool_info):
     for line in body.splitlines():
         s = line.strip()
         if s and not s.startswith("Created At:") and not s.startswith("Completed At:"):
-            return s[:48] + ("…" if len(s) > 48 else "")
+            red = _redact_display_text(s)
+            return red[:48] + ("…" if len(red) > 48 else "")
     return ""
 
 
@@ -254,39 +302,53 @@ def build_thinking_header(thinkings, tool_calls):
 
     thinking_block = ""
     if thinkings:
-        joined_thinking = "\n\n".join(t.strip() for t in thinkings if t and t.strip())
+        joined_thinking = "\n\n".join(str(t).strip() for t in thinkings if t and str(t).strip())
+        joined_thinking = _redact_display_text(joined_thinking)
         if len(joined_thinking) > 1600:
             joined_thinking = joined_thinking[:1600] + "... (truncated)"
-        while joined_thinking and len(html_mod.escape(joined_thinking)) > 2000:
-            joined_thinking = joined_thinking[:max(100, int(len(joined_thinking) * 0.75))] + "... (truncated)"
+        thinking_hdr = "💭 <b>思考过程 (Thinking Process):</b>\n"
+        max_esc_thinking = min(2000, max_inner - len(thinking_hdr))
+        if joined_thinking and len(html_mod.escape(joined_thinking)) > max_esc_thinking:
+            suffix = "... (truncated)"
+            target_esc = max(0, max_esc_thinking - len(suffix))
+            lo, hi = 0, len(joined_thinking)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if len(html_mod.escape(joined_thinking[:mid])) <= target_esc:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            joined_thinking = (joined_thinking[:lo] + suffix) if lo > 0 else ""
         if joined_thinking:
-            thinking_block = "💭 <b>思考过程 (Thinking Process):</b>\n" + html_mod.escape(joined_thinking)
+            thinking_block = thinking_hdr + html_mod.escape(joined_thinking)
 
     blocks = [thinking_block] if thinking_block else []
     used_len = len(thinking_block)
 
-    if tool_calls:
-        tool_hdr = f"🛠 <b>工具调用 (Tool Calls - {len(tool_calls)}):</b>"
+    valid_tools = [tc for tc in (tool_calls or []) if isinstance(tc, dict)]
+    if valid_tools:
+        tool_hdr = f"🛠 <b>工具调用 (Tool Calls - {len(valid_tools)}):</b>"
         sep = 2 if blocks else 0
         if used_len + sep + len(tool_hdr) + 64 <= max_inner:
             tool_lines = [tool_hdr]
             used_len += sep + len(tool_hdr)
-            cap = min(len(tool_calls), 25)
+            cap = min(len(valid_tools), 25)
             shown = 0
-            for tc in tool_calls[:cap]:
-                name = tc.get("name", "tool")
-                args = tc.get("args") or {}
-                label = format_tool_label(name, {"parameters": args})
+            for tc in valid_tools[:cap]:
+                name = _redact_display_text(_safe_param_str(tc.get("name")).strip() or "tool")
+                raw_args = tc.get("args")
+                args = raw_args if isinstance(raw_args, dict) else {}
+                label = _redact_display_text(format_tool_label(name, {"parameters": args}))
                 line = f"• <code>{html_mod.escape(name)}</code> ({html_mod.escape(label)})"
-                more_note = f"\n• <i>... +{len(tool_calls) - (shown + 1)} more</i>"
-                reserve = len(more_note) if (shown + 1) < len(tool_calls) else 0
+                more_note = f"\n• <i>... +{len(valid_tools) - (shown + 1)} more</i>"
+                reserve = len(more_note) if (shown + 1) < len(valid_tools) else 0
                 if used_len + 1 + len(line) + reserve > max_inner:
                     break
                 tool_lines.append(line)
                 used_len += 1 + len(line)
                 shown += 1
-            if shown < len(tool_calls):
-                tool_lines.append(f"• <i>... +{len(tool_calls) - shown} more</i>")
+            if shown < len(valid_tools):
+                tool_lines.append(f"• <i>... +{len(valid_tools) - shown} more</i>")
             blocks.append("\n".join(tool_lines))
 
     if not blocks:
@@ -294,18 +356,29 @@ def build_thinking_header(thinkings, tool_calls):
     return open_tag + "\n\n".join(blocks) + close_tag
 
 
-def extract_live_thought_snippet(raw_thought, max_chars=360):
-    """Extract the latest reasoning lines (up to ~4 lines / 360 chars) for live streaming preview."""
+def extract_live_thought_snippet(raw_thought, max_chars=1100):
+    """Extract the latest reasoning lines for live streaming preview.
+
+    Keeps a longer tail (up to 14 lines / 1100 chars by default) so the user can
+    read the evolving thought chain instead of it flashing away every few words.
+    """
     if not raw_thought:
         return ""
     cleaned_lines = []
-    for line in raw_thought.strip().splitlines():
+    for line in str(raw_thought).strip().splitlines():
         s = re.sub(r"^[#>*\s]+", "", line).strip()
         if s:
             cleaned_lines.append(s)
     if not cleaned_lines:
         return ""
-    tail = "\n".join(cleaned_lines[-4:])
-    if len(tail) > max_chars:
-        tail = "…" + tail[-max_chars:]
+    tail = "\n".join(cleaned_lines[-14:])
+    try:
+        limit = max(1, int(max_chars))
+    except (TypeError, ValueError):
+        limit = 1100
+    if len(tail) > limit:
+        if limit <= 1:
+            tail = tail[-limit:]
+        else:
+            tail = "…" + tail[-(limit - 1):]
     return tail

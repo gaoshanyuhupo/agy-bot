@@ -7,6 +7,7 @@ import ast
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -396,6 +397,232 @@ class TestLiveStreamerResilienceAndConcurrency(unittest.TestCase):
                 # Subsequent push edits via bridge.tg("editMessageText", ...)
                 streamer3._push_draft(streamer3.status_draft_id, "<b>hello 2</b>")
                 self.assertEqual(calls, ["sendMessageDraft", "sendMessage", "editMessageText"])
+
+    def test_pt3_pt4_thinking_accumulation_boundaries_phase_switch_silent_and_html_bounds(self):
+        """PT3 & PT4: LiveDraftStreamer accumulation, boundary separation, text->status switch-back,
+        show_thinking=False silence, formatting snippet/header limits, and safe non-slicing HTML truncation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp)
+            fmt = bridge.formatting
+
+            # --- PT4.1: extract_live_thought_snippet ---
+            self.assertEqual(fmt.extract_live_thought_snippet(""), "")
+            self.assertEqual(fmt.extract_live_thought_snippet("### > *   \n  > * "), "")
+            lines_20 = "\n".join(f"line-{i}" for i in range(20))
+            snip_default = fmt.extract_live_thought_snippet(lines_20)
+            self.assertEqual(snip_default.splitlines(), [f"line-{i}" for i in range(6, 20)])
+            long_thought = "A" * 1500
+            self.assertLessEqual(len(fmt.extract_live_thought_snippet(long_thought)), 1100)
+            self.assertLessEqual(len(fmt.extract_live_thought_snippet(long_thought, max_chars=50)), 50)
+
+            # --- PT4.2: build_thinking_header escaping & 3800-char bound ---
+            self.assertEqual(fmt.build_thinking_header([], []), "")
+            self.assertEqual(fmt.build_thinking_header(["   ", ""], []), "")
+            evil_thought = ("<script>alert(1)</script> & <tag> \"quote\" " * 140)
+            many_tools = [
+                {"name": f"tool_{i}<x>&", "args": {"CommandLine": f"echo <tag>&{i}"}}
+                for i in range(30)
+            ]
+            hdr = fmt.build_thinking_header([evil_thought], many_tools)
+            self.assertLessEqual(len(hdr), 3800)
+            self.assertTrue(hdr.startswith("<blockquote expandable>"))
+            self.assertTrue(hdr.endswith("</blockquote>\n\n"))
+            self.assertNotIn("<script>", hdr)
+            self.assertNotIn("<tag>", hdr)
+            self.assertIn("&lt;script&gt;", hdr)
+
+            # --- PT3.1 & PT3.2: accumulation, boundaries, phase="text" -> "status" switch-back ---
+            s = bridge.LiveDraftStreamer(111, time.time() - 5.0, enabled=False)
+            for tok in ("先", "查", "看", "日志"):
+                s.on_thinking(tok)
+            self.assertIn("先查看日志", s.latest_thought)
+
+            # Bounded _thought_accum
+            s.on_thinking("Z" * 7000)
+            self.assertLessEqual(len(s._thought_accum), 6000)
+            s.reset_thinking()
+            self.assertEqual(s._thought_accum, "")
+            self.assertEqual(s.latest_thought, "")
+
+            # Boundary after tool & text -> status switch-back
+            s.on_thinking("第一段思考")
+            s.on_text_delta("中间回复")
+            self.assertEqual(s.phase, "text")
+            s.paused = True
+            s.waiting_bg = True
+            s.delay_until = time.time() + 10.0
+            s.urgent = False
+            s.on_thinking("继续分析")
+            self.assertEqual(s.phase, "status")
+            self.assertFalse(s.paused)
+            self.assertFalse(s.waiting_bg)
+            self.assertEqual(s.delay_until, 0.0)
+            self.assertTrue(s.urgent)
+            self.assertIn("第一段思考\n继续分析", s.latest_thought)
+            _did, payload_html = s._build_status_payload_locked()
+            self.assertIn("<blockquote>💭", payload_html)
+            self.assertIn("继续分析", payload_html)
+
+            # start_next_segment clears both _thought_accum and latest_thought
+            s.start_next_segment(10)
+            self.assertEqual(s._thought_accum, "")
+            self.assertEqual(s.latest_thought, "")
+
+            # --- PT3.3: show_thinking=False strict silence ---
+            tpath = Path(tmp) / "t.jsonl"
+            tpath.write_text(json.dumps({"thinking": "transcript-secret"}) + "\n", encoding="utf-8")
+            s_off = bridge.LiveDraftStreamer(111, time.time() - 5.0, enabled=False, show_thinking=False)
+            s_off.tpath = str(tpath)
+            s_off.enable_transcript_probe = True
+            s_off.on_thinking("secret thought")
+            s_off.on_tool_start("read_file", {"parameters": {"Path": "/tmp/a.py"}})
+            self.assertEqual(s_off.latest_thought, "")
+            self.assertEqual(s_off._thought_accum, "")
+            _did_off, payload_off = s_off._build_status_payload_locked()
+            self.assertNotIn("secret thought", payload_off)
+            self.assertNotIn("transcript-secret", payload_off)
+            self.assertNotIn("💭", payload_off)
+            self.assertIn("read: a.py", payload_off)
+
+            # --- PT4.3: _build_status_payload_locked safe HTML truncation <= 3950 ---
+            s_big = bridge.LiveDraftStreamer(111, time.time() - 5.0, enabled=False)
+            s_big.latest_thought = ("<tag>&\"thinking\" " * 300)
+            for i in range(6):
+                s_big.tool_history.append((f"tool_{i}<x>&" + ("L" * 200), "1.2s", "<out>&" + ("O" * 200)))
+            s_big.active_tool = "active_<y>&" + ("A" * 200)
+            s_big.total_tools = 6
+            _did_big, payload_big = s_big._build_status_payload_locked()
+            self.assertLessEqual(len(payload_big), 3950)
+            self.assertNotIn("<tag>", payload_big)
+            self.assertEqual(payload_big.count("<blockquote>"), payload_big.count("</blockquote>"))
+            self.assertEqual(payload_big.count("<i>"), payload_big.count("</i>"))
+            self.assertEqual(payload_big.count("<code>"), payload_big.count("</code>"))
+            self.assertIsNone(re.search(r"&(?:amp|lt|gt|quot|#x27)$", payload_big))
+
+    def test_b1_b2_b3_redteam_redaction_status_override_cap_and_non_string_tool_args(self):
+        """B1 (P0) + B2 (P1) + B3 (P1): Defense-in-depth cross-chunk thinking/tool redaction,
+        overlong status_override HTML safety cap <= 3950, and non-string tool args safety."""
+        from html.parser import HTMLParser
+
+        class _TagBalanceChecker(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=False)
+                self.stack = []
+                self.errors = []
+
+            def handle_starttag(self, tag, attrs):
+                self.stack.append(tag)
+
+            def handle_endtag(self, tag):
+                if not self.stack or self.stack[-1] != tag:
+                    self.errors.append(f"mismatched </{tag}> with stack={self.stack}")
+                else:
+                    self.stack.pop()
+
+        def _assert_valid_tg_html(markup: str) -> None:
+            chk = _TagBalanceChecker()
+            chk.feed(markup)
+            chk.close()
+            self.assertEqual(chk.errors, [], f"HTML tag errors: {chk.errors} in {markup!r}")
+            self.assertEqual(chk.stack, [], f"Unclosed HTML tags: {chk.stack} in {markup!r}")
+            self.assertIsNone(
+                re.search(r"&[A-Za-z0-9#]+$", markup),
+                f"Truncated trailing HTML entity in {markup[-40:]!r}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp)
+            import formatting as fmt  # noqa: E402
+
+            fake_ghp = "ghp_" + ("Ab12Cd34" * 3)
+            fake_sk = "sk-" + ("Zy98Xw76" * 3)
+
+            # --- B1: LiveDraftStreamer cross-chunk split secret redaction + tool summary redaction ---
+            s_red = bridge.LiveDraftStreamer(111, time.time() - 5.0, enabled=False)
+            s_red.on_thinking("check " + fake_ghp[:8])
+            s_red.on_thinking(fake_ghp[8:] + " and " + fake_sk[:7])
+            s_red.on_thinking(fake_sk[7:] + " ok")
+            self.assertNotIn(fake_ghp, s_red.latest_thought)
+            self.assertNotIn(fake_sk, s_red.latest_thought)
+            self.assertIn("[REDACTED]", s_red.latest_thought)
+            s_red.on_tool_start(
+                "run_command",
+                {"parameters": {"CommandLine": f"curl -H 'Authorization: Bearer {fake_sk}' https://example.com"}},
+            )
+            s_red.on_tool_done(
+                "run_command",
+                {
+                    "parameters": {"CommandLine": f"git push https://{fake_ghp}@github.com/org/repo"},
+                    "output": f"Command output:\nleak={fake_ghp}",
+                },
+                duration_seconds=0.5,
+            )
+            _did_r, payload_r = s_red._build_status_payload_locked()
+            self.assertNotIn(fake_ghp, payload_r)
+            self.assertNotIn(fake_sk, payload_r)
+            self.assertIn("[REDACTED]", payload_r)
+            _assert_valid_tg_html(payload_r)
+
+            # --- B1: formatting.format_tool_label & build_thinking_header tool_calls/thinking redaction ---
+            lbl_bearer = fmt.format_tool_label(
+                "run_command",
+                {"parameters": {"CommandLine": f"curl -H 'Authorization: Bearer {fake_sk}' https://example.com"}},
+            )
+            lbl_ghp = fmt.format_tool_label(
+                "run_command",
+                {"parameters": {"CommandLine": f"echo {fake_ghp}"}},
+            )
+            self.assertNotIn(fake_sk, lbl_bearer)
+            self.assertNotIn(fake_ghp, lbl_ghp)
+            hdr_sec = fmt.build_thinking_header(
+                [f"thinking with {fake_ghp} and {fake_sk}"],
+                [
+                    {"name": "run_command", "args": {"CommandLine": f"curl -H 'Authorization: Bearer {fake_sk}' https://example.com"}},
+                    {"name": "run_command", "args": {"CommandLine": f"export GH_TOKEN={fake_ghp}"}},
+                ],
+            )
+            self.assertNotIn(fake_ghp, hdr_sec)
+            self.assertNotIn(fake_sk, hdr_sec)
+            self.assertIn("[REDACTED]", hdr_sec)
+            _assert_valid_tg_html(hdr_sec)
+
+            # --- B2: Overlong status_override QA PoC strictly <= 3950 with valid HTML ---
+            s_ov = bridge.LiveDraftStreamer(111, time.time() - 5.0, enabled=False)
+            s_ov.status_override = "<b>" + ("&lt;x&gt;&amp; " * 300) + "</b>"
+            _did_ov1, payload_ov1 = s_ov._build_status_payload_locked()
+            self.assertLessEqual(len(payload_ov1), 3950)
+            _assert_valid_tg_html(payload_ov1)
+
+            # Also test overlong status_override combined with large thought + tool history + active tool
+            s_ov.latest_thought = "<tag>&\"thought\" " * 300
+            for i in range(6):
+                s_ov.tool_history.append((f"tool_{i}<x>&" + ("L" * 200), "1.0s", "<out>&" + ("O" * 200)))
+            s_ov.active_tool = "active_<y>&" + ("A" * 200)
+            s_ov.total_tools = 6
+            _did_ov2, payload_ov2 = s_ov._build_status_payload_locked()
+            self.assertLessEqual(len(payload_ov2), 3950)
+            _assert_valid_tg_html(payload_ov2)
+
+            # --- B3: Non-string tool args QA PoC never raises AttributeError ---
+            hdr_non_str = fmt.build_thinking_header(
+                ["ok"],
+                [
+                    {"name": "run_command", "args": {"CommandLine": None}},
+                    {"name": "read_file", "args": {"Path": 12345}},
+                    {"name": "search_web", "args": {"query": ["a", "b"]}},
+                    {"name": "edit_file", "args": {"TargetFile": None}},
+                    {"name": "write_file", "args": {"Path": {"a": 1}}},
+                    {"name": "invoke_subagent", "args": {"Role": None, "TypeName": 99}},
+                    {"name": "call_mcp_tool", "args": {"ServerName": None, "ToolName": ["t"]}},
+                ],
+            )
+            self.assertIn("<blockquote expandable>", hdr_non_str)
+            self.assertIn("run_command", hdr_non_str)
+            self.assertIn("12345", hdr_non_str)
+            _assert_valid_tg_html(hdr_non_str)
+            self.assertEqual(fmt.format_tool_label(None, None), "")
+            self.assertEqual(fmt.format_tool_label("run_command", "not-a-dict"), "sh")
+            self.assertEqual(fmt.format_tool_label("run_command", {"parameters": [1, 2]}), "sh")
 
 
 class TestLockHierarchyAndRegistrationCompleteness(unittest.TestCase):
