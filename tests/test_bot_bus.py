@@ -1020,5 +1020,208 @@ class TestBotBusDynamicPathIsolation(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+class TestAcceptanceEvidenceContractsEV1ToEV5(unittest.TestCase):
+    """EV1-EV5 unit coverage for Bot Bus acceptance_evidence parsing, synthesis, redaction & fallback."""
+
+    def setUp(self):
+        import bot_bus as _bb
+
+        self.bot_bus = _bb
+
+    def test_ev1_validator_strictness_and_worker_envelope_prompt(self):
+        bot_bus = self.bot_bus
+        # _validate_acceptance_evidence stays 100% strict
+        for bad in (
+            None,
+            [],
+            "not-a-list",
+            [123],
+            [{"kind": "test", "ref": "r1"}],
+            [{"kind": "   ", "ref": "r1", "summary": "ok"}],
+            [{"kind": True, "ref": "r1", "summary": "ok"}],
+            [{"kind": "test", "ref": False, "summary": "ok"}],
+            [{"kind": "test", "ref": "r1", "summary": ""}],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as ctx:
+                bot_bus._validate_acceptance_evidence(bad)
+            self.assertIn("EVIDENCE_REQUIRED", str(ctx.exception))
+
+        # format_worker_envelope injects evidence guidance iff job["require_evidence"] is True
+        env_req = bot_bus.format_worker_envelope(
+            {"job_id": "job-ev1", "from_bot": "lead", "target_bot": "dev", "prompt": "do X", "require_evidence": True},
+            "/tmp/work",
+            "/tmp/out",
+            group_history="",
+        )
+        self.assertIn("```acceptance_evidence", env_req)
+        self.assertIn('"kind"', env_req)
+        self.assertIn('"ref"', env_req)
+        self.assertIn('"summary"', env_req)
+
+        for non_true in (False, None, "true", 1):
+            env_no = bot_bus.format_worker_envelope(
+                {"job_id": "job-ev1b", "from_bot": "lead", "target_bot": "dev", "prompt": "do X", "require_evidence": non_true},
+                "/tmp/work",
+                "/tmp/out",
+                group_history="",
+            )
+            self.assertNotIn("```acceptance_evidence", env_no)
+
+    def test_ev2_explicit_parsing_bounds_and_secret_redaction(self):
+        bot_bus = self.bot_bus
+        fake_ghp = "ghp_" + "SyntheticToken1234567890"
+        fake_fed = "agy_fed_" + "SyntheticFedToken987654"
+        extra_tok = "raw-worker-auth-secret-9999"
+        good_text = (
+            "All checks passed.\n"
+            "```acceptance_evidence\n"
+            + json.dumps(
+                [
+                    {
+                        "kind": "test",
+                        "ref": f"pytest/{fake_ghp}",
+                        "summary": f"passed with {fake_fed} and {extra_tok}",
+                    }
+                ]
+            )
+            + "\n```\n"
+        )
+        parsed = bot_bus.parse_explicit_acceptance_evidence(good_text, extra_secrets=[extra_tok])
+        self.assertIsNotNone(parsed)
+        self.assertEqual(1, len(parsed))
+        self.assertEqual("test", parsed[0]["kind"])
+        dumped = json.dumps(parsed)
+        for sec in (fake_ghp, fake_fed, extra_tok):
+            self.assertNotIn(sec, dumped)
+        self.assertIn("[REDACTED]", dumped)
+
+        # Negative counterexamples: malformed JSON, missing summary, bool kind, nested obj, control char,
+        # >16 items, >32KB/100KB garbage -> all safely return None without crashing
+        bad_blocks = [
+            "```acceptance_evidence\n{malformed json\n```",
+            '```acceptance_evidence\n[{"kind": "test", "ref": "r1"}]\n```',
+            '```acceptance_evidence\n[{"kind": true, "ref": "r1", "summary": "ok"}]\n```',
+            '```acceptance_evidence\n[{"kind": "test", "ref": "r1", "summary": "ok", "nested": {"x": 1}}]\n```',
+            '```acceptance_evidence\n[{"kind": "test", "ref": "bad\\u0000ref", "summary": "ok"}]\n```',
+            '```acceptance_evidence\n[{"kind": "test", "ref": "r1", "summary": "bad\\u001b[31m"}]\n```',
+            "```acceptance_evidence\n"
+            + json.dumps([{"kind": "test", "ref": f"r{i}", "summary": "ok"} for i in range(17)])
+            + "\n```",
+            "```acceptance_evidence\n" + ("A" * 102400) + "\n```",
+            '```acceptance_evidence\n{"not": "a list"}\n```',
+        ]
+        for blk in bad_blocks:
+            with self.subTest(blk=blk[:60]):
+                self.assertIsNone(bot_bus.parse_explicit_acceptance_evidence(blk))
+
+        # Malformed block + real prose degrades to EV3; malformed block alone degrades to EV4 (None)
+        degraded = bot_bus.resolve_job_acceptance_evidence(
+            final_text="Real verification report.\n```acceptance_evidence\n{bad\n```",
+            worker_cid="cid-degrade-1",
+            job_id="job-degrade-1",
+        )
+        self.assertIsNotNone(degraded)
+        self.assertEqual("report", degraded[0]["kind"])
+        self.assertIn("cid-degrade-1", degraded[0]["ref"])
+
+        only_garbage = bot_bus.resolve_job_acceptance_evidence(
+            final_text="```acceptance_evidence\n" + ("X" * 102400) + "\n```",
+            worker_cid="cid-garb",
+            job_id="job-garb",
+        )
+        self.assertIsNone(only_garbage)
+
+    def test_ev3_ev4_priority_synthesis_and_zero_output_fail_closed(self):
+        bot_bus = self.bot_bus
+        fake_sk = "sk-proj-" + "SyntheticKey12345678901234"
+        res = bot_bus.resolve_job_acceptance_evidence(
+            final_text=f"Completed migration using {fake_sk}",
+            artifacts=[f"/tmp/out/{fake_sk}/report.md"],
+            worktree_info={
+                "enabled": True,
+                "active": True,
+                "branch": "wt-job-ev3",
+                "commits": 2,
+                "dirty": False,
+                "changed_files": ["bridge/bot_bus.py"],
+            },
+            worker_cid="cid-ev3",
+            job_id="job-ev3",
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(["artifact", "worktree", "report"], [item["kind"] for item in res])
+        self.assertNotIn(fake_sk, json.dumps(res))
+        self.assertIn("wt-job-ev3", res[1]["ref"])
+        self.assertIn("job-ev3", res[2]["ref"])
+        self.assertIn("cid-ev3", res[2]["ref"])
+        # Must pass canonical strict validator directly
+        bot_bus._validate_acceptance_evidence(res)
+
+        # EV4 zero output: clean 0-commit worktree + blank text + no artifacts -> MUST return None
+        clean_wt = {
+            "enabled": True,
+            "active": False,
+            "branch": "wt-empty",
+            "commits": 0,
+            "dirty": False,
+            "changed_files": [],
+            "pruned": True,
+        }
+        self.assertIsNone(
+            bot_bus.resolve_job_acceptance_evidence(
+                final_text="   \n\t  ",
+                artifacts=[],
+                worktree_info=clean_wt,
+                worker_cid="cid-empty",
+                job_id="job-empty",
+            )
+        )
+
+    def test_ev5_finish_job_safely_downgrades_evidence_error_and_handles_state_conflict(self):
+        bot_bus = self.bot_bus
+        with tempfile.TemporaryDirectory() as tmp:
+            with bot_bus.bind_bus_dir(tmp):
+                bot_bus.heartbeat_bot({"handle": "coord_a", "pid": os.getpid(), "role": "coordinator", "busy": False})
+                bot_bus.heartbeat_bot({"handle": "worker_a", "pid": os.getpid(), "role": "worker", "busy": False})
+                disp_res = bot_bus.dispatch_assignments(
+                    "coord_a",
+                    [{"bot": "worker_a", "prompt": "verify", "require_evidence": True}],
+                    origin_chat_id=-501,
+                    wake_on_async=True,
+                )
+                jid = disp_res["jobs"][0]["job_id"]
+                bot_bus.claim_job(jid, "worker_a", os.getpid())
+
+                # Calling finish_job_safely with status="done" & no evidence downgrades to error/EVIDENCE_REQUIRED
+                logs: list[str] = []
+                res, settled = bot_bus.finish_job_safely(
+                    jid,
+                    status="done",
+                    result_text="",
+                    acceptance_evidence=None,
+                    logger=logs.append,
+                )
+                self.assertTrue(settled)
+                self.assertIsNotNone(res)
+                self.assertEqual("error", res["status"])
+                self.assertEqual("EVIDENCE_REQUIRED", res["error_code"])
+                self.assertTrue(res["batch_notified"])
+                pkts = bot_bus.pop_inbox_packets("coord_a")
+                self.assertEqual(1, len([p for p in pkts if p.get("type") == "batch_done"]))
+
+                # Second call hits STATE_CONFLICT -> logged cleanly, no exception, state preserved
+                res2, settled2 = bot_bus.finish_job_safely(
+                    jid,
+                    status="done",
+                    result_text="late",
+                    acceptance_evidence=[{"kind": "test", "ref": "r1", "summary": "late"}],
+                    logger=logs.append,
+                )
+                self.assertFalse(settled2)
+                self.assertIsNone(res2)
+                self.assertEqual("error", bot_bus.get_job(jid)["status"])
+                self.assertTrue(any("STATE_CONFLICT" in m for m in logs))
+
+
 if __name__ == "__main__":
     unittest.main()

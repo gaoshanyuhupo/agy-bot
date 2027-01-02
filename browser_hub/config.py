@@ -145,6 +145,32 @@ def _normalize_optional_path(raw: Any) -> str | None:
     return os.path.expanduser(text)
 
 
+def _parse_config_str_tuple(raw: Any, key: str, *, allow_comma: bool = False) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        if not raw:
+            return ()
+        items = [raw]
+        seps = (",", os.pathsep) if allow_comma else (os.pathsep,)
+        for sep in seps:
+            items = [piece for item in items for piece in item.split(sep)]
+        return tuple(items)
+    if isinstance(raw, list):
+        if any(not isinstance(item, str) for item in raw):
+            raise ValueError(f"config.json {key} items must be strings")
+        return tuple(raw)
+    raise ValueError(f"config.json {key} must be a string or list of strings")
+
+
+def _parse_config_optional_int(raw: Any, key: str) -> int | None:
+    if raw is None:
+        return None
+    if type(raw) is not int:
+        raise ValueError(f"config.json {key} must be an integer")
+    return raw
+
+
 @dataclasses.dataclass(frozen=True)
 class BrowserHubConfig:
     hub_url: str = DEFAULT_HUB_URL
@@ -159,6 +185,12 @@ class BrowserHubConfig:
     )
     default_engine: str = DEFAULT_ENGINE
     default_profile: str | None = None
+    upload_roots: tuple[str, ...] = ()
+    max_upload_files: int | None = None
+    max_upload_mb: int | None = None
+    max_upload_total_mb: int | None = None
+    upload_deny_names: tuple[str, ...] = ()
+    upload_deny_paths: tuple[str, ...] = ()
     config_file: Path | None = None
     home_dir: Path = dataclasses.field(default_factory=Path.home)
 
@@ -253,6 +285,15 @@ def load_config(env: Mapping[str, str] | None = None) -> BrowserHubConfig:
         if default_profile == "default":
             raise ValueError("default_profile must not be the pinned 'default' profile")
 
+    upload_roots = _parse_config_str_tuple(file_data.get("upload_roots"), "upload_roots")
+    max_upload_files = _parse_config_optional_int(file_data.get("max_upload_files"), "max_upload_files")
+    max_upload_mb = _parse_config_optional_int(file_data.get("max_upload_mb"), "max_upload_mb")
+    max_upload_total_mb = _parse_config_optional_int(file_data.get("max_upload_total_mb"), "max_upload_total_mb")
+    upload_deny_names = _parse_config_str_tuple(
+        file_data.get("upload_deny_names"), "upload_deny_names", allow_comma=True
+    )
+    upload_deny_paths = _parse_config_str_tuple(file_data.get("upload_deny_paths"), "upload_deny_paths")
+
     return BrowserHubConfig(
         hub_url=hub_url,
         allow_remote_hub=allow_remote,
@@ -264,6 +305,12 @@ def load_config(env: Mapping[str, str] | None = None) -> BrowserHubConfig:
         screenshot_dir=screenshot_dir,
         default_engine=raw_engine,
         default_profile=default_profile,
+        upload_roots=upload_roots,
+        max_upload_files=max_upload_files,
+        max_upload_mb=max_upload_mb,
+        max_upload_total_mb=max_upload_total_mb,
+        upload_deny_names=upload_deny_names,
+        upload_deny_paths=upload_deny_paths,
         config_file=loaded_cfg_path,
         home_dir=home_dir,
     )

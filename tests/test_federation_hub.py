@@ -3960,5 +3960,276 @@ class TestPresenceContractP1ToP3AndP5(unittest.TestCase):
                         self.assertEqual("pull_worker_demo", body["agent_id"])
 
 
+class TestEV6FederationHubEvidenceClosure(unittest.TestCase):
+    """EV6: Federation Hub external driver + remote pull worker require_evidence end-to-end closure."""
+
+    def _seed_pull_env(self, tmp: str):
+        owner = fed.make_owner_auth("owner")
+        fed.register_agent(
+            "coord_lead",
+            kind="agy_local",
+            trust_level="local_admin",
+            capabilities={"can_dispatch": True, "can_receive": True},
+            owner_auth=owner,
+            bus_dir=tmp,
+        )
+        fed.register_agent(
+            "pull_ev",
+            kind="hermes_remote",
+            transport="pull_worker",
+            trust_level="remote_trusted",
+            capabilities={"can_dispatch": False, "can_receive": True},
+            owner_auth=owner,
+            bus_dir=tmp,
+        )
+        fed.create_team(
+            "team-ev6",
+            leader_agent_id="coord_lead",
+            members=["coord_lead", "pull_ev"],
+            owner_auth=owner,
+            bus_dir=tmp,
+        )
+        t_lead = fed.mint_agent_token("coord_lead", owner_auth=owner, bus_dir=tmp)["token"]
+        t_pull = fed.mint_agent_token("pull_ev", owner_auth=owner, bus_dir=tmp)["token"]
+        with hub._with_bot_bus_dir(tmp):
+            bot_bus.heartbeat_bot({"handle": "coord_lead", "pid": os.getpid(), "role": "coordinator", "busy": False})
+            bot_bus.heartbeat_bot({"handle": "pull_ev", "pid": os.getpid(), "role": "worker", "busy": False})
+        return owner, t_lead, t_pull
+
+    def test_ev6_pull_worker_prechecks_evidence_before_complete_and_supports_retry(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            _owner, _t_lead, t_pull = self._seed_pull_env(tmp)
+            disp = hub.ExternalWorkerDispatcher(bus_dir=tmp)
+            with hub._with_bot_bus_dir(tmp):
+                disp_res = bot_bus.dispatch_assignments(
+                    "coord_lead",
+                    [{"bot": "pull_ev", "prompt": "verify EV6", "team_id": "team-ev6", "require_evidence": True}],
+                    origin_chat_id=-501,
+                    wake_on_async=True,
+                )
+                jid = disp_res["jobs"][0]["job_id"]
+            self.assertEqual(1, disp.poll_once()["bridged_pull"])
+
+            with _RunningHub(bus_dir=tmp) as rh:
+                self.assertEqual(200, rh.request("POST", f"/hub/v1/jobs/{jid}/claim", token=t_pull, body={})[0])
+
+                # 1. Plaintext secret in acceptance_evidence rejected 400 BEFORE pull_q.complete()
+                fake_ghp = "ghp_" + "SyntheticToken1234567890"
+                st_sec, _, body_sec = rh.request(
+                    "POST",
+                    f"/hub/v1/jobs/{jid}/result",
+                    token=t_pull,
+                    body={
+                        "status": "done",
+                        "result_text": "done",
+                        "acceptance_evidence": [{"kind": "test", "ref": "ci", "summary": f"tok {fake_ghp}"}],
+                    },
+                )
+                self.assertEqual(400, st_sec, body_sec)
+                self.assertEqual("INVALID_ACCEPTANCE_EVIDENCE", body_sec["error"])
+                self.assertEqual("claimed", fed.PullWorkerQueue(tmp).get(jid)["status"])
+
+                # 2. Malformed schema in acceptance_evidence rejected 400 BEFORE pull_q.complete()
+                st_bad, _, body_bad = rh.request(
+                    "POST",
+                    f"/hub/v1/jobs/{jid}/result",
+                    token=t_pull,
+                    body={
+                        "status": "done",
+                        "result_text": "done",
+                        "acceptance_evidence": [{"kind": True, "ref": "ci", "summary": "bad"}],
+                    },
+                )
+                self.assertEqual(400, st_bad, body_bad)
+                self.assertEqual("EVIDENCE_REQUIRED", body_bad["error"])
+                self.assertEqual("claimed", fed.PullWorkerQueue(tmp).get(jid)["status"])
+
+                # 3. Zero output (empty result_text, no acceptance_evidence) rejected 400 BEFORE pull_q.complete()
+                st_empty, _, body_empty = rh.request(
+                    "POST",
+                    f"/hub/v1/jobs/{jid}/result",
+                    token=t_pull,
+                    body={"status": "done", "result_text": "   "},
+                )
+                self.assertEqual(400, st_empty, body_empty)
+                self.assertEqual("EVIDENCE_REQUIRED", body_empty["error"])
+                # Critical: pull job stays claimed (NO 409 deadlock!) and bot_bus stays running
+                self.assertEqual("claimed", fed.PullWorkerQueue(tmp).get(jid)["status"])
+                with hub._with_bot_bus_dir(tmp):
+                    self.assertEqual("running", bot_bus.get_job(jid)["status"])
+
+                # 4. Retry WITH valid explicit acceptance_evidence succeeds 200 and redacts non-rejected kv secrets
+                st_ok, _, body_ok = rh.request(
+                    "POST",
+                    f"/hub/v1/jobs/{jid}/result",
+                    token=t_pull,
+                    body={
+                        "status": "done",
+                        "result_text": "all checks passed",
+                        "acceptance_evidence": [
+                            {"kind": "test", "ref": "suite/ev6", "summary": "passed 12/12 assertions cleanly"}
+                        ],
+                    },
+                )
+                self.assertEqual(200, st_ok, body_ok)
+                self.assertTrue(body_ok["bus_synced"])
+                with hub._with_bot_bus_dir(tmp):
+                    bj = bot_bus.get_job(jid)
+                    self.assertEqual("done", bj["status"])
+                    self.assertEqual(1, len(bj["acceptance_evidence"]))
+                    self.assertEqual("suite/ev6", bj["acceptance_evidence"][0]["ref"])
+                    self.assertTrue(bj["batch_notified"])
+
+    def test_ev6_pull_worker_synthesizes_from_real_result_text_and_tolerates_state_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            _owner, _t_lead, t_pull = self._seed_pull_env(tmp)
+            disp = hub.ExternalWorkerDispatcher(bus_dir=tmp)
+            with hub._with_bot_bus_dir(tmp):
+                disp_res = bot_bus.dispatch_assignments(
+                    "coord_lead",
+                    [
+                        {"bot": "pull_ev", "prompt": "synth test", "team_id": "team-ev6", "require_evidence": True},
+                        {"bot": "pull_ev", "prompt": "conflict test", "team_id": "team-ev6", "require_evidence": True},
+                    ],
+                    origin_chat_id=-501,
+                    wake_on_async=True,
+                )
+                jid1, jid2 = disp_res["jobs"][0]["job_id"], disp_res["jobs"][1]["job_id"]
+            self.assertEqual(2, disp.poll_once()["bridged_pull"])
+
+            with _RunningHub(bus_dir=tmp) as rh:
+                self.assertEqual(200, rh.request("POST", f"/hub/v1/jobs/{jid1}/claim", token=t_pull, body={})[0])
+                st1, _, b1 = rh.request(
+                    "POST",
+                    f"/hub/v1/jobs/{jid1}/result",
+                    token=t_pull,
+                    body={"status": "done", "result_text": "Verified report from pull worker"},
+                )
+                self.assertEqual(200, st1, b1)
+                self.assertTrue(b1["bus_synced"])
+                with hub._with_bot_bus_dir(tmp):
+                    bj1 = bot_bus.get_job(jid1)
+                    self.assertEqual("done", bj1["status"])
+                    self.assertEqual("report", bj1["acceptance_evidence"][0]["kind"])
+                    self.assertIn(jid1, bj1["acceptance_evidence"][0]["ref"])
+
+                # Concurrent STATE_CONFLICT on bot_bus does NOT return 500
+                self.assertEqual(200, rh.request("POST", f"/hub/v1/jobs/{jid2}/claim", token=t_pull, body={})[0])
+                with hub._with_bot_bus_dir(tmp):
+                    bot_bus.finish_job(jid2, status="cancelled", error="concurrent cancel")
+                st2, _, b2 = rh.request(
+                    "POST",
+                    f"/hub/v1/jobs/{jid2}/result",
+                    token=t_pull,
+                    body={"status": "done", "result_text": "late finish"},
+                )
+                self.assertEqual(200, st2, b2)
+                self.assertFalse(b2["bus_synced"])
+                with hub._with_bot_bus_dir(tmp):
+                    self.assertEqual("cancelled", bot_bus.get_job(jid2)["status"])
+
+    def test_ev6_external_driver_dispatcher_evidence_synthesis_and_zero_output_error(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, _clean_env({"AGY_BOT_BUS_DIR": tmp}), clear=True
+        ):
+            owner = fed.make_owner_auth("owner")
+            fed.register_agent(
+                "coord_lead",
+                kind="agy_local",
+                trust_level="local_admin",
+                capabilities={"can_dispatch": True, "can_receive": True},
+                owner_auth=owner,
+                bus_dir=tmp,
+            )
+            fed.register_agent(
+                "ext_ev_worker",
+                kind="codex_local",
+                trust_level="local_worker",
+                capabilities={"can_dispatch": False, "can_receive": True},
+                owner_auth=owner,
+                bus_dir=tmp,
+            )
+            fed.create_team(
+                "team-ext",
+                leader_agent_id="coord_lead",
+                members=["coord_lead", "ext_ev_worker"],
+                owner_auth=owner,
+                bus_dir=tmp,
+            )
+            with hub._with_bot_bus_dir(tmp):
+                bot_bus.heartbeat_bot({"handle": "coord_lead", "pid": os.getpid(), "role": "coordinator", "busy": False})
+                bot_bus.heartbeat_bot({"handle": "ext_ev_worker", "pid": os.getpid(), "role": "worker", "busy": False})
+
+            def _make_driver(response_text: str):
+                class _Sess:
+                    def __init__(self):
+                        self._evs = iter([
+                            {"event": "init", "conversation_id": "ext-cid-1"},
+                            {"event": "result", "result": {"status": "SUCCESS", "conversation_id": "ext-cid-1", "response": response_text}},
+                        ])
+
+                    def send_user_prompt(self, _p):
+                        pass
+
+                    def next_event(self, timeout=0.1):
+                        return next(self._evs, {"event": "__eof__"})
+
+                    def cancel(self, reason=""):
+                        pass
+
+                    def close(self):
+                        pass
+
+                class _Drv:
+                    def spawn_session(self, *a, **kw):
+                        return _Sess()
+
+                return _Drv()
+
+            disp = hub.ExternalWorkerDispatcher(bus_dir=tmp)
+            with hub._with_bot_bus_dir(tmp):
+                disp_res = bot_bus.dispatch_assignments(
+                    "coord_lead",
+                    [
+                        {"bot": "ext_ev_worker", "prompt": "p1", "team_id": "team-ext", "require_evidence": True},
+                        {"bot": "ext_ev_worker", "prompt": "p2", "team_id": "team-ext", "require_evidence": True},
+                    ],
+                    origin_chat_id=-501,
+                    wake_on_async=True,
+                )
+                jid_ok, jid_empty = disp_res["jobs"][0]["job_id"], disp_res["jobs"][1]["job_id"]
+                bot_bus.claim_job(jid_ok, "ext_ev_worker", os.getpid())
+                bot_bus.claim_job(jid_empty, "ext_ev_worker", os.getpid())
+                agent_rec = fed.get_agent("ext_ev_worker", bus_dir=tmp)
+                j_ok_doc = bot_bus.get_job(jid_ok)
+                j_empty_doc = bot_bus.get_job(jid_empty)
+
+            fake_sk = "sk-proj-" + "SyntheticKey12345678901234"
+            with mock.patch.object(
+                disp.driver_registry,
+                "get_driver",
+                return_value=_make_driver(f"Fixed external job with {fake_sk}"),
+            ):
+                disp._execute_external_job(j_ok_doc, agent_rec)
+            with hub._with_bot_bus_dir(tmp):
+                done_j = bot_bus.get_job(jid_ok)
+                self.assertEqual("done", done_j["status"])
+                self.assertEqual("report", done_j["acceptance_evidence"][0]["kind"])
+                self.assertNotIn(fake_sk, json.dumps(done_j["acceptance_evidence"]))
+
+            # Zero output from external driver -> terminal error/EVIDENCE_REQUIRED (not stuck running)
+            with mock.patch.object(disp.driver_registry, "get_driver", return_value=_make_driver("   ")):
+                disp._execute_external_job(j_empty_doc, agent_rec)
+            with hub._with_bot_bus_dir(tmp):
+                err_j = bot_bus.get_job(jid_empty)
+                self.assertEqual("error", err_j["status"])
+                self.assertEqual("EVIDENCE_REQUIRED", err_j["error_code"])
+                self.assertTrue(err_j["batch_notified"])
+
+
 if __name__ == "__main__":
     unittest.main()

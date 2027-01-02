@@ -252,6 +252,15 @@ def _sanitize_nonneg_finite_usd(val: Any) -> float:
         return 0.0
 
 
+ACCEPTANCE_EVIDENCE_MAX_ITEMS = 16
+ACCEPTANCE_EVIDENCE_MAX_BLOCK_CHARS = 32768
+ACCEPTANCE_EVIDENCE_MAX_KIND_CHARS = 64
+ACCEPTANCE_EVIDENCE_MAX_REF_CHARS = 512
+ACCEPTANCE_EVIDENCE_MAX_SUMMARY_CHARS = 1000
+_EVIDENCE_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*acceptance_evidence[ \t]*$", re.IGNORECASE)
+_EVIDENCE_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*$")
+
+
 def _validate_acceptance_evidence(
     raw_evidence: Any,
     *,
@@ -274,6 +283,312 @@ def _validate_acceptance_evidence(
             norm_item[key] = val.strip()[:2000]
         normalized.append(norm_item)
     return normalized
+
+
+def _has_control_chars(val: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in val)
+
+
+def _collapse_clean_text(val: str, max_len: int) -> str:
+    cleaned_chars = [
+        " " if ch in ("\r", "\n", "\t") else ch
+        for ch in val
+        if not (ord(ch) < 32 and ch not in ("\r", "\n", "\t")) and ord(ch) != 127
+    ]
+    collapsed = re.sub(r"\s+", " ", "".join(cleaned_chars)).strip()
+    if max_len > 0 and len(collapsed) > max_len:
+        return collapsed[: max_len - 1] + "…"
+    return collapsed
+
+
+def _redact_evidence_text(raw: Any, *, extra_secrets: Iterable[str] = ()) -> str:
+    """Apply unified secret redaction (`stream_redaction` + `federation_registry`) before persistence."""
+    text = str(raw if raw is not None else "")
+    if not text:
+        return ""
+    sr = _stream_redaction_mod()
+    if sr is not None and hasattr(sr, "redact_secrets_only"):
+        text = sr.redact_secrets_only(text)
+    fed = _federation_mod()
+    extra_tuple = tuple(s for s in extra_secrets if isinstance(s, str) and len(s) >= 4)
+    if fed is not None and hasattr(fed, "redact_secrets"):
+        text = fed.redact_secrets(text, extra_secrets=extra_tuple)
+    else:
+        for sec in extra_tuple:
+            text = text.replace(sec, "[REDACTED]")
+    return text
+
+
+def validate_and_redact_acceptance_evidence(
+    raw_evidence: Any,
+    *,
+    field: str = "acceptance_evidence",
+    extra_secrets: Iterable[str] = (),
+) -> List[Dict[str, str]]:
+    """Strictly validate schema/bounds and redact secrets on explicit acceptance_evidence."""
+    if not isinstance(raw_evidence, list) or not raw_evidence:
+        raise ValueError(f"EVIDENCE_REQUIRED: {field} must be a non-empty list of evidence objects")
+    if len(raw_evidence) > ACCEPTANCE_EVIDENCE_MAX_ITEMS:
+        raise ValueError(
+            f"EVIDENCE_REQUIRED: {field} exceeds max {ACCEPTANCE_EVIDENCE_MAX_ITEMS} items"
+        )
+    field_limits = (
+        ("kind", ACCEPTANCE_EVIDENCE_MAX_KIND_CHARS),
+        ("ref", ACCEPTANCE_EVIDENCE_MAX_REF_CHARS),
+        ("summary", ACCEPTANCE_EVIDENCE_MAX_SUMMARY_CHARS),
+    )
+    normalized: List[Dict[str, str]] = []
+    for idx, item in enumerate(raw_evidence):
+        if not isinstance(item, dict):
+            raise ValueError(f"EVIDENCE_REQUIRED: {field}[{idx}] must be an object")
+        if len(item) > 8:
+            raise ValueError(f"EVIDENCE_REQUIRED: {field}[{idx}] has too many keys")
+        for extra_k, extra_v in item.items():
+            if not isinstance(extra_k, str):
+                raise ValueError(f"EVIDENCE_REQUIRED: {field}[{idx}] keys must be strings")
+            if isinstance(extra_v, (dict, list)):
+                raise ValueError(
+                    f"EVIDENCE_REQUIRED: {field}[{idx}].{extra_k} must not contain nested objects or arrays"
+                )
+        norm_item: Dict[str, str] = {}
+        for key, max_len in field_limits:
+            val = item.get(key)
+            if isinstance(val, bool) or not isinstance(val, str):
+                raise ValueError(
+                    f"EVIDENCE_REQUIRED: {field}[{idx}].{key} must be a non-empty non-whitespace string"
+                )
+            if len(val) > max_len:
+                raise ValueError(
+                    f"EVIDENCE_REQUIRED: {field}[{idx}].{key} exceeds max length {max_len}"
+                )
+            if _has_control_chars(val):
+                raise ValueError(
+                    f"EVIDENCE_REQUIRED: {field}[{idx}].{key} must not contain control characters"
+                )
+            stripped = val.strip()
+            if not stripped:
+                raise ValueError(
+                    f"EVIDENCE_REQUIRED: {field}[{idx}].{key} must be a non-empty non-whitespace string"
+                )
+            redacted = _redact_evidence_text(stripped, extra_secrets=extra_secrets).strip()
+            if not redacted or _has_control_chars(redacted):
+                raise ValueError(
+                    f"EVIDENCE_REQUIRED: {field}[{idx}].{key} is empty or invalid after redaction"
+                )
+            norm_item[key] = redacted[:max_len]
+        normalized.append(norm_item)
+    return _validate_acceptance_evidence(normalized, field=field)
+
+
+def _scan_evidence_fenced_blocks(text: str) -> List[Tuple[int, int, Optional[str]]]:
+    """Linear-time scan of fenced ```acceptance_evidence blocks: `(start, end, body_or_None_if_unclosed)`."""
+    if not isinstance(text, str) or "acceptance_evidence" not in text.lower():
+        return []
+    spans: List[Tuple[int, int, Optional[str]]] = []
+    offset = 0
+    in_fence = False
+    fence_len = 0
+    open_start = 0
+    body_start = 0
+    for line in text.splitlines(keepends=True):
+        line_start = offset
+        offset += len(line)
+        stripped_nl = line.rstrip("\r\n")
+        if not in_fence:
+            m_open = _EVIDENCE_FENCE_OPEN_RE.match(stripped_nl)
+            if m_open:
+                in_fence = True
+                fence_len = len(m_open.group(1))
+                open_start = line_start
+                body_start = offset
+        else:
+            m_close = _EVIDENCE_FENCE_CLOSE_RE.match(stripped_nl)
+            if m_close and len(m_close.group(1)) >= fence_len:
+                spans.append((open_start, offset, text[body_start:line_start]))
+                in_fence = False
+                fence_len = 0
+    if in_fence:
+        spans.append((open_start, len(text), None))
+    return spans
+
+
+def strip_acceptance_evidence_blocks(text: str) -> str:
+    """Remove all fenced ```acceptance_evidence blocks (closed or unclosed) from `text`."""
+    if not isinstance(text, str) or not text:
+        return ""
+    spans = _scan_evidence_fenced_blocks(text)
+    if not spans:
+        return text
+    parts: List[str] = []
+    cursor = 0
+    for start, end, _body in spans:
+        if start > cursor:
+            parts.append(text[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def parse_explicit_acceptance_evidence(
+    text: str,
+    *,
+    extra_secrets: Iterable[str] = (),
+) -> Optional[List[Dict[str, str]]]:
+    """Parse, strictly validate, and redact the final fenced `acceptance_evidence` JSON block."""
+    if not isinstance(text, str) or not text:
+        return None
+    closed = [body for _s, _e, body in _scan_evidence_fenced_blocks(text) if body is not None]
+    if not closed:
+        return None
+    candidate = closed[-1]
+    if len(candidate) > ACCEPTANCE_EVIDENCE_MAX_BLOCK_CHARS:
+        return None
+    try:
+        parsed = json.loads(candidate.strip())
+    except Exception:
+        return None
+    try:
+        return validate_and_redact_acceptance_evidence(parsed, extra_secrets=extra_secrets)
+    except ValueError:
+        return None
+
+
+def resolve_job_acceptance_evidence(
+    *,
+    final_text: str = "",
+    explicit_evidence: Any = None,
+    artifacts: Optional[Iterable[str]] = None,
+    worktree_info: Optional[Dict[str, Any]] = None,
+    worker_cid: str = "",
+    job_id: str = "",
+    extra_secrets: Iterable[str] = (),
+) -> Optional[List[Dict[str, str]]]:
+    """Resolve validated, secret-redacted `acceptance_evidence` from explicit block or real outputs.
+
+    Priority when explicit evidence is absent/invalid:
+      1. Real `artifacts` deliverables (redacted paths/basenames)
+      2. Real `worktree_info` changes (commits > 0, dirty, changed_files, or diff_summary)
+      3. Real non-whitespace `final_text` outside fenced evidence blocks (citing `worker_cid`/`job_id`)
+
+    Returns `None` when no verifiable real outputs exist (never fabricates placeholder evidence).
+    """
+    if explicit_evidence is not None:
+        try:
+            return validate_and_redact_acceptance_evidence(
+                explicit_evidence,
+                extra_secrets=extra_secrets,
+            )
+        except ValueError:
+            pass
+
+    if isinstance(final_text, str) and final_text:
+        parsed = parse_explicit_acceptance_evidence(final_text, extra_secrets=extra_secrets)
+        if parsed:
+            return parsed
+
+    synthesized: List[Dict[str, str]] = []
+
+    if artifacts is not None:
+        seen_refs: set[str] = set()
+        for raw_art in artifacts:
+            if len(synthesized) >= 8:
+                break
+            if not isinstance(raw_art, str):
+                continue
+            clean_path = _collapse_clean_text(
+                _redact_evidence_text(raw_art.strip(), extra_secrets=extra_secrets),
+                ACCEPTANCE_EVIDENCE_MAX_REF_CHARS,
+            )
+            if not clean_path or clean_path in seen_refs:
+                continue
+            seen_refs.add(clean_path)
+            base = _collapse_clean_text(
+                os.path.basename(clean_path.rstrip("/\\")) or clean_path,
+                200,
+            )
+            synthesized.append(
+                {
+                    "kind": "artifact",
+                    "ref": clean_path,
+                    "summary": f"Generated artifact: {base}",
+                }
+            )
+
+    if isinstance(worktree_info, dict) and len(synthesized) < ACCEPTANCE_EVIDENCE_MAX_ITEMS:
+        raw_commits = worktree_info.get("commits")
+        commits = raw_commits if (type(raw_commits) is int and raw_commits > 0) else 0
+        dirty = worktree_info.get("dirty") is True
+        raw_changed = worktree_info.get("changed_files")
+        changed_files = [
+            _collapse_clean_text(_redact_evidence_text(c, extra_secrets=extra_secrets), 120)
+            for c in (raw_changed if isinstance(raw_changed, list) else [])
+            if isinstance(c, str) and c.strip()
+        ]
+        changed_files = [c for c in changed_files if c]
+        raw_diff = worktree_info.get("diff_summary")
+        diff_summary = (
+            _collapse_clean_text(_redact_evidence_text(raw_diff, extra_secrets=extra_secrets), 300)
+            if isinstance(raw_diff, str) and raw_diff.strip()
+            else ""
+        )
+        if commits > 0 or dirty or changed_files or diff_summary:
+            branch = _collapse_clean_text(
+                _redact_evidence_text(str(worktree_info.get("branch") or "worktree"), extra_secrets=extra_secrets),
+                200,
+            ) or "worktree"
+            parts = [f"branch={branch}"]
+            if commits > 0:
+                parts.append(f"commits={commits}")
+            if dirty:
+                parts.append("dirty=true")
+            if changed_files:
+                parts.append("files=" + ", ".join(changed_files[:8]))
+            if diff_summary:
+                parts.append(f"diff={diff_summary}")
+            wt_summary = _collapse_clean_text("; ".join(parts), ACCEPTANCE_EVIDENCE_MAX_SUMMARY_CHARS)
+            synthesized.append(
+                {
+                    "kind": "worktree",
+                    "ref": f"worktree:{branch}"[:ACCEPTANCE_EVIDENCE_MAX_REF_CHARS],
+                    "summary": wt_summary,
+                }
+            )
+
+    if isinstance(final_text, str) and len(synthesized) < ACCEPTANCE_EVIDENCE_MAX_ITEMS:
+        prose = strip_acceptance_evidence_blocks(final_text)
+        redacted_prose = _collapse_clean_text(
+            _redact_evidence_text(prose, extra_secrets=extra_secrets),
+            500,
+        )
+        if redacted_prose:
+            clean_jid = _collapse_clean_text(
+                _redact_evidence_text(str(job_id or ""), extra_secrets=extra_secrets),
+                120,
+            )
+            clean_cid = _collapse_clean_text(
+                _redact_evidence_text(str(worker_cid or ""), extra_secrets=extra_secrets),
+                120,
+            )
+            if clean_jid and clean_cid:
+                ref = f"job:{clean_jid}/cid:{clean_cid}"
+            elif clean_cid:
+                ref = f"cid:{clean_cid}"
+            elif clean_jid:
+                ref = f"job:{clean_jid}"
+            else:
+                ref = "worker_output"
+            synthesized.append(
+                {
+                    "kind": "report",
+                    "ref": ref[:ACCEPTANCE_EVIDENCE_MAX_REF_CHARS],
+                    "summary": redacted_prose,
+                }
+            )
+
+    if not synthesized:
+        return None
+    return _validate_acceptance_evidence(synthesized[:ACCEPTANCE_EVIDENCE_MAX_ITEMS])
 
 
 def _validate_effect_class(raw: Any) -> str:
@@ -1373,6 +1688,17 @@ def _federation_mod():
         else:
             import federation_registry as _fed  # type: ignore
         return _fed
+    except ImportError:
+        return None
+
+
+def _stream_redaction_mod():
+    try:
+        if __package__:
+            from . import stream_redaction as _sr  # type: ignore
+        else:
+            import stream_redaction as _sr  # type: ignore
+        return _sr
     except ImportError:
         return None
 
@@ -3815,6 +4141,95 @@ def finish_job(
 
         _maybe_notify_batch_done_unlocked(job)
         return dict(job)
+
+
+def finish_job_safely(
+    job_id: str,
+    *,
+    status: str,
+    result_text: str = "",
+    error: str = "",
+    error_code: str = "",
+    tainted: Optional[bool] = None,
+    worker_cid: str = "",
+    artifacts: Optional[List[str]] = None,
+    usage: Optional[Dict[str, Any]] = None,
+    worktree_info: Optional[Dict[str, Any]] = None,
+    acceptance_evidence: Optional[List[Dict[str, Any]]] = None,
+    logger: Optional[Callable[[str], None]] = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Call `finish_job` with STATE_CONFLICT idempotency and EVIDENCE_REQUIRED downgrade fallback.
+
+    Returns `(finished_job_or_none, settled_now)`. Never raises on `STATE_CONFLICT` or
+    `status="done"` validation failures so callers never leak unhandled exceptions or leave
+    jobs stuck in `running`.
+    """
+    def _log(msg: str) -> None:
+        if callable(logger):
+            try:
+                logger(msg)
+            except Exception:
+                pass
+
+    call_kw: Dict[str, Any] = {
+        "status": status,
+        "result_text": result_text,
+        "error": error,
+        "error_code": error_code,
+        "tainted": tainted,
+        "worker_cid": worker_cid,
+        "artifacts": artifacts,
+        "usage": usage,
+        "worktree_info": worktree_info,
+    }
+    if acceptance_evidence is not None:
+        call_kw["acceptance_evidence"] = acceptance_evidence
+
+    try:
+        res = finish_job(job_id, **call_kw)
+        return res, (res is not None)
+    except ValueError as ve:
+        msg = str(ve)
+        if "STATE_CONFLICT" in msg:
+            _log(f"Bus job {job_id} already settled (STATE_CONFLICT): {msg}")
+            return None, False
+        if status == "done":
+            fb_code = "EVIDENCE_REQUIRED" if "EVIDENCE_REQUIRED" in msg else "FINISH_VALIDATION_ERROR"
+            fb_err = _redact_evidence_text(msg) or f"{fb_code}: finish_job validation failed"
+            _log(f"Bus job {job_id} finish_job done->error fallback ({fb_code}): {fb_err}")
+            fb_kw = dict(call_kw)
+            fb_kw.pop("acceptance_evidence", None)
+            fb_kw["status"] = "error"
+            fb_kw["error"] = fb_err
+            fb_kw["error_code"] = fb_code
+            try:
+                res2 = finish_job(job_id, **fb_kw)
+                return res2, (res2 is not None)
+            except ValueError as ve2:
+                if "STATE_CONFLICT" in str(ve2):
+                    _log(f"Bus job {job_id} settled concurrently during fallback: {ve2}")
+                    return None, False
+                _log(f"Bus job {job_id} fallback finish_job ValueError: {ve2!r}")
+                return None, False
+            except Exception as exc2:
+                _log(f"Bus job {job_id} fallback finish_job error: {exc2!r}")
+                return None, False
+        _log(f"Bus job {job_id} finish_job ValueError (status={status}): {ve!r}")
+        return None, False
+    except Exception as exc:
+        _log(f"Bus job {job_id} finish_job unexpected error (status={status}): {exc!r}")
+        if status == "done":
+            fb_kw = dict(call_kw)
+            fb_kw.pop("acceptance_evidence", None)
+            fb_kw["status"] = "error"
+            fb_kw["error"] = _redact_evidence_text(f"finish_job failed: {exc!r}")
+            fb_kw["error_code"] = "AGENT_EXEC_ERROR"
+            try:
+                res2 = finish_job(job_id, **fb_kw)
+                return res2, (res2 is not None)
+            except Exception as exc2:
+                _log(f"Bus job {job_id} unexpected-error fallback failed: {exc2!r}")
+        return None, False
 
 
 def cancel_job(
@@ -6568,6 +6983,16 @@ def format_worker_envelope(
             max_chars=GROUP_HISTORY_MAX_CHARS,
             advance_cursor=True,
         )
+    ev_line = ""
+    if job.get("require_evidence") is True:
+        ev_line = (
+            "- 验收证据（必填）：本任务要求提供结构化验收证据（`require_evidence=True`），"
+            "请在回复末尾附带如下 JSON 证据块：\n"
+            "  ```acceptance_evidence\n"
+            '  [{"kind": "test|diff|artifact|report", "ref": "<引用标识>", "summary": "<客观验收结论>"}]\n'
+            "  ```\n"
+        )
+
     history_section = f"{ctx_block}\n\n" if ctx_block else ""
     return (
         f"{header}\n"
@@ -6575,6 +7000,7 @@ def format_worker_envelope(
         f"{role_line}"
         f"- 工作目录：`{effective_workdir}`\n"
         f"{wt_line}"
+        f"{ev_line}"
         f"- 若生成截图或图片交付物，可写入 `{outbox_dir}/` 并在回复中注明完整路径。\n\n"
         f"{history_section}"
         f"任务简报：\n{prompt}"

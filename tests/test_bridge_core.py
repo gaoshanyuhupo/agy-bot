@@ -4467,5 +4467,227 @@ class TestNonTranscriptThinkingHeadersAndLifecyclePT5PT7(unittest.TestCase):
             self.assertEqual("".join(web_fb_th), "modelA-thought\n\nmodelB-thought")
 
 
+class TestBusJobAcceptanceEvidenceEV2ToEV5(unittest.TestCase):
+    """End-to-end _execute_bus_job verification for EV2-EV5 (real on-disk bot_bus)."""
+
+    @staticmethod
+    def _make_fake_popen(final_text: str, cid: str = "cid-ev-bus"):
+        import io as _io
+
+        def _fake_popen(cmd, **kwargs):
+            class _Proc:
+                pid = 72009
+                returncode = 0
+                stdout = _io.StringIO(
+                    json.dumps({"event": "init", "conversation_id": cid}) + "\n"
+                    + json.dumps(
+                        {
+                            "event": "result",
+                            "result": {
+                                "status": "SUCCESS",
+                                "conversation_id": cid,
+                                "response": final_text,
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                stderr = _io.StringIO("")
+
+                def wait(self, timeout=None):
+                    return 0
+
+            return _Proc()
+
+        return _fake_popen
+
+    def test_ev2_ev3_execute_bus_job_explicit_redacted_and_synthesized_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bus_dir = os.path.join(tmp, "bus")
+            work_dir = os.path.join(tmp, "work")
+            os.makedirs(work_dir, exist_ok=True)
+            bridge = _load_isolated_bridge(tmp, extra_env={"HOME": tmp, "AGY_BOT_BUS_DIR": bus_dir})
+            fake_ghp = "ghp_" + "SyntheticToken1234567890"
+            explicit_out = (
+                "Done.\n```acceptance_evidence\n"
+                + json.dumps([{"kind": "test", "ref": "unit", "summary": f"verified {fake_ghp}"}])
+                + "\n```"
+            )
+            with bridge.bot_bus.bind_bus_dir(bus_dir):
+                bridge.bot_bus.heartbeat_bot({"handle": "coord_ev", "pid": os.getpid(), "role": "coordinator", "busy": False})
+                bridge.bot_bus.heartbeat_bot({"handle": "testbot", "pid": os.getpid(), "role": "worker", "busy": False})
+                disp_res = bridge.bot_bus.dispatch_assignments(
+                    "coord_ev",
+                    [
+                        {"bot": "testbot", "prompt": "task 1", "workdir": work_dir, "require_evidence": True},
+                        {"bot": "testbot", "prompt": "task 2", "workdir": work_dir, "require_evidence": True},
+                    ],
+                    origin_chat_id=-501,
+                    wake_on_async=True,
+                )
+                jid1, jid2 = disp_res["jobs"][0]["job_id"], disp_res["jobs"][1]["job_id"]
+                with (
+                    mock.patch.object(bridge, "_current_bot_handle", return_value="testbot"),
+                    mock.patch.object(bridge.subprocess, "Popen", side_effect=self._make_fake_popen(explicit_out, "cid-1")),
+                    mock.patch.object(bridge, "send_rich", return_value=(101, "<p>ok</p>")),
+                    mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                    mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                ):
+                    bridge._execute_bus_job(jid1)
+                j1 = bridge.bot_bus.get_job(jid1)
+                self.assertEqual("done", j1["status"])
+                self.assertEqual(1, len(j1["acceptance_evidence"]))
+                self.assertNotIn(fake_ghp, json.dumps(j1["acceptance_evidence"]))
+                self.assertIn("[REDACTED]", j1["acceptance_evidence"][0]["summary"])
+
+                # Task 2: no explicit block -> auto-synthesizes from real final_text + triggers batch_done
+                with (
+                    mock.patch.object(bridge, "_current_bot_handle", return_value="testbot"),
+                    mock.patch.object(bridge.subprocess, "Popen", side_effect=self._make_fake_popen("Real prose deliverable.", "cid-2")),
+                    mock.patch.object(bridge, "send_rich", return_value=(102, "<p>ok</p>")),
+                    mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                    mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                ):
+                    bridge._execute_bus_job(jid2)
+                j2 = bridge.bot_bus.get_job(jid2)
+                self.assertEqual("done", j2["status"])
+                self.assertEqual("report", j2["acceptance_evidence"][0]["kind"])
+                self.assertIn("cid-2", j2["acceptance_evidence"][0]["ref"])
+                self.assertTrue(j2["batch_notified"])
+                pkts = bridge.bot_bus.pop_inbox_packets("coord_ev")
+                self.assertEqual(1, len([p for p in pkts if p.get("type") == "batch_done"]))
+
+    def test_ev4_zero_output_fails_before_group_broadcast_and_worktree_finalizes_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bus_dir = os.path.join(tmp, "bus")
+            work_dir = os.path.join(tmp, "work")
+            os.makedirs(work_dir, exist_ok=True)
+            bridge = _load_isolated_bridge(
+                tmp,
+                extra_env={"HOME": tmp, "AGY_BOT_BUS_DIR": bus_dir, "AGY_TG_ALLOWED_CHATS": "-501"},
+            )
+            call_order: list[str] = []
+            group_headers: list[str] = []
+
+            def _fake_finalize(wt):
+                call_order.append("finalize_worktree")
+                return {
+                    "enabled": True,
+                    "active": False,
+                    "branch": "wt-clean",
+                    "commits": 0,
+                    "dirty": False,
+                    "changed_files": [],
+                    "pruned": True,
+                }
+
+            def _fake_send_rich(_chat, body, **kw):
+                call_order.append("group_broadcast")
+                group_headers.append(kw.get("header_html") or "")
+                return (201, "<p>err</p>")
+
+            with bridge.bot_bus.bind_bus_dir(bus_dir):
+                bridge.bot_bus.heartbeat_bot({"handle": "coord_ev4", "pid": os.getpid(), "role": "coordinator", "busy": False})
+                bridge.bot_bus.heartbeat_bot({"handle": "testbot", "pid": os.getpid(), "role": "worker", "busy": False})
+                disp_res = bridge.bot_bus.dispatch_assignments(
+                    "coord_ev4",
+                    [{"bot": "testbot", "prompt": "empty output", "workdir": work_dir, "worktree": True, "require_evidence": True, "notify_group": True}],
+                    origin_chat_id=-501,
+                    default_notify_group=True,
+                    wake_on_async=True,
+                )
+                jid = disp_res["jobs"][0]["job_id"]
+                with (
+                    mock.patch.object(bridge, "_current_bot_handle", return_value="testbot"),
+                    mock.patch.object(bridge, "BUS_CHAT_MODE", "conversational"),
+                    mock.patch.object(bridge.bot_bus, "prepare_job_worktree", return_value={"enabled": True, "active": True, "path": work_dir, "branch": "wt-clean"}),
+                    mock.patch.object(bridge.bot_bus, "finalize_job_worktree", side_effect=_fake_finalize),
+                    mock.patch.object(
+                        bridge.subprocess,
+                        "Popen",
+                        side_effect=self._make_fake_popen(
+                            "```acceptance_evidence\n{malformed_only_no_real_output\n```",
+                            "cid-zero",
+                        ),
+                    ),
+                    mock.patch.object(bridge, "tg_send_in_route", return_value={"ok": True, "result": {"message_id": 199}}),
+                    mock.patch.object(bridge, "send_rich", side_effect=_fake_send_rich),
+                    mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                    mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                ):
+                    bridge._execute_bus_job(jid)
+                j = bridge.bot_bus.get_job(jid)
+                self.assertEqual("error", j["status"])
+                self.assertEqual("EVIDENCE_REQUIRED", j["error_code"])
+                self.assertTrue(j["batch_notified"])
+                self.assertEqual(["finalize_worktree", "group_broadcast"], call_order)
+                self.assertEqual(1, len(group_headers))
+                self.assertIn("执行失败", group_headers[0])
+                self.assertNotIn("已完成", group_headers[0])
+
+    def test_ev5_finally_never_escapes_on_evidence_error_or_state_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bus_dir = os.path.join(tmp, "bus")
+            work_dir = os.path.join(tmp, "work")
+            os.makedirs(work_dir, exist_ok=True)
+            bridge = _load_isolated_bridge(tmp, extra_env={"HOME": tmp, "AGY_BOT_BUS_DIR": bus_dir})
+            with bridge.bot_bus.bind_bus_dir(bus_dir):
+                bridge.bot_bus.heartbeat_bot({"handle": "coord_ev5", "pid": os.getpid(), "role": "coordinator", "busy": False})
+                bridge.bot_bus.heartbeat_bot({"handle": "testbot", "pid": os.getpid(), "role": "worker", "busy": False})
+                # Case 1: Simulated EVIDENCE_REQUIRED raised inside finish_job(status="done") ->
+                # falls back to finish_job(status="error", error_code="EVIDENCE_REQUIRED"), zero escape
+                disp_res = bridge.bot_bus.dispatch_assignments(
+                    "coord_ev5",
+                    [{"bot": "testbot", "prompt": "race", "workdir": work_dir, "require_evidence": False}],
+                    origin_chat_id=-501,
+                    wake_on_async=True,
+                )
+                jid = disp_res["jobs"][0]["job_id"]
+                real_finish = bridge.bot_bus.finish_job
+                calls: list[str] = []
+
+                def _fail_done_once(j_id, **kw):
+                    calls.append(kw.get("status", ""))
+                    if kw.get("status") == "done":
+                        raise ValueError("EVIDENCE_REQUIRED: simulated strict check")
+                    return real_finish(j_id, **kw)
+
+                with (
+                    mock.patch.object(bridge, "_current_bot_handle", return_value="testbot"),
+                    mock.patch.object(bridge.subprocess, "Popen", side_effect=self._make_fake_popen("ok", "cid-ev5")),
+                    mock.patch.object(bridge.bot_bus, "finish_job", side_effect=_fail_done_once),
+                    mock.patch.object(bridge, "send_rich", return_value=(301, "<p>ok</p>")),
+                    mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                    mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                ):
+                    bridge._execute_bus_job(jid)
+                self.assertEqual(["done", "error"], calls)
+                j = bridge.bot_bus.get_job(jid)
+                self.assertEqual("error", j["status"])
+                self.assertEqual("EVIDENCE_REQUIRED", j["error_code"])
+                self.assertTrue(j["batch_notified"])
+
+                # Case 2: Concurrent cancel -> STATE_CONFLICT inside finally -> no raise, stays cancelled
+                disp_res2 = bridge.bot_bus.dispatch_assignments(
+                    "coord_ev5",
+                    [{"bot": "testbot", "prompt": "cancel race", "workdir": work_dir, "require_evidence": True}],
+                    origin_chat_id=-501,
+                )
+                jid2 = disp_res2["jobs"][0]["job_id"]
+
+                def _cancel_before_finish(j_id, **kw):
+                    raise ValueError(f"STATE_CONFLICT: job {j_id} is already settled in state 'cancelled'")
+
+                with (
+                    mock.patch.object(bridge, "_current_bot_handle", return_value="testbot"),
+                    mock.patch.object(bridge.subprocess, "Popen", side_effect=self._make_fake_popen("ok", "cid-ev5b")),
+                    mock.patch.object(bridge.bot_bus, "finish_job", side_effect=_cancel_before_finish),
+                    mock.patch.object(bridge, "send_rich", return_value=(302, "<p>ok</p>")),
+                    mock.patch.object(bridge, "_record_and_relay_bot_group_msg"),
+                    mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                ):
+                    bridge._execute_bus_job(jid2)
+
+
 if __name__ == "__main__":
     unittest.main()

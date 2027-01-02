@@ -113,11 +113,122 @@ class UploadEnvironmentTests(unittest.TestCase):
                     with self.assertLogs("browser_hub.upload_policy", level="WARNING") as logs:
                         self.assertEqual(getattr(UploadPolicy.from_env(), attr), default)
                     self.assertNotIn("SECRET-MARKER", repr(logs.output))
-        with mock.patch.dict(os.environ, {"BROWSER_HUB_MAX_UPLOAD_FILES": "50", "BROWSER_HUB_MAX_UPLOAD_MB": "500",
-                                         "BROWSER_HUB_MAX_UPLOAD_TOTAL_MB": "500"}, clear=True):
+        with mock.patch.dict(os.environ, {"BROWSER_HUB_MAX_UPLOAD_FILES": "50", "BROWSER_HUB_MAX_UPLOAD_MB": "1024",
+                                         "BROWSER_HUB_MAX_UPLOAD_TOTAL_MB": "1024"}, clear=True):
             policy = UploadPolicy.from_env()
             self.assertEqual((policy.max_files, policy.max_file_bytes, policy.max_total_bytes),
-                             (50, 500 * 1024 * 1024, 500 * 1024 * 1024))
+                             (50, 1024 * 1024 * 1024, 1024 * 1024 * 1024))
+        for name, attr, default in (
+            ("BROWSER_HUB_MAX_UPLOAD_MB", "max_file_bytes", 100 * 1024 * 1024),
+            ("BROWSER_HUB_MAX_UPLOAD_TOTAL_MB", "max_total_bytes", 200 * 1024 * 1024),
+        ):
+            with self.subTest(over_cap=name), mock.patch.dict(os.environ, {name: "1025"}, clear=True):
+                with self.assertLogs("browser_hub.upload_policy", level="WARNING"):
+                    self.assertEqual(getattr(UploadPolicy.from_env(), attr), default)
+
+    def test_config_fallback_and_env_override_and_deny_merge(self):
+        from browser_hub.config import BrowserHubConfig
+
+        cfg = BrowserHubConfig(
+            upload_roots=("/srv/uploads", "/srv/media"),
+            max_upload_files=12,
+            max_upload_mb=1024,
+            max_upload_total_mb=1024,
+            upload_deny_names=("cfg-deny",),
+            upload_deny_paths=("/srv/uploads/private",),
+        )
+        with mock.patch.dict(os.environ, {"BROWSER_HUB_UPLOAD_DENY_NAMES": "env-deny"}, clear=True):
+            policy = UploadPolicy.from_env(config=cfg)
+        self.assertEqual(policy.roots, ("/srv/uploads", "/srv/media"))
+        self.assertEqual(policy.max_files, 12)
+        self.assertEqual(policy.max_file_bytes, 1024 * 1024 * 1024)
+        self.assertEqual(policy.max_total_bytes, 1024 * 1024 * 1024)
+        self.assertEqual(policy.deny_names, ("env-deny", "cfg-deny"))
+        self.assertEqual(policy.deny_paths, ("/srv/uploads/private",))
+
+        # Explicit empty env var (both primary and legacy) disables uploads even when config provides roots.
+        for empty_key in ("BROWSER_HUB_UPLOAD_ROOTS", "AGY_LIVE_BROWSER_UPLOAD_ROOTS"):
+            with self.subTest(empty_key=empty_key), mock.patch.dict(os.environ, {empty_key: ""}, clear=True):
+                self.assertEqual(UploadPolicy.from_env(config=cfg).roots, ())
+
+        # Invalid/empty env quotas fall back to safe finite defaults, NEVER to high config quotas (1024 MiB).
+        for env_key, attr, safe_default in (
+            ("BROWSER_HUB_MAX_UPLOAD_MB", "max_file_bytes", 100 * 1024 * 1024),
+            ("AGY_LIVE_BROWSER_MAX_UPLOAD_MB", "max_file_bytes", 100 * 1024 * 1024),
+            ("BROWSER_HUB_MAX_UPLOAD_TOTAL_MB", "max_total_bytes", 200 * 1024 * 1024),
+            ("AGY_LIVE_BROWSER_MAX_UPLOAD_TOTAL_MB", "max_total_bytes", 200 * 1024 * 1024),
+            ("BROWSER_HUB_MAX_UPLOAD_FILES", "max_files", 10),
+        ):
+            for bad_raw in ("", "010", "1025"):
+                with self.subTest(env_key=env_key, bad_raw=bad_raw), mock.patch.dict(
+                    os.environ, {env_key: bad_raw}, clear=True
+                ):
+                    with self.assertLogs("browser_hub.upload_policy", level="WARNING"):
+                        pol = UploadPolicy.from_env(config=cfg)
+                    self.assertEqual(getattr(pol, attr), safe_default)
+
+        # Deny-lists are strictly monotonically additive: env roots or empty/non-empty env deny
+        # can NEVER clear config.upload_deny_names / config.upload_deny_paths.
+        for deny_env in (
+            {"BROWSER_HUB_UPLOAD_ROOTS": "/srv/uploads"},
+            {"BROWSER_HUB_UPLOAD_ROOTS": "/srv/uploads", "BROWSER_HUB_UPLOAD_DENY_NAMES": "", "BROWSER_HUB_UPLOAD_DENY_PATHS": ""},
+            {"BROWSER_HUB_UPLOAD_ROOTS": "/srv/uploads", "BROWSER_HUB_UPLOAD_DENY_NAMES": "env-extra", "BROWSER_HUB_UPLOAD_DENY_PATHS": "/srv/uploads/env-blocked"},
+        ):
+            with self.subTest(deny_env=deny_env), mock.patch.dict(os.environ, deny_env, clear=True):
+                pol = UploadPolicy.from_env(config=cfg)
+                self.assertEqual(pol.roots, ("/srv/uploads",))
+                self.assertIn("cfg-deny", pol.deny_names)
+                self.assertIn("/srv/uploads/private", pol.deny_paths)
+                for denied_target in ("/srv/uploads/cfg-deny/item.bin", "/srv/uploads/private/item.bin"):
+                    with self.assertRaises(UploadError) as caught:
+                        pol.validate_paths([denied_target])
+                    self.assertEqual(caught.exception.code, "UPLOAD_PATH_DENIED")
+
+        # Out-of-range config limits fall back to finite safe defaults.
+        bad_lim_cfg = BrowserHubConfig(
+            upload_roots=("/srv/uploads",),
+            max_upload_mb=1025,
+            max_upload_total_mb=2048,
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertLogs("browser_hub.upload_policy", level="WARNING"):
+                policy = UploadPolicy.from_env(config=bad_lim_cfg)
+        self.assertEqual(policy.max_file_bytes, 100 * 1024 * 1024)
+        self.assertEqual(policy.max_total_bytes, 200 * 1024 * 1024)
+
+        # Malformed config deny or root disables uploads without leaking values.
+        bad_deny_cfg = BrowserHubConfig(
+            upload_roots=("/srv/uploads",),
+            upload_deny_names=("SECRET-DENY/../BAD",),
+        )
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertLogs("browser_hub.upload_policy", level="WARNING") as logs:
+                policy = UploadPolicy.from_env(config=bad_deny_cfg)
+        self.assertEqual(policy.roots, ())
+        self.assertNotIn("SECRET-DENY", repr(logs.output))
+
+        bad_root_cfg = BrowserHubConfig(upload_roots=("relative/SECRET-ROOT",))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertLogs("browser_hub.upload_policy", level="WARNING") as logs:
+                policy = UploadPolicy.from_env(config=bad_root_cfg)
+        self.assertEqual(policy.roots, ())
+        self.assertNotIn("SECRET-ROOT", repr(logs.output))
+
+    def test_resident_limit_env_accepts_up_to_2048_mb(self):
+        for mb in ("1280", "2048"):
+            with self.subTest(mb=mb), mock.patch.dict(os.environ, {"BROWSER_HUB_MAX_UPLOAD_RESIDENT_MB": mb}, clear=True):
+                mgr = UploadStagingManager.from_env(manager_name="res_test", auto_sweep=False, auto_reap=False)
+                try:
+                    self.assertEqual(mgr.max_resident_bytes, int(mb) * 1024 * 1024)
+                finally:
+                    mgr.close()
+        with mock.patch.dict(os.environ, {"BROWSER_HUB_MAX_UPLOAD_RESIDENT_MB": "2049"}, clear=True):
+            with self.assertLogs("browser_hub.upload_policy", level="WARNING"):
+                mgr = UploadStagingManager.from_env(manager_name="res_test", auto_sweep=False, auto_reap=False)
+                try:
+                    self.assertIsNone(mgr.max_resident_bytes)
+                finally:
+                    mgr.close()
 
 
     def test_deny_env_sources_merge_and_empty_is_optional(self):
@@ -191,9 +302,13 @@ class UploadFilesystemTests(unittest.TestCase):
     def test_constructor_never_weakens_limits_or_roots(self):
         for kwargs in ({"roots": "bad"}, {"roots": ("relative",)}, {"max_files": True},
                        {"max_files": 51}, {"max_file_bytes": float("nan")}, {"max_file_bytes": 0},
-                       {"max_total_bytes": -1}, {"max_total_bytes": 501 * 1024 * 1024}):
+                       {"max_file_bytes": 1025 * 1024 * 1024},
+                       {"max_total_bytes": -1}, {"max_total_bytes": 1025 * 1024 * 1024}):
             with self.subTest(kwargs=kwargs), self.assertRaises(UploadError):
                 UploadPolicy(**kwargs)
+        ok_1024 = UploadPolicy(roots=(str(self.root),), max_file_bytes=1024 * 1024 * 1024,
+                               max_total_bytes=1024 * 1024 * 1024)
+        self.assertEqual(ok_1024.max_file_bytes, 1024 * 1024 * 1024)
 
     def test_deny_constructor_validation_and_immutable_copies(self):
         for field in ("deny_names", "deny_paths"):
@@ -442,7 +557,7 @@ class UploadStagingLeaseAndQuotaTests(unittest.TestCase):
     def test_c4_cross_lease_global_byte_and_count_quotas_and_no_eviction(self):
         mgr = UploadStagingManager(staging_root=str(self.stage_dir), manager_name="quota_test", auto_reap=False)
         self.addCleanup(mgr.close)
-        # Default global resident bytes = min(500 MiB, 2 * max_total_bytes) = 16 bytes
+        # Default global resident bytes = min(1280 MiB, 2 * max_total_bytes) = 16 bytes
         lease1 = self.policy.acquire_lease([str(self.file_a)], manager=mgr, scope=("s", 1, 10))
         lease1.commit()
         lease2 = self.policy.acquire_lease([str(self.file_b)], manager=mgr, scope=("s", 1, 11))

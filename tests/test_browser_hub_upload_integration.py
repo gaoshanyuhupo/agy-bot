@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from browser_hub.adapters.camoufox import CamoufoxAdapter, CamoufoxError  # noqa: E402
+from browser_hub.adapters.external_chromium import ExternalChromiumAdapter  # noqa: E402
 from browser_hub.cli import main as cli_main  # noqa: E402
 from browser_hub.config import BrowserHubConfig  # noqa: E402
 from browser_hub.mcp_server import BrowserHubMCPServer  # noqa: E402
@@ -86,6 +87,57 @@ class UploadIntegrationTests(unittest.TestCase):
         for code in (301, 302, 303, 307, 308):
             self.assertIsNone(handlers[0].redirect_request(
                 request, None, code, "redirect", {}, "https://example.invalid/upload"))
+
+    def test_adapter_config_upload_roots_fallback_without_env(self):
+        cfg = BrowserHubConfig(
+            upload_roots=(str(self.root),),
+            max_upload_mb=1024,
+            max_upload_total_mb=1024,
+        )
+        adapter = CamoufoxAdapter(cfg)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(adapter, "_request", return_value={"ok": True, "count": 1}) as network:
+                result = adapter.set_input_files([str(self.media)], session_gen=3, selector="input")
+                self.assertTrue(result["ok"])
+                network.assert_called_once()
+            with mock.patch.object(adapter, "_request") as network:
+                with self.assertRaises(UploadError) as caught:
+                    adapter.set_input_files(["/etc/passwd"], session_gen=3, selector="input")
+                self.assertEqual(caught.exception.code, "UPLOAD_PATH_DENIED")
+                network.assert_not_called()
+        with mock.patch.dict(os.environ, {"BROWSER_HUB_UPLOAD_ROOTS": ""}, clear=True):
+            with mock.patch.object(adapter, "_request") as network:
+                with self.assertRaises(UploadError) as caught:
+                    adapter.set_input_files([str(self.media)], session_gen=3, selector="input")
+                self.assertEqual(caught.exception.code, "UPLOAD_DISABLED")
+                network.assert_not_called()
+
+    def test_external_chromium_adapter_upload_config_roots_and_empty_env_disable(self):
+        cfg = BrowserHubConfig(
+            default_profile="work",
+            upload_roots=(str(self.root),),
+            max_upload_mb=1024,
+            max_upload_total_mb=1024,
+        )
+        ext = ExternalChromiumAdapter(cfg)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(CamoufoxAdapter, "_request", return_value={"ok": True, "count": 1}) as network:
+                result = ext.upload([str(self.media)], session_gen=3, selector="input", profile="work")
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["count"], 1)
+                network.assert_called_once()
+            with mock.patch.object(CamoufoxAdapter, "_request") as network:
+                with self.assertRaises(UploadError) as caught:
+                    ext.upload(["/etc/passwd"], session_gen=3, selector="input", profile="work")
+                self.assertEqual(caught.exception.code, "UPLOAD_PATH_DENIED")
+                network.assert_not_called()
+        for empty_key in ("BROWSER_HUB_UPLOAD_ROOTS", "AGY_LIVE_BROWSER_UPLOAD_ROOTS"):
+            with self.subTest(empty_key=empty_key), mock.patch.dict(os.environ, {empty_key: ""}, clear=True):
+                with mock.patch.object(CamoufoxAdapter, "_request") as network:
+                    with self.assertRaises(UploadError) as caught:
+                        ext.upload([str(self.media)], session_gen=3, selector="input", profile="work")
+                    self.assertEqual(caught.exception.code, "UPLOAD_DISABLED")
+                    network.assert_not_called()
 
     def test_adapter_preflight_denials_no_network(self):
         adapter = CamoufoxAdapter(self.cfg)

@@ -570,7 +570,7 @@ class CamoufoxAdapter:
         """Use only the authenticated local execution boundary; never send file bytes."""
         payload = validate_upload_payload({"files": files, **options})
         require_local_hub(self.config.hub_url)
-        UploadPolicy.from_env().preflight(payload["files"])
+        UploadPolicy.from_env(config=self.config).preflight(payload["files"])
         payload.setdefault("owner_id", self.config.owner_id)
         payload.setdefault("engine", "camoufox")
         try:

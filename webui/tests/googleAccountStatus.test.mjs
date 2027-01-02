@@ -50,7 +50,7 @@ test("C1 real explicit zero is exhausted and accessible; positive fractions reta
   assert.match(html, /data-quota-state="exhausted"/);
   assert.match(html, /role="progressbar"[^>]*aria-valuenow="0"/);
   assert.match(html, /account-quota-fill-exhausted/);
-  assert.match(html, /服务报告重置：2099-12-07 07:00:00 UTC/);
+  assert.match(html, /服务报告重置：2099-12-07 15:00:00 北京时间/);
   assert.doesNotMatch(html, /该套餐无此项|仅身份同步/);
   for (const pct of [1, 15, 16, 45, 46, 72, 99.5, 100]) {
     const positive = renderQuota({ pct, hasQuota: true });
@@ -70,7 +70,7 @@ test("C1 no quota evidence cannot turn stale supplied numbers into a balance", (
 
 test("C2 arbitrary groups, model IDs and daily windows render without weekly projection", () => {
   const html = renderComponent("AccountQuotaDetails", { account: accountFixture() });
-  for (const text of ["未来共享池", "新模型日窗口", "daily", "future/model-x", "72%", "2099-12-07 07:00:00 UTC"]) assert.ok(html.includes(text), text);
+  for (const text of ["未来共享池", "新模型日窗口", "daily", "future/model-x", "72%", "2099-12-07 15:00:00 北京时间"]) assert.ok(html.includes(text), text);
   assert.doesNotMatch(html, /weekly|周额度|5h|该套餐无此项/);
 });
 
@@ -105,7 +105,7 @@ test("C3 stale and failed quota is gray history with source-owned last success",
     assert.match(html, /查看上次观测/);
     assert.match(html, /data-quota-state="historical"/);
     assert.match(html, /var\(--account-quota-muted\)/);
-    assert.match(html, /2026-12-06 05:00:00 UTC/);
+    assert.match(html, /2026-12-06 13:00:00 北京时间/);
     assert.doesNotMatch(html, /account-quota-fill-available|data-quota-state="available"|72% · 剩余/);
   }
   assert.equal(status.sourceIsCurrent(sourceState({ expires_at: "2026-01-01T00:00:00Z" })), false);
@@ -162,7 +162,7 @@ test("source details and receipts separate all five sources and retry times", ()
   for (const name of Object.keys(sources)) assert.match(html, new RegExp(`data-source="${name}"`));
   for (const receiptStatus of ["started", "joined", "cached", "cooldown", "blocked"]) {
     const text = status.refreshReceiptMessage({ status: receiptStatus, sources: { quota: { status: receiptStatus, next_attempt_at: "2099-12-07T07:00:00Z" } } });
-    assert.match(text, /额度：.*最早重试 2099-12-07 07:00:00 UTC/);
+    assert.match(text, /额度：.*最早重试 2099-12-07 15:00:00 北京时间/);
   }
 });
 
@@ -171,7 +171,7 @@ test("catalog listing, selectable, disabled, entitlement and quota linkage are s
     { id: "future/model-x", provenance: "native", selectable: true, disabled: true, entitlement: "unknown", quota_bucket_refs: ["daily-future"] },
   ] } });
   const html = renderComponent("AccountCatalogDetails", { account });
-  for (const text of ["客户端列出（native）", "客户端可选", "明确禁用", "授权未确认", "daily-future", "2099-12-07 06:00:00 UTC"]) assert.ok(html.includes(text), text);
+  for (const text of ["客户端列出（native）", "客户端可选", "明确禁用", "授权未确认", "daily-future", "2099-12-07 14:00:00 北京时间"]) assert.ok(html.includes(text), text);
   assert.doesNotMatch(html, /确定可用|已授权且可调用|剩余.*72%/);
   for (const [provenance, label] of [["static", "静态配置"], ["alias", "别名映射"], ["unknown", "目录来源未确认"]]) {
     const listed = renderComponent("AccountCatalogDetails", { account: accountFixture({ catalog: { models: [{ id: "model-fixture", provenance, entitlement: "unknown" }] } }) });
@@ -190,6 +190,10 @@ test("panel uses dynamic facts and fresh coverage without summed quota or identi
   assert.match(panel, /accountQuotaIsCurrent\(acct\)/);
   assert.match(panel, /不同账号百分比不相加为官方总额度/);
   assert.match(panel, /用户估计周重置锚点/);
+  assert.match(panel, /formatAccountTime\(acct\.last_checked_at\)/);
+  assert.match(panel, /utcWeeklyToBeijing\(acct\.weekly_reset_utc\.weekday,\s*acct\.weekly_reset_utc\.hour\)/);
+  assert.match(panel, /beijingWeeklyToUtc\(editWeekday,\s*editHour\)/);
+  assert.doesNotMatch(panel, /replace\("Z",\s*" UTC"\)|用户估计周重置锚点（非服务观察）: UTC|UTC 星期|UTC 小时/);
   assert.match(panel, /data-testid="accounts-summary-bar"/);
   assert.match(panel, /data-testid="accounts-compact-grid"/);
   assert.match(panel, /<details[\s\S]*技术详情与来源状态[\s\S]*<AccountTierDetails account=\{acct\} \/>[\s\S]*<AccountSourceDetails account=\{acct\} embedded \/>[\s\S]*<AccountQuotaDetails account=\{acct\} embedded \/>[\s\S]*<AccountCatalogDetails account=\{acct\} embedded \/>[\s\S]*<\/details>/);
@@ -204,7 +208,7 @@ test("compact quota view renders buckets directly without hiding behind details 
   assert.match(freshHtml, /data-quota-compact="current"/);
   assert.match(freshHtml, /未来共享池 · 新模型日窗口/);
   assert.match(freshHtml, /72% · 剩余/);
-  assert.match(freshHtml, /2099-12-07 07:00:00 UTC/);
+  assert.match(freshHtml, /2099-12-07 15:00:00 北京时间/);
 
   const exhaustedHtml = renderComponent("AccountQuotaCompact", {
     account: accountFixture({
@@ -288,4 +292,34 @@ test("C7 both palettes meet text AA 4.5:1 and state marks 3:1 with opaque surfac
   assert.match(css, /\.account-quota-heading\s*\{[^{}]*flex-wrap:\s*wrap/);
   assert.match(css, /\.account-diagnostic\s*\{[^{}]*overflow-wrap:\s*anywhere/);
   assert.match(css, /\.account-quota-missing\s*\{[^{}]*border:\s*1px dashed/);
+});
+
+test("TZ1-TZ3 formatAccountTime converts UTC and explicit offsets to fixed Beijing time and fails closed", () => {
+  assert.equal(status.formatAccountTime("2026-12-31T20:30:00Z"), "2027-01-01 04:30:00 北京时间");
+  assert.equal(status.formatAccountTime("2026-06-15T16:00:00Z"), "2026-06-16 00:00:00 北京时间");
+  assert.equal(status.formatAccountTime("2027-01-01T15:00:00+08:00"), "2027-01-01 15:00:00 北京时间");
+  assert.equal(status.formatAccountTime("2027-01-01T02:00:00-05:00"), "2027-01-01 15:00:00 北京时间");
+  for (const invalid of [null, undefined, "", "not-a-date", "999999-99-99T00:00:00Z", "+275760-09-13T00:00:00.000Z"]) {
+    assert.equal(status.formatAccountTime(invalid), "未记录", String(invalid));
+  }
+});
+
+test("TZ1-TZ3 utcWeeklyToBeijing and beijingWeeklyToUtc handle week/day boundaries and round-trip", () => {
+  const cases = [
+    { utc: { weekday: 4, hour: 23 }, bj: { weekday: 5, hour: 7 } },
+    { utc: { weekday: 6, hour: 19 }, bj: { weekday: 0, hour: 3 } },
+    { utc: { weekday: 5, hour: 16 }, bj: { weekday: 6, hour: 0 } },
+    { utc: { weekday: 6, hour: 16 }, bj: { weekday: 0, hour: 0 } },
+  ];
+  for (const { utc, bj } of cases) {
+    assert.deepEqual(status.utcWeeklyToBeijing(utc.weekday, utc.hour), bj);
+    assert.deepEqual(status.beijingWeeklyToUtc(bj.weekday, bj.hour), utc);
+  }
+  for (let weekday = 0; weekday < 7; weekday += 1) {
+    for (let hour = 0; hour < 24; hour += 1) {
+      const bj = status.utcWeeklyToBeijing(weekday, hour);
+      assert.ok(bj.weekday >= 0 && bj.weekday <= 6 && bj.hour >= 0 && bj.hour <= 23);
+      assert.deepEqual(status.beijingWeeklyToUtc(bj.weekday, bj.hour), { weekday, hour });
+    }
+  }
 });

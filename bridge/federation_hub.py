@@ -2400,7 +2400,7 @@ class ExternalWorkerDispatcher:
             cur = bot_bus.get_job(jid)
             if isinstance(cur, dict) and cur.get("status") not in bot_bus.SETTLED_STATUSES:
                 if cancelled or cur.get("cancel_requested"):
-                    bot_bus.finish_job(
+                    bot_bus.finish_job_safely(
                         jid,
                         status="cancelled",
                         error=cancel_reason or str(cur.get("cancel_reason") or "cancelled_by_coordinator"),
@@ -2417,14 +2417,46 @@ class ExternalWorkerDispatcher:
                         final_text = stream_redaction.redact_secrets_only(
                             federation_registry.redact_secrets(final_text)
                         )
-                    bot_bus.finish_job(
-                        jid,
-                        status="done",
-                        result_text=final_text,
-                        worker_cid=worker_cid,
-                        artifacts=validated_artifacts or None,
-                        usage=usage or None,
-                    )
+                    if bool(cur.get("require_evidence")):
+                        resolved_ev = bot_bus.resolve_job_acceptance_evidence(
+                            final_text=final_text,
+                            artifacts=validated_artifacts or None,
+                            worker_cid=worker_cid,
+                            job_id=jid,
+                        )
+                        if resolved_ev:
+                            bot_bus.finish_job_safely(
+                                jid,
+                                status="done",
+                                result_text=final_text,
+                                worker_cid=worker_cid,
+                                artifacts=validated_artifacts or None,
+                                usage=usage or None,
+                                acceptance_evidence=resolved_ev,
+                            )
+                        else:
+                            bot_bus.finish_job_safely(
+                                jid,
+                                status="error",
+                                result_text=final_text,
+                                error=(
+                                    "EVIDENCE_REQUIRED: require_evidence=True job produced no valid "
+                                    "acceptance_evidence or verifiable output"
+                                ),
+                                error_code="EVIDENCE_REQUIRED",
+                                worker_cid=worker_cid,
+                                artifacts=validated_artifacts or None,
+                                usage=usage or None,
+                            )
+                    else:
+                        bot_bus.finish_job_safely(
+                            jid,
+                            status="done",
+                            result_text=final_text,
+                            worker_cid=worker_cid,
+                            artifacts=validated_artifacts or None,
+                            usage=usage or None,
+                        )
                 else:
                     final_text = result_text or "".join(collected_chunks)
                     final_err = result_error or "external agent execution failed"
@@ -2445,7 +2477,7 @@ class ExternalWorkerDispatcher:
                     if not final_err.startswith(f"[model={eff_m}"):
                         drv_tag = f" [driver={driver_name}]" if driver_name else ""
                         final_err = f"[model={eff_m}]{drv_tag} {final_err}"
-                    bot_bus.finish_job(
+                    bot_bus.finish_job_safely(
                         jid,
                         status="error",
                         result_text=final_text,
@@ -2823,6 +2855,18 @@ _ALL_MCP_TOOL_SCHEMAS: Dict[str, Dict[str, Any]] = {
                 "result_text": {"type": "string"},
                 "error": {"type": "string"},
                 "attachments": {"type": "array", "items": {"type": ["string", "object"]}},
+                "acceptance_evidence": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string"},
+                            "ref": {"type": "string"},
+                            "summary": {"type": "string"},
+                        },
+                        "required": ["kind", "ref", "summary"],
+                    },
+                },
             },
             "required": ["job_id", "status"],
         },
@@ -4421,6 +4465,27 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 federation_registry.reject_plaintext_secrets(body["attachments"], path="result.attachments")
             except ValueError as exc:
                 raise HubError(400, "INVALID_ATTACHMENTS", str(exc), rpc_code=-32602) from exc
+
+        explicit_ev: Optional[List[Dict[str, str]]] = None
+        if "acceptance_evidence" in body and body["acceptance_evidence"] is not None:
+            try:
+                federation_registry.reject_plaintext_secrets(
+                    body["acceptance_evidence"],
+                    path="result.acceptance_evidence",
+                )
+            except ValueError as exc:
+                raise HubError(400, "INVALID_ACCEPTANCE_EVIDENCE", str(exc), rpc_code=-32602) from exc
+            if status == "error" and isinstance(body["acceptance_evidence"], list) and not body["acceptance_evidence"]:
+                explicit_ev = []
+            else:
+                try:
+                    explicit_ev = bot_bus.validate_and_redact_acceptance_evidence(
+                        body["acceptance_evidence"],
+                        extra_secrets=extra_sec,
+                    )
+                except ValueError as exc:
+                    raise HubError(400, "EVIDENCE_REQUIRED", str(exc), rpc_code=-32602) from exc
+
         result_text = _extract_pull_result_text(body)
         raw_err = body.get("error")
         if raw_err is None:
@@ -4456,6 +4521,49 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                 f"CROSS_AGENT_FORBIDDEN: agent {actor!r} cannot submit result for {clean_jid!r}",
                 rpc_code=-32003,
             )
+
+        # EV6: Pre-validate require_evidence BEFORE pull_q.complete() so pull_q never flips
+        # to 'done' while bot_bus stays stuck in 'running'.
+        pre_resolved_ev: Optional[List[Dict[str, str]]] = explicit_ev
+        if (
+            status == "done"
+            and existing.get("status") == "claimed"
+            and existing.get("claimed_by") == actor
+            and not existing.get("cancelled")
+        ):
+            with _with_bot_bus_dir(self.bus_dir):
+                pre_bus_job = bot_bus.get_job(clean_jid)
+            if (
+                isinstance(pre_bus_job, dict)
+                and pre_bus_job.get("status") not in bot_bus.SETTLED_STATUSES
+                and bool(pre_bus_job.get("require_evidence"))
+            ):
+                if not pre_resolved_ev:
+                    pre_resolved_ev = bot_bus.resolve_job_acceptance_evidence(
+                        final_text=result_text,
+                        job_id=clean_jid,
+                        extra_secrets=extra_sec,
+                    )
+                if not pre_resolved_ev:
+                    self.audit.record(
+                        "pull_result",
+                        actor_id=actor,
+                        action="result",
+                        outcome="denied",
+                        http_status=400,
+                        reason="EVIDENCE_REQUIRED",
+                        detail={"job_id": clean_jid},
+                        extra_secrets=extra_sec,
+                    )
+                    raise HubError(
+                        400,
+                        "EVIDENCE_REQUIRED",
+                        (
+                            f"EVIDENCE_REQUIRED: job {clean_jid} requires valid acceptance_evidence "
+                            f"or verifiable output before completing as 'done'"
+                        ),
+                        rpc_code=-32602,
+                    )
 
         try:
             completed = pull_q.complete(
@@ -4500,12 +4608,31 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
         with _with_bot_bus_dir(self.bus_dir):
             bus_job = bot_bus.get_job(clean_jid)
             if isinstance(bus_job, dict) and bus_job.get("status") not in bot_bus.SETTLED_STATUSES:
+                eff_status = status
+                eff_error = error_text
+                eff_err_code = "OK" if status == "done" else "AGENT_EXEC_ERROR"
+                eff_ev = pre_resolved_ev
+                if eff_status == "done" and bool(bus_job.get("require_evidence")):
+                    if not eff_ev:
+                        eff_ev = bot_bus.resolve_job_acceptance_evidence(
+                            final_text=result_text,
+                            job_id=clean_jid,
+                            extra_secrets=extra_sec,
+                        )
+                    if not eff_ev:
+                        eff_status = "error"
+                        eff_err_code = "EVIDENCE_REQUIRED"
+                        eff_error = (
+                            "EVIDENCE_REQUIRED: require_evidence=True job produced no valid "
+                            "acceptance_evidence or verifiable output"
+                        )
+
                 agent_rec = auth.get("agent") if isinstance(auth.get("agent"), dict) else {"agent_id": actor}
                 reply_chat, reply_thread = _pull_reply_ids(self.bus_dir, bus_job, agent_rec)
                 if reply_chat is not None and not bus_job.get("group_delivered"):
-                    icon = "✅" if status == "done" else "⚠️"
+                    icon = "✅" if eff_status == "done" else "⚠️"
                     lbl = bot_bus.sanitize_job_label(bus_job.get("label"))
-                    body_raw = result_text if status == "done" else (error_text or result_text or "(no output)")
+                    body_raw = result_text if eff_status == "done" else (eff_error or result_text or "(no output)")
                     safe_body = federation_registry.redact_secrets(body_raw, extra_secrets=extra_sec)
                     header = f"{icon} [@{actor}]" + (f" 【{lbl}】" if lbl else "") + f" ({clean_jid})\n"
                     group_text = f"{header}{safe_body}"
@@ -4519,10 +4646,10 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                                     "agent_id": actor,
                                     "from_bot": str(bus_job.get("from_bot") or ""),
                                     "team_id": str(bus_job.get("team_id") or ""),
-                                    "status": status,
+                                    "status": eff_status,
                                     "label": lbl,
-                                    "result_text": safe_body if status == "done" else "",
-                                    "error": safe_body if status != "done" else "",
+                                    "result_text": safe_body if eff_status == "done" else "",
+                                    "error": safe_body if eff_status != "done" else "",
                                     "text": group_text,
                                 }
                             )
@@ -4544,16 +4671,19 @@ class FederationHubServer(http.server.ThreadingHTTPServer):
                             except Exception:
                                 group_delivered = False
                     if group_delivered:
-                        bot_bus.update_job(clean_jid, group_delivered=True)
+                        try:
+                            bot_bus.update_job(clean_jid, group_delivered=True)
+                        except Exception:
+                            pass
 
-                bot_bus.finish_job(
+                _, bus_synced = bot_bus.finish_job_safely(
                     clean_jid,
-                    status=status,
+                    status=eff_status,
                     result_text=result_text,
-                    error=error_text,
-                    error_code=("OK" if status == "done" else "AGENT_EXEC_ERROR"),
+                    error=eff_error,
+                    error_code=eff_err_code,
+                    acceptance_evidence=eff_ev,
                 )
-                bus_synced = True
 
         self.audit.record(
             "pull_result",

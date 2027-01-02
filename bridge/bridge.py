@@ -12925,6 +12925,33 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             if rel_gen is not None:
                 _release_turn_slot_locked(rel_gen)
 
+        if wt_info is not None:
+            try:
+                wt_info = bot_bus.finalize_job_worktree(wt_info)
+            except Exception as wfe:
+                log("Bus job %s worktree finalize failed: %r" % (job_id, wfe))
+                wt_info = dict(wt_info)
+                wt_info["inspection_failed"] = True
+                wt_info["pruned"] = False
+                wt_info["note"] = f"finalize_exception: {wfe!r}"
+
+        resolved_evidence = None
+        if final_status == "done" and bool(job.get("require_evidence")):
+            resolved_evidence = bot_bus.resolve_job_acceptance_evidence(
+                final_text=final_text,
+                artifacts=artifacts,
+                worktree_info=wt_info,
+                worker_cid=new_cid or "",
+                job_id=job_id,
+            )
+            if not resolved_evidence:
+                final_status = "error"
+                err_code = "EVIDENCE_REQUIRED"
+                err_msg = (
+                    "EVIDENCE_REQUIRED: require_evidence=True job produced no valid "
+                    "acceptance_evidence or verifiable output"
+                )
+
         if final_status == "error":
             err_msg = _format_exec_error_with_model(
                 err_msg,
@@ -13029,17 +13056,11 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
                 log("Bus job %s group delivery failed: %r" % (job_id, de))
 
         if delivered_to_group:
-            bot_bus.update_job(job_id, group_delivered=True)
-        if wt_info is not None:
             try:
-                wt_info = bot_bus.finalize_job_worktree(wt_info)
-            except Exception as wfe:
-                log("Bus job %s worktree finalize failed: %r" % (job_id, wfe))
-                wt_info = dict(wt_info)
-                wt_info["inspection_failed"] = True
-                wt_info["pruned"] = False
-                wt_info["note"] = f"finalize_exception: {wfe!r}"
-        bot_bus.finish_job(
+                bot_bus.update_job(job_id, group_delivered=True)
+            except Exception as ude:
+                log("Bus job %s group_delivered flag update failed: %r" % (job_id, ude))
+        bot_bus.finish_job_safely(
             job_id,
             status=final_status,
             result_text=final_text,
@@ -13050,6 +13071,8 @@ def _execute_bus_job(job_id, *, claimed_turn_gen=None, claimed_qid=None):
             artifacts=artifacts,
             usage=usage,
             worktree_info=wt_info,
+            acceptance_evidence=resolved_evidence,
+            logger=log,
         )
         _publish_bot_heartbeat()
 

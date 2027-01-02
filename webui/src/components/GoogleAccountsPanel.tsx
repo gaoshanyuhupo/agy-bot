@@ -41,7 +41,7 @@ import type {
 
 import {
   AccountCatalogDetails, AccountDiagnostic, AccountQuotaCompact, AccountQuotaDetails, AccountSourceDetails, AccountTierDetails,
-  accountQuotaIsCurrent, accountRefreshWarning, accountTierLabel, refreshReceiptMessage,
+  accountQuotaIsCurrent, accountRefreshWarning, accountTierLabel, beijingWeeklyToUtc, formatAccountTime, refreshReceiptMessage, utcWeeklyToBeijing,
 } from "./GoogleAccountStatus";
 
 const WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -100,8 +100,8 @@ export function GoogleAccountsPanel({
   const [editingAccount, setEditingAccount] = useState<GoogleAccountItem | null>(null);
   const [editAlias, setEditAlias] = useState("");
   const [editResetEnabled, setEditResetEnabled] = useState(false);
-  const [editWeekday, setEditWeekday] = useState(4);
-  const [editHour, setEditHour] = useState(23);
+  const [editWeekday, setEditWeekday] = useState(5);
+  const [editHour, setEditHour] = useState(7);
 
   // Headless OAuth login modal
   const [loginFlow, setLoginFlow] = useState<GoogleLoginFlowState | null>(null);
@@ -310,13 +310,14 @@ export function GoogleAccountsPanel({
     setEditingAccount(acct);
     setEditAlias(acct.alias || acct.account_id);
     if (acct.weekly_reset_utc) {
+      const bjReset = utcWeeklyToBeijing(acct.weekly_reset_utc.weekday, acct.weekly_reset_utc.hour);
       setEditResetEnabled(true);
-      setEditWeekday(acct.weekly_reset_utc.weekday);
-      setEditHour(acct.weekly_reset_utc.hour);
+      setEditWeekday(bjReset.weekday);
+      setEditHour(bjReset.hour);
     } else {
       setEditResetEnabled(false);
-      setEditWeekday(4);
-      setEditHour(23);
+      setEditWeekday(5);
+      setEditHour(7);
     }
   };
 
@@ -335,8 +336,9 @@ export function GoogleAccountsPanel({
         payload.alias = editAlias.trim();
       }
       if (editResetEnabled) {
-        payload.weekly_reset_utc_weekday = editWeekday;
-        payload.weekly_reset_utc_hour = editHour;
+        const utcReset = beijingWeeklyToUtc(editWeekday, editHour);
+        payload.weekly_reset_utc_weekday = utcReset.weekday;
+        payload.weekly_reset_utc_hour = utcReset.hour;
       }
       const res = await updateGoogleAccount(editingAccount.account_id, payload);
       applySnapshot(res.snapshot);
@@ -815,16 +817,19 @@ export function GoogleAccountsPanel({
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400 font-mono">
                           {acct.last_checked_at && (
                             <span>
-                              身份上次检查 {acct.last_checked_at.replace("T", " ").replace("Z", " UTC")}
+                              身份上次检查 {formatAccountTime(acct.last_checked_at)}
                             </span>
                           )}
-                          {acct.weekly_reset_utc && (
-                            <span>
-                              用户估计周重置锚点（非服务观察）: UTC {WEEKDAY_LABELS[acct.weekly_reset_utc.weekday % 7]}{" "}
-                              {String(acct.weekly_reset_utc.hour).padStart(2, "0")}:
-                              {String(acct.weekly_reset_utc.minute || 0).padStart(2, "0")}
-                            </span>
-                          )}
+                          {acct.weekly_reset_utc && (() => {
+                            const bjReset = utcWeeklyToBeijing(acct.weekly_reset_utc.weekday, acct.weekly_reset_utc.hour);
+                            return (
+                              <span>
+                                用户估计周重置锚点（非服务观察）: 北京时间 {WEEKDAY_LABELS[bjReset.weekday % 7]}{" "}
+                                {String(bjReset.hour).padStart(2, "0")}:
+                                {String(acct.weekly_reset_utc.minute || 0).padStart(2, "0")}
+                              </span>
+                            );
+                          })()}
                         </div>
                       )}
                       <AccountTierDetails account={acct} />
@@ -875,13 +880,13 @@ export function GoogleAccountsPanel({
                   onChange={(e) => setEditResetEnabled(e.target.checked)}
                   className="rounded border-slate-600 bg-slate-950"
                 />
-                为该账号配置用户估计的每周重置锚点（UTC，不覆盖服务观察）
+                为该账号配置用户估计的每周重置锚点（北京时间 UTC+8，不覆盖服务观察）
               </label>
 
               {editResetEnabled && (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">UTC 星期</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">北京时间 星期</label>
                     <select
                       value={editWeekday}
                       onChange={(e) => setEditWeekday(Number(e.target.value))}
@@ -895,7 +900,7 @@ export function GoogleAccountsPanel({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">UTC 小时 (0-23)</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">北京时间 小时 (0-23)</label>
                     <input
                       type="number"
                       min={0}

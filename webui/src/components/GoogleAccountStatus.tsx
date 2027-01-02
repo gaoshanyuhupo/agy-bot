@@ -23,9 +23,34 @@ const RECEIPT_LABELS: Record<string, string> = {
   started: "已执行采集", joined: "已合并现有采集", cached: "复用已有快照", cooldown: "等待冷却", blocked: "采集已阻断",
 };
 
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+const HOURS_PER_WEEK = 7 * 24;
+
 export function formatAccountTime(iso?: string | null): string {
-  if (!iso || !Number.isFinite(Date.parse(iso))) return "未记录";
-  return new Date(iso).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
+  if (!iso) return "未记录";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "未记录";
+  const bj = new Date(ms + BEIJING_OFFSET_MS);
+  if (!Number.isFinite(bj.getTime())) return "未记录";
+  return bj.toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " 北京时间");
+}
+
+function shiftWeeklyHours(weekday: number, hour: number, deltaHours: number): { weekday: number; hour: number } {
+  const safeWeekday = Number.isFinite(weekday) ? Math.trunc(weekday) : 0;
+  const safeHour = Number.isFinite(hour) ? Math.trunc(hour) : 0;
+  const total = (((safeWeekday * 24 + safeHour + deltaHours) % HOURS_PER_WEEK) + HOURS_PER_WEEK) % HOURS_PER_WEEK;
+  return {
+    weekday: Math.floor(total / 24),
+    hour: total % 24,
+  };
+}
+
+export function utcWeeklyToBeijing(weekday: number, hour: number): { weekday: number; hour: number } {
+  return shiftWeeklyHours(weekday, hour, 8);
+}
+
+export function beijingWeeklyToUtc(weekday: number, hour: number): { weekday: number; hour: number } {
+  return shiftWeeklyHours(weekday, hour, -8);
 }
 
 export function sourceIsCurrent(source?: AccountSourceState): boolean {
@@ -148,8 +173,10 @@ export function AccountTierDetails({ account }: { account: GoogleAccountItem }) 
 }
 
 function resetObservation(iso: string | null): string {
-  if (!iso || !Number.isFinite(Date.parse(iso))) return "";
-  return `服务报告重置：${formatAccountTime(iso)}` +
+  if (!iso) return "";
+  const formatted = formatAccountTime(iso);
+  if (formatted === "未记录") return "";
+  return `服务报告重置：${formatted}` +
     (Date.parse(iso) <= Date.now() ? "（已到报告时刻，待刷新确认）" : "");
 }
 

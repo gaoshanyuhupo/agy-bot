@@ -150,7 +150,7 @@ def validate_upload_payload(data: Any) -> dict[str, Any]:
 
 _MAX_STAGING_LEASES_CAP = 64
 _DEFAULT_MAX_STAGING_LEASES = 16
-_MAX_RESIDENT_MB_CAP = 1000
+_MAX_RESIDENT_MB_CAP = 2048
 _MAX_LEASE_TTL_SECONDS = 7200
 _DEFAULT_LEASE_TTL_SECONDS = 1800
 _CLEANUP_RETRY_BASE_SECONDS = 0.05
@@ -166,6 +166,15 @@ def _env_limit(name: str, fallback: str | None, default: int, cap: int) -> int:
         _LOG.warning("Invalid upload limit configuration; using safe default")
         return default
     return int(raw)
+
+
+def _config_limit(value: Any, default: int, cap: int) -> int:
+    if value is None:
+        return default
+    if type(value) is not int or not 1 <= value <= cap:
+        _LOG.warning("Invalid upload limit configuration; using safe default")
+        return default
+    return value
 
 
 def _env_optional_limit(name: str, fallback: str | None, cap: int) -> int | None:
@@ -522,7 +531,7 @@ class UploadStagingManager:
         if not isinstance(manager_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", manager_name):
             _invalid()
         if max_resident_bytes is not None:
-            if type(max_resident_bytes) is not int or not 1 <= max_resident_bytes <= 1024 * _MB:
+            if type(max_resident_bytes) is not int or not 1 <= max_resident_bytes <= 2048 * _MB:
                 _invalid()
         if type(max_active_leases) is not int or not 1 <= max_active_leases <= _MAX_STAGING_LEASES_CAP:
             _invalid()
@@ -972,7 +981,7 @@ class UploadStagingManager:
         eff_resident_limit = (
             self.max_resident_bytes
             if self.max_resident_bytes is not None
-            else min(500 * _MB, 2 * policy.max_total_bytes)
+            else min(1280 * _MB, 2 * policy.max_total_bytes)
         )
         with policy._batch(files) as opened:
             policy._recheck_paths(opened)
@@ -1142,8 +1151,8 @@ class UploadPolicy:
             _invalid()
         for path in self.deny_paths:
             _path_components(path)
-        for value, cap in ((self.max_files, 50), (self.max_file_bytes, 500 * _MB),
-                           (self.max_total_bytes, 500 * _MB)):
+        for value, cap in ((self.max_files, 50), (self.max_file_bytes, 1024 * _MB),
+                           (self.max_total_bytes, 1024 * _MB)):
             if type(value) is not int or not 1 <= value <= cap:
                 _invalid()
         object.__setattr__(self, "roots", tuple(self.roots))
@@ -1151,12 +1160,20 @@ class UploadPolicy:
         object.__setattr__(self, "deny_paths", tuple(self.deny_paths))
 
     @classmethod
-    def from_env(cls) -> UploadPolicy:
-        raw = os.environ.get("BROWSER_HUB_UPLOAD_ROOTS", os.environ.get("AGY_LIVE_BROWSER_UPLOAD_ROOTS", ""))
-        roots = tuple(part for part in raw.split(os.pathsep) if part)
+    def from_env(cls, *, config: Any = None) -> UploadPolicy:
+        if "BROWSER_HUB_UPLOAD_ROOTS" in os.environ or "AGY_LIVE_BROWSER_UPLOAD_ROOTS" in os.environ:
+            raw = os.environ.get("BROWSER_HUB_UPLOAD_ROOTS", os.environ.get("AGY_LIVE_BROWSER_UPLOAD_ROOTS", ""))
+            roots = tuple(part for part in raw.split(os.pathsep) if part)
+        elif config is not None:
+            cfg_roots = getattr(config, "upload_roots", ()) or ()
+            roots = tuple(cfg_roots) if isinstance(cfg_roots, (tuple, list)) else ("",)
+        else:
+            roots = ()
         # Validate lexical configuration without following links or reading files.
         try:
             for root in roots:
+                if not isinstance(root, str) or not root:
+                    raise UploadError("UPLOAD_PATH_DENIED")
                 if root != "/":
                     _components(root)
         except UploadError:
@@ -1170,8 +1187,29 @@ class UploadPolicy:
             "BROWSER_HUB_UPLOAD_DENY_PATHS", "AGY_LIVE_BROWSER_UPLOAD_DENY_PATHS",
             separators=(os.pathsep,),
         )
+        cfg_deny_names: list[str] = []
+        cfg_deny_paths: list[str] = []
+        malformed_cfg = False
+        if config is not None:
+            raw_cfg_names = getattr(config, "upload_deny_names", ()) or ()
+            raw_cfg_paths = getattr(config, "upload_deny_paths", ()) or ()
+            if not isinstance(raw_cfg_names, (tuple, list)) or not isinstance(raw_cfg_paths, (tuple, list)):
+                malformed_cfg = True
+            else:
+                for item in raw_cfg_names:
+                    if not isinstance(item, str) or not item:
+                        malformed_cfg = True
+                    else:
+                        cfg_deny_names.append(item)
+                for item in raw_cfg_paths:
+                    if not isinstance(item, str) or not item:
+                        malformed_cfg = True
+                    else:
+                        cfg_deny_paths.append(item)
+        denied_names.extend(cfg_deny_names)
+        denied_paths.extend(cfg_deny_paths)
         pinned_names, pinned_paths, malformed_pinned = _profile_env_values()
-        malformed = malformed_names or malformed_paths or malformed_pinned
+        malformed = malformed_names or malformed_paths or malformed_pinned or malformed_cfg
         if any(not _valid_component(name) for name in denied_names):
             malformed = True
         for path in denied_paths:
@@ -1182,15 +1220,24 @@ class UploadPolicy:
         if malformed:
             roots = ()
             _LOG.warning("Invalid upload deny configuration; uploads disabled")
+
+        def _limit(primary: str, legacy: str, cfg_attr: str, default: int, cap: int) -> int:
+            if primary in os.environ or legacy in os.environ:
+                return _env_limit(primary, legacy, default, cap)
+            if config is not None:
+                return _config_limit(getattr(config, cfg_attr, None), default, cap)
+            return default
+
         return cls(
             roots=roots,
             deny_names=tuple(denied_names + pinned_names) if not malformed else (),
             deny_paths=tuple(denied_paths + pinned_paths) if not malformed else (),
-            max_files=_env_limit("BROWSER_HUB_MAX_UPLOAD_FILES", "AGY_LIVE_BROWSER_MAX_UPLOAD_FILES", 10, 50),
-            max_file_bytes=_env_limit("BROWSER_HUB_MAX_UPLOAD_MB", "AGY_LIVE_BROWSER_MAX_UPLOAD_MB", 100, 500) * _MB,
-            max_total_bytes=_env_limit(
-                "BROWSER_HUB_MAX_UPLOAD_TOTAL_MB", "AGY_LIVE_BROWSER_MAX_UPLOAD_TOTAL_MB", 200, 500
-            ) * _MB,
+            max_files=_limit("BROWSER_HUB_MAX_UPLOAD_FILES", "AGY_LIVE_BROWSER_MAX_UPLOAD_FILES",
+                             "max_upload_files", 10, 50),
+            max_file_bytes=_limit("BROWSER_HUB_MAX_UPLOAD_MB", "AGY_LIVE_BROWSER_MAX_UPLOAD_MB",
+                                  "max_upload_mb", 100, 1024) * _MB,
+            max_total_bytes=_limit("BROWSER_HUB_MAX_UPLOAD_TOTAL_MB", "AGY_LIVE_BROWSER_MAX_UPLOAD_TOTAL_MB",
+                                   "max_upload_total_mb", 200, 1024) * _MB,
         )
 
     def _validated_parts(self, files: Any) -> tuple[list[str], list[tuple[str, ...]]]:

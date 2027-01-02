@@ -20,7 +20,21 @@ never falls back to a legacy value. Legacy `AGY_LIVE_BROWSER_UPLOAD_ROOTS`,
 `AGY_LIVE_BROWSER_MAX_UPLOAD_TOTAL_MB` are accepted when their primary variable
 is absent. Invalid quota values log a fixed warning and use finite defaults.
 Leading-zero quotas (for example `010`) are invalid and use the default.
-File count is capped at 50; single-file and total limits are capped at 500 MiB.
+File count is capped at 50; single-file and total limits are capped at 1024 MiB.
+`BROWSER_HUB_MAX_UPLOAD_RESIDENT_MB` (staging resident quota) is capped at 2048 MiB.
+By default, the staging resident quota is `min(1280 MiB, 2 * max_total_bytes)` so a
+single 1024 MiB upload works out of the box, while two concurrent 1024 MiB uploads
+require explicitly setting `BROWSER_HUB_MAX_UPLOAD_RESIDENT_MB=2048`.
+
+When `BROWSER_HUB_UPLOAD_ROOTS` and `AGY_LIVE_BROWSER_UPLOAD_ROOTS` are absent
+from the caller's environment, the CLI/adapter may fall back to optional
+`upload_roots`, `max_upload_files`, `max_upload_mb`, and `max_upload_total_mb`
+keys in the `0600` non-symlink `config.json` (an explicitly empty env var still
+disables uploads, and invalid/empty quota env vars fall back to safe defaults
+rather than `config.json`). Optional `upload_deny_names` and `upload_deny_paths`
+keys in `config.json` are always monotonically merged with environment exclusions
+and cannot be cleared by environment overrides. The local hub service remains
+the final authoritative enforcer.
 
 Sensitive directories, credentials, browser profiles, symlinks (including
 ancestors), non-regular files, traversal, missing and empty files are rejected,
