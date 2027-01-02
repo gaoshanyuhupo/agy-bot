@@ -50,6 +50,7 @@ class TestGroupChatBus(unittest.TestCase):
         env_patch = {
             "AGY_BOT_BUS_DIR": tmp,
             "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+            "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
             "AGY_TG_WORKDIR": tmp,
             "AGY_TG_ALLOWED_CHATS": "-1001234567890",
             "AGY_TG_BOT_TOKEN": "1234567890:EXAMPLE_TOKEN_FOR_TEST_ONLY",
@@ -297,6 +298,8 @@ class TestGroupChatBus(unittest.TestCase):
             env_patch = {
                 "AGY_BOT_BUS_DIR": tmp,
                 "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+                "AGY_TG_ENV_FILE": os.path.join(tmp, "nonexistent.env"),
+                "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
                 "AGY_TG_WORKDIR": tmp,
                 "AGY_TG_ALLOWED_CHATS": "-1001234567890",
                 "AGY_TG_BOT_TOKEN": "1234567890:EXAMPLE_TOKEN_FOR_TEST_ONLY",
@@ -1399,6 +1402,7 @@ class TestModelSelectionAndFollowSync(unittest.TestCase):
         env_patch = {
             "AGY_BOT_BUS_DIR": tmp,
             "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+            "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
             "AGY_TG_WORKDIR": tmp,
             "AGY_TG_ALLOWED_CHATS": "111,-1001234567890",
             "AGY_TG_ALLOWED_USERS": "",

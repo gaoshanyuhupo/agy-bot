@@ -23,6 +23,38 @@ if str(SCRIPTS_DIR) not in sys.path:
 import live_browser_ctl as ctl  # noqa: E402
 import live_browser_server as srv  # noqa: E402
 
+_MODULE_BUS_TMP: tempfile.TemporaryDirectory[str] | None = None
+_ORIG_MODULE_BUS_DIR: str | None = None
+_ORIG_MODULE_BUS_DEFAULT_DIR: str | None = None
+
+
+def setUpModule() -> None:
+    global _MODULE_BUS_TMP, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = os.environ.get("AGY_BOT_BUS_DIR")
+    _ORIG_MODULE_BUS_DEFAULT_DIR = os.environ.get("AGY_BOT_BUS_DEFAULT_DIR")
+    _MODULE_BUS_TMP = tempfile.TemporaryDirectory(prefix="agy_lb_handover_bus_")
+    bus_dir = Path(_MODULE_BUS_TMP.name) / "bot_bus"
+    bus_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["AGY_BOT_BUS_DIR"] = str(bus_dir)
+    os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = str(bus_dir)
+
+
+def tearDownModule() -> None:
+    global _MODULE_BUS_TMP, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    if _ORIG_MODULE_BUS_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DIR"] = _ORIG_MODULE_BUS_DIR
+    if _ORIG_MODULE_BUS_DEFAULT_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DEFAULT_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = None
+    _ORIG_MODULE_BUS_DEFAULT_DIR = None
+    if _MODULE_BUS_TMP is not None:
+        _MODULE_BUS_TMP.cleanup()
+        _MODULE_BUS_TMP = None
+
 
 # Synthetic IDs and tokens built dynamically to satisfy static desensitization gates.
 ADMIN_UID_A = 100000 + 111
@@ -294,6 +326,9 @@ class TestLiveBrowserHandoverAndAuthContracts(unittest.TestCase):
             srv.FormData = _FakeFormData  # type: ignore[assignment]
         os.environ["AGY_GOOGLE_SKILL_SCRIPTS"] = ""
         os.environ["AGY_LIVE_BROWSER_REQUIRE_PINNED"] = ""
+        self.bus_dir = self.auth_ws.root / "bot_bus"
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
         _FakeAsyncCamoufoxCM.launch_count = 0
 
     def tearDown(self) -> None:
@@ -2015,6 +2050,9 @@ class TestTakeoverStabilityContractC1C2(unittest.TestCase):
             srv.FormData = _FakeFormData  # type: ignore[assignment]
         os.environ["AGY_GOOGLE_SKILL_SCRIPTS"] = ""
         os.environ["AGY_LIVE_BROWSER_REQUIRE_PINNED"] = ""
+        self.bus_dir = self.auth_ws.root / "bot_bus"
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
 
     def tearDown(self) -> None:
         srv._BRIDGE_DIR = self._orig_bridge_dir
@@ -2415,6 +2453,9 @@ class TestWorkstreamEBoundOwnerBotRBAC(unittest.TestCase):
             srv.FormData = _FakeFormData  # type: ignore[assignment]
         os.environ["AGY_GOOGLE_SKILL_SCRIPTS"] = ""
         os.environ["AGY_LIVE_BROWSER_REQUIRE_PINNED"] = ""
+        self.bus_dir = self.auth_ws.root / "bot_bus"
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
 
     def tearDown(self) -> None:
         srv._BRIDGE_DIR = self._orig_bridge_dir
@@ -2989,6 +3030,9 @@ class _C3AuthWorkspace:
         os.environ["AGY_LIVE_BROWSER_REQUIRE_PINNED"] = ""
         self._tmp = tempfile.TemporaryDirectory(prefix="agy_lb_c3_")
         self.root = Path(self._tmp.name)
+        self.bus_dir = self.root / "bot_bus"
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
         self.bridge_dir = self.root / "bridge"
         self.bridge_dir.mkdir(parents=True, exist_ok=True)
         for fname, content in self._env_files.items():

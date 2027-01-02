@@ -25,6 +25,7 @@ def _load_isolated_bridge(tmp: str, extra_env: dict[str, str] | None = None):
     env_patch = {
         "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
         "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+        "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
         "AGY_TG_WORKDIR": tmp,
         "AGY_TG_LOCK_DIR": os.path.join(tmp, "locks"),
         "AGY_TG_ALLOWED_CHATS": "-1001234567890",
@@ -86,6 +87,7 @@ class TestP02SingleInstanceFlock(unittest.TestCase):
                 "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
                 "AGY_TG_ENV_FILE": os.path.join(tmp, "none.env"),
                 "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+                "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
                 "AGY_TG_LOCK_DIR": os.path.join(tmp, "locks"),
                 "AGY_TG_WORKDIR": tmp,
                 "AGY_TG_BOT_TOKEN": "111111111:EXAMPLE_TOKEN_BOT_ONE_AABBCC",
@@ -163,8 +165,10 @@ class TestP02SingleInstanceFlock(unittest.TestCase):
             env = {
                 **os.environ,
                 "PYTHONPATH": str(BRIDGE_DIR),
+                "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
                 "AGY_TG_ENV_FILE": os.path.join(tmp, "none.env"),
                 "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+                "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
                 "AGY_TG_LOCK_DIR": os.path.join(tmp, "locks"),
                 "AGY_TG_WORKDIR": tmp,
                 "AGY_TG_BOT_TOKEN": "123456789:EXAMPLE_TOKEN_EXECV_TEST_1234",
@@ -198,8 +202,10 @@ class TestP02SingleInstanceFlock(unittest.TestCase):
             env = {
                 **os.environ,
                 "PYTHONPATH": str(BRIDGE_DIR),
+                "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
                 "AGY_TG_ENV_FILE": os.path.join(tmp, "none.env"),
                 "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+                "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
                 "AGY_TG_LOCK_DIR": lock_dir,
                 "AGY_TG_WORKDIR": tmp,
                 "AGY_TG_BOT_TOKEN": secret_tok,

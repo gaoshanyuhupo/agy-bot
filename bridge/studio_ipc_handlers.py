@@ -2054,6 +2054,11 @@ def _schedule_ipc_hot_reload(delay_sec=0.25):
     h = _h()
 
     def _emit():
+        with h.session_lock:
+            if getattr(h, "shutting_down", False):
+                return
+            h._draining = True
+            h._reload_draining = True
         try:
             with open(h.RELOAD_TRIGGER, "w", encoding="utf-8") as fh:
                 fh.write(f"studio-ipc {int(time.time())}\n")

@@ -54,6 +54,8 @@ def _load_isolated_bridge(tmpdir: str, extra_env: dict[str, str] | None = None):
         "AGY_TG_BOT_TOKEN": "000000:TEST_TOKEN",
         "AGY_TG_ALLOWED_USERS": "1001",
         "AGY_TG_STATE_FILE": state_file,
+        "AGY_TG_ENV_FILE": os.path.join(tmpdir, "nonexistent.env"),
+        "AGY_TG_RELOAD_FILE": os.path.join(tmpdir, "reload.trigger"),
         "AGY_TG_WORKDIR": tmpdir,
         "AGY_TG_BOT_OUTBOX_DIR": outbox_dir,
         "AGY_BOT_BUS_DIR": bus_dir,

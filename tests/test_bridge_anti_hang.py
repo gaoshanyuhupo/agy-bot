@@ -53,6 +53,7 @@ def _load_isolated_bridge(tmp: str, extra_env: dict[str, str] | None = None):
         "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
         "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
         "AGY_TG_QUEUE_FILE": os.path.join(tmp, "state.json.queue.json"),
+        "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
         "AGY_TG_QUEUE_TTL_SEC": "3600",
         "AGY_MEMORY_TAINT_FILE": os.path.join(tmp, "memory_taint.json"),
         "AGY_TG_WORKDIR": os.path.join(tmp, "workdir"),
@@ -5350,6 +5351,375 @@ class TestDiskLivenessAndHeadOfLineWatchdog(unittest.TestCase):
                 b_bad = _load_isolated_bridge(tmp, extra_env={"AGY_TG_PRINT_TIMEOUT": "-5m"})
             self.assertEqual("30m", b_bad.PRINT_TIMEOUT)
             self.assertIn("WARN", buf_reload.getvalue())
+
+
+class TestReloadDrainingDeadlockAndIsolationDR1ToDR5(unittest.TestCase):
+    """Prod-Release regression tests covering DR1–DR5 (reload-draining deadlock, shutdown isolation,
+    self-check reset, heartbeat draining observability, and verify_gate host isolation)."""
+
+    def test_dr1_reload_draining_converges_after_sentinel_deleted_worker_main_loop_and_ipc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp, extra_env={"AGY_TG_MAX_CONCURRENT_SCOPES": "3"})
+            reload_path = Path(bridge.RELOAD_TRIGGER)
+            self.assertTrue(str(reload_path).startswith(tmp))
+
+            # Part A: 2 concurrent workers + RELOAD_TRIGGER -> W1 finishes and enters reload-draining ->
+            # external actor deletes RELOAD_TRIGGER -> W2 finishes -> perform_hot_reload fires ONCE!
+            reload_path.write_text("reload\n", encoding="utf-8")
+            reload_calls: list[int] = []
+            w1_started = threading.Event()
+            w2_started = threading.Event()
+            w1_release = threading.Event()
+            w2_release = threading.Event()
+            w1_done = threading.Event()
+            w2_done = threading.Event()
+
+            s1 = str(GROUP_CHAT_ID)
+            s2 = str(OTHER_GROUP_CHAT_ID)
+
+            def fake_run(_chat_id, _prompt, **kw):
+                sk = kw.get("scope_key")
+                if sk == s1:
+                    w1_started.set()
+                    w1_release.wait(timeout=3.0)
+                    w1_done.set()
+                elif sk == s2:
+                    w2_started.set()
+                    w2_release.wait(timeout=3.0)
+                    w2_done.set()
+
+            bridge.job_q.put((GROUP_CHAT_ID, None, s1, "task-1"))
+            bridge.job_q.put((OTHER_GROUP_CHAT_ID, None, s2, "task-2"))
+
+            with (
+                mock.patch.object(bridge, "run_agy", side_effect=fake_run),
+                mock.patch.object(
+                    bridge, "perform_hot_reload", side_effect=lambda **kw: (reload_calls.append(1) or True)
+                ),
+            ):
+                t1 = threading.Thread(target=bridge.worker, daemon=True)
+                t2 = threading.Thread(target=bridge.worker, daemon=True)
+                t1.start()
+                t2.start()
+                self.assertTrue(w1_started.wait(timeout=2.0))
+                self.assertTrue(w2_started.wait(timeout=2.0))
+
+                # Worker 1 exits while Worker 2 is still running -> enters reload-draining, 0 reloads yet
+                w1_release.set()
+                self.assertTrue(w1_done.wait(timeout=2.0))
+                deadline = time.monotonic() + 2.0
+                while not bridge._reload_draining and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(bridge._draining)
+                self.assertTrue(bridge._reload_draining)
+                self.assertTrue(bridge.job_q.is_draining())
+                self.assertEqual([], reload_calls)
+
+                # External process prematurely deletes RELOAD_TRIGGER before Worker 2 exits
+                reload_path.unlink()
+                self.assertFalse(reload_path.exists())
+
+                # Worker 2 finishes -> MUST deterministically trigger perform_hot_reload() exactly once
+                w2_release.set()
+                self.assertTrue(w2_done.wait(timeout=2.0))
+                deadline = time.monotonic() + 2.0
+                while len(reload_calls) == 0 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(1, len(reload_calls))
+                # Enqueue a __RELOAD__ sentinel if needed so daemon workers don't linger
+                bridge.shutting_down = True
+
+            # Part B: Main-loop convergence when _reload_draining=True even without RELOAD_TRIGGER on disk
+            bridge = _load_isolated_bridge(tmp)
+            self.assertFalse(Path(bridge.RELOAD_TRIGGER).exists())
+            with bridge.session_lock:
+                bridge._draining = True
+                bridge._reload_draining = True
+                slot = bridge._claim_turn_slot_locked(scope_key=s1, chat_id=GROUP_CHAT_ID)
+
+            main_reload_calls: list[int] = []
+            with mock.patch.object(
+                bridge, "perform_hot_reload", side_effect=lambda **kw: (main_reload_calls.append(1) or True)
+            ):
+                self.assertFalse(bridge._check_main_loop_reload_drain())
+                self.assertEqual([], main_reload_calls)
+                self.assertTrue(bridge.job_q.is_draining())
+
+                with bridge.session_lock:
+                    bridge._release_turn_slot_locked(slot.gen)
+                self.assertTrue(bridge._check_main_loop_reload_drain())
+                self.assertEqual([1], main_reload_calls)
+
+            # Part C: _schedule_ipc_hot_reload sets _draining + _reload_draining + job_q.set_draining(True)
+            bridge = _load_isolated_bridge(tmp)
+            t_ipc = bridge._schedule_ipc_hot_reload(delay_sec=0.05)
+            t_ipc.join(timeout=2.0)
+            self.assertFalse(t_ipc.is_alive())
+            self.assertTrue(bridge._draining)
+            self.assertTrue(bridge._reload_draining)
+            self.assertTrue(bridge.job_q.is_draining())
+            self.assertTrue(Path(bridge.RELOAD_TRIGGER).exists())
+            qid, queued_item = bridge.job_q.get_entry()
+            self.assertEqual("__RELOAD__", queued_item[3])
+            bridge.job_q.task_done(qid)
+
+            # When shutting_down=True, _schedule_ipc_hot_reload must NOT arm _reload_draining or touch sentinel
+            if Path(bridge.RELOAD_TRIGGER).exists():
+                Path(bridge.RELOAD_TRIGGER).unlink()
+            bridge = _load_isolated_bridge(tmp)
+            bridge.sig_handler(signal.SIGTERM, None)
+            t_ipc_sd = bridge._schedule_ipc_hot_reload(delay_sec=0.05)
+            t_ipc_sd.join(timeout=2.0)
+            self.assertFalse(bridge._reload_draining)
+            self.assertTrue(bridge._draining)
+            self.assertFalse(Path(bridge.RELOAD_TRIGGER).exists())
+            self.assertEqual(0, bridge.job_q.qsize())
+
+    def test_dr2_shutdown_draining_strictly_isolated_from_reload_never_execv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case A: Pure SIGTERM shutdown
+            bridge = _load_isolated_bridge(tmp)
+            bridge.sig_handler(signal.SIGTERM, None)
+            self.assertTrue(bridge.shutting_down)
+            self.assertTrue(bridge._draining)
+            self.assertFalse(bridge._reload_draining)
+            self.assertTrue(bridge.job_q.is_draining())
+
+            with mock.patch.object(bridge.os, "execv") as execv_mock:
+                self.assertFalse(bridge.perform_hot_reload(wait_drain=False))
+                self.assertFalse(bridge._request_hot_reload(notify_chat_id=ADMIN_UID))
+                self.assertFalse(bridge._check_main_loop_reload_drain())
+                execv_mock.assert_not_called()
+            self.assertTrue(bridge._draining)
+            self.assertFalse(bridge._reload_draining)
+            self.assertTrue(bridge.job_q.is_draining())
+
+            # Case B: Pre-existing _reload_draining=True & RELOAD_TRIGGER on disk when SIGTERM arrives
+            bridge = _load_isolated_bridge(tmp)
+            Path(bridge.RELOAD_TRIGGER).write_text("reload\n", encoding="utf-8")
+            with bridge.session_lock:
+                bridge._draining = True
+                bridge._reload_draining = True
+            bridge.job_q.set_draining(True)
+
+            # SIGTERM overrides reload-draining into shutdown-draining
+            bridge.sig_handler(signal.SIGTERM, None)
+            self.assertTrue(bridge.shutting_down)
+            self.assertTrue(bridge._draining)
+            self.assertFalse(bridge._reload_draining)
+            self.assertTrue(bridge.job_q.is_draining())
+
+            # Worker finishing a normal job + consuming __RELOAD__ MUST NOT call perform_hot_reload/os.execv
+            s1 = str(GROUP_CHAT_ID)
+            w_done = threading.Event()
+            bridge.job_q.set_draining(False)
+            bridge.job_q.put((GROUP_CHAT_ID, None, s1, "in-flight"))
+            bridge.job_q.put((GROUP_CHAT_ID, None, s1, "__RELOAD__"))
+            bridge.job_q.set_draining(True)
+
+            with (
+                mock.patch.object(bridge, "run_agy", side_effect=lambda *a, **kw: w_done.set()),
+                mock.patch.object(bridge, "perform_hot_reload", wraps=bridge.perform_hot_reload) as perf_spy,
+                mock.patch.object(bridge.os, "execv") as execv_mock,
+            ):
+                self.assertFalse(bridge._check_main_loop_reload_drain())
+                self.assertFalse(bridge.perform_hot_reload(wait_drain=False))
+                perf_spy.reset_mock()
+                # Process the __RELOAD__ sentinel through a worker thread (it should continue without execv)
+                t = threading.Thread(target=bridge.worker, daemon=True)
+                t.start()
+                time.sleep(0.15)
+                execv_mock.assert_not_called()
+                perf_spy.assert_not_called()
+                self.assertTrue(bridge._draining)
+                self.assertFalse(bridge._reload_draining)
+                self.assertTrue(bridge.job_q.is_draining())
+
+    def test_dr3_pre_reload_self_check_failure_full_reset_and_reentry_preserves_draining(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp)
+            bridge.BOT_META.update({"bot_id": 1001, "handle": "dr3_worker_bot", "resolved": True})
+            reload_path = Path(bridge.RELOAD_TRIGGER)
+            reload_path.write_text("reload\n", encoding="utf-8")
+
+            with bridge.session_lock:
+                bridge._draining = True
+                bridge._reload_draining = True
+                bridge._reload_pending_notify = (ADMIN_UID, 77)
+            bridge.job_q.set_draining(True)
+            # Publish initial draining=True heartbeat
+            bridge._publish_bot_heartbeat()
+            roster_before = {b["handle"]: b for b in bridge.bot_bus.list_roster()}
+            self.assertTrue(roster_before["dr3_worker_bot"]["draining"])
+
+            # Part A: _pre_reload_self_check failure resets ALL draining flags, removes sentinel,
+            # refreshes heartbeat draining=False, and allows _bot_bus_loop to resume consuming inbox.
+            hb_calls: list[int] = []
+            orig_hb = bridge._publish_bot_heartbeat
+
+            def spy_hb():
+                hb_calls.append(1)
+                return orig_hb()
+
+            with (
+                mock.patch.object(bridge, "_pre_reload_self_check", return_value=(False, "syntax boom")),
+                mock.patch.object(bridge, "_publish_bot_heartbeat", side_effect=spy_hb),
+                mock.patch.object(bridge, "send") as send_mock,
+            ):
+                res = bridge.perform_hot_reload(notify_chat_id=ADMIN_UID, wait_drain=False)
+
+            self.assertFalse(res)
+            self.assertFalse(bridge._reload_in_progress)
+            self.assertFalse(bridge._draining)
+            self.assertFalse(bridge._reload_draining)
+            self.assertEqual((None, None), bridge._reload_pending_notify)
+            self.assertFalse(bridge.job_q.is_draining())
+            self.assertFalse(reload_path.exists())
+            self.assertGreaterEqual(len(hb_calls), 1)
+            send_mock.assert_called_once()
+
+            roster_after = {b["handle"]: b for b in bridge.bot_bus.list_roster()}
+            self.assertFalse(roster_after["dr3_worker_bot"]["draining"])
+
+            # Verify _bot_bus_loop resumes popping inbox packets immediately after self-check failure reset
+            popped_handles: list[str] = []
+
+            def fake_pop(handle):
+                popped_handles.append(handle)
+                bridge.shutting_down = True
+                return []
+
+            bridge.shutting_down = False
+            with (
+                mock.patch.object(bridge, "_init_bot_identity"),
+                mock.patch.object(bridge, "_publish_bot_heartbeat"),
+                mock.patch.object(bridge, "register_bot_commands"),
+                mock.patch.object(bridge.bot_bus, "reap_zombie_jobs", return_value=[]),
+                mock.patch.object(bridge.bot_bus, "pop_inbox_packets", side_effect=fake_pop),
+                mock.patch.object(bridge.time, "sleep"),
+            ):
+                bridge._bot_bus_loop()
+            self.assertEqual(["dr3_worker_bot"], popped_handles)
+
+            # Part B: Concurrent re-entry early return MUST NOT clear _draining / _reload_draining / job_q._draining
+            bridge.shutting_down = False
+            with bridge.session_lock:
+                bridge._reload_in_progress = True
+                bridge._draining = True
+                bridge._reload_draining = True
+            bridge.job_q.set_draining(True)
+            self.assertFalse(bridge.perform_hot_reload(wait_drain=False))
+            self.assertTrue(bridge._reload_in_progress)
+            self.assertTrue(bridge._draining)
+            self.assertTrue(bridge._reload_draining)
+            self.assertTrue(bridge.job_q.is_draining())
+
+    def test_dr4_publish_bot_heartbeat_reports_draining_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp)
+            bridge.BOT_META.update({"bot_id": 1002, "handle": "dr4_hb_bot", "resolved": True})
+
+            with bridge.session_lock:
+                bridge._draining = False
+            bridge._publish_bot_heartbeat()
+            roster_1 = {b["handle"]: b for b in bridge.bot_bus.list_roster()}
+            self.assertFalse(roster_1["dr4_hb_bot"]["draining"])
+
+            with bridge.session_lock:
+                bridge._draining = True
+            bridge._publish_bot_heartbeat()
+            roster_2 = {b["handle"]: b for b in bridge.bot_bus.list_roster()}
+            self.assertTrue(roster_2["dr4_hb_bot"]["draining"])
+
+    def test_dr5_verify_gate_step_unittest_isolates_reload_trigger_and_bot_bus(self):
+        scripts_dir = str(REPO_ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import verify_gate  # noqa: E402
+
+        with tempfile.TemporaryDirectory(prefix="dr5_iso_gate_") as td:
+            root = Path(td) / "repo"
+            (root / "tests").mkdir(parents=True)
+            ext_sentinel = Path(td) / "external_live_reload.trigger"
+            ext_sentinel.write_text("LIVE_DO_NOT_DELETE\n", encoding="utf-8")
+            ext_bus = Path(td) / "external_live_bus"
+            ext_bus.mkdir(parents=True)
+            ext_env_file = Path(td) / "external_live.env"
+            ext_env_file.write_text(f"AGY_TG_RELOAD_FILE={ext_sentinel}\n", encoding="utf-8")
+
+            # Mini test asserts it received isolated per-subprocess temp paths and NEVER touches external paths
+            (root / "tests" / "test_bridge_core.py").write_text(
+                "import os, pathlib, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_isolated_env(self):\n"
+                "        ef = os.environ.get('AGY_TG_ENV_FILE', '')\n"
+                "        rf = os.environ.get('AGY_TG_RELOAD_FILE', '')\n"
+                "        bd = os.environ.get('AGY_BOT_BUS_DIR', '')\n"
+                f"        self.assertNotEqual(ef, {str(ext_env_file)!r})\n"
+                "        self.assertFalse(os.path.exists(ef))\n"
+                f"        self.assertNotEqual(rf, {str(ext_sentinel)!r})\n"
+                "        self.assertNotEqual(rf, '/tmp/agy_bridge_reload')\n"
+                f"        self.assertNotEqual(bd, {str(ext_bus)!r})\n"
+                "        self.assertNotIn('.gemini/antigravity-cli/cache/bot_bus', bd)\n"
+                "        self.assertTrue(os.path.isdir(bd))\n"
+                "        pathlib.Path(rf).write_text('x', encoding='utf-8')\n"
+                "        pathlib.Path(rf).unlink()\n"
+                "        (pathlib.Path(bd) / 'probe.json').write_text('{}', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGY_TG_ENV_FILE": str(ext_env_file),
+                    "AGY_TG_RELOAD_FILE": str(ext_sentinel),
+                    "AGY_BOT_BUS_DIR": str(ext_bus),
+                },
+                clear=False,
+            ):
+                step = verify_gate.step_unittest(
+                    root,
+                    "bridge",
+                    system_py=sys.executable,
+                    camoufox_py=None,
+                    workers=1,
+                )
+
+            self.assertEqual("pass", step.status, step.summary)
+            self.assertTrue(ext_sentinel.exists(), "External live reload sentinel MUST remain untouched")
+            self.assertEqual("LIVE_DO_NOT_DELETE\n", ext_sentinel.read_text(encoding="utf-8"))
+            self.assertEqual([], list(ext_bus.iterdir()), "External live bot_bus dir MUST remain untouched")
+
+    def test_p2_1_perform_hot_reload_aborts_before_execv_if_shutdown_arrives_during_sleep(self):
+        """P2-1: If shutting_down flips True during the 0.3s sleep before os.execv, abort cleanly
+        with 0 execv calls and preserve _draining=True / job_q.is_draining()=True.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = _load_isolated_bridge(tmp)
+
+            def _sleep_flip_shutdown(_sec):
+                bridge.shutting_down = True
+
+            with (
+                mock.patch.object(bridge, "_pre_reload_self_check", return_value=(True, "ok")),
+                mock.patch.object(bridge, "_snapshot_lkg"),
+                mock.patch.object(bridge, "_write_reload_breadcrumb"),
+                mock.patch.object(bridge, "close_all_sessions_sync"),
+                mock.patch.object(bridge, "_cleanup_google_login_flows"),
+                mock.patch.object(bridge, "_lb_stop_external_watch"),
+                mock.patch.object(bridge, "_stop_studio_ipc"),
+                mock.patch.object(bridge, "_stop_gateway_adapter"),
+                mock.patch.object(bridge.time, "sleep", side_effect=_sleep_flip_shutdown),
+                mock.patch.object(bridge.os, "execv") as execv_mock,
+            ):
+                ok = bridge.perform_hot_reload(wait_drain=False)
+
+            self.assertFalse(ok)
+            execv_mock.assert_not_called()
+            self.assertTrue(bridge._draining)
+            self.assertFalse(bridge._reload_draining)
+            self.assertFalse(bridge._reload_in_progress)
+            self.assertTrue(bridge.job_q.is_draining())
 
 
 if __name__ == "__main__":

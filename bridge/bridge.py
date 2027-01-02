@@ -866,6 +866,7 @@ _active_cids = set()        # conversation_ids actively bound to executing turns
 _active_cid_owners = {}     # cid -> gen
 _recent_turn_intervals = deque(maxlen=64)  # (started_ts, finished_ts, gen) for same-process overlap checks
 _draining = False           # True once hot-reload/shutdown draining starts
+_reload_draining = False    # True ONLY when draining for hot-reload (distinct from shutdown draining)
 _reload_in_progress = False
 _reload_pending_notify = (None, None)
 _scope_cid_mirror = {}      # lock-free atomic snapshot: scope_key -> conversation_id
@@ -2432,10 +2433,11 @@ def log(msg):
 
 
 def sig_handler(signum, frame):
-    global shutting_down, _draining
+    global shutting_down, _draining, _reload_draining
     log("Received signal %d, initiating graceful shutdown..." % signum)
     shutting_down = True
     _draining = True
+    _reload_draining = False
     try:
         job_q.set_draining(True)
     except Exception:
@@ -11108,9 +11110,14 @@ def _wait_for_all_slots_drained(timeout_sec=75.0):
 
 def _request_hot_reload(notify_chat_id=None, notify_thread_id=None, *, reason="reload"):
     """Coordinate single-shot global draining & `execv` hot reload across all concurrent workers."""
-    global _draining, _reload_pending_notify
+    global _draining, _reload_draining, _reload_pending_notify
     with session_lock:
+        if shutting_down:
+            _reload_draining = False
+            _draining = True
+            return False
         _draining = True
+        _reload_draining = True
         if _reload_pending_notify == (None, None) and (notify_chat_id or notify_thread_id):
             _reload_pending_notify = (notify_chat_id, notify_thread_id)
         if _reload_in_progress:
@@ -11130,14 +11137,27 @@ def _request_hot_reload(notify_chat_id=None, notify_thread_id=None, *, reason="r
 
 
 def perform_hot_reload(notify_chat_id=None, notify_thread_id=None, *, wait_drain=True, drain_timeout_sec=75.0):
-    global _draining, _reload_in_progress, _reload_pending_notify
+    global _draining, _reload_draining, _reload_in_progress, _reload_pending_notify
     with session_lock:
-        if _reload_in_progress:
-            return False
-        _reload_in_progress = True
-        _draining = True
-        if not notify_chat_id and _reload_pending_notify[0]:
-            notify_chat_id, notify_thread_id = _reload_pending_notify
+        if shutting_down:
+            _reload_draining = False
+            _draining = True
+            abort_shutdown = True
+        else:
+            abort_shutdown = False
+            if _reload_in_progress:
+                return False
+            _reload_in_progress = True
+            _draining = True
+            _reload_draining = True
+            if not notify_chat_id and _reload_pending_notify[0]:
+                notify_chat_id, notify_thread_id = _reload_pending_notify
+    if abort_shutdown:
+        try:
+            job_q.set_draining(True)
+        except Exception:
+            pass
+        return False
     try:
         job_q.set_draining(True)
     except Exception:
@@ -11147,13 +11167,34 @@ def perform_hot_reload(notify_chat_id=None, notify_thread_id=None, *, wait_drain
         drained = _wait_for_all_slots_drained(timeout_sec=drain_timeout_sec)
         if not drained:
             log("Hot reload drain timed out after %.1fs; proceeding cautiously" % drain_timeout_sec)
+        if shutting_down:
+            with session_lock:
+                _reload_in_progress = False
+                _reload_draining = False
+                _draining = True
+            try:
+                job_q.set_draining(True)
+            except Exception:
+                pass
+            return False
 
     ok, detail = _pre_reload_self_check()
+    if shutting_down:
+        with session_lock:
+            _reload_in_progress = False
+            _reload_draining = False
+            _draining = True
+        try:
+            job_q.set_draining(True)
+        except Exception:
+            pass
+        return False
     if not ok:
         log("Hot reload aborted by pre-exec self-check: %s" % detail)
         with session_lock:
             _reload_in_progress = False
             _draining = False
+            _reload_draining = False
             _reload_pending_notify = (None, None)
         try:
             job_q.set_draining(False)
@@ -11164,6 +11205,7 @@ def perform_hot_reload(notify_chat_id=None, notify_thread_id=None, *, wait_drain
                 os.remove(RELOAD_TRIGGER)
             except OSError:
                 pass
+        _publish_bot_heartbeat()
         alert_chat = notify_chat_id or PRIMARY_CHAT_ID
         if alert_chat:
             try:
@@ -11208,6 +11250,17 @@ def perform_hot_reload(notify_chat_id=None, notify_thread_id=None, *, wait_drain
     _stop_studio_ipc()
     _stop_gateway_adapter()
     time.sleep(0.3)
+    if shutting_down:
+        log("Hot reload aborted right before execv: shutdown requested.")
+        with session_lock:
+            _reload_in_progress = False
+            _reload_draining = False
+            _draining = True
+        try:
+            job_q.set_draining(True)
+        except Exception:
+            pass
+        return False
     _env_updates = _read_whitelisted_env_updates()
     if _env_updates:
         os.environ.update(_env_updates)
@@ -13086,6 +13139,7 @@ def _publish_bot_heartbeat():
         with session_lock:
             slots = _iter_active_slots_locked()
             busy = bool(slots)
+            draining = bool(_draining)
             bus_slot = next((s for s in slots if s.bus_job_id), None)
             cur_job = bus_slot.bus_job_id if bus_slot is not None else None
             run_prio = slots[0].priority if slots else None
@@ -13110,6 +13164,7 @@ def _publish_bot_heartbeat():
             "allowed_chats": sorted(ALLOWED),
             "ipc_sock": _studio_ipc_sock_path(),
             "busy": busy,
+            "draining": draining,
             "running_priority": run_prio,
             "current_job": cur_job,
             "queue_depth": job_q.qsize(),
@@ -14185,7 +14240,7 @@ def _infer_worker_item_priority(item):
 
 
 def worker():
-    global _draining
+    global _draining, _reload_draining
     while True:
         _get_entry_fn = job_q.get_entry
         if getattr(_get_entry_fn, "__func__", None) is job_queue._JobQueue.get_entry:
@@ -14204,8 +14259,18 @@ def worker():
 
         if prompt == "__RELOAD__":
             job_q.task_done(qid)
+            if shutting_down:
+                with session_lock:
+                    _draining = True
+                    _reload_draining = False
+                try:
+                    job_q.set_draining(True)
+                except Exception:
+                    pass
+                continue
             with session_lock:
                 _draining = True
+                _reload_draining = True
             try:
                 job_q.set_draining(True)
             except Exception:
@@ -14405,23 +14470,32 @@ def worker():
             with session_lock:
                 if claimed_turn_gen is not None:
                     _release_turn_slot_locked(claimed_turn_gen)
-                still_active = _active_count_locked()
+                reload_draining_now = bool(_reload_draining)
             job_q.task_done(qid)
-            if os.path.exists(RELOAD_TRIGGER):
+            if (not shutting_down) and (reload_draining_now or os.path.exists(RELOAD_TRIGGER)):
                 with session_lock:
-                    _draining = True
-                try:
-                    job_q.set_draining(True)
-                except Exception:
-                    pass
-                dispatched_left = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
-                if still_active == 0 and dispatched_left == 0:
+                    if shutting_down:
+                        _reload_draining = False
+                        _draining = True
+                        still_active = _active_count_locked()
+                    else:
+                        _draining = True
+                        _reload_draining = True
+                        still_active = _active_count_locked()
+                if not shutting_down:
                     try:
-                        os.remove(RELOAD_TRIGGER)
+                        job_q.set_draining(True)
                     except Exception:
                         pass
-                    log("Detected %s after all workers drained, reloading via execv..." % RELOAD_TRIGGER)
-                    perform_hot_reload()
+                    dispatched_left = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
+                    if still_active == 0 and dispatched_left == 0:
+                        if os.path.exists(RELOAD_TRIGGER):
+                            try:
+                                os.remove(RELOAD_TRIGGER)
+                            except Exception:
+                                pass
+                        log("Detected %s after all workers drained, reloading via execv..." % RELOAD_TRIGGER)
+                        perform_hot_reload()
 
 
 # ---------------------------------------------------------------- helpers
@@ -23115,8 +23189,40 @@ def _token_keepalive_loop() -> None:
             log("token keepalive error: %r" % e)
 
 
+def _check_main_loop_reload_drain():
+    """Check reload-draining convergence in the main loop (even if RELOAD_TRIGGER was deleted)."""
+    global _draining, _reload_draining
+    if shutting_down:
+        return False
+    with session_lock:
+        reload_draining_now = bool(_reload_draining)
+    if (not shutting_down) and (reload_draining_now or os.path.exists(RELOAD_TRIGGER)):
+        with session_lock:
+            if shutting_down:
+                _reload_draining = False
+                _draining = True
+                return False
+            _draining = True
+            _reload_draining = True
+            active_cnt = _active_count_locked()
+        try:
+            job_q.set_draining(True)
+        except Exception:
+            pass
+        dispatched_left = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
+        if (not shutting_down) and active_cnt == 0 and dispatched_left == 0:
+            if os.path.exists(RELOAD_TRIGGER):
+                try:
+                    os.remove(RELOAD_TRIGGER)
+                except Exception:
+                    pass
+            log("Detected %s while all workers drained, reloading via execv..." % RELOAD_TRIGGER)
+            return bool(perform_hot_reload())
+    return False
+
+
 def main():
-    global _draining
+    global _draining, _reload_draining
     _acquire_instance_lock()
     signal.signal(signal.SIGTERM, sig_handler)
     signal.signal(signal.SIGINT, sig_handler)
@@ -23171,22 +23277,9 @@ def main():
         % (_current_bot_role(), ALLOWED, prim.get("mode"), prim.get("model")))
 
     while not shutting_down:
-        if os.path.exists(RELOAD_TRIGGER):
-            with session_lock:
-                _draining = True
-                active_cnt = _active_count_locked()
-            try:
-                job_q.set_draining(True)
-            except Exception:
-                pass
-            dispatched_left = job_q.active_dispatched_count() if hasattr(job_q, "active_dispatched_count") else 0
-            if active_cnt == 0 and dispatched_left == 0:
-                try:
-                    os.remove(RELOAD_TRIGGER)
-                except Exception:
-                    pass
-                log("Detected %s while all workers drained, reloading via execv..." % RELOAD_TRIGGER)
-                perform_hot_reload()
+        _check_main_loop_reload_drain()
+        if shutting_down:
+            break
 
         offset, first_poll, poll_err_streak = _run_poll_iteration(offset, first_poll, poll_err_streak)
 

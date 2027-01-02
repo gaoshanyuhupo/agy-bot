@@ -69,6 +69,7 @@ def _load_isolated_bridge(tmp: str):
         "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
         "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
         "AGY_TG_QUEUE_FILE": os.path.join(tmp, "state.json.queue.json"),
+        "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
         "AGY_MEMORY_TAINT_FILE": os.path.join(tmp, "memory_taint.json"),
         "AGY_TG_WORKDIR": os.path.join(tmp, "workdir"),
         "AGY_TG_LOCK_DIR": os.path.join(tmp, "locks"),
@@ -163,13 +164,21 @@ class TestFlatLayoutAndCircularImportGuard(unittest.TestCase):
         self.assertIn("STANDALONE_OK", proc.stdout)
 
     def test_self_check_and_single_source_of_truth_exports(self):
-        proc = subprocess.run(
-            [sys.executable, str(BRIDGE_DIR / "bridge.py"), "--self-check"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as self_chk_tmp:
+            self_chk_env = {
+                **os.environ,
+                "AGY_TG_ENV_FILE": os.path.join(self_chk_tmp, "nonexistent.env"),
+                "AGY_TG_RELOAD_FILE": os.path.join(self_chk_tmp, "reload.trigger"),
+                "AGY_BOT_BUS_DIR": os.path.join(self_chk_tmp, "bus"),
+            }
+            proc = subprocess.run(
+                [sys.executable, str(BRIDGE_DIR / "bridge.py"), "--self-check"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                env=self_chk_env,
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         report = json.loads(proc.stdout.strip())
         self.assertEqual(report.get("status"), "ok")

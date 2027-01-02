@@ -814,66 +814,74 @@ def step_unittest(
             return None
         item_t0 = time.monotonic()
         cmd = [py_exe, "-c", _UNITTEST_NO_REAL_BROWSER_RUNNER, test_rel]
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(root),
-                env=run_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            return idx, {
-                "python": py_exe,
-                "test": test_rel,
-                "exit_code": 127,
-                "duration_s": round(time.monotonic() - item_t0, 3),
-                "error": str(exc),
-            }
+        with tempfile.TemporaryDirectory(prefix="agy_verify_gate_ut_") as iso_tmp:
+            iso_bus_dir = os.path.join(iso_tmp, "bot_bus")
+            os.makedirs(iso_bus_dir, exist_ok=True)
+            item_env = dict(run_env)
+            item_env["AGY_TG_ENV_FILE"] = os.path.join(iso_tmp, "nonexistent.env")
+            item_env["AGY_TG_RELOAD_FILE"] = os.path.join(iso_tmp, "reload.trigger")
+            item_env["AGY_BOT_BUS_DIR"] = iso_bus_dir
+            item_env["AGY_BOT_BUS_DEFAULT_DIR"] = iso_bus_dir
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(root),
+                    env=item_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return idx, {
+                    "python": py_exe,
+                    "test": test_rel,
+                    "exit_code": 127,
+                    "duration_s": round(time.monotonic() - item_t0, 3),
+                    "error": str(exc),
+                }
 
-        with proc_lock:
-            if cancel_event.is_set():
-                _terminate_child_group(proc)
-                return None
-            active_procs.add(proc)
-
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-            rc = proc.returncode if proc.returncode is not None else 1
-            entry: Dict[str, Any] = {
-                "python": py_exe,
-                "test": test_rel,
-                "exit_code": rc,
-                "duration_s": round(time.monotonic() - item_t0, 3),
-            }
-            if rc != 0:
-                entry["error"] = _tail_text(stderr or stdout)
-            return idx, entry
-        except subprocess.TimeoutExpired as exc:
-            _terminate_child_group(proc)
-            out_s = exc.stderr or exc.stdout or ""
-            if isinstance(out_s, bytes):
-                out_s = out_s.decode("utf-8", errors="replace")
-            return idx, {
-                "python": py_exe,
-                "test": test_rel,
-                "exit_code": 124,
-                "duration_s": round(time.monotonic() - item_t0, 3),
-                "error": f"Timed out after {timeout_s}s\n{_tail_text(out_s)}".strip(),
-            }
-        finally:
             with proc_lock:
-                active_procs.discard(proc)
-            if proc.poll() is None:
+                if cancel_event.is_set():
+                    _terminate_child_group(proc)
+                    return None
+                active_procs.add(proc)
+
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_s)
+                rc = proc.returncode if proc.returncode is not None else 1
+                entry: Dict[str, Any] = {
+                    "python": py_exe,
+                    "test": test_rel,
+                    "exit_code": rc,
+                    "duration_s": round(time.monotonic() - item_t0, 3),
+                }
+                if rc != 0:
+                    entry["error"] = _tail_text(stderr or stdout)
+                return idx, entry
+            except subprocess.TimeoutExpired as exc:
                 _terminate_child_group(proc)
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+                out_s = exc.stderr or exc.stdout or ""
+                if isinstance(out_s, bytes):
+                    out_s = out_s.decode("utf-8", errors="replace")
+                return idx, {
+                    "python": py_exe,
+                    "test": test_rel,
+                    "exit_code": 124,
+                    "duration_s": round(time.monotonic() - item_t0, 3),
+                    "error": f"Timed out after {timeout_s}s\n{_tail_text(out_s)}".strip(),
+                }
+            finally:
+                with proc_lock:
+                    active_procs.discard(proc)
+                if proc.poll() is None:
+                    _terminate_child_group(proc)
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
     def _cancel_remaining() -> None:
         cancel_event.set()

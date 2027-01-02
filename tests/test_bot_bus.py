@@ -1019,6 +1019,90 @@ class TestBotBusDynamicPathIsolation(unittest.TestCase):
             finally:
                 os.chdir(orig_cwd)
 
+    def test_p1_1_process_ambient_bus_dir_isolation_and_dynamic_override(self):
+        """P1-1: Inherited non-default AGY_BOT_BUS_DIR must not leak after reload inside mock.patch.dict,
+        while explicit dynamic reassignment to a new AGY_BOT_BUS_DIR still takes effect, and
+        test_browser_panel.setUpModule() + _load_isolated_bridge(tmp) hits tmp/bus exactly.
+        """
+        import subprocess
+
+        with (
+            tempfile.TemporaryDirectory(prefix="p1_1_ext_") as ext_bus,
+            tempfile.TemporaryDirectory(prefix="p1_1_tmp1_") as tmp1,
+            tempfile.TemporaryDirectory(prefix="p1_1_tmp2_") as tmp2,
+            tempfile.TemporaryDirectory(prefix="p1_1_bp_") as bp_tmp,
+        ):
+            probe_code = """
+import importlib, json, os, sys
+from pathlib import Path
+from unittest import mock
+
+bridge_dir, tests_dir, ext_bus, tmp1, tmp2, bp_tmp = sys.argv[1:7]
+sys.path.insert(0, bridge_dir)
+sys.path.insert(0, tests_dir)
+
+# Case 1: Lazy first import inside mock.patch.dict(AGY_BOT_BUS_DIR=tmp1) -> exit with ->
+# os.environ['AGY_BOT_BUS_DIR'] reverts to inherited ext_bus, MUST NOT leak into ext_bus.
+with mock.patch.dict(os.environ, {"AGY_BOT_BUS_DIR": tmp1}, clear=False):
+    import bot_bus
+    importlib.reload(bot_bus)
+
+eff_after_exit = bot_bus._effective_bus_dir()
+bot_bus.heartbeat_bot({"handle": "ambient_iso_bot", "pid": os.getpid(), "role": "worker", "busy": False})
+
+# Case 2: Explicit dynamic override to a brand-new tmp2 MUST still work dynamically.
+with mock.patch.dict(os.environ, {"AGY_BOT_BUS_DIR": tmp2}, clear=False):
+    eff_dynamic_tmp2 = bot_bus._effective_bus_dir()
+    bot_bus.heartbeat_bot({"handle": "dyn_tmp2_bot", "pid": os.getpid(), "role": "worker", "busy": False})
+
+# Case 3: test_browser_panel.setUpModule() + _load_isolated_bridge(bp_tmp) hits bp_tmp/bus exactly.
+import test_browser_panel as tbp
+tbp.setUpModule()
+try:
+    br, _ac = tbp._load_isolated_bridge(bp_tmp)
+    eff_bp = br.bot_bus._effective_bus_dir()
+finally:
+    tbp.tearDownModule()
+
+print(json.dumps({
+    "eff_after_exit": eff_after_exit,
+    "eff_dynamic_tmp2": eff_dynamic_tmp2,
+    "eff_bp": eff_bp,
+    "ext_files": sorted(p.name for p in Path(ext_bus).iterdir()),
+    "tmp1_has_roster": (Path(tmp1) / "roster.json").is_file(),
+    "tmp2_has_roster": (Path(tmp2) / "roster.json").is_file(),
+}))
+"""
+            env = dict(os.environ)
+            env["AGY_BOT_BUS_DIR"] = ext_bus
+            env.pop("AGY_BOT_BUS_DEFAULT_DIR", None)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    probe_code,
+                    str(BRIDGE_DIR),
+                    str(REPO_ROOT / "tests"),
+                    ext_bus,
+                    tmp1,
+                    tmp2,
+                    bp_tmp,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(os.path.normpath(tmp1), data["eff_after_exit"])
+            self.assertEqual(os.path.normpath(tmp2), data["eff_dynamic_tmp2"])
+            self.assertEqual(os.path.normpath(os.path.join(bp_tmp, "bus")), data["eff_bp"])
+            self.assertEqual([], data["ext_files"], "External ambient AGY_BOT_BUS_DIR must have 0 leaked files")
+            self.assertTrue(data["tmp1_has_roster"])
+            self.assertTrue(data["tmp2_has_roster"])
+
 
 class TestAcceptanceEvidenceContractsEV1ToEV5(unittest.TestCase):
     """EV1-EV5 unit coverage for Bot Bus acceptance_evidence parsing, synthesis, redaction & fallback."""
@@ -1221,6 +1305,95 @@ class TestAcceptanceEvidenceContractsEV1ToEV5(unittest.TestCase):
                 self.assertIsNone(res2)
                 self.assertEqual("error", bot_bus.get_job(jid)["status"])
                 self.assertTrue(any("STATE_CONFLICT" in m for m in logs))
+
+
+class TestBotBusDrainingObservabilityDR4(unittest.TestCase):
+    """DR4: Heartbeat & roster `draining` normalization, backward compatibility, and offline reset."""
+
+    def setUp(self):
+        import bot_bus  # noqa: E402
+
+        self.bot_bus = bot_bus
+
+    def test_dr4_heartbeat_and_roster_draining_compat_and_offline_zeroing(self):
+        bot_bus = self.bot_bus
+        with tempfile.TemporaryDirectory() as tmp:
+            with bot_bus.bind_bus_dir(tmp):
+                # 1. Default missing draining -> normalized to False
+                e1 = bot_bus.heartbeat_bot({"handle": "bot_one", "pid": os.getpid(), "role": "worker", "busy": False})
+                self.assertIs(e1["draining"], False)
+
+                # 2. Explicit draining=True -> normalized to bool True
+                e2 = bot_bus.heartbeat_bot(
+                    {"handle": "bot_two", "pid": os.getpid(), "role": "worker", "busy": True, "draining": 1}
+                )
+                self.assertIs(e2["draining"], True)
+
+                # 3. Legacy roster entry missing 'draining' key + offline entry with draining=True
+                roster_path = Path(tmp) / "roster.json"
+                raw = json.loads(roster_path.read_text(encoding="utf-8"))
+                now = bot_bus.time.time()
+                raw["bots"]["worker_legacy"] = {
+                    "handle": "worker_legacy",
+                    "pid": os.getpid(),
+                    "role": "worker",
+                    "busy": False,
+                    "last_seen": now,
+                }
+                raw["bots"]["worker_offline"] = {
+                    "handle": "worker_offline",
+                    "pid": os.getpid(),
+                    "role": "worker",
+                    "busy": True,
+                    "draining": True,
+                    "last_seen": now - 7200,
+                }
+                roster_path.write_text(json.dumps(raw), encoding="utf-8")
+
+                views = {b["handle"]: b for b in bot_bus.list_roster(include_offline=True)}
+                self.assertTrue(views["bot_one"]["online"])
+                self.assertIs(views["bot_one"]["draining"], False)
+
+                self.assertTrue(views["bot_two"]["online"])
+                self.assertIs(views["bot_two"]["draining"], True)
+
+                self.assertTrue(views["worker_legacy"]["online"])
+                self.assertIs(views["worker_legacy"]["draining"], False)
+
+                self.assertFalse(views["worker_offline"]["online"])
+                self.assertIs(views["worker_offline"]["busy"], False)
+                self.assertIs(views["worker_offline"]["draining"], False)
+
+                # 4. resolve_target_bot remains 100% backward compatible
+                resolved = bot_bus.resolve_target_bot("@bot_two")
+                self.assertEqual("bot_two", resolved["handle"])
+                self.assertIs(resolved["draining"], True)
+
+                # 5. _merge_federated_roster forces offline / disabled items to draining=False
+                fake_fed = mock.MagicMock()
+                fake_fed.has_federation_state.return_value = True
+                fake_fed.list_agents.return_value = [
+                    {"agent_id": "bot_two", "enabled": False, "revoked": False},
+                ]
+                fake_fed.list_effective_roster.return_value = [
+                    {"handle": "bot_one", "online": False, "role": "worker"},
+                    {"handle": "remote_fed_bot", "online": True, "role": "worker"},
+                    {"handle": "remote_fed_offline", "online": False, "role": "worker", "draining": True},
+                ]
+                base = [
+                    {"handle": "bot_two", "online": True, "busy": True, "draining": True, "role": "worker"},
+                    {"handle": "bot_one", "online": True, "busy": True, "draining": True, "role": "worker"},
+                ]
+                with mock.patch.object(bot_bus, "_federation_mod", return_value=fake_fed):
+                    merged = {b["handle"]: b for b in bot_bus._merge_federated_roster(base, include_offline=True)}
+                self.assertFalse(merged["bot_two"]["online"])
+                self.assertIs(merged["bot_two"]["draining"], False)
+                self.assertFalse(merged["bot_one"]["online"])
+                self.assertIs(merged["bot_one"]["draining"], False)
+                self.assertTrue(merged["remote_fed_bot"]["online"])
+                self.assertIs(merged["remote_fed_bot"]["draining"], False)
+                self.assertFalse(merged["remote_fed_offline"]["online"])
+                self.assertIs(merged["remote_fed_offline"]["draining"], False)
 
 
 if __name__ == "__main__":

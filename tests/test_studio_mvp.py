@@ -152,6 +152,8 @@ class TestStudioMvp(unittest.IsolatedAsyncioTestCase):
         self.live_cfg.mkdir()
         self.bus_dir = self.tmp / "bus"
         (self.bus_dir / "jobs").mkdir(parents=True)
+        self._orig_bot_bus_dir = os.environ.get("AGY_BOT_BUS_DIR")
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
         self.dist_dir = self.tmp / "dist"
         (self.dist_dir / "assets").mkdir(parents=True)
         (self.dist_dir / "index.html").write_text(
@@ -320,6 +322,10 @@ class TestStudioMvp(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.client.close()
+        if self._orig_bot_bus_dir is None:
+            os.environ.pop("AGY_BOT_BUS_DIR", None)
+        else:
+            os.environ["AGY_BOT_BUS_DIR"] = self._orig_bot_bus_dir
         self._tmp.cleanup()
 
     def _origin(self) -> str:
@@ -1578,6 +1584,7 @@ class TestBridgeWebuiCommand(unittest.TestCase):
             env_patch = {
                 "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
                 "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+                "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
                 "AGY_MEMORY_TAINT_FILE": os.path.join(tmp, "memory_taint.json"),
                 "AGY_TG_WORKDIR": os.path.join(tmp, "workdir"),
                 "AGY_TG_LOCK_DIR": os.path.join(tmp, "locks"),
@@ -1668,6 +1675,8 @@ class TestStudioPasswordAuth(unittest.IsolatedAsyncioTestCase):
         self.live_cfg.mkdir()
         self.bus_dir = self.tmp / "bus"
         (self.bus_dir / "jobs").mkdir(parents=True)
+        self._orig_bot_bus_dir = os.environ.get("AGY_BOT_BUS_DIR")
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
         self.dist_dir = self.tmp / "dist"
         (self.dist_dir / "assets").mkdir(parents=True)
         (self.dist_dir / "index.html").write_text(
@@ -1721,6 +1730,10 @@ class TestStudioPasswordAuth(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         await self.client.close()
+        if self._orig_bot_bus_dir is None:
+            os.environ.pop("AGY_BOT_BUS_DIR", None)
+        else:
+            os.environ["AGY_BOT_BUS_DIR"] = self._orig_bot_bus_dir
         self._tmp.cleanup()
 
     def _seed_user(

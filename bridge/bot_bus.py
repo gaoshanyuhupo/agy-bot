@@ -20,6 +20,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -32,6 +33,45 @@ def _norm_bus_dir(raw: Any) -> str:
     if not s:
         return ""
     return os.path.normpath(os.path.expanduser(s))
+
+
+def _abs_bus_dir(raw: Any) -> str:
+    """Normalize a Bot Bus directory path to an absolute path; blank -> `""`."""
+    norm = _norm_bus_dir(raw)
+    return os.path.abspath(norm) if norm else ""
+
+
+def _read_process_ambient_bus_dir() -> str:
+    """Capture the process-startup ambient `AGY_BOT_BUS_DIR` once across `importlib.reload`.
+
+    Prefers `/proc/self/environ` when readable so even a lazy first `import bot_bus` inside
+    `mock.patch.dict(os.environ, {"AGY_BOT_BUS_DIR": tmp})` records the true inherited ambient
+    directory (or `""` when unset) rather than the temporary patch value.
+    """
+    if hasattr(sys, "_agy_bot_bus_process_ambient_dir"):
+        cached = getattr(sys, "_agy_bot_bus_process_ambient_dir", "")
+        return cached if isinstance(cached, str) else ""
+    raw = ""
+    read_proc_ok = False
+    try:
+        with open("/proc/self/environ", "rb") as fh:
+            blob = fh.read()
+        read_proc_ok = True
+        prefix = b"AGY_BOT_BUS_DIR="
+        for entry in blob.split(b"\x00"):
+            if entry.startswith(prefix):
+                raw = entry[len(prefix) :].decode("utf-8", errors="surrogateescape")
+                break
+    except OSError:
+        read_proc_ok = False
+    if not read_proc_ok:
+        raw = os.environ.get("AGY_BOT_BUS_DIR", "")
+    ambient = _abs_bus_dir(raw)
+    setattr(sys, "_agy_bot_bus_process_ambient_dir", ambient)
+    return ambient
+
+
+_PROCESS_AMBIENT_BUS_DIR = _read_process_ambient_bus_dir()
 
 
 _BOUND_BUS_DIR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
@@ -53,7 +93,10 @@ def bind_bus_dir(bus_dir: str):
 
 
 HOME = os.path.expanduser("~")
-_DEFAULT_BUS_DIR = _norm_bus_dir(os.path.join(HOME, ".gemini", "antigravity-cli", "cache", "bot_bus"))
+_DEFAULT_BUS_DIR = (
+    _norm_bus_dir(os.environ.get("AGY_BOT_BUS_DEFAULT_DIR", ""))
+    or _norm_bus_dir(os.path.join(HOME, ".gemini", "antigravity-cli", "cache", "bot_bus"))
+)
 BUS_DIR = _norm_bus_dir(os.environ.get("AGY_BOT_BUS_DIR", "")) or _DEFAULT_BUS_DIR
 JOBS_DIR = os.path.join(BUS_DIR, "jobs")
 INBOX_DIR = os.path.join(BUS_DIR, "inbox")
@@ -90,7 +133,9 @@ def _effective_bus_dir() -> str:
 
     0. Explicit context binding via `bind_bus_dir()` (`_BOUND_BUS_DIR`)
     1. Explicit non-blank `BUS_DIR` override (`_norm_bus_dir(BUS_DIR) != _INITIAL_BUS_DIR`)
-    2. Dynamic `AGY_BOT_BUS_DIR` env override (or fallback when `BUS_DIR` is blank)
+    2. Dynamic `AGY_BOT_BUS_DIR` env override (or fallback when `BUS_DIR` is blank),
+       excluding fallback to a restored process-ambient `AGY_BOT_BUS_DIR` after `bot_bus`
+       was explicitly reloaded with another directory
     3. Normalized `BUS_DIR` or `_DEFAULT_BUS_DIR`
     """
     bound = _norm_bus_dir(_BOUND_BUS_DIR.get())
@@ -100,8 +145,19 @@ def _effective_bus_dir() -> str:
     if cur_bus_dir and cur_bus_dir != _INITIAL_BUS_DIR:
         return cur_bus_dir
     env_dir = _norm_bus_dir(os.environ.get("AGY_BOT_BUS_DIR", ""))
-    if env_dir and (not cur_bus_dir or env_dir != _INITIAL_BUS_DIR):
-        return env_dir
+    if env_dir:
+        if not cur_bus_dir:
+            return env_dir
+        if (
+            env_dir != _INITIAL_BUS_DIR
+            and env_dir != _DEFAULT_BUS_DIR
+            and not (
+                _PROCESS_AMBIENT_BUS_DIR
+                and _abs_bus_dir(env_dir) == _PROCESS_AMBIENT_BUS_DIR
+                and _abs_bus_dir(_INITIAL_BUS_DIR) != _PROCESS_AMBIENT_BUS_DIR
+            )
+        ):
+            return env_dir
     return cur_bus_dir or _DEFAULT_BUS_DIR
 
 
@@ -1584,6 +1640,7 @@ def heartbeat_bot(info: Dict[str, Any]) -> Dict[str, Any]:
     entry = dict(info)
     entry["handle"] = norm
     entry["last_seen"] = now
+    entry["draining"] = bool(entry.get("draining", False))
     raw_rp = entry.get("running_priority")
     if bool(entry.get("busy")) and type(raw_rp) is int and raw_rp in (0, 1, 2, 3):
         entry["running_priority"] = raw_rp
@@ -1655,6 +1712,7 @@ def _merge_bot_view(handle: str, raw_roster: Dict[str, Any], raw_cfg: Dict[str, 
         "driver": str(cfg.get("driver") or r.get("driver") or "agy").strip().lower() or "agy",
         "online": online,
         "busy": bool(r.get("busy")) if online else False,
+        "draining": bool(r.get("draining", False)) if online else False,
         "running_priority": running_prio,
         "current_job": r.get("current_job") if online else None,
         "queue_depth": int(r.get("queue_depth") or 0) if online else 0,
@@ -1763,6 +1821,7 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
             if aid in by_handle:
                 by_handle[aid]["online"] = False
                 by_handle[aid]["busy"] = False
+                by_handle[aid]["draining"] = False
                 by_handle[aid]["running_priority"] = None
                 by_handle[aid]["running_job_id"] = None
                 by_handle[aid]["queued_jobs"] = 0
@@ -1811,11 +1870,14 @@ def _merge_federated_roster(base_roster: List[Dict[str, Any]], *, include_offlin
             if not fitem.get("online"):
                 existing["online"] = False
                 existing["busy"] = False
+                existing["draining"] = False
                 existing["running_priority"] = None
                 existing["running_job_id"] = None
                 existing["queued_jobs"] = 0
         else:
-            by_handle[h] = dict(fitem)
+            item_copy = dict(fitem)
+            item_copy["draining"] = bool(item_copy.get("draining", False)) if item_copy.get("online") else False
+            by_handle[h] = item_copy
     merged = list(by_handle.values())
     role_order = {"coordinator": 0, "peer": 1, "worker": 2}
     merged.sort(key=lambda b: (0 if b.get("online") else 1, role_order.get(str(b.get("role") or ""), 9), str(b.get("handle") or "")))

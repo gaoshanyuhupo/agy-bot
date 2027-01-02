@@ -39,6 +39,41 @@ from browser_hub.adapters.camoufox import CamoufoxAdapter  # noqa: E402
 from browser_hub.adapters.external_chromium import ExternalChromiumAdapter  # noqa: E402
 from browser_hub.config import BrowserHubConfig, build_clean_subprocess_env  # noqa: E402
 
+_MODULE_BUS_TMP: tempfile.TemporaryDirectory[str] | None = None
+_MODULE_BUS_DIR: str | None = None
+_ORIG_MODULE_BUS_DIR: str | None = None
+_ORIG_MODULE_BUS_DEFAULT_DIR: str | None = None
+
+
+def setUpModule() -> None:
+    global _MODULE_BUS_TMP, _MODULE_BUS_DIR, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = os.environ.get("AGY_BOT_BUS_DIR")
+    _ORIG_MODULE_BUS_DEFAULT_DIR = os.environ.get("AGY_BOT_BUS_DEFAULT_DIR")
+    _MODULE_BUS_TMP = tempfile.TemporaryDirectory(prefix="agy_lb_cdp_bus_")
+    bus_dir = Path(_MODULE_BUS_TMP.name) / "bot_bus"
+    bus_dir.mkdir(parents=True, exist_ok=True)
+    _MODULE_BUS_DIR = str(bus_dir)
+    os.environ["AGY_BOT_BUS_DIR"] = _MODULE_BUS_DIR
+    os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = _MODULE_BUS_DIR
+
+
+def tearDownModule() -> None:
+    global _MODULE_BUS_TMP, _MODULE_BUS_DIR, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    if _ORIG_MODULE_BUS_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DIR"] = _ORIG_MODULE_BUS_DIR
+    if _ORIG_MODULE_BUS_DEFAULT_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DEFAULT_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = None
+    _ORIG_MODULE_BUS_DEFAULT_DIR = None
+    _MODULE_BUS_DIR = None
+    if _MODULE_BUS_TMP is not None:
+        _MODULE_BUS_TMP.cleanup()
+        _MODULE_BUS_TMP = None
+
 
 # Dynamic synthetic IDs & non-literal secret values (never match secret patterns)
 ADMIN_UID_A = 100000 + 211
@@ -105,6 +140,8 @@ def _make_clean_env() -> dict[str, str]:
             "_AGY_LIVE_BROWSER_REEXEC",
         ):
             base.pop(k, None)
+    if _MODULE_BUS_DIR:
+        base["AGY_BOT_BUS_DIR"] = _MODULE_BUS_DIR
     return base
 
 

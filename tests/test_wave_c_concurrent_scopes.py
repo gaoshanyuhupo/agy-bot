@@ -44,6 +44,7 @@ def _load_isolated_bridge(tmp_dir: str):
         "AGY_TG_WORKDIR": tmp_dir,
         "AGY_TG_STATE_FILE": os.path.join(tmp_dir, "state.json"),
         "AGY_TG_QUEUE_FILE": os.path.join(tmp_dir, "queue.json"),
+        "AGY_TG_ENV_FILE": os.path.join(tmp_dir, "nonexistent.env"),
         "AGY_TG_RELOAD_FILE": os.path.join(tmp_dir, "reload.trigger"),
         "AGY_TG_MAX_CONCURRENT_SCOPES": "3",
         "AGY_BOT_BUS_DIR": os.path.join(tmp_dir, "bus"),
@@ -104,6 +105,7 @@ class TestWaveCConcurrentScopes(unittest.TestCase):
             self.br._session_pool.clear()
             self.br.session_dirty_scopes.clear()
             self.br._draining = False
+            self.br._reload_draining = False
             self.br._reload_in_progress = False
             self.br._reload_pending_notify = (None, None)
             self.br._sync_legacy_turn_mirrors_locked()

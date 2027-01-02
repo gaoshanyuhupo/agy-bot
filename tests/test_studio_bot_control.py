@@ -99,6 +99,22 @@ class TestPBC3BotControlPlane(unittest.IsolatedAsyncioTestCase):
         self.projects_dir = self.tmp / "projects"
         self.proj_dir = self.tmp / "repos" / "safe-proj"
         self.audit_log = self.config_dir / "audit.jsonl"
+        self.reload_trigger = self.tmp / "reload.trigger"
+
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "AGY_TG_ENV_FILE": str(self.tmp / "nonexistent.env"),
+                "AGY_TG_RELOAD_FILE": str(self.reload_trigger),
+                "AGY_BOT_BUS_DIR": str(self.bus_dir),
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+        self._reload_trigger_patch = mock.patch.object(
+            bridge_mod, "RELOAD_TRIGGER", str(self.reload_trigger)
+        )
+        self._reload_trigger_patch.start()
 
         for d in (
             self.config_dir,
@@ -238,6 +254,8 @@ class TestPBC3BotControlPlane(unittest.IsolatedAsyncioTestCase):
         for srv in self._ipc_servers:
             srv.stop()
         await self.client.close()
+        self._reload_trigger_patch.stop()
+        self._env_patch.stop()
         self._td.cleanup()
 
     def _origin(self) -> str:

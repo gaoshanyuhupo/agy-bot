@@ -29,6 +29,38 @@ for _p in (str(BRIDGE_DIR), str(LIVE_SCRIPTS)):
 
 import live_browser_server as srv  # noqa: E402
 
+_MODULE_BUS_TMP: tempfile.TemporaryDirectory[str] | None = None
+_ORIG_MODULE_BUS_DIR: str | None = None
+_ORIG_MODULE_BUS_DEFAULT_DIR: str | None = None
+
+
+def setUpModule() -> None:
+    global _MODULE_BUS_TMP, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = os.environ.get("AGY_BOT_BUS_DIR")
+    _ORIG_MODULE_BUS_DEFAULT_DIR = os.environ.get("AGY_BOT_BUS_DEFAULT_DIR")
+    _MODULE_BUS_TMP = tempfile.TemporaryDirectory(prefix="agy_browser_panel_bus_")
+    bus_dir = Path(_MODULE_BUS_TMP.name) / "bot_bus"
+    bus_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["AGY_BOT_BUS_DIR"] = str(bus_dir)
+    os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = str(bus_dir)
+
+
+def tearDownModule() -> None:
+    global _MODULE_BUS_TMP, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    if _ORIG_MODULE_BUS_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DIR"] = _ORIG_MODULE_BUS_DIR
+    if _ORIG_MODULE_BUS_DEFAULT_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DEFAULT_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = None
+    _ORIG_MODULE_BUS_DEFAULT_DIR = None
+    if _MODULE_BUS_TMP is not None:
+        _MODULE_BUS_TMP.cleanup()
+        _MODULE_BUS_TMP = None
+
 
 class _FakeHTTPForbidden(Exception):
     status = 403
@@ -226,6 +258,9 @@ class TestLiveBrowserServerPanelWS(unittest.TestCase):
         self.profiles_data.mkdir(parents=True, exist_ok=True)
 
         self._orig_env = os.environ.get("AGY_GOOGLE_SKILL_SCRIPTS")
+        self._orig_bot_bus_dir = os.environ.get("AGY_BOT_BUS_DIR")
+        self.bus_dir = self.root / "bot_bus"
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
         self._orig_cfg_dir = srv.CONFIG_DIR
         self._orig_cfg_file = srv.CONFIG_FILE
         self._orig_prof_file = srv.PROFILES_FILE
@@ -238,6 +273,7 @@ class TestLiveBrowserServerPanelWS(unittest.TestCase):
         srv.LOCAL_TOKEN_FILE = self.cfg_dir / "local.token"
         srv.PROFILES_DATA_DIR = self.profiles_data
         os.environ["AGY_GOOGLE_SKILL_SCRIPTS"] = str(self.root / "no-google-skill")
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
         _FakeAsyncCamoufoxCM.recorded_calls.clear()
 
     def tearDown(self) -> None:
@@ -250,6 +286,10 @@ class TestLiveBrowserServerPanelWS(unittest.TestCase):
             os.environ.pop("AGY_GOOGLE_SKILL_SCRIPTS", None)
         else:
             os.environ["AGY_GOOGLE_SKILL_SCRIPTS"] = self._orig_env
+        if self._orig_bot_bus_dir is None:
+            os.environ.pop("AGY_BOT_BUS_DIR", None)
+        else:
+            os.environ["AGY_BOT_BUS_DIR"] = self._orig_bot_bus_dir
         self._tmp.cleanup()
 
     def _install_pinned_profile(self) -> Path:
@@ -606,6 +646,7 @@ def _load_isolated_bridge(tmp: str, extra_env: dict[str, str] | None = None):
     env_patch = {
         "AGY_BOT_BUS_DIR": os.path.join(tmp, "bus"),
         "AGY_TG_STATE_FILE": os.path.join(tmp, "state.json"),
+        "AGY_TG_RELOAD_FILE": os.path.join(tmp, "reload.trigger"),
         "AGY_TG_WORKDIR": os.path.join(tmp, "workdir"),
         "AGY_TG_LOCK_DIR": os.path.join(tmp, "locks"),
         "AGY_TG_ALLOWED_CHATS": "-1001234567890,111",
@@ -643,6 +684,12 @@ class _FakeResp:
 
 class TestBridgeBrowserPanelAndRbac(unittest.TestCase):
     """Offline tests for Telegram `/browser` panel, `web_app` private/group guard, callbacks & RBAC."""
+
+    def test_load_isolated_bridge_hits_per_test_bus_dir_under_module_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _ac = _load_isolated_bridge(tmp)
+            expected = os.path.normpath(os.path.join(tmp, "bus"))
+            self.assertEqual(expected, bridge.bot_bus._effective_bus_dir())
 
     def test_browser_panel_offline_graceful_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

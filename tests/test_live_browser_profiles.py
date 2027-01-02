@@ -24,6 +24,38 @@ if str(LIVE_SCRIPTS) not in sys.path:
 import live_browser_ctl  # noqa: E402
 import live_browser_server as srv  # noqa: E402
 
+_MODULE_BUS_TMP: tempfile.TemporaryDirectory[str] | None = None
+_ORIG_MODULE_BUS_DIR: str | None = None
+_ORIG_MODULE_BUS_DEFAULT_DIR: str | None = None
+
+
+def setUpModule() -> None:
+    global _MODULE_BUS_TMP, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = os.environ.get("AGY_BOT_BUS_DIR")
+    _ORIG_MODULE_BUS_DEFAULT_DIR = os.environ.get("AGY_BOT_BUS_DEFAULT_DIR")
+    _MODULE_BUS_TMP = tempfile.TemporaryDirectory(prefix="agy_lb_profiles_bus_")
+    bus_dir = Path(_MODULE_BUS_TMP.name) / "bot_bus"
+    bus_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["AGY_BOT_BUS_DIR"] = str(bus_dir)
+    os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = str(bus_dir)
+
+
+def tearDownModule() -> None:
+    global _MODULE_BUS_TMP, _ORIG_MODULE_BUS_DIR, _ORIG_MODULE_BUS_DEFAULT_DIR
+    if _ORIG_MODULE_BUS_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DIR"] = _ORIG_MODULE_BUS_DIR
+    if _ORIG_MODULE_BUS_DEFAULT_DIR is None:
+        os.environ.pop("AGY_BOT_BUS_DEFAULT_DIR", None)
+    else:
+        os.environ["AGY_BOT_BUS_DEFAULT_DIR"] = _ORIG_MODULE_BUS_DEFAULT_DIR
+    _ORIG_MODULE_BUS_DIR = None
+    _ORIG_MODULE_BUS_DEFAULT_DIR = None
+    if _MODULE_BUS_TMP is not None:
+        _MODULE_BUS_TMP.cleanup()
+        _MODULE_BUS_TMP = None
+
 
 class _FakePage:
     def __init__(self, url: str = "https://example.com") -> None:
@@ -110,6 +142,9 @@ class TestLiveBrowserProfiles(unittest.TestCase):
         srv.PROFILES_FILE = self.profiles_file
         srv.LOCAL_TOKEN_FILE = self.cfg_dir / "local.token"
         srv.PROFILES_DATA_DIR = self.profiles_data
+        self.bus_dir = self.root / "bot_bus"
+        self.bus_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["AGY_BOT_BUS_DIR"] = str(self.bus_dir)
         os.environ["AGY_GOOGLE_SKILL_SCRIPTS"] = str(self.root / "no-google-skill")
         _FakeAsyncCamoufoxCM.recorded_calls.clear()
 
